@@ -55,6 +55,8 @@ export interface CommentsPanelProps {
   comments: Comment[];
   addressedComments: Comment[];
   activeSelection: ActiveSelection | null;
+  /** The comment being read, independently of the unsent draft's target. */
+  viewedSelection?: ActiveSelection | null;
   /**
    * Adds a comment on the active selection. One that returns a promise keeps the typed text
    * until it resolves `true`, so a failed save can be tried again.
@@ -109,6 +111,7 @@ export function CommentsPanel({
   comments,
   addressedComments,
   activeSelection,
+  viewedSelection,
   onAddComment,
   onAddressAll,
   onEditComment,
@@ -148,6 +151,7 @@ export function CommentsPanel({
   const currentAuthorId = projectOptions ? getCurrentUserId() : getCurrentAuthorId();
   const canModify = (c: Comment): boolean =>
     canEdit && (c.created_by == null || c.created_by === currentAuthorId);
+  const navigationSelection = viewedSelection ?? activeSelection;
   const activeSelectionStart = activeSelection?.start_index;
   const activeSelectionEnd = activeSelection?.end_index;
   const activeCommentId = activeSelection?.comment_id;
@@ -227,41 +231,42 @@ export function CommentsPanel({
     return () => cancelAnimationFrame(id);
   }, [activeSelectionStart, activeSelectionEnd, activeCommentId, comments]);
 
-  // activeSelection is FileViewer state and keeps its identity across query
+  // navigationSelection is FileViewer state and keeps its identity across query
   // refreshes; this guard lets a later manual tab switch stick.
   useEffect(() => {
-    if (!activeSelection) {
+    if (!navigationSelection) {
       autoRouteRef.current = null;
       return;
     }
     const nextTab =
-      activeCommentId && addressedComments.some((c) => c.id === activeCommentId)
+      navigationSelection?.comment_id &&
+      addressedComments.some((c) => c.id === navigationSelection?.comment_id)
         ? "addressed"
         : "open";
     const previous = autoRouteRef.current;
-    if (previous?.selection === activeSelection && previous.tab === nextTab) return;
-    autoRouteRef.current = { selection: activeSelection, tab: nextTab };
+    if (previous?.selection === navigationSelection && previous.tab === nextTab) return;
+    autoRouteRef.current = { selection: navigationSelection, tab: nextTab };
     setTab(nextTab);
-  }, [activeSelection, activeCommentId, addressedComments]);
+  }, [navigationSelection, navigationSelection?.comment_id, addressedComments]);
 
   // Scroll the active comment's card into view within the panel, so selecting a
   // highlight in the file reveals its card even when the list is long. rAF lets
   // a tab switch render the card first. `block: nearest` avoids scrolling when
   // it's already visible.
   useEffect(() => {
-    if (!activeSelection) return;
+    if (!navigationSelection) return;
     const id = requestAnimationFrame(() =>
       selectedCardRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }),
     );
     return () => cancelAnimationFrame(id);
-  }, [activeSelection, tab]);
+  }, [navigationSelection, tab]);
 
   const isSelectedComment = (comment: Comment): boolean =>
-    activeCommentId
-      ? activeCommentId === comment.id
+    navigationSelection?.comment_id
+      ? navigationSelection?.comment_id === comment.id
       : comment.status === "draft" &&
-        activeSelectionStart === comment.start_index &&
-        activeSelectionEnd === comment.end_index;
+        navigationSelection?.start_index === comment.start_index &&
+        navigationSelection?.end_index === comment.end_index;
   // This panel lists only the open file's drafts, so name the wider scope when there is one.
   const addressesOtherFiles = addressCount > comments.length;
   const addressScope =

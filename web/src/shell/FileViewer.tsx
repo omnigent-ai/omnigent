@@ -668,9 +668,15 @@ function FileViewerBody({
   ]);
   const commentsInitializedRef = useRef(false);
   const linkedCommentAppliedRef = useRef(false);
+  useEffect(() => {
+    if (!projectDocument) return;
+    initialCommentIdRef.current = linkedCommentId ?? null;
+    linkedCommentAppliedRef.current = false;
+  }, [projectDocument, linkedCommentId]);
   const viewModeInitializedRef = useRef(false);
   const prevOpenRef = useRef(open);
   const [activeSelection, setActiveSelection] = useState<ActiveSelection | null>(null);
+  const [viewedSelection, setViewedSelection] = useState<ActiveSelection | null>(null);
   // Measured width of the code/diff content area. Drives whether the
   // split/unified toggle is offered: split is only usable at >= the Monaco
   // breakpoint, so below it we hide the toggle to avoid a no-op control.
@@ -731,6 +737,7 @@ function FileViewerBody({
   // Reset selection state whenever the file changes.
   useEffect(() => {
     setActiveSelection(null);
+    setViewedSelection(null);
     handleDirtyChange(false);
     setSaveStatus("idle");
     setTocOpen(false);
@@ -815,6 +822,7 @@ function FileViewerBody({
   }, [isEditorDirty, registerLeaveGuard, guardDirty, showPendingAction]);
 
   const downloadFile = useCallback(() => {
+    if (project) setProjectDownloadError(null);
     (project
       ? downloadApiFile(project.file.url, project.file.filename)
       : downloadWorkspaceFile(conversationId, path)
@@ -928,6 +936,7 @@ function FileViewerBody({
       );
       if (comment) nextSelection = { ...selection, comment_id: comment.id };
     }
+    if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
     if (project && !explicitReply && pendingBodyRef.current && nextSelection?.comment_id)
       nextSelection = activeSelection;
     setActiveSelection(nextSelection);
@@ -944,7 +953,9 @@ function FileViewerBody({
     if (linkedCommentAppliedRef.current) return;
     const commentId = initialCommentIdRef.current;
     if (!commentId || fileQuery.data === undefined) return;
-    const comment = openComments.find((c) => c.id === commentId);
+    const comment = (project ? [...openComments, ...addressedComments] : openComments).find(
+      (c) => c.id === commentId,
+    );
     if (!comment) return;
     linkedCommentAppliedRef.current = true;
     commentsInitializedRef.current = true;
@@ -955,7 +966,7 @@ function FileViewerBody({
       anchor_content: comment.anchor_content ?? "",
       comment_id: comment.id,
     });
-  }, [openComments]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [openComments, addressedComments, linkedCommentId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Find-in-file state lifted here so the toolbar button can open it.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -2392,7 +2403,7 @@ function FileViewerBody({
                         wrapLines={wrapLines}
                         conversationId={conversationId}
                         comments={openComments}
-                        activeSelection={activeSelection}
+                        activeSelection={viewedSelection ?? activeSelection}
                         onSetActiveSelection={handleSetActiveSelection}
                         pendingBodyRef={pendingBodyRef}
                         attachToAgent={attachToAgent}
@@ -2415,7 +2426,7 @@ function FileViewerBody({
                     onSaveStatusChange={setSaveStatus}
                     comments={openComments}
                     addressedComments={addressedComments}
-                    activeSelection={activeSelection}
+                    activeSelection={viewedSelection ?? activeSelection}
                     onSetActiveSelection={handleSetActiveSelection}
                     pendingBodyRef={pendingBodyRef}
                     panelOpen={open}
@@ -2475,6 +2486,7 @@ function FileViewerBody({
                   : undefined
               }
               activeSelection={activeSelection}
+              viewedSelection={viewedSelection ?? activeSelection}
               pendingBodyRef={pendingBodyRef}
               onCopyCommentLink={copyCommentLink}
               onAddComment={(body) => {
@@ -2543,6 +2555,7 @@ function FileViewerBody({
                 return undefined;
               }}
               onDeleteComment={(id) => {
+                if (viewedSelection?.comment_id === id) setViewedSelection(null);
                 if (project) void writeProjectComment(() => deleteComment.mutateAsync(id));
                 else deleteComment.mutate(id);
                 const deleted = [...openComments, ...addressedComments].find((c) => c.id === id);

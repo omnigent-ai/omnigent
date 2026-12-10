@@ -180,6 +180,12 @@ describe("Factory files", () => {
       expect(state.requests.filter((r) => r.url.pathname.endsWith("/content"))).toHaveLength(2),
     );
     expect(screen.getByRole("heading", { name: "Design notes" })).toBeVisible();
+    await waitFor(() => expect(screen.getAllByRole("alert")).toHaveLength(2));
+    state.contentStatus = 200;
+    const downloads = captureDownloads();
+    click("Download");
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
     expect(writes(state)).toEqual([]);
   });
 
@@ -670,7 +676,11 @@ describe("Factory files", () => {
     async (prefix) => {
       const state = await serve();
       state.content =
-        "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)";
+        "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)\n\n[Same-file review](/v1/projects/project/files/file/content?comment=target)";
+      state.comments = [
+        comment,
+        { ...comment, id: "target", body: "Target review", status: "addressed" },
+      ];
       paths.length = 0;
       mount(
         <RoutingProvider value={basenamedRouting(prefix)}>
@@ -686,6 +696,24 @@ describe("Factory files", () => {
       fireEvent.click(await screen.findByText("Relative notes"));
       expect(paths).toEqual([]);
       expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");
+      await select(1, 9);
+      fill("File comment", "Keep the original link excerpt");
+      await mode("Preview");
+      click("Hide comments");
+      fireEvent.click(await screen.findByText("Same-file review"));
+      expect(await screen.findByText("Target review")).toBeVisible();
+      fireEvent.click(
+        within(screen.getByTestId("comments-panel")).getByRole("button", { name: /^Open/ }),
+      );
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
+      click("Post comment");
+      await waitFor(() =>
+        expect(state.posted[0]).toMatchObject({
+          start_index: 1,
+          end_index: 9,
+          anchor_content: "External",
+        }),
+      );
       const link = await screen.findByText("Related notes");
       fireEvent.click(link);
       await waitFor(() =>
