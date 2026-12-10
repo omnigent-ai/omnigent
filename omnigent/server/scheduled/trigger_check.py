@@ -123,13 +123,27 @@ def trigger_check_adapter(source: object) -> TriggerCheckAdapter | None:
     return _ADAPTERS.get(source) if isinstance(source, str) else None
 
 
+def _names_ending_with(tools: Sequence[Mapping[str, Any]], bare_name: str) -> list[str]:
+    """Every listed tool name whose part after ``__`` is ``bare_name``."""
+    names = [tool.get("name") for tool in tools]
+    return [
+        name for name in names if isinstance(name, str) and name.rpartition("__")[2] == bare_name
+    ]
+
+
 def find_tool_name(tools: Sequence[Mapping[str, Any]], bare_name: str) -> str | None:
-    """The namespaced name of the tool whose part after ``__`` is ``bare_name``, if present."""
-    for tool in tools:
-        name = tool.get("name")
-        if isinstance(name, str) and name.rpartition("__")[2] == bare_name:
-            return name
-    return None
+    """The namespaced name of the one tool whose part after ``__`` is ``bare_name``.
+
+    ``None`` when no tool has that name, or when several do: the server behind the name
+    would then be a guess, so the check is declined instead.
+    """
+    names = _names_ending_with(tools, bare_name)
+    return names[0] if len(names) == 1 else None
+
+
+def is_ambiguous_tool_name(tools: Sequence[Mapping[str, Any]], bare_name: str) -> bool:
+    """Whether more than one listed tool has the bare name ``bare_name``."""
+    return len(_names_ending_with(tools, bare_name)) > 1
 
 
 @dataclass(frozen=True)

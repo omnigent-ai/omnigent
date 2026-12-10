@@ -443,6 +443,7 @@ class _TriggerCheckRun:
 
     occurrence: int
     fingerprint: str
+    session_id: str | None
     check: asyncio.Task[bool]
 
 
@@ -811,7 +812,12 @@ class PersistentTaskScheduler:
         fingerprint = trigger_config_fingerprint(config or {})
         key = (task.workspace_id, task.id)
         run = self._trigger_checks.get(key)
-        if run is None or run.occurrence != task.next_run_at or run.fingerprint != fingerprint:
+        if (
+            run is None
+            or run.occurrence != task.next_run_at
+            or run.fingerprint != fingerprint
+            or run.session_id != task.session_id
+        ):
             if run is not None:
                 run.check.cancel()
                 self._trigger_checks.pop(key, None)
@@ -831,7 +837,9 @@ class PersistentTaskScheduler:
                 )
                 return "send"
             check = asyncio.create_task(self._trigger_check(task, now))
-            self._trigger_checks[key] = _TriggerCheckRun(task.next_run_at, fingerprint, check)
+            self._trigger_checks[key] = _TriggerCheckRun(
+                task.next_run_at, fingerprint, task.session_id, check
+            )
             return "defer"
         if not run.check.done():
             return "defer"

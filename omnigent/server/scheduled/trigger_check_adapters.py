@@ -19,6 +19,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_PAGE_SIZE,
     CheckResult,
     PlannedCall,
+    is_ambiguous_tool_name,
     register_trigger_check_adapter,
     tool_shape,
     trigger_check_adapter,
@@ -147,6 +148,9 @@ class GithubSearchAdapter:
         if not all(_GITHUB_REPO.match(repo) for repo in repos):
             return None
         kind, time_field = event
+        # An ambiguous pull request tool declines the check; it never falls back to issues.
+        if kind == "is:pr" and is_ambiguous_tool_name(tools, _GITHUB_PULLS_TOOL):
+            return None
         pulls = tool_shape(tools, _GITHUB_PULLS_TOOL) if kind == "is:pr" else None
         if pulls is not None and "query" in pulls.properties:
             shape = pulls

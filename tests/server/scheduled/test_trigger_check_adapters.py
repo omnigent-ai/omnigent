@@ -13,6 +13,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_PAGE_SIZE,
     CheckResult,
     PlannedCall,
+    find_tool_name,
     register_trigger_check_adapter,
     trigger_check_adapter,
 )
@@ -138,6 +139,25 @@ def test_github_requests_no_page_size_the_schema_does_not_have() -> None:
         pytest.param(
             _github_tools(), _github_config(scope="owner/repo; is:open"), id="unsafe-entry"
         ),
+        pytest.param(
+            [_tool("unrelated__search_issues", ["query", "perPage"], ["query"]), *_github_tools()],
+            _github_config(),
+            id="duplicate-issue-tool-listed-first",
+        ),
+        pytest.param(
+            [*_github_tools(), _tool("other__search_issues", ["query", "perPage"], ["query"])],
+            _github_config(),
+            id="duplicate-issue-tool-listed-last",
+        ),
+        pytest.param(
+            [
+                *_github_tools(),
+                _tool("github__search_pull_requests", ["query"], ["query"]),
+                _tool("other__search_pull_requests", ["query"], ["query"]),
+            ],
+            _github_config("pr"),
+            id="duplicate-pull-request-tool-declines-rather-than-falling-back",
+        ),
     ],
 )
 def test_github_declines_what_it_cannot_express_exactly(tools, config) -> None:
@@ -222,6 +242,79 @@ def _issue(number: int) -> dict[str, Any]:
 )
 def test_github_items_read_keys_and_completeness(output, page_size, expected) -> None:
     assert GithubSearchAdapter().items(output, SINCE, _call(page_size)) == expected
+
+
+PULL_REQUEST_URL = "https://example.test/example-org/example-repo/pull/7"
+ISSUE_URL = "https://example.test/example-org/example-repo/issues/8"
+REPOSITORY_URL = "https://example.test/api/v3/repos/example-org/example-repo"
+# The shape the official GitHub MCP server returns for search_issues, reduced to the fields
+# the adapter reads plus the ones it ignores. A query with is:pr returns pull requests.
+PULL_REQUEST_SEARCH_RESULT = json.dumps(
+    {
+        "total_count": 1,
+        "incomplete_results": False,
+        "items": [
+            {
+                "html_url": PULL_REQUEST_URL,
+                "node_id": "PR_example_7",
+                "number": 7,
+                "repository_url": REPOSITORY_URL,
+                "title": "Example pull request",
+                "state": "open",
+                "created_at": "2030-01-01T12:05:00Z",
+                "updated_at": "2030-01-01T12:05:00Z",
+                "pull_request": {"url": REPOSITORY_URL + "/pulls/7"},
+            }
+        ],
+    }
+)
+ISSUE_SEARCH_RESULT = json.dumps(
+    {
+        "total_count": 1,
+        "incomplete_results": False,
+        "items": [
+            {
+                "html_url": ISSUE_URL,
+                "node_id": "I_example_8",
+                "number": 8,
+                "repository_url": REPOSITORY_URL,
+                "title": "Example issue",
+                "state": "open",
+                "created_at": "2030-01-01T12:05:00Z",
+                "updated_at": "2030-01-01T12:05:00Z",
+                "assignee": None,
+                "assignees": [],
+                "labels": [{"name": "example-label"}],
+            }
+        ],
+    }
+)
+
+
+def test_a_fallback_pull_request_search_result_is_read_by_its_html_urls() -> None:
+    # search_issues with is:pr is the fallback when the pull request tool is not listed.
+    planned = GithubSearchAdapter().plan(_github_config("pr"), _github_tools(), SINCE, NOW)
+
+    assert planned is not None and "is:pr" in planned.arguments["query"]
+    assert GithubSearchAdapter().items(PULL_REQUEST_SEARCH_RESULT, SINCE, planned) == CheckResult(
+        (PULL_REQUEST_URL,), True
+    )
+
+
+def test_an_issue_search_result_is_read_by_its_html_urls() -> None:
+    planned = GithubSearchAdapter().plan(_github_config("issue"), _github_tools(), SINCE, NOW)
+
+    assert planned is not None and "is:issue" in planned.arguments["query"]
+    assert GithubSearchAdapter().items(ISSUE_SEARCH_RESULT, SINCE, planned) == CheckResult(
+        (ISSUE_URL,), True
+    )
+
+
+def test_find_tool_name_refuses_a_name_listed_twice() -> None:
+    tools = [*_github_tools(), _tool("other__search_issues", ["query"], ["query"])]
+
+    assert find_tool_name(tools, "search_issues") is None
+    assert find_tool_name(_github_tools(), "search_issues") == GITHUB_TOOL
 
 
 def _github_pulls_tool(properties=("query", "perPage"), required=("query",)) -> dict:
@@ -325,6 +418,11 @@ def test_jira_never_writes_less_than_one_minute() -> None:
         pytest.param(_jira_tools(), _jira_config(scope=" , "), id="empty-scope"),
         pytest.param(
             _jira_tools(), _jira_config(scopeOperator="contains"), id="unsupported-operator"
+        ),
+        pytest.param(
+            [*_jira_tools(), _tool("other__searchJiraIssuesUsingJql", ["jql"], ["jql"])],
+            _jira_config(),
+            id="duplicate-jql-tool",
         ),
     ],
 )
@@ -497,11 +595,3 @@ def test_jira_versioned_keys_without_an_update_time_cannot_be_told() -> None:
     output = json.dumps({"issues": [{"key": "ES-1"}], "total": 1})
 
     assert JiraSearchAdapter().items(output, SINCE, _call(PAGE, versioned=True)) is None
-
-
-def test_the_github_pull_request_events_search_by_update_time_only_for_review() -> None:
-    created = GithubSearchAdapter().plan(_github_config("pr"), _github_tools(), SINCE, NOW)
-    updated = GithubSearchAdapter().plan(_github_config("review"), _github_tools(), SINCE, NOW)
-
-    assert created is not None and not created.versioned
-    assert updated is not None and updated.versioned

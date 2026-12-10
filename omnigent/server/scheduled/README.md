@@ -430,6 +430,7 @@ poll, and so does each of these: an incomplete result, an item without a usable 
 that contradicts its items, no adapter, no live runner, a missing tool, an error, or no answer
 within 20 seconds. The GitHub adapter checks the issue, pull request and review-request events.
 The `any` event is polled normally, because one search cannot cover issues and pull requests.
+A tool name that the session lists more than once (for example two servers offering `search_issues`) declines the check, and a pull request event whose pull request tool is listed twice declines rather than falling back to issue search. A check runs in its task's workspace, and a pending check is discarded when the trigger's manager session changes.
 
 Every stored value starts with a fingerprint of the trigger's source, event, scope and scope
 operator. A value written for another configuration is ignored, and a pending check started for

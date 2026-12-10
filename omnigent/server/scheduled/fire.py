@@ -828,9 +828,12 @@ def build_trigger_check(
 
     async def trigger_check(task: ScheduledTask, now: int) -> bool:
         try:
-            return await asyncio.wait_for(
-                _run_trigger_check(deps, task, now, enabled), TRIGGER_CHECK_TIMEOUT_SECONDS
-            )
+            # Bound here, so the conversation read, runner routing and label writes all
+            # act in the task's workspace, whichever workspace the scheduler runs in.
+            with workspace_scope(task.workspace_id):
+                return await asyncio.wait_for(
+                    _run_trigger_check(deps, task, now, enabled), TRIGGER_CHECK_TIMEOUT_SECONDS
+                )
         except TimeoutError:
             return _inconclusive(task, "timeout")
         except Exception:  # noqa: BLE001
