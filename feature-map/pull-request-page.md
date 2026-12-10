@@ -22,6 +22,10 @@ answer, how a pending review is finished or discarded, and the commit history.
   oldest first. It runs ⌘K's **Add a comment**, which opens the box pinned below
   Overview and puts the caret in it; the page has no other comment box. It's
   disabled while that box can't open, such as during a close or reopen.
+  In the box, `:` and two or more letters of a name list GitHub's emoji, and
+  a pick writes `:name:`. Control+Space lists `@`, `#` or `:` suggestions
+  again for the word at the caret, even after Escape closed them. On macOS,
+  Control+Space may switch the input source first, when that shortcut is on.
 - `recent-labels`: The label picker lists the labels this user added recently in
   the repository first, under **Recent**, from this device. They show as soon
   as the picker opens, with **Loading the rest of the labels…** while GitHub's

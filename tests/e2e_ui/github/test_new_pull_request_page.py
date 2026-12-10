@@ -640,6 +640,17 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         page.keyboard.type("Ship it once CI passes")
         expect(box).to_have_value("Ship it once CI passes")
         page.screenshot(path=str(tmp_path / f"activity-add-comment-open-{color_scheme}.png"))
+        # `:` and an emoji's name list GitHub's emoji; after Escape, Control+Space lists again.
+        page.keyboard.type(" :thinkin")
+        emoji = page.get_by_role("listbox", name="Emoji")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.keyboard.press("Escape")
+        expect(emoji).to_have_count(0)
+        page.keyboard.press("Control+Space")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.screenshot(path=str(tmp_path / f"emoji-completion-{color_scheme}.png"))
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("Ship it once CI passes :thinking: ")
         _assert_no_gh_call_failed(session.gh_binary)
 
 
