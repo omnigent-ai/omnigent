@@ -235,10 +235,7 @@ def _profile_pinned_authenticate(profile: str, cli: Any = None) -> Callable[[obj
         if cli_source is None:
             from databricks.sdk.credentials_provider import DatabricksCliTokenSource
 
-            # With no host, a CLI that cannot honor ``--profile`` fails instead
-            # of falling back to host-only selection, which can pick another
-            # profile for the same workspace.
-            # Only the fields the CLI token source reads; a missing one fails closed.
+            # Omit host so CLIs without profile support cannot select another same-host profile.
             pinned_config: Any = SimpleNamespace(
                 databricks_cli_path=str(cli.path),
                 profile=profile,
