@@ -159,6 +159,11 @@ def test_client_ssl_context_trusts_ca_without_key_usage_under_strict_defaults(
 ) -> None:
     """A CA trusted through SSL_CERT_FILE still verifies when Python 3.13+ enables strict X.509."""
     ca_cert, ca_key = _write_ca_without_key_usage(tmp_path)
+    server_context = HostCertCache(ca_cert, ca_key).get_ssl_context("localhost")
+    with pytest.raises(ssl.SSLCertVerificationError) as strict_rejection:
+        _handshake(ssl.create_default_context(cafile=str(ca_cert)), server_context)
+    # OpenSSL X509_V_ERR_CA_CERT_MISSING_KEY_USAGE.
+    assert strict_rejection.value.verify_code == 92
     monkeypatch.setattr(
         ssl, "get_default_verify_paths", lambda: _verify_paths(str(ca_cert), str(ca_cert))
     )
@@ -166,7 +171,7 @@ def test_client_ssl_context_trusts_ca_without_key_usage_under_strict_defaults(
 
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname is True
-    _handshake(context, HostCertCache(ca_cert, ca_key).get_ssl_context("localhost"))
+    _handshake(context, server_context)
 
 
 @pytest.mark.usefixtures("python_313_default_verify_flags")

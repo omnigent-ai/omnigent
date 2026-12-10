@@ -60,7 +60,8 @@ def client_ssl_context() -> ssl.SSLContext:
     (hostname checking enabled, ``verify_mode == CERT_REQUIRED``) but clears
     ``VERIFY_X509_STRICT``, which Python 3.13+ enables by default and which
     rejects trusted TLS-inspection proxy CAs that omit the Key Usage extension.
-    Chain and hostname verification are unchanged, matching Python 3.12.
+    Certificate and hostname verification stay enabled; other default verify
+    flags are preserved.
 
     :returns: A shared :class:`ssl.SSLContext` trusting the resolved CA bundle.
     """
