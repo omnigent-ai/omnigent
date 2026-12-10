@@ -1036,6 +1036,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load the story: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!loaded[name] && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var key = stamp(snapshot.items);
     if (loaded[name] && key === seen[name]) return;
     seen[name] = key;

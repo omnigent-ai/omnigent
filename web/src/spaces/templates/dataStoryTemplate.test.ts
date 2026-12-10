@@ -170,6 +170,12 @@ function startStory({
   const emit = (name: string, items: Doc[], nextCursor: string | null = null) =>
     listeners[name]?.({ status: "live", items, nextCursor } as never);
   const emitActions = (items: unknown[], status = "live") => actionListener?.({ status, items });
+  const emitFailure = (name: string) =>
+    listeners[name]?.({
+      status: "stale",
+      items: [],
+      error: { code: "UNAVAILABLE", message: "The server is unreachable." },
+    } as never);
   /** Loads the page with these records, as the first polls answer. */
   const load = ({ ideas = null, story = null, series = {}, layout = null }: Records = {}) => {
     emit("ideas", ideas ? [{ id: "current", version: "v1", value: ideas }] : []);
@@ -183,6 +189,7 @@ function startStory({
   return {
     emit,
     emitActions,
+    emitFailure,
     load,
     pages,
     failing,
@@ -431,6 +438,22 @@ describe("data story template", () => {
     expect(byId("window-label").hidden).toBe(true);
     expect(byId("guide").hidden).toBe(true);
     expect(byId("ideas").hidden).toBe(true);
+  });
+
+  it("keeps the ways to pick a story hidden when the first story read fails", async () => {
+    const { emit, emitFailure, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("ideas", []);
+    emitFailure("story");
+    await waitFor(() => expect(byId("notice").getAttribute("data-kind")).toBe("error"));
+    await afterRender();
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    expect(byId("loading").hidden).toBe(false);
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
   });
 
   it("shows a build's stages, then that it is designing once the story is written", async () => {
