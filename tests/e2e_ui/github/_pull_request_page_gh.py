@@ -47,6 +47,13 @@ def answer(value):
     finish(0, json.dumps(value))
 
 
+# The repository's labels; a PR's are the ones added through the issue labels API.
+repo_labels = [
+    {"name": "automerge", "color": "c2e0c6", "description": "Merge once checks pass"},
+    {"name": "bug", "color": "d73a4a", "description": None},
+]
+
+
 def is_draft():
     return state.get("draft", config["pr"]["isDraft"])
 
@@ -127,6 +134,8 @@ if args[:2] == ["pr", "view"]:
     fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
     named = [pr for pr in config.get("others", []) if {pr["url"], str(pr["number"])} & set(args)]
     pr = named[0] if named else {**config["pr"], "isDraft": is_draft(), "headRefOid": head}
+    if not named and state.get("labels"):
+        pr["labels"] = [label for label in repo_labels if label["name"] in state["labels"]]
     answer({name: pr[name] for name in fields if name in pr})
 # With no PR on the branch, the host looks for one by the checkout's commit, and checks it
 # can reach the repository at all.
@@ -210,6 +219,18 @@ if args[:1] == ["api"] and "graphql" in args:
     if "isDraft" in query and "pullRequest(number" in query:
         answer({"data": {"repository": {"pullRequest": {
             "id": "PR_kwDOAAAA", "headRefOid": head, "state": "OPEN", "isDraft": is_draft()}}}})
+# The repository's labels, and adding them to the PR through the issue labels API. A slow list
+# answers after a wait, as a large repository's can.
+if args[:2] == ["label", "list"]:
+    if state.get("slow_labels"):
+        import time
+        time.sleep(20)
+    answer(repo_labels)
+if args[:1] == ["api"] and "POST" in args and f"repos/{repo}/issues/{number}/labels" in args:
+    added = {arg.split("=", 1)[1] for arg in args if arg.startswith("labels[]=")}
+    now = [label for label in repo_labels if label["name"] in added | set(state.get("labels", []))]
+    state_file.write_text(json.dumps({**state, "labels": [label["name"] for label in now]}))
+    answer(now)
 finish(1, err="gh fake: unexpected command " + json.dumps(args))
 """
 )
@@ -242,6 +263,12 @@ def take_pull_request_off_branch(binary: Path) -> None:
     """From now on, the checkout's branch has no PR; it can still be read by number."""
     state = fake_state(binary)
     (binary / "pending.json").write_text(json.dumps({**state, "on_branch": False}))
+
+
+def slow_label_list(binary: Path) -> None:
+    """From now on, the repository's label list answers only after a long wait."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "slow_labels": True}))
 
 
 HEAD = "a" * 40

@@ -78,7 +78,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
-import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
@@ -87,7 +87,7 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
-import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
+import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -120,6 +120,7 @@ import {
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
+  hasReviewWorkflow,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";
@@ -516,6 +517,11 @@ function FactoryProjectHome({
     toolCoversTicket,
     closeTool,
   ]);
+  const reviewerSetupNeeded = useReviewerSetupNeeded(
+    projectId,
+    owner,
+    hasReviewWorkflow(settings.data?.review_stage),
+  );
 
   if (settings.isPending) {
     return (
@@ -553,6 +559,7 @@ function FactoryProjectHome({
       // Covering the ticket, the tool takes Escape before a covered chat's approval can.
       coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
+      attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView
@@ -574,8 +581,7 @@ function FactoryProjectHome({
         ) : (
           <FactoryTeamPanel
             projectId={projectId}
-            owner={owner}
-            reviewWorkflow={reviewWorkflow}
+            reviewerSetupNeeded={reviewerSetupNeeded}
             focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
             onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
@@ -652,6 +658,8 @@ function FactoryProjectHome({
                 homeSpaceId !== null ? (
                   <FactoryProjectHomeSpace
                     key={homeSpaceId}
+                    projectId={projectId}
+                    projectName={projectName}
                     spaceId={homeSpaceId}
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
@@ -685,18 +693,6 @@ function FactoryProjectHome({
                     permissionLevel={level}
                     owner={owner}
                     active={summaryOpen && mainAreaVisible}
-                  />
-                ) : null
-              }
-              reviewerStatus={
-                reviewWorkflow ? (
-                  <FactoryReviewerStatus
-                    projectId={projectId}
-                    owner={owner}
-                    reviewWorkflow
-                    label="Agent review"
-                    compact
-                    fetchIdentities={false}
                   />
                 ) : null
               }
@@ -851,7 +847,6 @@ const TICKET_MIN_WIDTH_PX = 360;
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
-  reviewerStatus,
   betaViews,
   viewNavigation,
   homeOpen = false,
@@ -880,7 +875,6 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
-  reviewerStatus?: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -1085,7 +1079,6 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {reviewerStatus && <div className="order-last basis-full">{reviewerStatus}</div>}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">

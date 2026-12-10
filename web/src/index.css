@@ -3265,11 +3265,15 @@ body {
 }
 /* Raw-HTML passthrough blocks (TipTapHtmlPassthrough.ts). Hidden blocks
    (comments, bare wrapper tags) keep the bytes without visual presence;
-   summary blocks render as a dim disclosure line. */
+   other blocks show their text, with summary lines as a dim disclosure line. */
 .tiptap-md-content .ProseMirror .md-html-passthrough-hidden {
   height: 0;
   overflow: hidden;
   margin: 0;
+}
+.tiptap-md-content .ProseMirror .md-html-passthrough-text {
+  margin: 0.5em 0;
+  line-height: 1.7;
 }
 .tiptap-md-content .ProseMirror .md-html-passthrough-summary {
   color: var(--muted-foreground);

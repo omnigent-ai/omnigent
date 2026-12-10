@@ -586,7 +586,7 @@ export function FactoryTicketPanel({
                 text={description}
                 updateText={updateDescriptionMedia}
                 media={descriptionMedia}
-                disabled={writePending}
+                disabled={editor.busy.description}
               >
                 {input}
               </FactoryTicketMediaEditor>
