@@ -853,6 +853,7 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         stage_id: str | None = None,
         choose_stage: StageChoice | None = None,
+        check_project: Callable[[Session, Project], None] | None = None,
         labels: Iterable[dict[str, str]] = (),
         related_ids: Sequence[str] = (),
         requested_by: str | None = None,
@@ -864,7 +865,8 @@ class SqlAlchemyProjectTicketStore:
         Give its stage as *stage_id*, or *choose_stage* to pick it with the project row
         locked first, the order a stage edit locks in, so the stage can't be removed
         before the ticket commits. *events* are ``(kind, payload)`` pairs recorded
-        after the ``created`` event.
+        after the ``created`` event. *check_project* runs under the project lock
+        using the write session, before the ticket is created.
         """
         project_id = _require_id(project_id, "project")
         if (stage_id is None) == (choose_stage is None):
@@ -881,6 +883,8 @@ class SqlAlchemyProjectTicketStore:
             project = _lock_project(session, project_id)
             if project is None:
                 raise TicketProjectNotFoundError("project not found")
+            if check_project is not None:
+                check_project(session, project)
             stage, recorded = (
                 choose_stage(project) if choose_stage is not None else (stage_id or "", {})
             )

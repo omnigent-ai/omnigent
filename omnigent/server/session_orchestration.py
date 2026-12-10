@@ -160,6 +160,7 @@ def require_private_bound_source(
     permissions: PermissionStore,
     *,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
+    conversation_cache: dict[str, Conversation | None] | None = None,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
     source = require_owned_session(
@@ -169,6 +170,7 @@ def require_private_bound_source(
         permissions,
         private=True,
         project_message_check=project_message_check,
+        conversation_cache=conversation_cache,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
@@ -264,6 +266,7 @@ def require_orchestration_source(
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     target_root: Conversation | None = None
     project_message = False
+    ownership_cache: dict[str, Conversation | None] = {}
 
     def destination_root() -> Conversation:
         nonlocal target_root
@@ -276,6 +279,7 @@ def require_orchestration_source(
                 permissions,
                 min_level=LEVEL_EDIT,
                 return_root=True,
+                conversation_cache=ownership_cache,
             )
         return target_root
 
@@ -298,6 +302,7 @@ def require_orchestration_source(
         conversations,
         permissions,
         project_message_check=project_message_allowed if target_id is not None else None,
+        conversation_cache=ownership_cache,
     )
     if project_message:
         from omnigent.server.routes._auth_helpers import attribution_user
@@ -321,9 +326,15 @@ def require_orchestration_source(
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
         peer_message_context(request.app.state, source, target_id)
-        destination_root()
+        target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
+        source_root = ownership_cache.get(source.root_conversation_id)
+        request.state.factory_same_project_message = bool(
+            source_root is not None
+            and source_root.project_id
+            and source_root.project_id == target.project_id
+        )
     return source
 
 
