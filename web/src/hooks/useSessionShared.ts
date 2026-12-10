@@ -25,26 +25,28 @@ export function useSessionShared(sessionId: string | null, projectId?: string | 
   const projectSharingEnabled =
     viewerOwnsSession && project !== null && isFeatureEnabled(info, "factory");
   // Share rows never list the project's owner, who can still post in its sessions.
-  const { data: projectRecord } = useQuery({
+  const projectRead = useQuery({
     queryKey: ["project", project],
     queryFn: () => getProject(project!),
     enabled: projectSharingEnabled,
     staleTime: Infinity,
     retry: false,
   });
+  const ownerCanPost = projectRead.data?.shared === true;
+  // A project the viewer doesn't own already answers the question, so skip its share rows.
   const { data: projectShares } = useInfiniteQuery({
     queryKey: factorySharesKey(project ?? ""),
     queryFn: ({ pageParam }) => listFactoryShares(project!, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
-    enabled: projectSharingEnabled,
+    enabled: projectSharingEnabled && !projectRead.isPending && !ownerCanPost,
     staleTime: Infinity,
     retry: false,
   });
   return (
     isSessionSharedWithOthers(owner, viewerId, grants) ||
     (projectSharingEnabled &&
-      (projectRecord?.shared === true ||
+      (ownerCanPost ||
         (projectShares?.pages.some((page) =>
           page.data.some((share) => share.user_id !== viewerId),
         ) ??

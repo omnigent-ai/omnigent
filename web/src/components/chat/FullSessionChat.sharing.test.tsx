@@ -1,3 +1,4 @@
+// Guards which user messages get sender badges in session chats, across direct and project sharing and the Factory flag.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -11,6 +12,7 @@ import { resolveIdentity } from "@/lib/identity";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
+import { useSessionShared } from "@/hooks/useSessionShared";
 import { FullSessionChat } from "./FullSessionChat";
 
 const SESSION = "a".repeat(32);
@@ -19,6 +21,11 @@ const VIEWER = "owner@example.com";
 const COLLABORATOR = "collaborator@example.com";
 const initialStoreState = useChatStore.getState();
 const clients: QueryClient[] = [];
+
+// The main chat page calls the hook directly, without the embedded chat's Factory gate.
+function PageSharedProbe({ projectId }: { projectId: string | null }) {
+  return <output data-testid="page-shared">{String(useSessionShared(SESSION, projectId))}</output>;
+}
 
 afterEach(() => {
   cleanup();
@@ -36,6 +43,9 @@ async function sessionView({
   factory = true,
   project = false,
   shareStatus = 200,
+  projectStatus = 200,
+  cachedShares = false,
+  surface = "embedded",
 }: {
   owner?: string | null;
   directlyShared?: boolean;
@@ -44,6 +54,9 @@ async function sessionView({
   factory?: boolean;
   project?: boolean;
   shareStatus?: number;
+  projectStatus?: number;
+  cachedShares?: boolean;
+  surface?: "embedded" | "page";
 } = {}) {
   const requests: string[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
@@ -56,6 +69,7 @@ async function sessionView({
         projectSharedWithViewer
           ? { id: PROJECT, name: "Shared project", config: {}, shared: true, permission_level: 3 }
           : { id: PROJECT, name: "Own project", config: {} },
+        projectStatus,
       );
     if (url.pathname === `/v1/sessions/${SESSION}/owner`) return json({ owner });
     if (url.pathname === `/v1/sessions/${SESSION}/permissions`)
@@ -89,6 +103,11 @@ async function sessionView({
     permissionLevel: owner === VIEWER ? 4 : 2,
     projectId: project ? PROJECT : null,
   });
+  if (cachedShares)
+    client.setQueryData(factorySharesKey(PROJECT), {
+      pages: [{ data: [{ user_id: COLLABORATOR, level: "editor" }], next_cursor: null }],
+      pageParams: [null],
+    });
   const entry = conversationRegistry.acquire(SESSION);
   entry.setState({ loadingConversation: true, sessionHarness: "claude-native" });
   const tree = (enabled: boolean) => (
@@ -97,7 +116,11 @@ async function sessionView({
         <MemoryRouter>
           <SidebarDataProvider identityReady={false}>
             <TooltipProvider>
-              <FullSessionChat sessionId={SESSION} />
+              {surface === "page" ? (
+                <PageSharedProbe projectId={project ? PROJECT : null} />
+              ) : (
+                <FullSessionChat sessionId={SESSION} />
+              )}
             </TooltipProvider>
           </SidebarDataProvider>
         </MemoryRouter>
@@ -163,34 +186,43 @@ it("shows project-only sharing to the owner with one cached first-page query, no
   });
 });
 
-it.each([false, true])(
-  // Guards implicit project-owner access, which is easy to miss because share rows omit owners.
-  "badges the project owner only with Factory on when the viewer is the only explicit share (%s)",
-  async (factory) => {
-    const { requests, rerender } = await sessionView({
-      project: true,
-      projectSharedWithViewer: true,
-      factory,
-    });
-    if (factory) {
-      expect(screen.getAllByTestId("message-author")).toHaveLength(1);
-      expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
-    } else {
-      expect(screen.queryByTestId("message-author")).not.toBeInTheDocument();
-      expect(requests.some((path) => path.endsWith("/factory/shares"))).toBe(false);
-    }
-    expect(screen.getByText("Message 1")).toBeInTheDocument();
-    expect(screen.getByText("Message 2")).toBeInTheDocument();
-    const requestCount = requests.length;
-    rerender(factory);
-    expect(requests).toHaveLength(requestCount);
-    expect(requests.filter((path) => path === `/v1/projects/${PROJECT}`)).toHaveLength(
-      factory ? 1 : 0,
-    );
-    rerender(false);
-    expect(screen.queryByTestId("message-author")).not.toBeInTheDocument();
-  },
-);
+// Guards implicit project-owner access, which is easy to miss because share rows omit owners.
+it("badges the project owner when the viewer is the only explicit share, without reading share rows", async () => {
+  const { requests, rerender } = await sessionView({
+    project: true,
+    projectSharedWithViewer: true,
+  });
+  expect(screen.getAllByTestId("message-author")).toHaveLength(1);
+  expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
+  rerender(true);
+  expect(requests.filter((path) => path === `/v1/projects/${PROJECT}`)).toHaveLength(1);
+  expect(requests.some((path) => path.endsWith("/factory/shares"))).toBe(false);
+});
+
+// The share-row read waits for the project read, so a failed project read must not hide sharing.
+it("still reads share rows when the project read fails", async () => {
+  await sessionView({ project: true, projectShared: true, projectStatus: 500 });
+  expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
+});
+
+it("badges from an already cached share list without another share request", async () => {
+  const { requests } = await sessionView({ project: true, cachedShares: true });
+  expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
+  expect(requests.some((path) => path.endsWith("/factory/shares"))).toBe(false);
+});
+
+// The main chat page keeps direct-sharing attribution with Factory off, unlike the embedded chat.
+it("keeps direct sharing on the main chat page with Factory off, without project lookups", async () => {
+  const { requests } = await sessionView({
+    surface: "page",
+    directlyShared: true,
+    project: true,
+    factory: false,
+  });
+  expect(screen.getByTestId("page-shared")).toHaveTextContent("true");
+  expect(requests.filter((path) => path.endsWith("/permissions"))).toHaveLength(1);
+  expect(requests.some((path) => path.startsWith(`/v1/projects/${PROJECT}`))).toBe(false);
+});
 
 it.each([false, true])(
   "makes no sharing requests or badges with Factory off (project: %s)",
