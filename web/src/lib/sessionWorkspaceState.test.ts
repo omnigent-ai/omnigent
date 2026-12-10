@@ -96,6 +96,12 @@ describe("sessionWorkspaceState", () => {
           url: "https://example.com/callback?code=synthetic",
         },
         { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
+        // A scheme-less address as the title of a page whose address isn't kept.
+        {
+          id: "t7",
+          title: "example.com/cb?access_token=x",
+          url: "https://example.com/cb?access_token=x",
+        },
         { id: "t4", title: "about:blank", url: "about:blank" },
         ...Array.from({ length: 120 }, (_, index) => ({
           id: `extra-${index}`,
@@ -133,7 +139,7 @@ describe("sessionWorkspaceState", () => {
       ]),
     );
     expect(readSessionWorkspaceState("conv_chrome_seeded").chromeBrowserTabs).toEqual([
-      { id: "s1", title: "Callback", url: "" },
+      { id: "s1", title: "", url: "" },
     ]);
     expect(stored).not.toContain("access_token");
     expect(stored).not.toContain("jsessionid");
@@ -289,6 +295,13 @@ describe("sessionWorkspaceState", () => {
         browserPages: { tab: { url: "https://docs.example/", owner: "user-a" } },
       });
     }
+    // Chrome tab lists are page metadata too.
+    const chromePage = { id: "c1", title: "Docs", url: "https://docs.example/" };
+    writeSessionWorkspaceState("conv_c", {
+      open: true,
+      chromeBrowserTabs: [chromePage],
+      restoringChromeBrowserTabs: [chromePage],
+    });
     const setItem = Storage.prototype.setItem;
     // Simulate a quota that fits the workspace settings, but not the page metadata.
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
@@ -303,14 +316,18 @@ describe("sessionWorkspaceState", () => {
       widthPx: 480,
     });
     expect(readSessionWorkspaceState("conv_b")).toEqual({ open: true, openBrowsers: ["tab"] });
+    expect(readSessionWorkspaceState("conv_c")).toEqual({ open: true });
   });
 
   it.each(["QuotaExceededError", "SecurityError"])(
     "preserves stored pages when saving still fails with %s",
     (name) => {
+      const chromePage = { id: "c1", title: "Docs", url: "https://docs.example/" };
       const state = {
         open: true,
         browserPages: { tab: { url: "https://docs.example/", owner: "user-a" } },
+        chromeBrowserTabs: [chromePage],
+        restoringChromeBrowserTabs: [chromePage],
       };
       writeSessionWorkspaceState("conv_a", state);
       vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {

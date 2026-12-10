@@ -96,11 +96,13 @@ function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[]
     if (typeof raw !== "object" || raw === null) continue;
     const { id, title, url } = raw as Record<string, unknown>;
     if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
+    // Like Browser pages, an address that may carry a credential isn't kept, nor the title of
+    // its page, which Chrome may have made from the address.
+    const keepUrl = isPersistableBrowserUrl(url);
     tabs.push({
       id,
-      title: typeof title === "string" ? savedChromeTabTitle(title) : "",
-      // Like Browser pages, an address that may carry a credential isn't kept.
-      url: isPersistableBrowserUrl(url) ? url : "",
+      title: keepUrl && typeof title === "string" ? savedChromeTabTitle(title) : "",
+      url: keepUrl ? url : "",
     });
   }
   return tabs;

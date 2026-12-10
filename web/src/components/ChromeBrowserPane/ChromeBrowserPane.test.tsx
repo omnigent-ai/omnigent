@@ -2341,22 +2341,39 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(socket().sentOfType("select_tab")).toEqual([]);
     });
 
-    it("closes the last tab on the host before the pane goes", async () => {
-      writeSessionWorkspaceState("conv_1", {
-        chromeBrowserOpen: true,
-        chromeBrowserTabs: [TABS[0]],
-      });
-      render(<Rail />);
-      await act(async () => {
-        socket().receiveJson(stateOn("t1", [TABS[0]]));
-        socket().receiveJson({ type: "ready", read_only: false, tab_controls: true });
-      });
+    it.each(["hidden", "shown"])(
+      "closes the last tab on the host before the pane goes (%s)",
+      async (where) => {
+        writeSessionWorkspaceState("conv_1", {
+          chromeBrowserOpen: true,
+          chromeBrowserTabs: [TABS[0]],
+        });
+        render(<Rail />);
+        await act(async () => {
+          socket().receiveJson(stateOn("t1", [TABS[0]]));
+          socket().receiveJson({ type: "ready", read_only: false, tab_controls: true });
+        });
 
-      act(() => rail?.close("t1"));
+        act(() => rail?.close("t1", { whileShown: where === "shown" }));
 
-      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
-      expect(screen.queryByRole("textbox", { name: "Address bar" })).toBeNull();
-    });
+        expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
+        if (where === "shown") {
+          // It stays to hear the host: a refusal brings the tab back.
+          await receive({
+            type: "notice",
+            message: "The browser didn't accept that. Try again.",
+            failed_tab_action: "close_tab",
+            tab_id: "t1",
+          });
+          expect(railTabs()).toEqual(["t1"]);
+          expect(rail?.open).toBe(true);
+          act(() => rail?.close("t1", { whileShown: true }));
+          await receive(stateOn("b1", [{ id: "b1", title: "about:blank", url: "about:blank" }]));
+        }
+        expect(rail?.open).toBe(false);
+        expect(screen.queryByRole("textbox", { name: "Address bar" })).toBeNull();
+      },
+    );
 
     it("reopens the saved pages when the host has none of them, as after a Stop", async () => {
       writeSessionWorkspaceState("conv_1", {
@@ -2417,28 +2434,36 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(socket(1).sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t3" }]);
     });
 
-    it("doesn't take an unrelated blank tab for a page sent before the stream dropped", async () => {
-      vi.useFakeTimers();
-      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
-      render(<Rail />);
-      await connect();
-      const results: unknown[] = [];
-      act(() => rail?.openTab({ url: "https://example.net/" }, (result) => results.push(result)));
+    it.each([
+      [
+        "Chrome restarted, with only its own blank tab",
+        [{ id: "b9", title: "about:blank", url: "about:blank" }],
+      ],
+      ["the host unchanged", TABS],
+    ])(
+      "settles a page sent before the stream dropped as not opened when the host has %s",
+      async (_case, tabsAfter) => {
+        vi.useFakeTimers();
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        render(<Rail />);
+        await connect();
+        const results: unknown[] = [];
+        act(() => rail?.openTab({ url: "https://example.net/" }, (result) => results.push(result)));
 
-      // Chrome restarted meanwhile: its own blank tab isn't the page asked for.
-      act(() => socket(0).drop(4502));
-      act(() => {
-        vi.advanceTimersByTime(120_000);
-      });
-      await act(async () => {
-        socket(1).receiveJson(
-          stateOn("b9", [{ id: "b9", title: "about:blank", url: "about:blank" }]),
-        );
-        socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
-      });
+        act(() => socket(0).drop(4502));
+        act(() => {
+          vi.advanceTimersByTime(120_000);
+        });
+        await act(async () => {
+          socket(1).receiveJson(stateOn(tabsAfter[0].id, tabsAfter));
+          socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+        });
 
-      expect(results).toEqual([{ ok: false, reason: "failed" }]);
-    });
+        expect(results).toEqual([{ ok: false, reason: "failed" }]);
+        // Its placeholder goes; after a restart, only the remembered pages reopen.
+        expect(rail?.opening.some((tab) => tab.url === "https://example.net/")).toBe(false);
+      },
+    );
 
     it("finishes a new tab asked for before switching sessions and back", async () => {
       writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
@@ -2460,24 +2485,6 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
 
       expect(results).toEqual([{ ok: true }]);
       expect(rail?.selectedTabId).toBe("t3");
-    });
-
-    it("drops a new tab sent before the stream dropped that the host never opened", async () => {
-      vi.useFakeTimers();
-      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
-      render(<Rail />);
-      await connect();
-      const results: unknown[] = [];
-      act(() => rail?.openTab({ url: "https://example.net/" }, (result) => results.push(result)));
-
-      act(() => socket(0).drop(4502));
-      act(() => {
-        vi.advanceTimersByTime(120_000);
-      });
-      await connect(1);
-
-      expect(results).toEqual([{ ok: false, reason: "failed" }]);
-      expect(rail?.opening).toEqual([]);
     });
 
     it("closes nothing it can't tell apart for a new tab taken off the rail before a drop", async () => {

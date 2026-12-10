@@ -1479,6 +1479,16 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(await screen.findByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
     // A first open leaves it to the host's own tabs.
     expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+
+    // Asked again, twice, before the host has listed its tabs: one new tab, shown meanwhile.
+    const openNew = async () => {
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
+    };
+    await openNew();
+    await openNew();
+    expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
+    expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(1);
   });
 
   it("closes the Chrome browser's restored tab", async () => {
@@ -1552,7 +1562,11 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     const report = (
       tabs: typeof TABS,
       shownTabId: string | null,
-      extra: { tabControls?: boolean; openedTabId?: string } = {},
+      extra: {
+        tabControls?: boolean;
+        openedTabId?: string;
+        failed?: { action: "close_tab"; tabId: string };
+      } = {},
     ) =>
       act(() => {
         // The pane sends a new tab before the host can say what it opened as.
@@ -1563,6 +1577,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
           tabControls: extra.tabControls ?? true,
           firstOfConnection: false,
           ...(extra.openedTabId === undefined ? {} : { openedTabId: extra.openedTabId }),
+          ...(extra.failed === undefined ? {} : { failed: extra.failed }),
         });
       });
     const closing = () => readSessionWorkspaceState("conv_ws").closingChromeBrowserTabs ?? [];
@@ -1634,13 +1649,43 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       expect(closing()).toEqual([]);
     });
 
-    it("closes the Chrome browser with its last Chrome tab", () => {
+    it("closes the Chrome browser with its last Chrome tab once the host has", () => {
       const { onRightRailTabChange } = renderChromeTabs([TABS[0]]);
 
       fireEvent(railTab("Docs"), new MouseEvent("auxclick", { bubbles: true, button: 1 }));
 
+      // On screen, the pane stays to hear whether the host closed it.
+      expect(closing()).toEqual(["t1"]);
+      expect(screen.getByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+      const replacement = { id: "b1", title: "about:blank", url: "about:blank" };
+      report([replacement], "b1");
+
       expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
       expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+    });
+
+    it("brings the last Chrome tab back when the host can't close it", () => {
+      renderChromeTabs([TABS[0]]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Close Docs" }));
+      report([TABS[0]], "t1", { failed: { action: "close_tab", tabId: "t1" } });
+
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "true");
+      expect(closing()).toEqual([]);
+      expect(screen.getByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+    });
+
+    it("closes the Chrome browser with its last Chrome tab at once when it isn't on screen", () => {
+      writeSessionWorkspaceState("conv_ws", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: [TABS[0]],
+      });
+      renderWorkspace({ showChromeBrowser: true, rightRailTab: "files" });
+
+      fireEvent.click(screen.getByRole("button", { name: "Close Docs" }));
+
+      expect(screen.queryByRole("tab", { name: "Docs" })).toBeNull();
+      expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
       // The close waits for the host the next time the Chrome browser opens.
       expect(closing()).toEqual(["t1"]);
     });
@@ -1656,6 +1701,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       fireEvent.contextMenu(screen.getByTitle("New tab"));
       fireEvent.click(await screen.findByRole("menuitem", { name: "Close all tabs" }));
       expect(closing()).toEqual(["t1", "t2", "t3"]);
+      report([{ id: "b1", title: "about:blank", url: "about:blank" }], "b1");
       expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
     });
 
@@ -1716,6 +1762,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       fireEvent.click(await screen.findByRole("menuitem", { name: /docs\.example\.org/ }));
 
       expect(chromePane.props?.pickedTabId).toBe("t2");
+      expect(railTab("docs.example.org")).toHaveAttribute("aria-selected", "true");
     });
   });
 
@@ -3680,6 +3727,9 @@ describe("WorkspacePanel desktop menu commands", () => {
 
       act(() => sendCommand({ command: "next-tab", browserViewId: null }));
       expect(chromePane.props?.pickedTabId).toBe("t2");
+      act(() => sendCommand({ command: "previous-tab", browserViewId: null }));
+      expect(chromePane.props?.pickedTabId).toBe("t1");
+      act(() => sendCommand({ command: "next-tab", browserViewId: null }));
 
       fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));

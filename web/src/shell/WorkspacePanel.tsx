@@ -1366,9 +1366,15 @@ function WorkspacePanelImpl({
   // Once the host lists them, each of the session's Chrome tabs is a rail tab, as Browser
   // pages are, and so is each new tab until the host opens it. Until then, or with a host
   // that can't open or close tabs, one tab stands for the Chrome browser.
+  const chromeOpeningTabs = chromeBrowser.opening.map((tab): ChromeRailTab => ({
+    kind: "opening",
+    key: `chrome-opening:${tab.key}`,
+    openingKey: tab.key,
+    label: tab.title.trim() || "New tab",
+  }));
   const chromeRailTabs: ChromeRailTab[] = !chromeBrowserTabShown
     ? []
-    : chromeBrowser.tabs && chromeBrowser.tabs.length + chromeBrowser.opening.length > 0
+    : chromeBrowser.tabs && chromeBrowser.tabs.length > 0
       ? [
           ...chromeBrowser.tabs.map((tab): ChromeRailTab => ({
             kind: "tab",
@@ -1376,17 +1382,17 @@ function WorkspacePanelImpl({
             id: tab.id,
             label: browserPageLabel(tab, "New tab"),
           })),
-          ...chromeBrowser.opening.map((tab): ChromeRailTab => ({
-            kind: "opening",
-            key: `chrome-opening:${tab.key}`,
-            openingKey: tab.key,
-            label: tab.title.trim() || "New tab",
-          })),
+          ...chromeOpeningTabs,
         ]
-      : [{ kind: "single", key: "chrome-browser", label: CHROME_BROWSER_LABEL }];
+      : chromeOpeningTabs.length > 0 && chromeBrowser.tabs !== undefined
+        ? chromeOpeningTabs
+        : [
+            { kind: "single", key: "chrome-browser", label: CHROME_BROWSER_LABEL },
+            ...chromeOpeningTabs,
+          ];
   const chromeRailTabActive = (tab: ChromeRailTab) =>
     chromeBrowserSelected &&
-    (tab.kind === "single" ||
+    ((tab.kind === "single" && chromeBrowser.selectedOpeningKey === null) ||
       (tab.kind === "tab" && tab.id === chromeBrowser.selectedTabId) ||
       (tab.kind === "opening" && tab.openingKey === chromeBrowser.selectedOpeningKey));
   const openChromeBrowser = () => {
@@ -1403,8 +1409,8 @@ function WorkspacePanelImpl({
   // Opening the Chrome browser while it isn't in the rail shows what the session already
   // has, or the host's own blank tab.
   const openNewChromeTab = (url?: string, onResult?: (result: ChromeNewTabResult) => void) => {
-    const hasTabs = chromeBrowser.open && (chromeBrowser.tabs?.length ?? 0) > 0;
-    if (hasTabs || url !== undefined || onResult !== undefined) {
+    // Once the Chrome browser is in the rail, even before the host has listed its tabs.
+    if (chromeBrowser.open || url !== undefined || onResult !== undefined) {
       chromeBrowser.openTab({ url }, onResult);
     }
     openChromeBrowser();
@@ -1417,7 +1423,7 @@ function WorkspacePanelImpl({
     } else {
       const page = chromeBrowser.tabs?.find((each) => each.id === tab.id);
       rememberClosedTab(conversationId, { kind: "chrome-browser", url: page?.url });
-      chromeBrowser.close(tab.id);
+      chromeBrowser.close(tab.id, { whileShown: chromeBrowserSelected });
     }
   };
   // With Chrome browser as the default browser, links opened in this session land in its tab.

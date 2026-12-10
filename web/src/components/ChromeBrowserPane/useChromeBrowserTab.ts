@@ -56,7 +56,12 @@ interface RailState {
   restoringShown: string | null;
   /** The host's own blank tabs, closed once a reopened page stands in for them. */
   replacing: string[];
+  /** The last tab, closed while shown: the Chrome browser closes once the host replaces it. */
+  closingLast: string | null;
 }
+
+/** How long closing the last tab waits for the host before the Chrome browser closes anyway. */
+const CLOSE_LAST_WAIT_MS = 10_000;
 
 /** A session's new tabs still opening, kept while another session is shown. */
 const pendingBySession = new Map<string, Pick<RailState, "opening" | "replacing">>();
@@ -82,6 +87,7 @@ function readRailState(conversationId: string): RailState {
     restoring: saved.restoringChromeBrowserTabs ?? [],
     restoringShown: saved.restoringShownChromeBrowserTab ?? null,
     replacing: pendingBySession.get(conversationId)?.replacing ?? [],
+    closingLast: null,
   };
 }
 
@@ -260,7 +266,8 @@ export function useChromeBrowserTab(conversationId: string) {
    * is shown next, as Browser pages do; closing the last closes the Chrome browser.
    */
   const close = useCallback(
-    (id: string) => {
+    (id: string, options: { whileShown?: boolean } = {}) => {
+      let waiting = false;
       update((previous) => {
         const listed = (previous.tabs ?? []).filter((tab) => !previous.closing.includes(tab.id));
         const index = listed.findIndex((tab) => tab.id === id);
@@ -269,16 +276,31 @@ export function useChromeBrowserTab(conversationId: string) {
         if (highlightedTabId(previous) === id) {
           pick = (listed[index - 1] ?? listed[index + 1])?.id ?? null;
         }
-        const stillOpening = previous.opening.some((tab) => !tab.cancelled);
+        const last = listed.length === 1 && !previous.opening.some((tab) => !tab.cancelled);
+        // On screen, the last tab's pane hears whether the host closed it, so the Chrome
+        // browser stays until it has, and the tab comes back if it couldn't.
+        waiting = last && options.whileShown === true;
         return {
           ...previous,
-          open: previous.open && (listed.length > 1 || stillOpening),
+          open: previous.open && (!last || waiting),
           pick,
           closing: [...previous.closing, id],
+          closingLast: waiting ? id : previous.closingLast,
         };
       });
       // Recorded first, so a live pane reads the close from the session's state.
       wakeChromeBrowserPane(conversationId);
+      if (waiting) {
+        setTimeout(
+          () =>
+            update((previous) =>
+              previous.closingLast === id
+                ? { ...previous, open: false, closingLast: null }
+                : previous,
+            ),
+          CLOSE_LAST_WAIT_MS,
+        );
+      }
     },
     [conversationId, update],
   );
@@ -430,9 +452,21 @@ export function useChromeBrowserTab(conversationId: string) {
           }
         }
         const failedTab = report.failed?.tabId;
+        let { open, closingLast } = previous;
         // The host kept a tab it couldn't close, so it goes back on the rail.
         if (report.failed?.action === "close_tab" && failedTab !== undefined) {
           closing = closing.filter((id) => id !== failedTab);
+          if (closingLast === failedTab) closingLast = null;
+        }
+        // The host shows another tab in place of the last one closed: the close went through.
+        if (
+          closingLast !== null &&
+          report.shownTabId !== null &&
+          report.shownTabId !== closingLast &&
+          !listed.has(closingLast)
+        ) {
+          open = false;
+          closingLast = null;
         }
         if (report.failed?.action === "select_tab" && failedTab === pick) pick = null;
         closing = closing.filter((id) => listed.has(id));
@@ -445,6 +479,8 @@ export function useChromeBrowserTab(conversationId: string) {
         }
         return {
           ...previous,
+          open,
+          closingLast,
           tabs: inRailOrder(previous.tabs, report.tabs),
           shown: report.shownTabId,
           pick,
