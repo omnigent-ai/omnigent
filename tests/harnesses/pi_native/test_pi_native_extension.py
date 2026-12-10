@@ -930,6 +930,110 @@ def test_multiple_text_blocks_share_one_message_preview(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_multiple_unspaced_text_blocks_insert_paragraph_break(tmp_path: Path) -> None:
+    """Adjacent text blocks without boundary whitespace separate with a blank line."""
+    script = (
+        _STREAMING_HARNESS
+        + r"""
+(async () => {
+  await handlers.agent_start({}, ctx);
+  await handlers.turn_start({ turnIndex: 1 }, ctx);
+
+  await feed(textDelta(0, "First sentence."));
+  await feed(textEnd(0, "First sentence."));
+  await feed(textDelta(2, "Second sentence."));
+  await feed(textEnd(2, "Second sentence."));
+
+  const message = {
+    role: "assistant",
+    responseId: "resp_unspaced",
+    content: [
+      { type: "text", text: "First sentence." },
+      { type: "thinking", thinking: "" },
+      { type: "text", text: "Second sentence." },
+    ],
+    stopReason: "stop",
+  };
+  await handlers.message_end({ message }, ctx);
+
+  const textChunks = deltas().filter((d) => d.data.delta !== "");
+  assert.equal(
+    textChunks.map((d) => d.data.delta).join(""),
+    "First sentence.\n\nSecond sentence.",
+  );
+
+  const assistantItems = items().filter(
+    (i) => i.data.item_type === "message" && i.data.item_data.role === "assistant",
+  );
+  assert.equal(assistantItems.length, 1, JSON.stringify(assistantItems));
+  assert.equal(assistantText(assistantItems[0]), "First sentence.\n\nSecond sentence.");
+  assert.equal(assistantItems[0].data.item_data.phase, undefined);
+})().catch((e) => { console.error(e && e.stack ? e.stack : e); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_phased_text_blocks_emit_separate_phase_items(tmp_path: Path) -> None:
+    """Commentary and final_answer text blocks emit separate phased items."""
+    script = (
+        _STREAMING_HARNESS
+        + r"""
+(async () => {
+  await handlers.agent_start({}, ctx);
+  await handlers.turn_start({ turnIndex: 1 }, ctx);
+
+  await feed(textDelta(1, "First note."));
+  await feed(textEnd(1, "First note."));
+  await feed(textDelta(4, "Final update."));
+  await feed(textEnd(4, "Final update."));
+
+  const message = {
+    role: "assistant",
+    responseId: "resp_phased",
+    content: [
+      { type: "thinking", thinking: "" },
+      {
+        type: "text",
+        text: "First note.",
+        textSignature: JSON.stringify({ v: 1, id: "msg_1", phase: "commentary" }),
+      },
+      { type: "thinking", thinking: "" },
+      { type: "thinking", thinking: "" },
+      {
+        type: "text",
+        text: "Final update.",
+        textSignature: JSON.stringify({ v: 1, id: "msg_2", phase: "final_answer" }),
+      },
+    ],
+    stopReason: "stop",
+  };
+  await handlers.message_end({ message }, ctx);
+  // Replaying the same message must dedupe both segments.
+  await handlers.message_end({ message }, ctx);
+
+  const textChunks = deltas().filter((d) => d.data.delta !== "");
+  assert.equal(
+    textChunks.map((d) => d.data.delta).join(""),
+    "First note.\n\nFinal update.",
+  );
+
+  const assistantItems = items().filter(
+    (i) => i.data.item_type === "message" && i.data.item_data.role === "assistant",
+  );
+  assert.equal(assistantItems.length, 2, JSON.stringify(assistantItems));
+  assert.equal(assistantText(assistantItems[0]), "First note.");
+  assert.equal(assistantItems[0].data.item_data.phase, "commentary");
+  assert.equal(assistantText(assistantItems[1]), "Final update.");
+  assert.equal(assistantItems[1].data.item_data.phase, "final_answer");
+})().catch((e) => { console.error(e && e.stack ? e.stack : e); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_successive_messages_in_turn_get_distinct_ids(tmp_path: Path) -> None:
     """Two assistant messages in one turn stream under distinct message_ids.
 
