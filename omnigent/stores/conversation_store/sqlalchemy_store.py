@@ -317,8 +317,8 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
 )
 
 
-def _is_scheduled_run_activity(item: NewConversationItem) -> bool:
-    """Whether an appended item is agent output that marks a scheduled run active."""
+def _is_agent_output(item: NewConversationItem) -> bool:
+    """Whether an item is agent output: an assistant message, tool call or result, or reasoning."""
     return item.type in {"function_call", "function_call_output", "reasoning", "native_tool"} or (
         item.type == "message" and getattr(item.data, "role", None) == "assistant"
     )
@@ -4046,7 +4046,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # skip loading those labels.
         activity_label_keys = (
             _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
-            if any(_is_scheduled_run_activity(item) for item in items)
+            if any(_is_agent_output(item) for item in items)
             else ()
         )
 
@@ -4338,7 +4338,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         ``labels`` holds the conversation's scheduled-run labels, read under its lock.
         """
-        if not any(_is_scheduled_run_activity(item) for _, item in fresh_items):
+        if not any(_is_agent_output(item) for _, item in fresh_items):
             return
         run_id = labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) or labels.get(
             SCHEDULED_TASK_RUN_LABEL_KEY
