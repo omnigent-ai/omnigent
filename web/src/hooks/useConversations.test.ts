@@ -3499,6 +3499,69 @@ describe("useMoveToNest", () => {
 });
 
 describe("useMoveToProject", () => {
+  it("keeps a newer move when an older one refused with 429 would retry after it", async () => {
+    // Short real waits: no Retry-After and no jitter make the refused move's retry due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const moves: string[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/v1/projects") {
+        return Promise.resolve(
+          mockResponse({
+            object: "list",
+            data: [
+              { id: "p_alpha", name: "Alpha" },
+              { id: "p_beta", name: "Beta" },
+            ],
+          }),
+        );
+      }
+      const { project_id: projectId } = JSON.parse(String(init?.body)) as { project_id: string };
+      moves.push(projectId);
+      return Promise.resolve(
+        moves.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_move",
+              object: "conversation",
+              title: "t",
+              created_at: 0,
+              updated_at: 2,
+              project_id: projectId,
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useMoveToProject(), { wrapper });
+
+    result.current.mutate({ id: "conv_move", project: "Alpha" });
+    await waitFor(() => expect(moves).toEqual(["p_alpha"]));
+    result.current.mutate({ id: "conv_move", project: "Beta" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Past the refused move's retry time: it must not go out and put the session back in Alpha.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(moves).toEqual(["p_alpha", "p_beta"]);
+    expect(result.current.data?.project_id).toBe("p_beta");
+    expect(toasts).toEqual([]);
+  });
+
   it("resolves the project name to an id, then PATCHes project_id", async () => {
     // Filing by name first lists projects to resolve the id, then PATCHes.
     fetchMock

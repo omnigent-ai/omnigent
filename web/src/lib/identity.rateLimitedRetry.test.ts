@@ -108,6 +108,99 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toEqual([0, 1_125, 3_125]);
   });
 
+  describe("a newer write of the same fields", () => {
+    /** Answer the PATCHes with *statuses* in turn (the last repeats), recording [ms, body]. */
+    function answerPatches(...statuses: number[]): [number, string][] {
+      const sent: [number, string][] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push([Date.now(), String(init?.body)]);
+        const status = statuses.length > 1 ? statuses.shift()! : statuses[0]!;
+        return Promise.resolve(status === 429 ? refused() : new Response("{}", { status }));
+      });
+      return sent;
+    }
+
+    it("supersedes one waiting to retry, which then gives up without sending", async () => {
+      const sent = answerPatches(429, 200);
+      const { authenticatedFetch } = await import("./identity");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      const older = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        body: '{"title":"A"}',
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      const newer = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        body: '{"title":"B"}',
+      });
+      await vi.runAllTimersAsync();
+
+      expect((await newer).status).toBe(200);
+      expect(isSupersededWrite(await older)).toBe(true);
+      // A's retry, due at 1.125 s, never goes out to undo B.
+      expect(sent).toEqual([
+        [0, '{"title":"A"}'],
+        [500, '{"title":"B"}'],
+      ]);
+    });
+
+    it("leaves a refused write of other fields to retry", async () => {
+      const sent = answerPatches(429, 200);
+      const { authenticatedFetch } = await import("./identity");
+      const older = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        body: '{"archived":true}',
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await authenticatedFetch("/v1/sessions/s1", { method: "PATCH", body: '{"title":"B"}' });
+      await vi.runAllTimersAsync();
+
+      expect((await older).status).toBe(200);
+      expect(sent.map(([, body]) => body)).toEqual([
+        '{"archived":true}',
+        '{"title":"B"}',
+        '{"archived":true}',
+      ]);
+    });
+
+    it("stops one whose last try was in flight when it went out", async () => {
+      // A's first retry is held in flight while B goes out, then refused too.
+      const sent: [number, string][] = [];
+      let releaseRetry: (res: Response) => void = () => {};
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push([Date.now(), String(init?.body)]);
+        if (sent.length === 2) {
+          return new Promise<Response>((resolve) => {
+            releaseRetry = resolve;
+          });
+        }
+        return Promise.resolve(sent.length === 1 ? refused() : new Response("{}", { status: 200 }));
+      });
+      const { authenticatedFetch } = await import("./identity");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      const older = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        body: '{"title":"A"}',
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_200);
+      const newer = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        body: '{"title":"B"}',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      releaseRetry(refused());
+      await vi.runAllTimersAsync();
+
+      expect((await newer).status).toBe(200);
+      expect(isSupersededWrite(await older)).toBe(true);
+      expect(sent.map(([, body]) => body)).toEqual([
+        '{"title":"A"}',
+        '{"title":"A"}',
+        '{"title":"B"}',
+      ]);
+    });
+  });
+
   it("gives up rather than wait past the minute", async () => {
     // A 40 s hint: the first retry goes at 45 s, and the next would wait until 90 s.
     answers(() => refused("40"));

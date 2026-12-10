@@ -16,6 +16,7 @@
  */
 
 import { observeServerResponse } from "./serverRestart";
+import { supersededWriteError } from "./supersededWrite";
 import {
   RATE_LIMIT_BASE_MS,
   RATE_LIMIT_MAX_MS,
@@ -716,24 +717,91 @@ export async function authenticatedFetch(
     observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
   const method = (options?.method ?? "GET").toUpperCase();
   const retries = options?.retryRateLimited ?? (method !== "GET" && method !== "HEAD");
-  return retries ? sendRetryingRateLimits(send, options?.signal) : send();
+  if (!retries) return send();
+  const key = replacementKey(input, method, options?.body);
+  if (key === null) return sendRetryingRateLimits(send, options?.signal, null);
+  // This write replaces what an older one of the same fields set: if that one is still
+  // retrying, its retry would land after this write and undo it.
+  replacementSeq += 1;
+  const write = { key, seq: replacementSeq };
+  latestReplacements.set(key, write.seq);
+  waitingReplacements.get(key)?.abort(supersededWriteError());
+  try {
+    return await sendRetryingRateLimits(send, options?.signal, write);
+  } finally {
+    if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
+  }
 }
+
+/**
+ * What a PUT or PATCH replaces: its URL and the fields its JSON body sets, so
+ * a rename and an archive of one session (both PATCHes of its URL) stay apart.
+ * Other writes replace nothing.
+ */
+function replacementKey(
+  input: RequestInfo | URL,
+  method: string,
+  body: BodyInit | null | undefined,
+): string | null {
+  if ((method !== "PUT" && method !== "PATCH") || typeof body !== "string") return null;
+  let fields: unknown;
+  try {
+    fields = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return null;
+  const url = input instanceof Request ? input.url : String(input);
+  return `${method} ${url} ${Object.keys(fields).sort().join(",")}`;
+}
+
+/** The latest replacement write sent for each key, by its sequence number. */
+const latestReplacements = new Map<string, number>();
+/** Stops the wait of a replacement write that is waiting to retry, by its key. */
+const waitingReplacements = new Map<string, AbortController>();
+let replacementSeq = 0;
 
 /** Send, and while a rate limiter refuses it, send again once the page's window passes. */
 async function sendRetryingRateLimits(
   send: () => Promise<Response>,
   signal: AbortSignal | null | undefined,
+  write: { key: string; seq: number } | null,
 ): Promise<Response> {
   let response = await send();
   const since = Date.now();
   // The minute's budget ends the retries; the doubling backoff fits at most 7 in it.
   for (let retry = 0; response.status === 429; retry += 1) {
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
-    if (!(await waitOutRateLimitWindow(since, retry, signal))) break;
+    if (!(await waitToRetry(write, since, retry, signal))) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
     response = await send();
   }
   return response;
+}
+
+/**
+ * Wait for a write's next retry. A newer write of the same fields stops the
+ * wait (see `authenticatedFetch`), rejecting with a superseded-write error.
+ *
+ * @returns `false` when the minute's budget ends the retries.
+ */
+async function waitToRetry(
+  write: { key: string; seq: number } | null,
+  since: number,
+  retry: number,
+  signal: AbortSignal | null | undefined,
+): Promise<boolean> {
+  if (write === null) return waitOutRateLimitWindow(since, retry, [signal]);
+  const waiting = new AbortController();
+  waitingReplacements.set(write.key, waiting);
+  try {
+    if (!(await waitOutRateLimitWindow(since, retry, [signal, waiting.signal]))) return false;
+  } finally {
+    if (waitingReplacements.get(write.key) === waiting) waitingReplacements.delete(write.key);
+  }
+  // One that went out while this one's last try was in flight replaces it too.
+  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
+  return true;
 }
 
 /**
@@ -748,20 +816,20 @@ async function sendRetryingRateLimits(
  *
  * @param since - When the budget started: the first refusal.
  * @param retry - How many retries came before this one.
- * @param signal - Stops the wait, rejecting with its reason.
+ * @param signals - Each stops the wait, rejecting with its reason.
  * @returns `false` when a wait would end past the budget, which a timer that
  *   fired late (a hidden tab, a sleeping laptop) can't stretch either.
  */
 async function waitOutRateLimitWindow(
   since: number,
   retry: number,
-  signal: AbortSignal | null | undefined,
+  signals: readonly (AbortSignal | null | undefined)[],
 ): Promise<boolean> {
   const backoff = Math.min(RATE_LIMIT_BASE_MS * 2 ** retry, RATE_LIMIT_MAX_MS);
   const waitMs = Math.max(rateLimitWaitMs(), backoff / 2 + Math.random() * backoff);
-  if (!(await waitWithinBudget(waitMs, since, signal))) return false;
+  if (!(await waitWithinBudget(waitMs, since, signals))) return false;
   const deferMs = rateLimitWaitMs();
-  if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signal))) return false;
+  if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signals))) return false;
   return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
 }
 
@@ -769,29 +837,32 @@ async function waitOutRateLimitWindow(
 async function waitWithinBudget(
   waitMs: number,
   since: number,
-  signal: AbortSignal | null | undefined,
+  signals: readonly (AbortSignal | null | undefined)[],
 ): Promise<boolean> {
   // A wait that ends past the budget gives up now rather than after it.
   if (Date.now() + waitMs - since > RATE_LIMITED_WAIT_MAX_MS) return false;
-  await waitUnlessAborted(waitMs, signal);
-  signal?.throwIfAborted();
+  await waitUnlessAborted(waitMs, signals);
+  for (const signal of signals) signal?.throwIfAborted();
   return true;
 }
 
-/** Resolve after `ms`, or as soon as `signal` aborts. */
-function waitUnlessAborted(ms: number, signal: AbortSignal | null | undefined): Promise<void> {
+/** Resolve after `ms`, or as soon as one of `signals` aborts. */
+function waitUnlessAborted(
+  ms: number,
+  signals: readonly (AbortSignal | null | undefined)[],
+): Promise<void> {
   return new Promise((resolve) => {
-    if (signal?.aborted) {
+    if (signals.some((signal) => signal?.aborted)) {
       resolve();
       return;
     }
     const done = () => {
       clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
+      for (const signal of signals) signal?.removeEventListener("abort", done);
       resolve();
     };
     const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
+    for (const signal of signals) signal?.addEventListener("abort", done, { once: true });
   });
 }
 

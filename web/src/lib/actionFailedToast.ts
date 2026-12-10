@@ -3,6 +3,7 @@
 // automation, filing a session in a project).
 
 import { showToast } from "@/components/ui/toast";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 
 /**
  * The failure message for `action`. A rate limit is named: the request was
@@ -28,6 +29,8 @@ export function actionFailedMessage(action: string, error: unknown): string {
  * @param error - The failure, so a rate limit can be named.
  */
 export function showActionFailed(action: string, error: unknown): void {
+  // A newer change of the same thing replaced it: nothing failed that the user still wants.
+  if (isSupersededWrite(error)) return;
   const message = actionFailedMessage(action, error);
   showToast(message, { id: `action-failed:${message}` });
 }
