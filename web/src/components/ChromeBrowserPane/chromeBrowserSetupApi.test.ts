@@ -203,11 +203,15 @@ describe("chromeBrowserSetupApi", () => {
     });
 
     expect(vi.mocked(authenticatedFetch).mock.calls).toEqual([
-      ["/v1/sessions/conv%201/resources/chrome_browser/copy_sign_ins", { method: "GET" }],
+      [
+        "/v1/sessions/conv%201/resources/chrome_browser/copy_sign_ins",
+        { method: "GET", retryRateLimited: false },
+      ],
       [
         "/v1/sessions/conv%201/resources/chrome_browser/copy_sign_ins",
         {
           method: "POST",
+          retryRateLimited: false,
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ domains: ["example.com", "absent.test"] }),
         },
