@@ -4659,11 +4659,13 @@ async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
     from omnigent.server.routes.sessions import routes_core
 
     alice = {"X-Forwarded-Email": "alice"}
-    first, second, third = [
-        (await _create_session_as(auth_client, "", "alice"))["id"] for _ in range(3)
+    source, first, second, third, foreign, outsider = [
+        (await _create_session_as(auth_client, "", "alice"))["id"] for _ in range(6)
     ]
-    (foreign,) = [(await _create_session_as(auth_client, "", "alice"))["id"]]
     store = SqlAlchemyConversationStore(db_uri)
+    # Attempts are nested sessions of one source, like the ones the web app creates.
+    for attempt_id in (first, second, third, foreign):
+        store.add_new_sibling(source, attempt_id, user_id="alice")
     for attempt_id in (first, second, third):
         store.set_labels(
             attempt_id,
@@ -4673,6 +4675,12 @@ async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
             },
         )
     store.set_labels(foreign, {BEST_OF_N_GROUP_LABEL_KEY: "0f0f0f0f"})
+    # An older replica let an editor copy the run label onto an unrelated
+    # session of the same owner, and list it among the attempts.
+    store.set_labels(outsider, {BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d"})
+    store.set_labels(
+        first, {"omnigent.best_of_n.attempts": f"{first},{second},{third},{outsider}"}
+    )
     teardowns = []
     monkeypatch.setattr(
         routes_core,
@@ -4700,8 +4708,10 @@ async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
     for session_id in (first, second, third):
         permissions.grant("bob", session_id, LEVEL_EDIT)
     assert (await keep(first, [second], {"X-Forwarded-Email": "bob"})).status_code == 403
-    refused = await keep(first, [second, foreign])
-    assert refused.status_code == 400 and foreign in refused.text, refused.text
+    for stray in (foreign, outsider):
+        refused = await keep(first, [second, stray])
+        assert refused.status_code == 400 and stray in refused.text, refused.text
+    assert not store.get_conversation(outsider).archived
     forged = await auth_client.patch(
         f"/v1/sessions/{first}",
         json={"labels": {"omnigent.best_of_n.kept": first}},
@@ -4713,6 +4723,15 @@ async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
     # Both Keeps pass their checks before either decides the run.
     keep_attempt = SqlAlchemyConversationStore.keep_best_of_n_attempt
     both_checked = threading.Barrier(2, timeout=30)
+    # Each lookup loads only the labels the Keep reads, never every label.
+    read_conversation = SqlAlchemyConversationStore.get_conversation
+    label_reads = []
+
+    def projected(self, conversation_id, *, label_keys=None):
+        label_reads.append(label_keys)
+        return read_conversation(self, conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", projected)
 
     def interleaved(self, kept_id, archive_ids, **kwargs):
         both_checked.wait()
@@ -4723,6 +4742,8 @@ async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
         keep(first, [second, third]), keep(second, [first, third])
     )
     monkeypatch.setattr(SqlAlchemyConversationStore, "keep_best_of_n_attempt", keep_attempt)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", read_conversation)
+    assert label_reads and None not in label_reads, label_reads
 
     statuses = sorted([keep_first.status_code, keep_second.status_code])
     assert statuses == [200, 409], (keep_first.text, keep_second.text)
@@ -4771,6 +4792,11 @@ async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
         for attempt_id in (first, second, third)
     }
     assert kept_labels == {loser}
+    # The listed outsider took no part in any Keep.
+    outsider_row = store.get_conversation(outsider)
+    assert not outsider_row.archived
+    assert "omnigent.best_of_n.kept" not in outsider_row.labels
+    assert outsider not in [session_id for session_id, _ in teardowns]
 
 
 @pytest.mark.parametrize(

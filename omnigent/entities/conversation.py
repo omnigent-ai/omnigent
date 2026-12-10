@@ -96,7 +96,7 @@ BEST_OF_N_GROUP_LABEL_KEY = "omnigent.best_of_n.group"
 # that never proves membership.
 BEST_OF_N_ATTEMPTS_LABEL_KEY = "omnigent.best_of_n.attempts"
 # The attempt a best-of-N run kept, written by the server on the run's sessions
-# when Keep is accepted. Only the first Keep of a run is accepted.
+# when Keep is accepted. A later Keep must be confirmed against the current decision.
 BEST_OF_N_KEPT_LABEL_KEY = "omnigent.best_of_n.kept"
 
 # ── Conversation ──────────────────────────────────────

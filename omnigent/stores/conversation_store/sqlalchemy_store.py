@@ -4778,6 +4778,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             newly_archived = tuple(cid for cid in others if not rows[cid].archived)
             for cid in newly_archived:
                 _archive_locked_row(session, rows[cid], now)
+                self._clear_stuck_tool_call_labels(cid, session=session)
                 rows[cid].updated_at = now
             return BestOfNKeepResult(newly_archived=newly_archived, updated_at=now)
 

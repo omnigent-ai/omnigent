@@ -360,8 +360,8 @@ function keptElsewhere(run: KeepableRun): string {
 /**
  * Confirm keeping one best-of-N attempt: archive the other attempts, and
  * optionally remove their worktrees (their branches stay). Only owned sessions
- * the server reports as attempts of the same run are listed, and the server
- * accepts only the first Keep of a run, so two tabs can't archive each other's pick.
+ * the server reports as attempts of the same run are listed. A later Keep must be
+ * confirmed against the current decision, so two tabs can't archive each other's pick.
  */
 export function KeepAttemptDialog({
   sessionId,
@@ -470,8 +470,10 @@ export function KeepAttemptDialog({
       });
     } catch (error) {
       setArchiving(false);
-      // The fresh read proved the server kept this attempt; only the repaint failed.
-      if (accepted) {
+      // A conflict outranks the earlier read: another tab kept a different attempt since.
+      const refused = error instanceof ApiError && error.status === 409;
+      // Otherwise the fresh read proved the server kept this attempt; only the repaint failed.
+      if (accepted && !refused) {
         finish(run.groupId, 0);
         return;
       }

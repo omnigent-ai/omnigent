@@ -454,6 +454,58 @@ describe("KeepAttemptDialog", () => {
     });
     expect(deleteRunGrids).toHaveBeenCalledExactlyOnceWith(GROUP);
     expect(toast.success).toHaveBeenCalledWith("Kept Attempt 1 · Codex.");
+
+    // The read said this Keep was accepted, but another tab replaced the
+    // decision before the repeat landed: the server's refusal wins.
+    cleanup();
+    vi.mocked(toast.success).mockClear();
+    navigateMock.mockClear();
+    deleteRunGrids.mockClear();
+    vi.mocked(getSessionSlim).mockImplementation(async (id) => attempt(id));
+    renderKeep();
+    await screen.findByTestId("keep-attempt-others");
+    // An earlier Keep of this attempt committed though its response was lost.
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      attempt(id, {
+        archived: id !== "conv_a",
+        labels: { ...run("conv_a,conv_b,conv_c"), "omnigent.best_of_n.kept": "conv_a" },
+      }),
+    );
+    mutateAsync.mockImplementationOnce(async () => {
+      vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+        attempt(id, {
+          archived: id !== "conv_b",
+          labels: { ...run("conv_a,conv_b,conv_c"), "omnigent.best_of_n.kept": "conv_b" },
+        }),
+      );
+      throw new ApiError("Another Keep already chose attempt 'conv_b'", 409, "conflict");
+    });
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenLastCalledWith("Another Keep already chose Title conv_b."),
+    );
+    expect(mutateAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ids: ["conv_b", "conv_c"], expectedKeptId: "conv_a" }),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(deleteRunGrids).not.toHaveBeenCalled();
+    expect(navigateMock).not.toHaveBeenCalled();
+
+    // Any other failure of the repeat leaves the accepted Keep standing.
+    cleanup();
+    vi.mocked(getSessionSlim).mockImplementation(async (id) => attempt(id));
+    renderKeep();
+    await screen.findByTestId("keep-attempt-others");
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      attempt(id, {
+        archived: id !== "conv_a",
+        labels: { ...run("conv_a,conv_b,conv_c"), "omnigent.best_of_n.kept": "conv_a" },
+      }),
+    );
+    mutateAsync.mockRejectedValueOnce(new ApiError("Not found", 404, null));
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_a"));
+    expect(toast.success).toHaveBeenCalledWith("Kept Attempt 1 · Codex.");
   });
 
   it("keeps another attempt only against the decision the user saw", async () => {

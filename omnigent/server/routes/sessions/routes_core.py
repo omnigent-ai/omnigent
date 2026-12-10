@@ -85,7 +85,12 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -631,11 +636,19 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
-    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    conv = await asyncio.to_thread(
+        functools.partial(
+            conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+        )
+    )
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
+    owner = await asyncio.to_thread(
+        functools.partial(
+            routing_host_session, conv, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        )
+    )
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
     host_id = owner.host_id
@@ -4534,14 +4547,24 @@ def register_core_routes(
             conversation_store,
             permission_store,
         )
+        # The attempt list is the only label this route reads, so its access
+        # lookups load no other label.
+        label_keys = (BEST_OF_N_ATTEMPTS_LABEL_KEY,)
         canonical: dict[str, str] = {}
         resolved: dict[str, Conversation] = {}
         for requested_id in [session_id, *body.archive_session_ids]:
             access = await _require_access_and_level(
-                user_id, requested_id, LEVEL_OWNER, permission_store, conversation_store
+                user_id,
+                requested_id,
+                LEVEL_OWNER,
+                permission_store,
+                conversation_store,
+                label_keys=label_keys,
             )
             conversation = access.conversation or await asyncio.to_thread(
-                conversation_store.get_conversation, requested_id
+                functools.partial(
+                    conversation_store.get_conversation, requested_id, label_keys=label_keys
+                )
             )
             if conversation is None:
                 raise _session_not_found()
@@ -4550,6 +4573,23 @@ def register_core_routes(
         kept = resolved[session_id]
         kept_id = kept.id
         archive_ids = list(dict.fromkeys(canonical[cid] for cid in body.archive_session_ids))
+        # Attempts are nested sessions of one source, and only their owner can
+        # change a session's family, so a run label copied onto another session
+        # can't pull it into the run unless the owner nested it there too.
+        stray = next(
+            (
+                resolved[cid].id
+                for cid in body.archive_session_ids
+                if resolved[cid].id != kept_id
+                and (kept.family_id is None or resolved[cid].family_id != kept.family_id)
+            ),
+            None,
+        )
+        if stray is not None:
+            raise OmnigentError(
+                f"Session {stray!r} is not an attempt of the same best-of-N run",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # The run's other listed attempts the caller owns, e.g. already archived
         # ones, record the decision too, so every attempt confirms against one value.
         listed = kept.labels.get(BEST_OF_N_ATTEMPTS_LABEL_KEY, "")
@@ -4558,6 +4598,11 @@ def register_core_routes(
             peer_id = parse_uuid(raw_id)
             if peer_id is None or peer_id == kept_id or peer_id in archive_ids:
                 continue
+            peer = await asyncio.to_thread(
+                functools.partial(conversation_store.get_conversation, peer_id, label_keys=())
+            )
+            if peer is None or peer.family_id is None or peer.family_id != kept.family_id:
+                continue
             if permission_store is None or await asyncio.to_thread(
                 check_session_access,
                 user_id,
@@ -4565,6 +4610,8 @@ def register_core_routes(
                 LEVEL_OWNER,
                 permission_store,
                 conversation_store,
+                peer,
+                label_keys=(),
             ):
                 peer_ids.append(peer_id)
         for archive_id in archive_ids:
