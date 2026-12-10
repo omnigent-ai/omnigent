@@ -1161,6 +1161,8 @@ class _PostRetryTracker:
         self._base_delay_s = max(0.0, base_delay_s)
         self._max_delay_s = max(0.0, max_delay_s)
         self._entries: dict[str, _PostRetryEntry] = {}
+        # Set by a rate limit: post the backlog it built up one item per poll, not in one burst.
+        self.draining = False
 
     @property
     def rate_limit_gate(self) -> RateLimitGate | None:
@@ -5872,6 +5874,8 @@ async def _forward_available_items(
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+            if _http_status_for_log(exc) == 429:
+                retry_tracker.draining = True
             if decision.exhausted:
                 _logger.error(
                     "Dropping Claude transcript item after permanent HTTP failures; "
@@ -5971,6 +5975,11 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
+        if retry_tracker.draining:
+            # The rest waits for the next poll; seen source ids skip what was posted.
+            return updated
+    # Nothing was left to post, so a rate limit's backlog is drained.
+    retry_tracker.draining = False
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(

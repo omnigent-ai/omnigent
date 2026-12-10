@@ -1474,3 +1474,74 @@ def test_validated_transcript_state_preserves_seen_source_ids_on_stale_reset(
     assert "session=conv_replaced" in caplog.text
     assert str(tmp_path / "bridge") not in caplog.text
     assert str(transcript_path) not in caplog.text
+
+
+def _assistant_transcript(path: Path, count: int) -> forwarder.TranscriptForwardState:
+    """Write *count* assistant lines to *path* and return a cursor at its start."""
+    path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "uuid": f"a-{index}",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": f"item {index}"}],
+                    },
+                }
+            )
+            + "\n"
+            for index in range(count)
+        ),
+        encoding="utf-8",
+    )
+    return forwarder.TranscriptForwardState(
+        transcript_path=path,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(path, 0),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_limited", [False, True])
+async def test_a_rate_limited_backlog_drains_one_item_per_poll(
+    tmp_path: Path, rate_limited: bool
+) -> None:
+    """A backlog posts in one poll, but one built up by a 429 drains one item per poll."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    state = _assistant_transcript(tmp_path / "sid.jsonl", 3)
+    limited = rate_limited
+    posted: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if limited:
+            return httpx.Response(429, json={"error": {"code": "rate_limited"}})
+        posted.append(json.loads(request.content)["data"]["source_id"])
+        return httpx.Response(202, json={})
+
+    tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
+    dedupe = forwarder._ForwardDedupeState()
+    per_poll: list[int] = []
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handle_request), base_url="http://test"
+    ) as client:
+        for poll in range(5):
+            if poll == 1:
+                limited = False
+            before = len(posted)
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_drain",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=tracker,
+                dedupe=dedupe,
+            )
+            per_poll.append(len(posted) - before)
+
+    assert posted == ["a-0:0:message", "a-1:0:message", "a-2:0:message"]
+    assert per_poll == ([0, 1, 1, 1, 0] if rate_limited else [3, 0, 0, 0, 0])
+    assert tracker.draining is False
