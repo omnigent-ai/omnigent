@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import threading
@@ -181,6 +182,31 @@ async def _send_hello_and_wait(
         },
     )
     await wait_for_tunnel_registration(communicator, registry, host_id)
+
+
+async def test_connected_log_line_reports_the_host_process_age(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The server's own connect line says how old the host process was at its first hello."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.host_tunnel")
+    app, registry, _store = host_app
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    hello = {**json.loads(_make_hello()), "process_age_ms": 850}
+    await comm.send_input({"type": "websocket.receive", "text": json.dumps(hello)})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    try:
+        (connected,) = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "host_tunnel"
+            and record.attributes.get("phase") == "connected"
+        ]
+        assert connected.attributes["process_age_ms"] == 850
+        assert "process_age_ms=850" in connected.getMessage()
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))
 
 
 async def _receive_ping_and_pong(communicator: ApplicationCommunicator) -> PingFrame:

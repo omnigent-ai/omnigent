@@ -615,15 +615,17 @@ def create_runner_tunnel_router(
             )
             session.diagnostics.frame_received()
             _logger.info(
-                "Runner %s connected (version=%s, harnesses=%s)",
+                "Runner %s connected (version=%s, harnesses=%s, process_age_ms=%s)",
                 runner_id,
                 frame.runner_version,
                 frame.harnesses,
+                frame.process_age_ms,
                 extra=debug_event(
                     "runner_tunnel",
                     phase="connected",
                     runner_id=runner_id,
                     version=frame.runner_version,
+                    process_age_ms=frame.process_age_ms,
                     connection_id=frame.connection_id,
                     **session.diagnostics.snapshot(),
                 ),

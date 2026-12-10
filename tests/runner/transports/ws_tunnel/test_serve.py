@@ -1452,6 +1452,8 @@ async def test_serve_tunnel_once_sends_bearer_header(
 
     hello = decode_frame(captured["sent"])
     assert isinstance(hello, HelloFrame)
+    # The server learns the same startup time the runner's own row reports.
+    assert hello.process_age_ms == attributes["process_age_ms"]
     assert CAP_FILESYSTEM_ATTACHMENTS in hello.capabilities
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
@@ -1488,6 +1490,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
     assert reconnected["downtime_s"] >= 1.5
     assert reconnected["process_age_ms"] is None
     assert json.loads(captured["sent"])["connection_id"] == "conn-reconnect"
+    assert "process_age_ms" not in json.loads(captured["sent"])
 
 
 async def test_serve_tunnel_once_sends_org_header(

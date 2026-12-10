@@ -1683,6 +1683,7 @@ class HostProcess:
         self._workspace_socket_task: asyncio.Task[None] | None = None
         # Set once the first registration is sent or the first dial fails.
         self._first_dial_settled = asyncio.Event()
+        self._hello_sent = False
         self._deferred_warmup_task: asyncio.Task[None] | None = None
         # Set by _on_resume_from_suspend when it aborts a live tunnel after a
         # detected resume; read+cleared in run()'s reconnect handler to force a
@@ -6690,6 +6691,8 @@ class HostProcess:
             workspace_token_key=binding.token_key if binding else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
             workspace_file_mentions=self._workspace_file_mentions,
+            # First hello only: a reconnect's age says nothing about startup.
+            process_age_ms=None if self._hello_sent else _proc.process_age_ms(),
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -6702,6 +6705,7 @@ class HostProcess:
             # is still queued, and the receive loop below would never run to read it.
             await self._raise_queued_connection_error(ws)
             raise
+        self._hello_sent = True
         self._first_dial_settled.set()
         self._start_capability_discovery()
         # A completed failed boot probe gets another best-effort chance only

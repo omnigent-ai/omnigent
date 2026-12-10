@@ -549,15 +549,17 @@ def create_host_tunnel_router(
             )
             conn.diagnostics.frame_received()
             _logger.info(
-                "Host %s connected (version=%s, name=%s, runners=%s)",
+                "Host %s connected (version=%s, name=%s, runners=%s, process_age_ms=%s)",
                 host_id,
                 frame.version,
                 frame.name,
                 frame.runners,
+                frame.process_age_ms,
                 extra=debug_event(
                     "host_tunnel",
                     phase="connected",
                     version=frame.version,
+                    process_age_ms=frame.process_age_ms,
                     **connection_attrs(),
                 ),
             )
