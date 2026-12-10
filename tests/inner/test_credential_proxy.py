@@ -722,14 +722,15 @@ def test_gateway_databricks_ambient_blocklist_tracks_sdk_auth_fields() -> None:
         "disable_oauth_refresh_token",
     }
     sdk_auth_env = {
-        attribute.env
+        env_name
         for name, attribute in vars(Config).items()
-        if isinstance(attribute, ConfigAttribute)
-        and attribute.env is not None
-        and name not in non_auth_fields
+        if isinstance(attribute, ConfigAttribute) and name not in non_auth_fields
+        # The SDK reads aliases as well as the primary variable.
+        for env_name in (attribute.env, *(getattr(attribute, "env_aliases", None) or ()))
+        if env_name is not None
     }
 
-    assert "DATABRICKS_GROUP_ID" in sdk_auth_env
+    assert {"DATABRICKS_GROUP_ID", "DATABRICKS_OIDC_TOKEN_FILE"} <= sdk_auth_env
     assert sdk_auth_env <= _DATABRICKS_AMBIENT_AUTH_ENV
 
 
