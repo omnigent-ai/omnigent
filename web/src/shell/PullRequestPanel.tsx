@@ -63,6 +63,7 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { pullRequestMentionSource } from "@/lib/pullRequestMentions";
 import { copyText } from "@/lib/clipboard";
 import { toast } from "sonner";
 import { useLocalReviewNavigation } from "@/lib/localReviewContext";
@@ -2263,6 +2264,12 @@ export function PullRequestPanelDetails({
               conversationId={conversationId}
               prUrl={data.selected_pr_url}
               account={data.auth.selected_account}
+              mentions={pullRequestMentionSource(
+                conversationId,
+                data.selected_pr_url,
+                pr,
+                data.capabilities,
+              )}
             />
           )}
         </TabsContent>

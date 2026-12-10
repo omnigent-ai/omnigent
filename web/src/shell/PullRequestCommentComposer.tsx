@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { hasCommandModifier } from "@/lib/hotkeys";
@@ -15,18 +14,30 @@ import {
   PULL_REQUEST_MARKDOWN_COMPONENTS,
   PULL_REQUEST_MARKDOWN_REMARK_PLUGINS,
 } from "./PullRequestDetails";
+import type { PullRequestMentionSource } from "@/lib/pullRequestMentions";
+import { PullRequestMentionTextarea } from "./PullRequestMentionTextarea";
 
 export function PullRequestCommentComposer({
   conversationId,
   prUrl,
   account,
+  mentions,
 }: {
   conversationId: string;
   prUrl: string;
   account: string | null;
+  mentions?: PullRequestMentionSource;
 }) {
   const { draft, setBody, post } = usePullRequestCommentComposer(conversationId, prUrl);
-  return <PullRequestCommentForm draft={draft} setBody={setBody} post={post} account={account} />;
+  return (
+    <PullRequestCommentForm
+      draft={draft}
+      setBody={setBody}
+      post={post}
+      account={account}
+      mentions={mentions}
+    />
+  );
 }
 
 export function PullRequestCommentForm({
@@ -39,6 +50,7 @@ export function PullRequestCommentForm({
   disabled = false,
   local = false,
   destinationControl,
+  mentions,
 }: {
   draft: PullRequestCommentDraft;
   setBody: (body: string) => void;
@@ -49,6 +61,8 @@ export function PullRequestCommentForm({
   disabled?: boolean;
   local?: boolean;
   destinationControl?: ReactNode;
+  /** People offered after `@`; without it the editor offers none. */
+  mentions?: PullRequestMentionSource;
 }) {
   const [tab, setTab] = useState("write");
   const formRef = useRef<HTMLFormElement>(null);
@@ -116,7 +130,8 @@ export function PullRequestCommentForm({
               <TabsTrigger value="preview">Preview</TabsTrigger>
             </TabsList>
             <TabsContent value="write" className="min-h-0 overflow-y-auto">
-              <Textarea
+              <PullRequestMentionTextarea
+                mentions={mentions}
                 aria-label={
                   newThread
                     ? "New review comment"
@@ -129,7 +144,7 @@ export function PullRequestCommentForm({
                 autoFocus={newThread || compactReply}
                 value={draft.body}
                 disabled={draft.pending}
-                onChange={(event) => setBody(event.target.value)}
+                onValueChange={setBody}
                 rows={inline ? 2 : 4}
               />
             </TabsContent>

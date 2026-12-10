@@ -102,6 +102,8 @@ vi.mock("@/hooks/usePullRequests", async (importOriginal) => ({
     refetch: mocks.commitsRefetch,
   }),
   usePullRequestCommitsUnsupported: () => mocks.commitsUnsupported,
+  // The new-comment editor's `@` menu lists no collaborators here.
+  usePullRequestReviewCandidates: () => ({ data: undefined, isPending: false }),
   usePullRequestCommitDiff: (
     _conversationId: string,
     _prUrl: string,

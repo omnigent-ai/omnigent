@@ -490,6 +490,7 @@ export function PullRequestFileSection({
       <PullRequestCommentForm
         {...composer}
         account={threadContext.account}
+        mentions={threadContext.mentions}
         inline
         newThread
         local={local}
