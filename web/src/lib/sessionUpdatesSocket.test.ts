@@ -6,7 +6,11 @@ import {
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
 } from "./reconnectBackoff";
-import { RATE_LIMIT_WAIT_JITTER, resetRateLimitWindowForTests } from "./throttleWindow";
+import {
+  RATE_LIMIT_WAIT_JITTER,
+  noteRateLimited,
+  resetRateLimitWindowForTests,
+} from "./throttleWindow";
 import {
   HEALTHY_CONNECTION_MS,
   HEARTBEAT_WATCHDOG_MS,
@@ -493,6 +497,23 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     vi.advanceTimersByTime(waitMs - 1);
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+
+  it("waits once for a rate-limit window that opens while a redial is pending, then dials", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    sessionUpdatesSocket.start();
+    latestWs().close();
+    const dials = FakeWebSocket.instances.length;
+
+    // Another request is refused with Retry-After: 10 while the first retry waits.
+    noteRateLimited(10_000);
+    vi.advanceTimersByTime(RECONNECT_BASE_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    // The window keeps growing from other panels' 429s; the deferred retry still dials.
+    vi.advanceTimersByTime(5_000);
+    noteRateLimited(10_000);
+    vi.advanceTimersByTime(5_000 - RECONNECT_BASE_MS);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
   });
 

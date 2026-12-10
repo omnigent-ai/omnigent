@@ -128,6 +128,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private openedAt: number | null = null;
   // Set when the pending reconnect timer was scheduled on the hidden cadence.
   private hiddenRetryPending = false;
+  // Set once the pending reconnect has waited for a rate-limit window that
+  // opened or grew after it was scheduled; it then dials, whatever comes next.
+  private redialDeferred = false;
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private started = false;
   // Watch-sets sent on this connection that the server hasn't answered yet, oldest first.
@@ -168,6 +171,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       this.reconnectTimer = null;
     }
     this.hiddenRetryPending = false;
+    this.redialDeferred = false;
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -373,15 +377,29 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       this.hiddenRetryPending = false;
       // Skip the hidden stretch, but not the page's rate-limit window.
       const waitMs = rateLimitWaitMs();
-      if (waitMs > 0) this.reconnectTimer = setTimeout(this.redial, waitMs);
-      else this.connect();
+      if (waitMs > 0) {
+        this.redialDeferred = true;
+        this.reconnectTimer = setTimeout(this.redial, waitMs);
+      } else this.connect();
     }
   };
 
   private readonly redial = (): void => {
     this.reconnectTimer = null;
     this.hiddenRetryPending = false;
-    if (this.started) this.connect();
+    if (!this.started) return;
+    // Another request's 429 may have opened or extended the page's rate-limit
+    // window while this retry waited. Wait that out, but only once: other
+    // panels' 429s keep extending it, and rechecking every time would hold the
+    // socket back for as long as the limit lasts.
+    const waitMs = this.redialDeferred ? 0 : rateLimitWaitMs();
+    if (waitMs > 0) {
+      this.redialDeferred = true;
+      this.reconnectTimer = setTimeout(this.redial, waitMs);
+      return;
+    }
+    this.redialDeferred = false;
+    this.connect();
   };
 
   /**
