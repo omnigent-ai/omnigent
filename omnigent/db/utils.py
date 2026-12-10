@@ -314,11 +314,10 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
             **{"pool_size": 15, "max_overflow": 25, "pool_timeout": 10, **(pool or {})},
         )
 
-        # Apply WAL + busy_timeout on every fresh DBAPI connection
-        # so AsyncSession instances and any other consumer all
-        # benefit — the per-session PRAGMA in
-        # :func:`make_managed_session_maker` only fires for code
-        # paths that go through that helper.
+        # Apply WAL, busy_timeout, synchronous and foreign_keys once per
+        # fresh DBAPI connection. They are per-connection state that pooled
+        # connections keep, so this is the only place they are set: managed
+        # sessions and every other consumer of the engine rely on it.
         import sqlite3
 
         @event.listens_for(engine, "connect")
@@ -610,6 +609,24 @@ def _build_alembic_config(db_uri: str) -> Config:
     return config
 
 
+@contextmanager
+def _discard_sqlite_connection_on_exit(connection: Connection) -> Iterator[None]:
+    """Keep a SQLite connection that ran migrations out of the pool.
+
+    Migrations toggle ``PRAGMA foreign_keys`` OFF and back ON around table
+    rebuilds, but SQLite ignores that PRAGMA inside a transaction, so the ON
+    issued in Alembic's transaction leaves the connection with foreign keys off,
+    as does a migration that fails between the two. Invalidating closes the DBAPI
+    connection; the next checkout opens a fresh one through the engine's
+    ``connect`` setup.
+    """
+    try:
+        yield
+    finally:
+        if connection.dialect.name == "sqlite":
+            connection.invalidate()
+
+
 def _run_migrations(engine: Engine, db_uri: str) -> None:
     """
     Bring the database schema up to head.
@@ -651,7 +668,7 @@ def _run_migrations(engine: Engine, db_uri: str) -> None:
         crdb_version = (
             _crdb_server_version(engine) if is_cockroachdb(engine.dialect.name) else None
         )
-        with engine.connect() as connection:
+        with engine.connect() as connection, _discard_sqlite_connection_on_exit(connection):
             if crdb_version is not None:
                 _prepare_crdb_schema_transaction(connection, crdb_version)
             config.attributes["connection"] = connection
@@ -959,9 +976,6 @@ def clear_engine_cache() -> None:
 
 # Connection-record ``info`` key, reset at every transaction begin.
 _TRANSACTION_WROTE_KEY = "omnigent.transaction_wrote"
-# Execution option for per-session setup statements (SQLite PRAGMAs) whose
-# effect does not depend on the transaction committing.
-_SESSION_SETUP_OPTION = "omnigent_session_setup"
 
 _READ_ONLY_LEADING_KEYWORDS = frozenset({"select", "with", "show", "explain", "describe", "desc"})
 _LEADING_SQL_NOISE = re.compile(r"(?:\s+|--[^\n]*|/\*.*?\*/|\()*", re.DOTALL)
@@ -1023,8 +1037,6 @@ def _record_transaction_write(
     if info.get(_TRANSACTION_WROTE_KEY):
         return
     if context is not None:
-        if context.execution_options.get(_SESSION_SETUP_OPTION):
-            return
         # ``isdelete``/``isddl`` live on the default execution context only.
         if (
             context.isinsert
@@ -1125,12 +1137,6 @@ def _close_managed_connection(connection: Connection) -> None:
         raise
 
 
-def _configure_sqlite_session(session: Session) -> None:
-    setup = {_SESSION_SETUP_OPTION: True}
-    session.execute(text("PRAGMA foreign_keys = ON"), execution_options=setup)
-    session.execute(text("PRAGMA busy_timeout = 20000"), execution_options=setup)  # 20s
-
-
 # Ambient per-engine sessions for a read-only "share one checkout" scope. When
 # active (see :func:`shared_read_scope`), ``managed_session()`` reuses the
 # scope's session for its engine instead of opening a fresh pool checkout,
@@ -1213,9 +1219,8 @@ def make_managed_session_maker(
     raises. Engines whose pool shares one DBAPI connection (StaticPool,
     SingletonThreadPool) keep sessions bound to the Engine and always COMMIT,
     so a nested session cannot roll back an outer session's writes.
-    When the underlying dialect is SQLite, each session additionally
-    enables ``PRAGMA foreign_keys`` and sets a 20-second
-    ``busy_timeout``.
+    On SQLite, foreign key enforcement and the 20-second ``busy_timeout``
+    come with every connection from :func:`_create_engine`'s setup.
 
     :param engine: The SQLAlchemy engine to bind sessions to.
     :param immediate: When ``True`` and the dialect is SQLite, starts
@@ -1259,8 +1264,6 @@ def make_managed_session_maker(
         Yield a managed :class:`~sqlalchemy.orm.Session`.
 
         Commits on clean exit when it may have written, otherwise rolls back.
-        For SQLite backends, enables foreign key enforcement and sets a
-        busy timeout before yielding.
 
         Inside a :func:`shared_read_scope` (and only for read makers), the
         scope's per-engine session is reused instead of a fresh checkout;
@@ -1273,25 +1276,16 @@ def make_managed_session_maker(
                 session = shared.get(key)
                 if session is None:
                     session = open_session()
-                    # Register before the PRAGMAs so that, if one raises, the
-                    # scope still closes the checked-out connection.
                     shared[key] = session
-                    if is_sqlite:
-                        _configure_sqlite_session(session)
                 yield session
                 return
         session = open_session()
         try:
-            if is_sqlite:
-                # PRAGMAs must run before BEGIN IMMEDIATE: foreign_keys is
-                # a no-op inside a transaction, and busy_timeout must be
-                # set before lock acquisition or it doesn't apply.
-                _configure_sqlite_session(session)
-                if immediate:
-                    # Acquire write lock before any read to prevent
-                    # concurrent check-then-insert races on SQLite. Counts
-                    # as a write, so these sessions always COMMIT.
-                    session.execute(text("BEGIN IMMEDIATE"))
+            if is_sqlite and immediate:
+                # Acquire write lock before any read to prevent
+                # concurrent check-then-insert races on SQLite. Counts
+                # as a write, so these sessions always COMMIT.
+                session.execute(text("BEGIN IMMEDIATE"))
             yield session
             _end_session_transaction(session)
         finally:

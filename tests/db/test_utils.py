@@ -1380,19 +1380,15 @@ def test_shared_read_scope_nesting_reuses_outer(db_uri: str) -> None:
                 assert inner is outer, "nested scope reuses the outer session"
 
 
-def test_shared_read_scope_closes_session_when_init_fails(
+def test_shared_read_scope_closes_session_when_its_first_read_fails(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failure while initializing the scope's session must not leak its
-    checked-out connection — the session is registered before the PRAGMAs run,
+    """A failure in the scope session's first statement must not leak its
+    checked-out connection — the session is registered as soon as it opens,
     so the scope's cleanup closes it and the pool checkout is returned."""
     from sqlalchemy.orm import Session as _Session
 
     engine = get_or_create_engine(db_uri)
-    if engine.dialect.name != "sqlite":
-        # The init-time checkout this guards against is the SQLite PRAGMA path;
-        # other dialects run no execute between session creation and registration.
-        pytest.skip("exercises the SQLite-only PRAGMA-init checkout path")
     maker = make_managed_session_maker(engine)
 
     counts = {"out": 0, "in": 0}
@@ -1409,25 +1405,25 @@ def test_shared_read_scope_closes_session_when_init_fails(
     real_execute = _Session.execute
 
     def _boom(self: _Session, statement: Any, *args: Any, **kwargs: Any) -> Any:
-        # Fail the second PRAGMA — the first has already forced the checkout.
-        if "busy_timeout" in str(statement):
-            raise RuntimeError("simulated PRAGMA failure")
+        # Opening the session has already checked out its connection.
+        if "scope_probe" in str(statement):
+            raise RuntimeError("simulated read failure")
         return real_execute(self, statement, *args, **kwargs)
 
     monkeypatch.setattr(_Session, "execute", _boom)
 
     try:
-        with pytest.raises(RuntimeError, match="simulated PRAGMA failure"):
+        with pytest.raises(RuntimeError, match="simulated read failure"):
             with shared_read_scope():
-                with maker():
-                    pass
+                with maker() as session:
+                    session.execute(text("SELECT 1 AS scope_probe"))
     finally:
         event.remove(engine, "checkout", _out)
         event.remove(engine, "checkin", _in)
 
     assert counts["out"] >= 1, "the test must actually force a pool checkout"
     assert counts["out"] == counts["in"], (
-        f"a session that failed mid-init leaked its checkout: {counts}"
+        f"a session whose first read failed leaked its checkout: {counts}"
     )
 
 
