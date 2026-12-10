@@ -108,7 +108,7 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toEqual([0, 1_125, 3_125]);
   });
 
-  describe("a newer write of the same fields", () => {
+  describe("a newer write replacing the same thing", () => {
     /** Answer the PATCHes with *statuses* in turn (the last repeats), recording [ms, body]. */
     function answerPatches(...statuses: number[]): [number, string][] {
       const sent: [number, string][] = [];
@@ -126,11 +126,13 @@ describe("authenticatedFetch rate-limited writes", () => {
       const { isSupersededWrite } = await import("./supersededWrite");
       const older = authenticatedFetch("/v1/sessions/s1", {
         method: "PATCH",
+        replaces: "session:s1:title",
         body: '{"title":"A"}',
       }).catch((error: unknown) => error);
       await vi.advanceTimersByTimeAsync(500);
       const newer = authenticatedFetch("/v1/sessions/s1", {
         method: "PATCH",
+        replaces: "session:s1:title",
         body: '{"title":"B"}',
       });
       await vi.runAllTimersAsync();
@@ -144,35 +146,18 @@ describe("authenticatedFetch rate-limited writes", () => {
       ]);
     });
 
-    it("leaves a refused write of other fields to retry", async () => {
-      const sent = answerPatches(429, 200);
-      const { authenticatedFetch } = await import("./identity");
-      const older = authenticatedFetch("/v1/sessions/s1", {
-        method: "PATCH",
-        body: '{"archived":true}',
-      });
-      await vi.advanceTimersByTimeAsync(500);
-      await authenticatedFetch("/v1/sessions/s1", { method: "PATCH", body: '{"title":"B"}' });
-      await vi.runAllTimersAsync();
-
-      expect((await older).status).toBe(200);
-      expect(sent.map(([, body]) => body)).toEqual([
-        '{"archived":true}',
-        '{"title":"B"}',
-        '{"archived":true}',
-      ]);
-    });
-
-    it("leaves a refused pin to retry when the same session is muted: different labels", async () => {
+    it("leaves a refused write replacing something else to retry: a pin when the session is muted", async () => {
       const sent = answerPatches(429, 200);
       const { authenticatedFetch } = await import("./identity");
       const pin = authenticatedFetch("/v1/sessions/s1", {
         method: "PATCH",
+        replaces: "session:s1:label:omni_pinned",
         body: '{"labels":{"omni_pinned":"1"}}',
       });
       await vi.advanceTimersByTimeAsync(500);
       await authenticatedFetch("/v1/sessions/s1", {
         method: "PATCH",
+        replaces: "session:s1:label:omni_muted",
         body: '{"labels":{"omni_muted":"1"}}',
       });
       await vi.runAllTimersAsync();
@@ -185,7 +170,33 @@ describe("authenticatedFetch rate-limited writes", () => {
       ]);
     });
 
-    it("stops one whose last try was in flight when it went out", async () => {
+    it("leaves writes without a key alone: toggling two MCP servers of a host both land", async () => {
+      // The servers share one URL and fields, differing only in the body's server name.
+      const sent: string[] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        const { server } = JSON.parse(String(init?.body)) as { server: string };
+        sent.push(server);
+        return Promise.resolve(
+          sent.length === 1
+            ? refused()
+            : new Response(JSON.stringify({ server: { name: server } }), { status: 200 }),
+        );
+      });
+      const { setMcpServerEnabled } = await import("./mcpServerEnabledApi");
+      const first = setMcpServerEnabled("host-1", {
+        harness: "claude",
+        server: "alpha",
+        enabled: false,
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await setMcpServerEnabled("host-1", { harness: "claude", server: "beta", enabled: false });
+      await vi.runAllTimersAsync();
+
+      expect(await first).toEqual({ name: "alpha" });
+      expect(sent).toEqual(["alpha", "beta", "alpha"]);
+    });
+
+    it("stops one whose last try was in flight when the newer one went out", async () => {
       // A's first retry is held in flight while B goes out, then refused too.
       const sent: [number, string][] = [];
       let releaseRetry: (res: Response) => void = () => {};
@@ -202,11 +213,13 @@ describe("authenticatedFetch rate-limited writes", () => {
       const { isSupersededWrite } = await import("./supersededWrite");
       const older = authenticatedFetch("/v1/sessions/s1", {
         method: "PATCH",
+        replaces: "session:s1:title",
         body: '{"title":"A"}',
       }).catch((error: unknown) => error);
       await vi.advanceTimersByTimeAsync(1_200);
       const newer = authenticatedFetch("/v1/sessions/s1", {
         method: "PATCH",
+        replaces: "session:s1:title",
         body: '{"title":"B"}',
       });
       await vi.advanceTimersByTimeAsync(0);
@@ -220,6 +233,14 @@ describe("authenticatedFetch rate-limited writes", () => {
         '{"title":"A"}',
         '{"title":"B"}',
       ]);
+    });
+
+    it("doesn't pass the key to fetch", async () => {
+      answers(ok);
+
+      await send({ method: "PATCH", body: "{}", replaces: "session:s1:title" });
+
+      expect(fetchMock.mock.calls[0]![1]).not.toHaveProperty("replaces");
     });
   });
 

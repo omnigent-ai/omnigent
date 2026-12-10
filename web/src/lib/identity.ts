@@ -707,6 +707,13 @@ export interface AuthenticatedRequestInit extends RequestInit {
    * caller retries 429s itself.
    */
   retryRateLimited?: boolean;
+  /**
+   * What this write replaces, such as `session:<id>:title`. A newer write with
+   * the same key supersedes this one while it waits out a rate limit, since its
+   * retry would land after the newer write and undo it; this one then rejects
+   * with a superseded-write error. A write without a key retries on its own.
+   */
+  replaces?: string;
 }
 
 export async function authenticatedFetch(
@@ -718,9 +725,9 @@ export async function authenticatedFetch(
   const method = (options?.method ?? "GET").toUpperCase();
   const retries = options?.retryRateLimited ?? (method !== "GET" && method !== "HEAD");
   if (!retries) return send();
-  const key = replacementKey(input, method, options?.body);
-  if (key === null) return sendRetryingRateLimits(send, options?.signal, null);
-  // This write replaces what an older one of the same fields set: if that one is still
+  const key = options?.replaces;
+  if (key === undefined) return sendRetryingRateLimits(send, options?.signal, null);
+  // This write replaces what an older one with the same key set: if that one is still
   // retrying, its retry would land after this write and undo it.
   replacementSeq += 1;
   const write = { key, seq: replacementSeq };
@@ -731,36 +738,6 @@ export async function authenticatedFetch(
   } finally {
     if (latestReplacements.get(key) === write.seq) latestReplacements.delete(key);
   }
-}
-
-/**
- * What a PUT or PATCH replaces: its URL and the fields its JSON body sets, so
- * a rename and an archive of one session (both PATCHes of its URL) stay apart.
- * An object-valued field names its own fields too: pinning and muting a session
- * both set `labels`, but different labels. Other writes replace nothing.
- */
-function replacementKey(
-  input: RequestInfo | URL,
-  method: string,
-  body: BodyInit | null | undefined,
-): string | null {
-  if ((method !== "PUT" && method !== "PATCH") || typeof body !== "string") return null;
-  let fields: unknown;
-  try {
-    fields = JSON.parse(body);
-  } catch {
-    return null;
-  }
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return null;
-  const url = input instanceof Request ? input.url : String(input);
-  const names = Object.entries(fields)
-    .map(([name, value]) =>
-      typeof value === "object" && value !== null && !Array.isArray(value)
-        ? `${name}{${Object.keys(value).sort().join(",")}}`
-        : name,
-    )
-    .sort();
-  return `${method} ${url} ${names.join(",")}`;
 }
 
 /** The latest replacement write sent for each key, by its sequence number. */
@@ -878,7 +855,13 @@ async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
-  const { onUploadProgress, retryRouting = true, retryRateLimited: _, ...init } = options ?? {};
+  const {
+    onUploadProgress,
+    retryRouting = true,
+    retryRateLimited: _retry,
+    replaces: _replaces,
+    ...init
+  } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);

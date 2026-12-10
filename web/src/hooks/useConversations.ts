@@ -1029,6 +1029,8 @@ export function useSessionSearch(
 export async function renameConversation(id: string, title: string): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer rename supersedes this one's rate-limited retry, which would undo it.
+    replaces: `session:${id}:title`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
@@ -2161,6 +2163,7 @@ export async function setConversationPinned(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    replaces: `session:${id}:label:${PINNED_LABEL_KEY}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       labels: { [PINNED_LABEL_KEY]: pinned ? String(pinnedAt) : "" },
@@ -2566,6 +2569,7 @@ export function useSetConversationMuted() {
     mutationFn: async ({ id, muted }: { id: string; muted: boolean }) => {
       const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
         method: "PATCH",
+        replaces: `session:${id}:label:${MUTED_LABEL_KEY}`,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ labels: { [MUTED_LABEL_KEY]: muted ? "1" : "" } }),
       });
@@ -2813,6 +2817,8 @@ export async function moveConversationToProject(
   const projectId = project === "" ? "" : await resolveOrCreateProjectId(project);
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer move supersedes this one's rate-limited retry, which would undo it.
+    replaces: `session:${id}:project`,
     headers: { "Content-Type": "application/json" },
     // "" clears membership (unfile); a non-empty id files into that project.
     // Clear the legacy label either way so the two representations don't diverge.
