@@ -8904,6 +8904,29 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await finish();
   });
 
+  it("drops a waiting stop, saying so, when its stream ends for good", async () => {
+    const { bound, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_teardown",
+      {
+        sessionStatus: "running",
+        status: "streaming",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      },
+      "resp_1",
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The entry stays, but its stream is torn down (a rebind, say) before the resend is due.
+    await finish();
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(seen.interrupts).toBe(1);
+    expect(bound.get().stopRequested).toBe(false);
+    expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+  });
+
   it("drops a known turn's waiting stop when a reconcile names no running turn", async () => {
     const { bound, sinks, seen, noticed, finish } = await pumpRefusedStop(
       "conv_stop_unnamed",

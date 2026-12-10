@@ -1727,11 +1727,22 @@ class RateLimitBudgetSpentError extends Error {}
 /**
  * Each session's Interrupt still waiting for the server to take it, with the turn it stops.
  * `adoptsTurn`: pressed on a turn whose id hadn't arrived yet, so it takes the next one reported.
+ * `parked`: the turn was on `waiting` since, so a `running` that doesn't name it may be a later one.
+ * `stream`: the stream it was pressed on, the only one that can confirm its turn.
  */
 const pendingInterrupts = new Map<
   string,
-  { request: AbortController; responseId: string | null; adoptsTurn: boolean }
+  {
+    request: AbortController;
+    responseId: string | null;
+    adoptsTurn: boolean;
+    parked: boolean;
+    stream: AbortController | null;
+  }
 >();
+
+const UNCONFIRMED_STOP_NOTICE =
+  "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.";
 
 /** Whether a status ends the turn; a turn parked on `waiting` can still resume. */
 function endsTurn(status: SessionStatus): boolean {
@@ -1771,14 +1782,16 @@ function pendingStopTurnUnknown(
   return pending !== undefined && (pending.responseId === null || !runningResponseId);
 }
 
-/** Drop a waiting stop whose turn can't be confirmed any more: it may never have landed. */
-function dropUnconfirmedStop(conversationId: string, set: Setter): void {
-  if (!pendingInterrupts.has(conversationId)) return;
+/**
+ * Drop a waiting stop whose turn can't be confirmed any more: it may never have landed.
+ * Given `stream`, only a stop pressed on that stream.
+ */
+function dropUnconfirmedStop(conversationId: string, set: Setter, stream?: AbortController): void {
+  const pending = pendingInterrupts.get(conversationId);
+  if (pending === undefined || (stream !== undefined && pending.stream !== stream)) return;
   cancelPendingInterrupt(conversationId);
   set({ stopRequested: false });
-  toast.info(
-    "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
-  );
+  toast.info(UNCONFIRMED_STOP_NOTICE);
 }
 
 /**
@@ -4299,6 +4312,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       responseId,
       adoptsTurn:
         responseId === null && (state.status === "streaming" || state.sessionStatus === "running"),
+      parked: state.sessionStatus === "waiting",
+      stream: state.abortController ?? null,
     });
     const owns = () => pendingInterrupts.get(sessionId)?.request === request;
     settle({ stopRequested: true });
@@ -7086,11 +7101,7 @@ function reconnectStatusPatch(
   if (endsTurn(session.status) || stopTurnUnknown || superseded) {
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
-    if (stopTurnUnknown) {
-      toast.info(
-        "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
-      );
-    }
+    if (stopTurnUnknown) toast.info(UNCONFIRMED_STOP_NOTICE);
   }
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must
@@ -8145,7 +8156,7 @@ export async function startStreamPump(
   try {
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
       // Once the stream drops, a stop still waiting can't tell if its turn ended meanwhile.
-      if (hasConnected) dropUnconfirmedStop(id, set);
+      if (hasConnected) dropUnconfirmedStop(id, set, controller);
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
       // failedOpens at 0, so it reconnects instantly with no delay, unless
@@ -8380,6 +8391,8 @@ export async function startStreamPump(
     unsubscribeHost?.();
     stopStatusReconcile();
     clearCatchupTimers();
+    // This stream is gone for good, so it can't confirm a stop pressed on it.
+    dropUnconfirmedStop(id, set, controller);
     if (get().abortController === controller) {
       set({ abortController: null });
     }
@@ -10650,8 +10663,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // running/waiting status carrying an unseen id marks a new turn.
       const prevResponseId = useChatStore.getState().activeResponse?.responseId;
       // A stop waiting on this session's turn ends with it, or once a later turn runs.
+      const pendingStop = pendingInterrupts.get(event.conversationId);
+      if (pendingStop !== undefined && event.status === "waiting") pendingStop.parked = true;
+      // Back from `waiting` without naming the stop's turn, it may be a later one.
+      const resumesUnconfirmed =
+        event.status === "running" &&
+        pendingStop?.parked === true &&
+        !(event.responseId && event.responseId === pendingStop.responseId);
+      if (resumesUnconfirmed && event.conversationId === sourceConversationId) {
+        toast.info(UNCONFIRMED_STOP_NOTICE);
+      }
       const stopEnds =
         endsTurn(event.status) ||
+        resumesUnconfirmed ||
         (event.status === "running" &&
           supersedesPendingStop(event.conversationId, event.responseId));
       if (

@@ -2732,6 +2732,70 @@ describe("chatStore — stop", () => {
       expect(useChatStore.getState().stopRequested).toBe(false);
     });
 
+    it("drops a stop, saying so, when its turn comes back from waiting as one it can't confirm", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const noticed = vi.spyOn(toast, "info");
+      onTestFinished(() => noticed.mockRestore());
+      // A native turn whose status edges name no response.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: null,
+        status: "idle",
+        sessionStatus: "running",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      // A bare running edge: the same turn resuming, or another client's next one.
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "running" });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(noticed).toHaveBeenCalledWith(
+        "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
+      );
+    });
+
+    it("keeps a stop through waiting when its own turn resumes", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+        status: "streaming",
+        sessionStatus: "running",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "waiting",
+        responseId: "resp_1",
+      });
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_1",
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(seen.interrupts).toBeGreaterThanOrEqual(2);
+    });
+
     it("ties a stop to the running turn, not a finished one still on screen", async () => {
       vi.useFakeTimers();
       onTestFinished(() => {
