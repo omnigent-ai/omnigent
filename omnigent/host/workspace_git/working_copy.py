@@ -706,14 +706,14 @@ async def mark_filtered(
             entry.problem = CHANGED_FILE_PROBLEM_FILTERED
 
 
-def _argument_batches(paths: Sequence[str]) -> list[list[str]]:
-    """Split paths into lists of at most ``_ARGUMENT_BATCH_BYTES`` each."""
+def argument_batches(paths: Sequence[str], budget: int = _ARGUMENT_BATCH_BYTES) -> list[list[str]]:
+    """Split paths into lists of at most ``budget`` bytes of arguments each."""
     batches: list[list[str]] = []
     batch: list[str] = []
     size = 0
     for path in paths:
         length = len(path.encode()) + 1
-        if batch and size + length > _ARGUMENT_BATCH_BYTES:
+        if batch and size + length > budget:
             batches.append(batch)
             batch, size = [], 0
         batch.append(path)
@@ -743,7 +743,7 @@ async def count_lines(
     ]
     counts: dict[str, tuple[int, int] | None] = {}
     collected = 0
-    for batch in _argument_batches(countable):
+    for batch in argument_batches(countable):
         output = await repository.run(
             numstat_arguments(batch),
             deadline=deadline,
@@ -912,7 +912,7 @@ def _is_utf8(content: bytes) -> bool:
     return True
 
 
-def _validated_relative_path(path: str) -> str:
+def validated_relative_path(path: str) -> str:
     try:
         relative = _validate_path(path)
     except InvalidPath as error:
@@ -1039,7 +1039,7 @@ async def read_base_file(
     """
     if not (is_object_name(request.commit) and is_object_name(request.object)):
         raise ConnectError(Code.INVALID_ARGUMENT, "commit and object must be full object names")
-    relative = _validated_relative_path(request.path)
+    relative = validated_relative_path(request.path)
     content_type = guess_content_type(relative) or ""
     deadline = Deadline(READ_DEADLINE_S)
     try:

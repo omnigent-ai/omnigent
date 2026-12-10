@@ -1,0 +1,462 @@
+"""The patch between two commits of a comparison, against real Git.
+
+Every page must hold exactly what `git diff` writes for the listed files beneath the folder,
+whatever the user's configuration, cut into files and pages by the server's limits.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
+
+from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
+    COMPARISON_KIND_LAST_COMMIT,
+    Comparison,
+    ListWorkingCopyChangesRequest,
+    ReadComparisonPatchRequest,
+)
+from omnigent.host.workspace_git import comparison, comparison_patch, snapshots
+from omnigent.host.workspace_git.comparison_patch import read_comparison_patch
+from omnigent.host.workspace_git.runner import GitRepository
+from omnigent.host.workspace_git.working_copy import list_working_copy_changes
+from tests._helpers.polling import poll_until_async
+from tests.host.test_workspace_git_runner import _git, _repository
+from tests.host.test_workspace_snapshot_comparison import snapshots_on  # noqa: F401
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="the runner signals POSIX process groups"
+)
+
+_ODD_NAMES = ("tab\tname.txt", 'quote".txt', "back\\slash.txt", "ünï.md", "new\nline.txt")
+
+
+def _commit_all(root: Path, message: str) -> str:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", message)
+    return _git(root, "rev-parse", "HEAD").strip()
+
+
+def _changed_repository(root: Path) -> tuple[str, str]:
+    """A repository whose second commit changes every kind of entry; its two commits."""
+    _repository(root)
+    (root / "keep.txt").write_text("unchanged\n")
+    (root / "gone.txt").write_text("deleted later\n")
+    (root / "mode.sh").write_text("echo\n")
+    (root / "becomes-link").write_text("a file first\n")
+    (root / "binary.dat").write_bytes(b"\x00\x01\x02")
+    (root / "space.txt").write_text("a b\n")
+    for name in _ODD_NAMES:
+        (root / name).write_text(f"{name!r} before\n")
+    (root / "sub").mkdir()
+    (root / "sub" / "inner.txt").write_text("inner\n")
+    base = _commit_all(root, "base")
+    (root / "a.txt").write_text("a changed\n")
+    (root / "gone.txt").unlink()
+    (root / "added.txt").write_text("added\n")
+    (root / "mode.sh").chmod(0o755)
+    (root / "becomes-link").unlink()
+    (root / "becomes-link").symlink_to("a.txt")
+    (root / "binary.dat").write_bytes(b"\x00\x03\x04")
+    (root / "space.txt").write_text("a  b\n")
+    for name in _ODD_NAMES:
+        (root / name).write_text(f"{name!r} after\n")
+    (root / "sub" / "inner.txt").write_text("inner changed\n")
+    _git(root, "add", "-A")
+    _git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},module")
+    _git(root, "commit", "-q", "-m", "head")
+    head = _git(root, "rev-parse", "HEAD").strip()
+    return base, head
+
+
+def _reference_patch(folder: Path, base: str, head: str, *extra: str) -> bytes:
+    """What plain `git diff` writes for the comparison, with no user configuration."""
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=dirty",
+            "--relative",
+            *extra,
+            base,
+            head,
+            "--",
+            ".",
+        ],
+        cwd=folder,
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+    ).stdout
+
+
+async def _page(folder: Path, request: ReadComparisonPatchRequest) -> tuple[list[Any], str]:
+    files, cursor = [], None
+    async for response in read_comparison_patch(folder, request):
+        if response.HasField("file"):
+            assert cursor is None, "a file after the page's end"
+            files.append(response.file)
+        else:
+            cursor = response.page.next_start_after
+    assert cursor is not None, "no page message"
+    return files, cursor
+
+
+async def _all_pages(folder: Path, **fields: Any) -> tuple[list[Any], list[list[Any]]]:
+    """Every page in turn: all the files, and each page's."""
+    pages: list[list[Any]] = []
+    cursor = ""
+    while True:
+        page, cursor = await _page(
+            folder, ReadComparisonPatchRequest(start_after=cursor, **fields)
+        )
+        assert page, "an empty page"
+        pages.append(page)
+        if not cursor:
+            return [file for page in pages for file in page], pages
+
+
+def _joined(files: list[Any]) -> bytes:
+    return b"".join(file.patch for file in files)
+
+
+async def test_the_pages_hold_exactly_what_git_diff_writes(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+
+    files, pages = await _all_pages(root, base=base, head=head)
+
+    assert len(pages) == 1
+    assert _joined(files) == _reference_patch(root, base, head)
+    by_path = {file.path: file for file in files}
+    assert set(by_path) >= {*_ODD_NAMES, "a.txt", "gone.txt", "added.txt", "module"}
+    assert by_path["becomes-link"].patch.count(b"diff --git ") == 2  # a type change
+    assert b"Binary files" in by_path["binary.dat"].patch
+    assert by_path["module"].patch.endswith(f"+Subproject commit {'1' * 40}\n".encode())
+    assert "keep.txt" not in by_path
+
+
+async def test_a_folder_inside_a_larger_repository_sees_only_its_own_files(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    folder = root / "sub"
+    (folder / "second.txt").write_text("second\n")
+    head = _commit_all(root, "more under sub")
+
+    every_page, pages = await _all_pages(folder, base=base, head=head, maximum_bytes=1)
+    named = await _page(
+        folder, ReadComparisonPatchRequest(base=base, head=head, paths=["inner.txt", "a.txt"])
+    )
+
+    assert len(pages) == 2  # one file a page
+    assert [file.path for file in every_page] == ["inner.txt", "second.txt"]
+    assert _joined(every_page) == _reference_patch(folder, base, head)
+    assert b"a changed" not in _joined(every_page)
+    assert [file.path for file in named[0]] == ["inner.txt"]
+
+
+async def test_a_snapshot_head_is_diffed_in_the_store_from_the_folder(
+    snapshots_on: None,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "sub").mkdir()
+    (root / "sub" / "in.txt").write_text("tracked\n")
+    base = _commit_all(root, "sub")
+    (root / "a.txt").write_text("edited outside the folder\n")
+    (root / "sub" / "in.txt").write_text("edited\n")
+    (root / "sub" / "untracked.txt").write_text("untracked\n")
+    listing = await _captured_listing(root / "sub")
+    snapshot = listing.base.snapshot.commit
+    assert snapshot
+
+    files, _ = await _all_pages(root / "sub", base=base, head=snapshot)
+
+    assert [file.path for file in files] == ["in.txt", "untracked.txt"]
+    assert b"+untracked" in files[1].patch and b"outside the folder" not in _joined(files)
+    # The snapshot isn't in the checkout: only the store has it.
+    found = subprocess.run(["git", "-C", str(root), "cat-file", "-e", snapshot], check=False)
+    assert found.returncode != 0
+
+
+async def _captured_listing(folder: Path) -> Any:
+    request = ListWorkingCopyChangesRequest(
+        comparison=Comparison(kind=COMPARISON_KIND_LAST_COMMIT), from_snapshot=True
+    )
+    await list_working_copy_changes(folder, request)
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    await poll_until_async(
+        lambda: (
+            not any(
+                state.capturing is not None and not state.capturing.done()
+                for state in manager._checkouts.values()
+            )
+        ),
+        timeout_s=30,
+    )
+    return await list_working_copy_changes(folder, request)
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "diff.submodule=log",
+        "diff.submodule=diff",
+        "diff.orderFile=ORDER",
+        "diff.noprefix=true",
+        "diff.mnemonicPrefix=true",
+        "diff.relative=false",
+        "color.ui=always",
+        "color.diff=always",
+        "core.quotePath=true",
+        "diff.external=false",
+        "diff.renames=true",
+        "diff.context=10",
+        "diff.interHunkContext=50",
+        "diff.suppressBlankEmpty=true",
+    ],
+)
+async def test_the_users_configuration_doesnt_change_the_pages(
+    tmp_path: Path, setting: str
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    plain, _ = await _all_pages(root, base=base, head=head)
+    (tmp_path / "order").write_text("sub/*\nz*\n")
+    name, value = setting.split("=", 1)
+    _git(root, "config", name, str(tmp_path / "order") if value == "ORDER" else value)
+
+    configured, _ = await _all_pages(root, base=base, head=head)
+
+    assert [file.path for file in configured] == [file.path for file in plain]
+    assert _joined(configured) == _joined(plain)
+
+
+async def test_a_blob_past_the_read_limit_is_never_diffed(tmp_path: Path) -> None:
+    root = _repository(tmp_path / "repo")
+    base = _git(root, "rev-parse", "HEAD").strip()
+    (root / "big.txt").write_text("line\n" * (11 * 1024 * 1024 // 5))
+    head = _commit_all(root, "big")
+
+    files, _ = await _all_pages(root, base=base, head=head)
+
+    assert files[0].path == "big.txt" and not files[0].too_large
+    assert b"Binary files /dev/null and b/big.txt differ" in files[0].patch
+
+
+@pytest.mark.parametrize("shape", ["bytes", "lines"])
+async def test_a_file_past_the_patch_limit_is_sent_without_its_patch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    root = _repository(tmp_path / "repo")
+    base = _git(root, "rev-parse", "HEAD").strip()
+    if shape == "bytes":
+        (root / "large.txt").write_text(("x" * 4000 + "\n") * 700)  # 2.8 MB, 700 lines
+    else:
+        (root / "large.txt").write_text("y\n" * 60_000)  # 120 kB, 60,000 lines
+    (root / "small.txt").write_text("small\n")
+    head = _commit_all(root, "large")
+    largest = [0]
+    real_append = comparison_patch._Splitter._append
+
+    def measured(self: Any, data: bytes, *, ended: bool) -> None:
+        real_append(self, data, ended=ended)
+        largest[0] = max(largest[0], len(self._block))
+        assert not self._too_large or not self._block, "a too-large file's bytes were kept"
+
+    monkeypatch.setattr(comparison_patch._Splitter, "_append", measured)
+
+    files, _ = await _all_pages(root, base=base, head=head)
+
+    by_path = {file.path: file for file in files}
+    assert by_path["large.txt"].too_large and by_path["large.txt"].patch == b""
+    assert by_path["small.txt"].patch.endswith(b"+small\n")
+    # The host never held more of the large file than the limit and one chunk of output.
+    assert largest[0] <= comparison_patch.FILE_PATCH_BYTES + 64 * 1024
+
+
+async def test_each_page_starts_git_after_the_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    whole, _ = await _all_pages(root, base=base, head=head)
+    pathspecs: list[list[str]] = []
+    real_run = GitRepository.run_unchecked
+
+    async def recorded(self: GitRepository, arguments: Any, **options: Any) -> Any:
+        if arguments[0] == "diff" and "--patch" in arguments:
+            pathspecs.append(list(arguments[arguments.index("--") + 1 :]))
+        return await real_run(self, arguments, **options)
+
+    monkeypatch.setattr(GitRepository, "run_unchecked", recorded)
+
+    paged, pages = await _all_pages(root, base=base, head=head, maximum_bytes=300)
+
+    assert len(pages) > 3
+    assert [file.path for file in paged] == [file.path for file in whole]
+    assert _joined(paged) == _joined(whole)
+    # Each page asks Git only for the files after the last one sent, never the whole list.
+    order = [file.path for file in whole]
+    assert len(pathspecs) == len(pages)
+    sent = 0
+    for page, page_paths in zip(pages, pathspecs, strict=True):
+        assert page_paths == order[sent:]
+        sent += len(page)
+    with pytest.raises(ConnectError) as refused:
+        await _page(root, ReadComparisonPatchRequest(base=base, head=head, start_after="nope"))
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert "start_after isn't a file" in refused.value.message
+    with pytest.raises(ConnectError) as refused:
+        await _page(root, ReadComparisonPatchRequest(base=base, head=head, start_after="../x"))
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert refused.value.message.startswith("path:")  # refused as a path, before any lookup
+
+
+async def test_pathspecs_go_to_git_in_batches_under_the_argument_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    whole, _ = await _all_pages(root, base=base, head=head)
+    calls: list[int] = []
+    real_run = GitRepository.run_unchecked
+
+    async def counted(self: GitRepository, arguments: Any, **options: Any) -> Any:
+        if arguments[0] == "diff" and "--patch" in arguments:
+            batch = arguments[arguments.index("--") + 1 :]
+            calls.append(sum(len(path.encode()) + 1 for path in batch))
+        return await real_run(self, arguments, **options)
+
+    monkeypatch.setattr(GitRepository, "run_unchecked", counted)
+    monkeypatch.setattr(comparison_patch, "ARGUMENT_BUDGET_BYTES", 40)
+
+    batched, _ = await _all_pages(root, base=base, head=head)
+
+    assert len(calls) > 3 and max(calls) <= 40
+    assert _joined(batched) == _joined(whole)
+    monkeypatch.setattr(comparison_patch, "ARGUMENT_BUDGET_BYTES", 10)
+    with pytest.raises(ConnectError) as refused:
+        await _all_pages(root, base=base, head=head)
+    assert refused.value.code == Code.INVALID_ARGUMENT
+
+
+async def test_ignoring_whitespace_leaves_a_whitespace_change_empty(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+
+    files, _ = await _all_pages(root, base=base, head=head, ignore_whitespace=True)
+
+    by_path = {file.path: file for file in files}
+    assert by_path["space.txt"].patch == b"" and not by_path["space.txt"].too_large
+    assert _joined(files) == _reference_patch(root, base, head, "--ignore-all-space")
+
+
+async def test_output_that_isnt_the_listed_files_patch_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    real_changes = comparison.committed_changes
+
+    async def missing_one(*args: Any) -> Any:
+        entries, unrepresentable = await real_changes(*args)
+        return [entry for entry in entries if entry.path != "a.txt"], unrepresentable
+
+    async def diffs_everything(self: GitRepository, arguments: Any, **options: Any) -> Any:
+        if arguments[0] == "diff" and "--patch" in arguments:
+            arguments = [*arguments[: arguments.index("--") + 1], "."]
+        return await real_run(self, arguments, **options)
+
+    real_run = GitRepository.run_unchecked
+    monkeypatch.setattr(comparison, "committed_changes", missing_one)
+    monkeypatch.setattr(GitRepository, "run_unchecked", diffs_everything)
+
+    with pytest.raises(ConnectError) as refused:
+        await _page(root, ReadComparisonPatchRequest(base=base, head=head))
+
+    assert refused.value.code == Code.FAILED_PRECONDITION
+
+
+@pytest.mark.parametrize("output", [b"not a patch\n", b"diff --git a/x b/x"])
+def test_output_before_the_first_header_or_a_cut_header_fails_closed(output: bytes) -> None:
+    splitter = comparison_patch._Splitter(["x"], frozenset(), 1024, 0)
+
+    with pytest.raises(comparison_patch._Mismatch):
+        splitter.feed(output)
+        splitter.finish()
+
+
+async def test_a_diff_git_refuses_fails_the_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    real_arguments = comparison_patch._diff_arguments
+    monkeypatch.setattr(
+        comparison_patch,
+        "_diff_arguments",
+        lambda *args, **options: [
+            "diff",
+            "--no-such-option",
+            *real_arguments(*args, **options)[1:],
+        ],
+    )
+
+    with pytest.raises(ConnectError) as refused:
+        await _page(root, ReadComparisonPatchRequest(base=base, head=head))
+
+    assert refused.value.code == Code.UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("fields", "code"),
+    [
+        ({"base": "main", "head": "1" * 40}, Code.INVALID_ARGUMENT),
+        ({"base": "1" * 40, "head": "2" * 40}, Code.NOT_FOUND),
+        ({"base": "TREE"}, Code.NOT_FOUND),
+        ({"paths": ["a.txt"] * 1_001}, Code.INVALID_ARGUMENT),
+        ({"paths": ["/etc/passwd"]}, Code.INVALID_ARGUMENT),
+        ({"paths": ["../outside.txt"]}, Code.INVALID_ARGUMENT),
+    ],
+)
+async def test_a_malformed_or_unknown_request_is_refused(
+    tmp_path: Path, fields: dict[str, Any], code: Code
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    if fields.get("base") == "TREE":
+        fields = {"base": _git(root, "rev-parse", f"{base}^{{tree}}").strip()}  # not a commit
+
+    with pytest.raises(ConnectError) as refused:
+        await _page(root, ReadComparisonPatchRequest(**{"base": base, "head": head, **fields}))
+
+    assert refused.value.code == code
+
+
+async def test_a_call_past_its_deadline_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    monkeypatch.setattr(comparison_patch, "LISTING_DEADLINE_S", 0.0)
+
+    with pytest.raises(ConnectError) as refused:
+        await _page(root, ReadComparisonPatchRequest(base=base, head=head))
+
+    assert refused.value.code == Code.DEADLINE_EXCEEDED
