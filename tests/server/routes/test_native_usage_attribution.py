@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from omnigent.entities import Conversation
+from omnigent.entities.pagination import PagedList
 from omnigent.errors import OmnigentError
 from omnigent.llms.context_window import ModelPricing
 from omnigent.runtime.policies.builder import load_session_usage
@@ -25,6 +27,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _persist_native_cumulative_usage,
 )
+from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -759,7 +762,28 @@ def _captured_sql(db_uri: str) -> Iterator[list[str]]:
         sa_event.remove(engine, "before_cursor_execute", _on_exec)
 
 
+class _UsagePageStore(SqlAlchemyConversationStore):
+    """Serves the usage roll-up from ``list_spawn_tree_usage``; counts full-row tree listings."""
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.full_tree_listings = 0
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        # The seeded tree fits one page.
+        assert after is None
+        return self.list_spawn_tree_usage(root_conversation_id, limit=limit)
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
 @pytest.mark.parametrize(
     ("caller_row", "expected_tree_scans"),
     [
@@ -776,14 +800,19 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
     usage_events: list[dict],
     caller_row: str,
     expected_tree_scans: int,
+    usage_read: bool,
 ) -> None:
-    """A sub-agent's flush re-publishes each ancestor's subtree from its own tree read."""
+    """
+    A sub-agent's flush re-publishes each ancestor's subtree from its own tree read.
+
+    A store's usage read gives the same events, with no full-row tree listing.
+    """
     from omnigent.server.routes._sessions.orchestration import (
         _persist_external_session_usage,
     )
     from omnigent.server.schemas import SessionEventInput
 
-    store = SqlAlchemyConversationStore(db_uri)
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
     row = store.get_conversation(tree.leaf)
     assert row is not None
@@ -808,6 +837,8 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
 
     tree_scans = _conversation_tree_scans(statements)
     assert len(tree_scans) == expected_tree_scans, tree_scans
+    if usage_read:
+        assert store.full_tree_listings == 0
     # leaf = 4.5 + grandchild 16; mid adds 2; root adds 1 + sibling 8. The
     # sibling gets no event, and context_tokens rides only on the leaf's own.
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
@@ -820,16 +851,22 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
 async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load(
     db_uri: str,
     usage_events: list[dict],
+    usage_read: bool,
 ) -> None:
-    """A relayed ``response.completed`` rolls usage up its ancestors from one tree read."""
+    """
+    A relayed ``response.completed`` rolls usage up its ancestors from one tree read.
+
+    A store's usage read gives the same events, with no full-row tree listing.
+    """
     import httpx
 
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
-    store = SqlAlchemyConversationStore(db_uri)
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
     events = [
         {"type": "response.in_progress", "response": {"id": "turn-1", "model": "m1"}},
@@ -853,6 +890,8 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
 
     tree_scans = _conversation_tree_scans(statements)
     assert len(tree_scans) == 1, tree_scans
+    if usage_read:
+        assert store.full_tree_listings == 0
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
         (tree.leaf, 20.5),
         (tree.mid, 22.5),

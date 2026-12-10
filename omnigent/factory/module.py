@@ -25,7 +25,11 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
-from omnigent.factory.project_settings import FactorySettingsSnapshot, factory_turned_on
+from omnigent.factory.project_settings import (
+    HOME_SPACE_SETTING,
+    FactorySettingsSnapshot,
+    factory_turned_on,
+)
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
 from omnigent.factory.stages import (
     STAGES_MAX,
@@ -74,6 +78,7 @@ class FactorySettingsChange(BaseModel):
     mandate: str | None = None
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
+    home_space_id: str | None = Field(default=None, max_length=64)
     work_rules: WorkRules | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
@@ -125,6 +130,8 @@ def settings_view(
         view["work_rules_error"] = error
     if caller.is_owner:
         view["board_readers"] = list(settings.get("board_readers") or [])
+        home_space_id = settings.get(HOME_SPACE_SETTING)
+        view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
     # Read only for an opted-in project, so a project with Factory off shows no limit.
     if factory_turned_on(snapshot):
         view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)
@@ -215,8 +222,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Change the mandate or helper limit (Manager or owner), or board readers, review stage
-        or work rules (owner), in person."""
+        """Change the mandate or helper limit (Manager or owner), or board readers, review stage,
+        home space or work rules (owner), in person."""
         changes = body.model_dump(exclude_unset=True)
         factory = factory_for(request, caller.project.user_id)
         if not changes:
@@ -368,6 +375,7 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     # Route modules build on this one's gate, so they're imported once it's defined.
     from omnigent.factory.board_read_routes import create_board_read_router
     from omnigent.factory.file_routes import create_file_router
+    from omnigent.factory.identity_placement import create_identity_placement_router
     from omnigent.factory.identity_routes import create_identity_router
     from omnigent.factory.identity_sessions import create_identity_session_router
     from omnigent.factory.intake_routes import create_intake_router
@@ -380,6 +388,7 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
         app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_session_defaults_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_identity_placement_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_board_read_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_intake_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_router(access), prefix="/v1", tags=["factory"])

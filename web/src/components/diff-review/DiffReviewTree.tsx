@@ -1,10 +1,11 @@
 // The changed-files tree beside the review. Directories with a single child
 // merge onto one row, so deep paths don't waste rows. Files keep their language
 // icons; added and deleted files tint their names, and each row ends with its
-// line counts. Choosing a file scrolls the review to it; the search box narrows
+// line counts. Choosing a file scrolls the review to it, and the file the review
+// shows at its top stays selected as the reader scrolls; the search box narrows
 // both the tree and the review.
 
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   compareTreeEntries,
   FILE_TREE_ROOT_SELECTOR,
@@ -22,6 +23,7 @@ import { DropdownMenuAtPoint, DropdownMenuContent } from "@/components/ui/dropdo
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { rowPathOf } from "@/shell/fileTree/treeRowPath";
+import { SingleSelection } from "@/shell/fileTree/treeSelection";
 import { useMenuFocusReturn } from "@/shell/fileCommands/useFileCommandMenu";
 import { FILE_TREE_THEME, WORKSPACE_FILE_TREE_CLASS } from "@/components/file-tree/fileTreeStyle";
 import { useTreeRowTooltip } from "@/components/file-tree/treeRowTooltip";
@@ -112,10 +114,13 @@ export function DiffReviewTree({
   folderOwner,
   appearance = "default",
   onClose,
+  activePath = null,
 }: {
   /** The files to list, in tree order: the review's, already narrowed by the search. */
   files: readonly DiffReviewFile[];
   navigate: (path: string) => void;
+  /** The file the review shows at its top, whose header stays pinned there: its row is selected. */
+  activePath?: string | null;
   searchQuery: string | null;
   setSearchQuery: (value: string | null) => void;
   /** Bumped on every request to search, so an open search is focused again. */
@@ -211,6 +216,7 @@ export function DiffReviewTree({
         folderActions={folderActions}
         folderOwner={folderOwner}
         appearance={appearance}
+        activePath={activePath}
       />
     </aside>
   );
@@ -237,9 +243,11 @@ function ChangedFileRows({
   folderActions,
   folderOwner,
   appearance,
+  activePath,
 }: {
   files: readonly DiffReviewFile[];
   navigate: (path: string) => void;
+  activePath: string | null;
   dark: boolean;
   onOpenInNewTab?: (path: string, options: { background: boolean }) => void;
   rowActions?: (path: string) => readonly DiffReviewFileAction[];
@@ -265,6 +273,8 @@ function ChangedFileRows({
   } | null>(null);
   const treeHolder = useRef<HTMLDivElement>(null);
   const selection = useRef<readonly string[]>([]);
+  // Set while the tree follows the review, whose own selection goes to no file.
+  const following = useRef(false);
   // The tree keeps the review's order; it reads input once, and a new set or order remounts it.
   const { model } = useFileTree({
     paths,
@@ -274,10 +284,24 @@ function ChangedFileRows({
     initialExpansion: "open",
     onSelectionChange: (selected) => {
       selection.current = selected;
+      if (following.current) return;
       const [path] = selected;
       if (path && pathSet.current.has(path)) navigateRef.current(path);
     },
   });
+
+  // The file the review shows at its top is the selected row, without taking focus. A file the
+  // tree doesn't list, as while the review settles, leaves the selection as it was.
+  const single = useMemo(() => new SingleSelection(model), [model]);
+  useEffect(() => {
+    if (activePath === null || !pathSet.current.has(activePath)) return;
+    following.current = true;
+    try {
+      single.selectWithoutFocus(activePath);
+    } finally {
+      following.current = false;
+    }
+  }, [activePath, single]);
 
   const renderRowDecoration = (row: FileTreeVisibleRow) => {
     const file = row.kind === "file" ? filesByPath.current.get(row.path) : undefined;

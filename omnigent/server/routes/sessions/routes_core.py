@@ -484,14 +484,14 @@ def _list_page_without_side_chats(
     for _ in range(_SIDE_CHAT_PAGE_REREADS if allow_reread else 0):
         if not page.has_more or len(visible) >= limit:
             break
+        # The store returned fewer rows than it was asked for while reporting more,
+        # so it stopped at a bound of its own (a budgeted search). A wider read from
+        # the same cursor would only repeat it.
+        if len(page.data) < read_limit:
+            break
         # Room for exactly the side chats seen so far, so the wider read holds at
         # most ``limit`` visible rows unless rows changed in between.
         wider_limit = limit + len(page.data) - len(visible)
-        if wider_limit <= read_limit:
-            # A short page with ``has_more`` is not always side chats — a budgeted
-            # search can stop early — and a read at the same range only repeats
-            # the last one.
-            break
         wider = read_page(wider_limit)
         read_limit = wider_limit
         wider_visible = _without_side_chats(wider.data)
@@ -814,11 +814,14 @@ class _UnreturnedCreate:
 
     def persisted(
         self,
-        session_id: str,
+        session_id: str | None,
         runner_routing: Conversation | None,
         remove_worktree: Callable[[], Awaitable[None]] | None,
     ) -> None:
-        """Record the new session; from here on a failing create undoes it."""
+        """Record the new session, or only its worktree before the insert.
+
+        From here on a failing create undoes what is recorded.
+        """
         self.session_id = session_id
         self.runner_routing = (
             runner_routing
@@ -3719,58 +3722,62 @@ def register_core_routes(
         """
         if not watched:
             return []
-        if permission_store is not None:
-            perms_by_conv = await asyncio.to_thread(permission_store.list_for_sessions, watched)
-            user_is_admin = (
-                await asyncio.to_thread(permission_store.is_admin, user_id)
-                if user_id is not None
-                else False
-            )
-        else:
-            perms_by_conv = {}
-            user_is_admin = False
 
-        def _load_sessions(ids: list[str]) -> list[Conversation]:
-            """Bulk-load the accessible conversations that are sessions
-            (non-null ``agent_id``) in one batched store call, preserving
-            the caller's id order for deterministic output."""
-            by_id = conversation_store.get_conversations(ids)
-            return [
-                conv
-                for cid in ids
-                if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
-            ]
-
-        convs = await asyncio.to_thread(_load_sessions, list(watched))
-        project_levels = (
-            await asyncio.to_thread(_project_levels, user_id, convs, perms_by_conv, user_is_admin)
-            if permission_store is not None
-            else {}
-        )
-        if permission_store is not None:
-            convs = [
-                conv
-                for conv in convs
-                if conv.id in project_levels
-                or _permission_level_from_grants(
-                    user_id, perms_by_conv.get(conv.id, []), user_is_admin
+        def _read_watched() -> tuple[
+            list[Conversation],
+            dict[str, list[SessionPermission]],
+            bool,
+            dict[str, int],
+            dict[str, SessionFamily],
+        ]:
+            # Keep the serial store reads on one thread and one checkout per engine.
+            with shared_read_scope():
+                if permission_store is not None:
+                    perms_by_conv = permission_store.list_for_sessions(watched)
+                    user_is_admin = (
+                        permission_store.is_admin(user_id) if user_id is not None else False
+                    )
+                else:
+                    perms_by_conv = {}
+                    user_is_admin = False
+                by_id = conversation_store.get_conversations(watched)
+                convs = [
+                    conv
+                    for cid in watched
+                    if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
+                ]
+                project_levels = (
+                    _project_levels(user_id, convs, perms_by_conv, user_is_admin)
+                    if permission_store is not None
+                    else {}
                 )
-                is not None
-            ]
-        if connection is not None and agent_scope_enabled(connection):
-            # An agent watches only sessions it may read, as in the list.
-            hidden = await asyncio.to_thread(
-                connection.app.state.agent_session_scope.hidden_ids, connection, convs
-            )
-            convs = [conv for conv in convs if conv.id not in hidden]
+                if permission_store is not None:
+                    convs = [
+                        conv
+                        for conv in convs
+                        if conv.id in project_levels
+                        or _permission_level_from_grants(
+                            user_id, perms_by_conv.get(conv.id, []), user_is_admin
+                        )
+                        is not None
+                    ]
+                if connection is not None and agent_scope_enabled(connection):
+                    hidden = connection.app.state.agent_session_scope.hidden_ids(connection, convs)
+                    convs = [conv for conv in convs if conv.id not in hidden]
+                from omnigent.server.session_families import project_families
 
+                convs, family_info = (
+                    project_families(conversation_store, permission_store, convs, user_id)
+                    if convs
+                    else ([], {})
+                )
+                return convs, perms_by_conv, user_is_admin, project_levels, family_info
+
+        convs, perms_by_conv, user_is_admin, project_levels, family_info = await asyncio.to_thread(
+            _read_watched
+        )
         if not convs:
             return []
-        from omnigent.server.session_families import project_families
-
-        convs, family_info = await asyncio.to_thread(
-            project_families, conversation_store, permission_store, convs, user_id
-        )
         conv_ids = [c.id for c in convs]
         (
             agent_metadata,
@@ -4421,6 +4428,9 @@ def register_core_routes(
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
+            from omnigent.server.startup_inputs import forget_factory_idle
+
+            forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.

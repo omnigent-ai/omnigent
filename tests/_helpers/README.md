@@ -16,6 +16,7 @@ retain configuration, fault injection and behavioral assertions.
 | Create sub-agent sessions under a parent over the sessions API | `create_sub_agent_sessions` in [session.py](session.py) | [Policy check query cost](../e2e/test_policy_evaluate_spawn_tree_queries_e2e.py) |
 | Frame a Connect streaming request and read its end-of-stream error code, over raw HTTP | `connect_frame`, `end_of_stream_code` in [connect_stream.py](connect_stream.py) | [Undeclared methods](../host/test_workspace_methods_not_served.py), [direct socket](../host/test_workspace_pull_requests.py) |
 | Trusted local HTTPS for a fake upstream | `enable_https` in [https_server.py](https_server.py) | [Native agy gateway](../e2e_ui/shells/test_antigravity_gateway_setup.py) |
+| github.com attachment images for a child process, redirected to GitHub's user-asset bucket, through a recording HTTPS proxy | `github_attachments`, `attachment_url` in [github_attachments.py](github_attachments.py) | [PR description image](../e2e_ui/github/test_new_pull_request_page.py) |
 | Isolated CA for egress relay tests | `prepare_isolated_egress_ca` in [egress_ca.py](egress_ca.py) | [Claude worker containment](../inner/test_claude_worker_containment.py) |
 | Stop a child: SIGTERM, then SIGKILL after a timeout, then reap it | `terminate_process` in [live_server.py](live_server.py) | [Server/runner lifecycle](server_runner.py), [bridge MCP tools](../harnesses/claude_native/test_claude_native_bridge.py) |
 | Isolate native bridge cleanup in-process or give bridge subprocesses a short private `TMPDIR` with automatic cleanup | `isolate_native_bridge_roots`, `isolated_subprocess_bridge_root` in [native_bridge.py](native_bridge.py) | [Session bridge cleanup](../runner/test_delete_session_bridge_cleanup.py), [bridge MCP tools](../harnesses/claude_native/test_claude_native_bridge.py) |
@@ -29,13 +30,15 @@ retain configuration, fault injection and behavioral assertions.
 | Expand a `managed-mcp.json` entry's `${VAR}` / `${VAR:-default}` values as Claude Code does | `expand_entry_value` in [managed_mcp.py](managed_mcp.py) | [Managed relay entry](../inner/test_claude_sdk_executor.py), [native relay env](../harnesses/claude_native/test_claude_native.py) |
 | JSON-RPC lines with a stdio subprocess, each read bounded by a deadline even mid-line (POSIX) | `write_json_line`, `read_json_line` in [stdio_jsonrpc.py](stdio_jsonrpc.py) | [Bridge MCP tools](../harnesses/claude_native/test_claude_native_bridge.py), [managed relay entry](../inner/test_claude_sdk_executor.py) |
 | Wait on a pexpect child's rendered terminal screen, not raw PTY bytes | `TerminalScreen` in [terminal_screen.py](terminal_screen.py); attach right after spawning | [REPL Ctrl+R search](../e2e/omnigent/test_repl_ctrl_r_search.py) |
-| Server and runner lifecycle | `server_runner` in [server_runner.py](server_runner.py) | [Runner shutdown](../e2e/test_runner_shutdown_mcp_notify_hang_e2e.py) |
+| Server and runner lifecycle with a parent-owned listening socket | `server_runner` in [server_runner.py](server_runner.py) | [Runner shutdown](../e2e/test_runner_shutdown_mcp_notify_hang_e2e.py) |
+| Assert a real server keeps answering (REST GET or sessions-updates watch round trip) while a heavy operation runs, e.g. an event-loop regression; pair with a slow-database bootstrap fault | `ResponsivenessProbe`, `rest_probe`, `session_updates_probe`, `assert_responsive` in [loop_responsiveness.py](loop_responsiveness.py) | [Slow session delete](../e2e/test_session_delete_keeps_server_responsive_e2e.py) |
 | Real host with isolated identity/home | `isolated_host` in [host.py](host.py) | [Host reconnect](../e2e/test_host_transient_404_restart.py) |
 | Per-user page, sync or async | `user_page`, `async_user_page` in [browser.py](browser.py) | [Permissions](../e2e_ui/collaboration/test_permissions_modal.py), [async readiness](../e2e_ui/chat/test_credentialless_host_harness_readiness.py) |
 | Runner-bound Claude SDK session on the browser suite's mock model | `create_claude_sdk_session` in [_claude_sdk_session.py](../e2e_ui/_claude_sdk_session.py), with caller-owned runner id and agent-name prefix | [Title instructions setting](../e2e_ui/sessions/test_session_title_instructions_setting.py), [terminated CLI recovery](../e2e_ui/chat/test_claude_sdk_terminated_cli_recovery.py) |
 | Flagged QuickPick ⌘K palette: flag on, run a command | `enable_quick_pick_palette`, `run_palette_command` in [_quick_pick_palette.py](../e2e_ui/_quick_pick_palette.py), with caller-owned query and expected option | [QuickPick palette](../e2e_ui/sessions/test_quick_pick_palette.py), [automation commands](../e2e_ui/scheduled/test_quick_pick_automation_commands.py) |
 | Native-wrapper session | `create_native_session` in [native_session.py](native_session.py) | [Native workspace](../e2e_ui/messages/test_native_codex_workspace_cwd.py) |
 | Local Codex marketplace/plugin install | `install_codex_plugin` in [codex_plugins.py](codex_plugins.py), with caller-owned home/workspace and names | [Plugin catalog](../harnesses/codex_native/test_skill_discovery.py), [both composers](../e2e_ui/chat/test_codex_plugin_skills.py) |
+| Claude transcript records around a compaction that kept a request and tool pair outside its summary | `retained_compaction_transcript`, `claude_record` in [claude_compaction.py](claude_compaction.py) | [Compaction snapshot](../harnesses/claude_native/test_claude_native_compaction_snapshot.py), [session import](../test_session_import.py) |
 | Provider resolution without the developer's config, overlay or ambient credentials | `isolate_provider_resolution` in [providers.py](providers.py) | [Host model options](../host/test_connect.py) |
 | Whether the mock LLM server answers `/stats` yet, for a readiness loop | `mock_llm_answers` in [mock_llm.py](mock_llm.py) | [Process e2e fixture](../e2e/conftest.py), [browser e2e fixture](../e2e_ui/conftest.py) |
 | Tool names from captured mock-provider requests | `advertised_tool_names` in [mock_llm.py](mock_llm.py) | [MCP enablement](../e2e/test_mcp_disabled_servers.py), [sidecar allow-list](../e2e_ui/chat/test_sidecar_mcp_allowlist.py) |
@@ -124,6 +127,11 @@ Environment overrides accept `None` to remove inherited variables. Caller
 provider settings, faults, command entry points and compatibility requirements
 must survive migration. Do not start an extra stack when a nearby fixture already
 provides the required one. Inspect function contracts before extending an API.
+
+On POSIX, unpinned servers inherit a listening socket held by the parent through
+startup. Restarts reserve the same port again without keeping a parent listener
+open during server downtime. Pinned compatibility interpreters and Windows keep
+their existing bind-by-port launch path.
 
 ## Own user contexts, borrow the browser
 

@@ -42,6 +42,7 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -2172,8 +2173,16 @@ def create_app(
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
-        reports ``automations_enabled`` false. Scheduling of existing tasks is not
-        affected.
+        reports ``automations_enabled`` false. The gate changes no task's state, but
+        while it is off for a task's owner, the built-in executors record a run that
+        gets as far as the check as ``skipped`` (``automations_disabled``). A
+        one-time task's claim still completes it, and the skipped occurrence is not
+        replayed. The database scheduler calls a callable as the owner, inside
+        ``fire_identity`` when one is given; the legacy scheduler calls it in the
+        owner's account and host scope, with at most a copy of the request that set
+        up the run. It must work there too. Timers, proactive tasks and Factory
+        managers are not checked, and a custom ``on_fire`` must check the gate
+        itself.
     :param user_inbox: Whether agents can post items to this request's caller's
         Inbox. A static bool or a zero-arg callable resolved per request;
         ``None`` follows the ``user_inbox`` release feature (on by default).
@@ -2693,6 +2702,8 @@ def create_app(
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
+            if factory_inputs is not None:
+                factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None
@@ -2872,6 +2883,13 @@ def create_app(
                 app.state.factory,
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
+                elect_scanner=lambda: (
+                    host_sharded
+                    and deployment_gate_enabled(
+                        lambda: app.state.feature_flags.enabled(Feature.FACTORY_OUTBOX_ELECTION),
+                        "factory_outbox_election",
+                    )
+                ),
                 batch_writes_enabled=lambda: deployment_gate_enabled(
                     lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                     "factory_digest_writes",
@@ -3387,7 +3405,14 @@ def create_app(
         }
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
-            app.state.sandbox_config = sandbox_config
+        if "daytona" in sandbox_config.launchable_providers():
+            sandbox_config = _dc_replace(
+                sandbox_config,
+                daytona_snapshot_reactivation=lambda: app.state.feature_flags.enabled(
+                    Feature.DAYTONA_SNAPSHOT_REACTIVATION
+                ),
+            )
+        app.state.sandbox_config = sandbox_config
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 
     host_session_recoverer = (
@@ -4262,6 +4287,7 @@ def create_app(
             sid, SessionLiveness(runner_online=True, host_online=None)
         )
 
+    @shared_read_scope()
     def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
@@ -5101,6 +5127,9 @@ def create_app(
                 host_store=host_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
+                deployment_profile_setup=(
+                    chrome_browser_profile_setup or configured_profile_setup()
+                ),
             ),
             prefix="/v1",
             tags=["chrome-browser"],

@@ -28,6 +28,7 @@ class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
+    DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
@@ -76,10 +77,12 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
+    REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
@@ -113,6 +116,14 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
+        description="Check and reactivate registered Daytona snapshots before sandbox creation",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.HOST_SAVED_INPUT_SCAN,
         description=(
@@ -523,6 +534,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
+        feature=Feature.REDUCED_UI_POLLING,
+        description="Pause hidden-tab polls and slow healthy sidebar polling during live updates",
+        owner="web",
+        review_by_release="0.32.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SHARED_SESSION_UPDATES_SOCKET,
         description="Share one session-updates WebSocket between a browser's tabs",
         owner="web",
@@ -551,6 +569,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
         frontend_visible=False,
         follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OUTBOX_ELECTION,
+        description="Elect a timed notification scanner where replicas can save remote turns",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_OWNER_HANDOFFS,

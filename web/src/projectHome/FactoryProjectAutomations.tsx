@@ -119,7 +119,7 @@ export function FactoryProjectAutomations({
   }, []);
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex shrink-0 items-center gap-2 border-b px-4 py-3">
+      <header className="flex min-h-16 shrink-0 items-center gap-2 border-b px-4 py-3">
         <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
           Automations
         </h2>
