@@ -7812,6 +7812,13 @@ function ConversationRowImpl({
       if (!narrowActions) closeFlyout();
     }
   };
+  const handlePanelEscape = () => {
+    if (actionsPanelRef.current?.contains(document.activeElement)) {
+      handleMenuCloseAutoFocus();
+      rowRef.current?.querySelector<HTMLAnchorElement>("a")?.focus();
+    }
+    closeFlyout();
+  };
   const rowActions = (
     <ContextMenu onOpenChange={handleContextMenuOpenChange}>
       <ContextMenuTrigger asChild>
@@ -7820,12 +7827,13 @@ function ConversationRowImpl({
           role={narrowActions ? "toolbar" : undefined}
           aria-label={narrowActions ? "Session actions" : undefined}
           onKeyDown={(event) => {
-            if (
-              !narrowActions ||
-              (event.key !== "ArrowLeft" && event.key !== "ArrowRight") ||
-              !event.currentTarget.contains(event.target as Node)
-            )
+            if (!narrowActions || !event.currentTarget.contains(event.target as Node)) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              handlePanelEscape();
               return;
+            }
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
             const buttons = Array.from(
               event.currentTarget.querySelectorAll<HTMLButtonElement>("button"),
             );
@@ -8202,7 +8210,7 @@ function ConversationRowImpl({
         <HoverCardTrigger asChild>{rowContents}</HoverCardTrigger>
         {narrowActions ? (
           <HoverCardContent
-            ref={actionsPanelRef}
+            asChild
             side="right"
             align="start"
             sideOffset={0}
@@ -8220,18 +8228,16 @@ function ConversationRowImpl({
               )
                 closeFlyout();
             }}
-            onEscapeKeyDown={() => {
-              if (actionsPanelRef.current?.contains(document.activeElement)) {
-                handleMenuCloseAutoFocus();
-                rowRef.current?.querySelector<HTMLAnchorElement>("a")?.focus();
-              }
-              closeFlyout();
-            }}
+            onEscapeKeyDown={handlePanelEscape}
           >
-            {rowActions}
-            {flyoutOpen && (
-              <div className="mt-1.5 border-t border-border px-1 pt-2.5 pb-1">{flyoutContents}</div>
-            )}
+            <div ref={actionsPanelRef}>
+              {rowActions}
+              {flyoutOpen && (
+                <div className="mt-1.5 border-t border-border px-1 pt-2.5 pb-1">
+                  {flyoutContents}
+                </div>
+              )}
+            </div>
           </HoverCardContent>
         ) : (
           flyoutContents
