@@ -4826,6 +4826,8 @@ async def _attach_with_reconnect(
                 )
         first_attempt = False
         attach_started = _attach_clock()
+        # How long an established attach lasted; a failed handshake or connect attached nothing.
+        attached_for = 0.0
         unavailable_reason: str | None = None
         try:
             if (
@@ -4863,6 +4865,7 @@ async def _attach_with_reconnect(
             else:
                 user_requested_exit = await attach(current_attach_url, headers=headers)
         except ConnectionClosed as exc:
+            attached_for = _attach_clock() - attach_started
             if _is_terminal_detached_close(exc):
                 # The user detached from tmux: the session (and Claude)
                 # is still alive. Do NOT reconnect or tear anything
@@ -4897,6 +4900,7 @@ async def _attach_with_reconnect(
                 err=True,
             )
         else:
+            attached_for = _attach_clock() - attach_started
             if user_requested_exit or recover is None:
                 return _AttachOutcome.EXITED
             if base_url is not None and current_session_id is not None and terminal_id is not None:
@@ -4915,7 +4919,7 @@ async def _attach_with_reconnect(
                 f"\n{session_name} session connection closed by server; reconnecting...",
                 err=True,
             )
-        if _attach_clock() - attach_started >= _ATTACH_HEALTHY_S:
+        if attached_for >= _ATTACH_HEALTHY_S:
             delay = _ATTACH_INITIAL_RECONNECT_DELAY_S
             waiting_shown = False
         if unavailable_reason is None:

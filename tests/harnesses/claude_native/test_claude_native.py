@@ -4676,7 +4676,7 @@ async def test_attach_with_reconnect_backs_off_to_a_minute_while_the_runner_is_o
     assert len(sleeps) == len(steps), sleeps
     # Jittered over half to all of each step, so waiting CLIs don't redial together.
     jittered = zip(sleeps, steps, strict=True)
-    assert all(step / 2 <= slept <= step for slept, step in jittered), sleeps
+    assert all(step / 2 <= slept < step for slept, step in jittered), sleeps
     err = capsys.readouterr().err
     assert err.count("Claude session unavailable (session runner is not connected)") == 1, err
     assert "reconnecting..." not in err
@@ -4718,6 +4718,43 @@ async def test_attach_with_reconnect_starts_over_after_a_healthy_attach(
     assert 0.25 <= sleeps[3] <= 0.5, sleeps
     # One notice per offline spell.
     assert capsys.readouterr().err.count("session unavailable") == 2
+
+
+@pytest.mark.asyncio
+async def test_attach_with_reconnect_keeps_the_backoff_after_a_slow_failed_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A handshake that times out after 10 s attached nothing, so the backoff isn't reset."""
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    async def attach(attach_url: str, *, headers: dict[str, str]) -> bool:
+        calls.append(attach_url)
+        if len(calls) == 5:
+            return True
+        if len(calls) == 4:
+            now[0] += 10
+            raise TimeoutError("timed out during opening handshake")
+        raise _runner_not_connected()
+
+    calls: list[str] = []
+    monkeypatch.setattr(claude_native, "_sleep", record_sleep)
+    monkeypatch.setattr(claude_native, "_attach_clock", lambda: now[0])
+
+    await claude_native._attach_with_reconnect(
+        attach=attach,
+        attach_url="wss://example.com/attach",
+        headers={},
+        recover=lambda: _noop_async(),
+    )
+
+    # Three refusals left the next step at 4 s; the failed handshake waits that, not 0.5 s.
+    assert len(sleeps) == 4, sleeps
+    assert sleeps[3] == 4, sleeps
 
 
 @pytest.mark.asyncio
