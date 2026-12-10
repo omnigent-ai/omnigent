@@ -492,7 +492,7 @@ async def test_explicit_acp_list_preserves_curated_rows_across_refresh(
     orch._model_options_cache["conv_dyn"] = curated
     with (
         patch.object(orch, "_load_acp_model_options", return_value=curated),
-        patch.object(orch, "_publish_model_options"),
+        patch("omnigent.server.routes._sessions.helpers._publish_model_options") as publish,
     ):
         assert (
             await orch._fetch_model_options(
@@ -502,7 +502,7 @@ async def test_explicit_acp_list_preserves_curated_rows_across_refresh(
         )
         assert "conv_dyn" not in orch._model_options_inflight
         assert not runner_calls
-        # First explicit call triggers background probe task and returns [] until task finishes.
+        # The first explicit read serves existing choices while refreshing.
         opts1 = await orch._fetch_model_options(
             runner_client,
             "conv_dyn",
@@ -547,6 +547,7 @@ async def test_explicit_acp_list_preserves_curated_rows_across_refresh(
             return resp
 
         runner_client.get = empty_get
+        publish.reset_mock()
         await orch._fetch_model_options(
             runner_client,
             "conv_dyn",
@@ -559,6 +560,7 @@ async def test_explicit_acp_list_preserves_curated_rows_across_refresh(
         if task2 is not None:
             await asyncio.gather(task2)
         assert orch._model_options_cache["conv_dyn"] == curated
+        publish.assert_called_once_with("conv_dyn")
         assert "conv_dyn" in orch._acp_dynamic_options_probed
         assert "conv_dyn" not in orch._model_options_stale
 

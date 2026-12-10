@@ -13602,12 +13602,7 @@ async def _load_model_options(
                 for row in options
             }
             options = [{**row, **efforts.get(row["id"], {})} for row in curated_options]
-        if not options:
-            if acp:
-                _model_options_cache[session_id] = []
-                _model_options_stale.discard(session_id)
-                _acp_dynamic_options_probed[session_id] = None
-                return
+        if not options and not acp:
             # Older runners returned 200 + [] for the same not-ready window.
             # Do not cache that empty catalog; retry, then leave the cache
             # cold so a later snapshot can try again.
