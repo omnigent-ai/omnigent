@@ -2354,7 +2354,7 @@ def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore,
-) -> float | None:
+) -> dict[str, Any] | None:
     """
     Persist cumulative cost / token usage reported by a native harness.
 
@@ -2414,10 +2414,9 @@ def _persist_native_cumulative_usage(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param data: The ``external_session_usage`` event ``data`` dict.
     :param conversation_store: Store for reading and writing ``session_usage``.
-    :returns: The session's cumulative priced cost in USD after this
-        update (for the caller to broadcast on a ``session.usage``
-        event), or ``None`` when the session is unpriced or no
-        cumulative field was present.
+    :returns: The ``session_usage`` document this update wrote, e.g.
+        ``{"total_cost_usd": 4.5, "by_model": {...}}``, or ``None`` when no
+        cumulative field was present and nothing was written.
     :raises OmnigentError: When a cumulative field is the wrong type.
     """
     cost = _coerce_cumulative_field(data, "cumulative_cost_usd", numeric=True)
@@ -2609,7 +2608,7 @@ def _persist_native_cumulative_usage(
     _set_usage_and_record_daily_cost(
         session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
     )
-    return _priced_cost_for_display(current)
+    return current
 
 
 async def _persist_external_session_usage(
@@ -2677,9 +2676,8 @@ async def _persist_external_session_usage(
 
     # Native harnesses report cumulative cost / tokens (SET semantics) — distinct
     # from the Omnigent relay's per-response accumulation. Persist this session's
-    # own cumulative usage (its priced own-cost return is unused — the badge shows
-    # the subtree total computed below, not own cost).
-    await asyncio.to_thread(
+    # own cumulative usage; a solo session's roll-up below reuses what it wrote.
+    written_usage = await asyncio.to_thread(
         _persist_native_cumulative_usage,
         session_id,
         body.data,
@@ -2732,14 +2730,11 @@ async def _persist_external_session_usage(
         # its own child conversation, so broadcasting only this session's own cost
         # would drop a parent's badge back to own-cost on every parent flush and
         # hide in-flight sub-agent spend until the next child flush (the badge would
-        # oscillate own ⇄ subtree). For a childless session the subtree is just
-        # itself, so this equals own cost — one indexed tree query per flush. The
-        # caller's row supplies the root so the tree scan needs no extra row read.
+        # oscillate own ⇄ subtree). For a childless top-level session the subtree is
+        # just itself, so it sums the usage this flush wrote rather than reading the
+        # tree (see :func:`_load_publish_rollup`).
         subtree_usage, tree = await asyncio.to_thread(
-            load_session_usage_and_tree_usage,
-            session_id,
-            conversation_store,
-            root_conversation_id=root_conversation_id,
+            _load_publish_rollup, session_id, conversation_store, conv, written_usage
         )
         subtree_cost = _priced_cost_for_display(subtree_usage)
         usage_by_model = _usage_by_model_for_display(subtree_usage)
@@ -2796,6 +2791,52 @@ async def _persist_external_session_usage(
     if not ran_now and (raw_tokens is not None or raw_window is not None):
         _publish_session_context(session_id, raw_tokens, raw_window)
     return raw_tokens
+
+
+def _load_publish_rollup(
+    session_id: str,
+    conversation_store: ConversationStore,
+    conv: Conversation | None,
+    written_usage: dict[str, Any] | None,
+) -> tuple[dict[str, Any], Sequence[Conversation | SpawnTreeUsage]]:
+    """
+    Load the subtree usage a usage flush publishes, and the tree it was summed from.
+
+    A top-level session with no sub-agents is its own whole spawn tree, so its
+    subtree total is the usage the flush just wrote. For that common case this
+    sums that usage after one indexed check for a child, instead of reading the
+    tree. Every other session takes the full tree read, and so do archived roots,
+    since a store may show archived rows only to their owner.
+
+    Sync (store reads); call via :func:`asyncio.to_thread`.
+
+    :param session_id: The reporting session, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store to read from.
+    :param conv: The caller's row for the session, or ``None``. Its parent and
+        root say whether the session can be a childless root (usage writes don't
+        change them), and its root is the full read's hint.
+    :param written_usage: The ``session_usage`` document this flush wrote, or
+        ``None`` when it wrote none.
+    :returns: ``(usage, tree)``, as :func:`load_session_usage_and_tree_usage`
+        returns them.
+    """
+    if (
+        written_usage is not None
+        and conv is not None
+        and conv.parent_conversation_id is None
+        and conv.root_conversation_id == session_id
+        and not conv.archived
+        and not conversation_store.list_child_conversation_ids_page(session_id, limit=1)
+    ):
+        own = SpawnTreeUsage(
+            id=session_id, parent_conversation_id=None, session_usage=written_usage
+        )
+        return _sum_subtree_usage([own], session_id), [own]
+    return load_session_usage_and_tree_usage(
+        session_id,
+        conversation_store,
+        root_conversation_id=conv.root_conversation_id if conv is not None else None,
+    )
 
 
 def _publish_session_context(

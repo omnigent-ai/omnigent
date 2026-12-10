@@ -648,6 +648,8 @@ async def test_flush_with_supplied_row_skips_tree_root_rereads(db_uri: str) -> N
 
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(title="flush-reads", agent_id=_AGENT_ID)
+    # A sub-agent puts the flush on the tree path; a solo session reads no tree.
+    store.create_conversation(kind="sub_agent", parent_conversation_id=conv.id)
     row = store.get_conversation(conv.id)
     assert row is not None
 
@@ -1367,6 +1369,109 @@ async def test_a_newer_report_supersedes_only_the_context_fields_it_sent(
     await poll_until_async(lambda: _latest_costs(usage_events) == settled, timeout_s=budget(10))
     assert _context_values(usage_events, tree.leaf, "context_tokens") == tokens
     assert _context_values(usage_events, tree.leaf, "context_window") == windows
+
+
+def _solo_root(store: SqlAlchemyConversationStore) -> str:
+    """A top-level session with no sub-agents and some prior spend."""
+    root = store.create_conversation(title="solo", agent_id=_AGENT_ID)
+    store.set_session_usage(
+        root.id,
+        {
+            "total_cost_usd": 1.0,
+            "input_tokens": 10,
+            "by_model": {"m1": {"input_tokens": 10, "total_cost_usd": 1.0}},
+        },
+    )
+    return root.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+async def test_a_childless_root_flush_publishes_its_own_usage_once(
+    db_uri: str,
+    usage_events: list[dict],
+    usage_read: bool,
+) -> None:
+    """A top-level session with no sub-agents publishes its own stored usage, in one event."""
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    await _flush(store, root, {"cumulative_cost_usd": 4.5, "model": "m1", "context_tokens": 1234})
+
+    assert usage_events == [
+        {
+            "type": "session.usage",
+            "conversation_id": root,
+            "context_tokens": 1234,
+            "total_cost_usd": 4.5,
+            "usage_by_model": {"m1": {"input_tokens": 10, "total_cost_usd": 4.5}},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_childless_root_flush_reads_no_tree_and_no_extra_row(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """A top-level session with no sub-agents is its whole tree, so its flush lists no tree.
+
+    It sums the usage it just wrote, so its conversation point reads are still the
+    caller's row (read by ``_flush``) and the persist's fresh read.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    with _captured_sql(db_uri) as statements:
+        await _flush(store, root, {"cumulative_cost_usd": 4.5})
+
+    assert _conversation_tree_scans(statements) == []
+    assert len(_conversation_point_reads(statements)) == 2, statements
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [(root, 4.5)]
+
+
+@pytest.mark.asyncio
+async def test_a_root_whose_only_child_is_archived_still_sums_the_childs_spend(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """A root with any child, archived ones included, keeps the full tree read and its total."""
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation(title="parent", agent_id=_AGENT_ID)
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    store.set_session_usage(child.id, {"total_cost_usd": 2.0})
+    store.update_conversation(child.id, archived=True)
+
+    with _captured_sql(db_uri) as statements:
+        await _flush(store, root.id, {"cumulative_cost_usd": 1.0})
+
+    assert len(_conversation_tree_scans(statements)) == 1
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [(root.id, 3.0)]
+
+
+@pytest.mark.asyncio
+async def test_racing_flushes_on_a_childless_root_settle_on_its_stored_total(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two cost reports from one solo session at once leave its badge on the stored total."""
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    await asyncio.gather(
+        _flush(store, root, {"cumulative_cost_usd": 4.5}),
+        _flush(store, root, {"cumulative_cost_usd": 5.0}),
+    )
+    clock.now = 30.0
+    stored = _usage(store, root)["total_cost_usd"]
+    await poll_until_async(
+        lambda: _latest_costs(usage_events).get(root) == stored, timeout_s=budget(10)
+    )
 
 
 @pytest.mark.asyncio

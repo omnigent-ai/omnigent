@@ -307,11 +307,13 @@ async def test_usage_flush_reads_conversation_twice(
         resp = await client.post(f"/v1/sessions/{sid}/events", json=payload)
 
     assert resp.status_code == 202, resp.text
-    # The roll-up ran within the capture: its spawn-tree listing is here.
+    # The roll-up ran within the capture: its tree listing, or for a session
+    # with no sub-agents its check for a child, is here.
     assert any(
-        "root_conversation_id = " in " ".join(s.split()).split(" WHERE ", 1)[-1]
+        column in " ".join(s.split()).split(" WHERE ", 1)[-1]
         for s in statements
         if " WHERE " in " ".join(s.split())
+        for column in ("root_conversation_id = ", "parent_conversation_id = ")
     ), statements
     point_reads = _conversation_point_reads(statements)
     assert len(point_reads) == 2, (
