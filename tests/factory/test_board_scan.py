@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -83,6 +85,185 @@ async def _flush_usage(board: _Board) -> None:
     delivery = board.factory._stores.get("usage_delivery")
     if delivery is not None:
         assert await asyncio.to_thread(delivery.flush)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["open", "done"])
+async def test_due_wait_reaches_its_setter_once_across_scanner_restarts(scan_board, stage):
+    # Finished tickets and a second scanner expose gaps hidden by active-only, local deduplication.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role, stage_id=stage)
+    until = datetime.fromtimestamp(clock() + 120, UTC).isoformat() + " Check the import now"
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": until}],
+    )
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert _reminders(board, project, ticket) == []
+    clock.now += 121
+    await board.worker._board_scan.maybe_scan(leased=False)
+    wakes = _reminders(board, project, ticket)
+    assert len(wakes) == 1
+    stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
+    assert stored is not None
+    assert not any(label["key"] == "waiting" for label in stored.labels)
+    await board.worker.run_pass()
+    delivered = [turn for turn in board.sent.turns if "Check the import now" in turn.text]
+    assert len(delivered) == 1
+    assert delivered[0].session_id == role.active_session_id
+    assert f"T-{ticket['number']}" in delivered[0].text
+    assert ticket["title"] in delivered[0].text
+    assert role.active_session_id in delivered[0].text
+    wake_text = json.loads(
+        delivered[0].text.split("<<<TICKET_EVENT\n", 1)[1].split("\nTICKET_EVENT>>>", 1)[0]
+    )["text"]
+    assert (
+        "The project owner did not write this message." in wake_text
+        and f'Note from {role.active_session_id}: "Check the import now"' in wake_text
+        and wake_text.count("Check the import now") == 1
+    )
+    board.worker = _worker(board, clock)
+    clock.now += 61
+    await board.worker._board_scan.maybe_scan(leased=False)
+    await board.worker.run_pass()
+    assert len(_reminders(board, project, ticket)) == 1
+    assert (
+        len([turn for turn in board.sent.turns if turn.stable_id == delivered[0].stable_id]) == 1
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["gone", "changed", "readded", "malformed", "old-origin", "labels", "capped"]
+)
+async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
+    scan_board, case, caplog
+):
+    # Label races, reused text and missing provenance otherwise lose wakes
+    # or choose the wrong session.
+    board, clock = scan_board
+    project = board.project()
+    lead = board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    until = datetime.fromtimestamp(clock(), UTC).isoformat() + " Inspect the logs"
+    if case == "malformed":
+        until = "tomorrow Inspect the logs"
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": until}],
+    )
+    snapshot = board.factory.tickets.get_ticket(project.id, ticket["id"])
+    assert snapshot is not None
+    if case == "gone":
+        board.conversations.update_conversation(role.active_session_id, archived=True)
+    elif case == "old-origin":
+        for _ in range(21):
+            board.comment(project, ticket["id"], "Still looking", by=role.active_session_id)
+    elif case == "labels":
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, lead),
+            ticket["id"],
+            add_labels=[{"key": "unrelated", "value": "keep"}],
+        )
+    elif case == "capped":
+        with get_or_create_engine(board.db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.id == ticket["id"],
+                    SqlProjectTicket.workspace_id == current_workspace_id(),
+                    SqlProjectTicket.project_id == project.id,
+                )
+                .values(next_event_position=ticket_store.TICKET_EVENT_CAP)
+            )
+    elif case == "changed":
+        replacement = datetime.fromtimestamp(clock() + 3600, UTC).isoformat() + " New wait"
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, role.active_session_id),
+            ticket["id"],
+            add_labels=[{"key": "waiting", "value": replacement}],
+        )
+        assert not board.factory.tickets.append_scan_reminder(
+            snapshot,
+            event_id=uuid.uuid4().hex,
+            actor=EventActor(user_id=OWNER, agent_id=SYSTEM_ACTOR),
+            text="Automatic wake",
+            waiting=until,
+            recipient=lead,
+        )
+    await board.worker._board_scan.maybe_scan(leased=False)
+    wakes = _reminders(board, project, ticket)
+    stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
+    assert stored is not None
+    if case in {"changed", "malformed", "capped"}:
+        assert wakes == []
+        assert any(label["key"] == "waiting" for label in stored.labels)
+        if case == "changed":
+            assert any(label.get("value") == replacement for label in stored.labels)
+        if case == "capped":
+            assert "unwritten waits=1" in caplog.text
+        return
+    assert len(wakes) == 1
+    assert ticket_store.notification_singleton_recipient(wakes[0]) == (
+        lead if case in {"gone", "old-origin"} else role.active_session_id
+    )
+    if case == "labels":
+        assert {"key": "unrelated", "value": "keep"} in stored.labels
+    if case == "readded":
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, role.active_session_id),
+            ticket["id"],
+            add_labels=[{"key": "waiting", "value": until}],
+        )
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len({event.id for event in _reminders(board, project, ticket)}) == 2
+
+
+@pytest.mark.asyncio
+async def test_finished_wait_cursor_rotates_without_adding_another_write_budget(scan_board):
+    # A due wait beyond the finished page and ten attempts exposes two independent cursor skips.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    finished = [_ticket(board, project, role, stage_id="done") for _ in range(101)]
+    ordered = sorted(finished, key=lambda ticket: ticket["id"], reverse=True)
+    waiting = [*ordered[:11], ordered[-1]]
+    until = datetime.fromtimestamp(clock(), UTC).isoformat() + " Continue finished work"
+    for ticket in waiting:
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, role.active_session_id),
+            ticket["id"],
+            add_labels=[{"key": "waiting", "value": until}],
+        )
+    await _flush_usage(board)
+    with recorded_statements(board.db_uri) as finished_reads:
+        page = board.factory.tickets.scan_ticket_page(project.id, ["done"])
+    assert len(page.items) == 100
+    finished_selects = [sql for sql in finished_reads if sql.startswith("SELECT")]
+    assert len(finished_selects) == 2
+    print(f"FINISHED PAGE BUDGET: {len(finished_selects)} SELECTs for 100 tickets")
+    with recorded_statements(board.db_uri) as statements:
+        await board.worker._board_scan.maybe_scan(leased=False)
+    assert sum(len(_reminders(board, project, ticket)) for ticket in waiting) == 10
+    queries = [sql for sql in statements if not sql.startswith(("PRAGMA", "BEGIN"))]
+    assert len(queries) <= 80
+    print(f"FINISHED WAIT BUDGET: {len(queries)} queries, ten atomic wakes")
+    for _ in range(2):
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+    assert all(len(_reminders(board, project, ticket)) == 1 for ticket in waiting)
 
 
 @pytest.mark.asyncio
@@ -198,7 +379,7 @@ async def test_stall_exclusion_grid(scan_board, excluded):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("state", ["empty", "stalled", "excluded"])
+@pytest.mark.parametrize("state", ["empty", "stalled", "excluded", "finished-wait"])
 @pytest.mark.parametrize("gate", ["background", "deployment", "digests"])
 async def test_disabled_scan_has_main_zero_statement_shape(scan_board, state, gate):
     # A populated off-path grid catches label, lease and continuation reads hidden by empty tests.
@@ -206,13 +387,22 @@ async def test_disabled_scan_has_main_zero_statement_shape(scan_board, state, ga
     if state != "empty":
         project = board.project()
         role = board.role(project, "Engineer")
-        ticket = _ticket(board, project, role)
-        if state == "excluded":
+        ticket = _ticket(
+            board, project, role, stage_id="done" if state == "finished-wait" else "open"
+        )
+        if state in {"excluded", "finished-wait"}:
             tickets.update_ticket(
                 board.factory,
                 board.person(project),
                 ticket["id"],
-                add_labels=[{"key": "waiting", "value": "malformed"}],
+                add_labels=[
+                    {
+                        "key": "waiting",
+                        "value": "malformed"
+                        if state == "excluded"
+                        else datetime.fromtimestamp(clock(), UTC).isoformat(),
+                    }
+                ],
             )
     await _flush_usage(board)
     if gate == "background":
@@ -342,7 +532,7 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(
     queries = [sql for sql in statements if not sql.startswith(("PRAGMA", "BEGIN", "EXPLAIN"))]
     print(f"BOARD SCAN: {len(queries)} queries; names={dict(query_names)}")
     assert len(activity) == 5
-    assert len(queries) <= 100
+    assert len(queries) <= 101
     assert plans
     if engine.dialect.name == "sqlite":
         assert any("ix_project_ticket_events_position" in str(row) for row in plans)

@@ -22,6 +22,7 @@ from typing import Any, Generic, TypeVar, cast
 
 from sqlalchemy import (
     LargeBinary,
+    case,
     delete,
     func,
     insert,
@@ -364,6 +365,13 @@ class PendingNotification:
     actor: EventActor
     created_at: int
     notification_state: int
+
+
+@dataclass(frozen=True)
+class ScanEvent(PendingNotification):
+    """Activity metadata with label provenance opened inside the scan's gates."""
+
+    payload: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1298,11 +1306,13 @@ class SqlAlchemyProjectTicketStore:
         return Page(items, next_cursor)
 
     def scan_ticket_activity(
-        self, project_id: str, ticket_ids: Sequence[str]
-    ) -> dict[str, list[PendingNotification]]:
-        """Twenty indexed metadata rows per ticket, combined in one statement."""
+        self, project_id: str, ticket_ids: Sequence[str], *, payload_ticket_ids: Sequence[str] = ()
+    ) -> dict[str, list[ScanEvent]]:
+        """Read twenty indexed rows per ticket, opening payloads only for due waits."""
         if not ticket_ids or len(ticket_ids) > 100:
             raise TicketStoreError("scan activity needs one to a hundred tickets")
+        if not set(payload_ticket_ids).issubset(ticket_ids):
+            raise TicketStoreError("scan payloads must belong to its activity page")
         event = SqlProjectTicketEvent
         columns = [
             event.workspace_id,
@@ -1316,6 +1326,10 @@ class SqlAlchemyProjectTicketStore:
             event.agent_id,
             event.created_at,
             event.notification_state,
+            case(
+                (event.ticket_id.in_(payload_ticket_ids), type_coerce(event.payload, LargeBinary)),
+                else_=None,
+            ).label("stored_payload"),
         ]
         ranges = [
             select(
@@ -1335,11 +1349,23 @@ class SqlAlchemyProjectTicketStore:
             for ticket_id in ticket_ids
         ]
         stmt = union_all(*ranges) if len(ranges) > 1 else ranges[0]
-        result: dict[str, list[PendingNotification]] = {}
+        result: dict[str, list[ScanEvent]] = {}
         with self._session("scan_ticket_activity") as session:
-            for row in session.execute(stmt):
+            rows = list(session.execute(stmt))
+            opened = iter(
+                open_json_envelope_page(
+                    current_workspace_id(),
+                    [row.stored_payload for row in rows if row.stored_payload is not None],
+                    max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                    domain=FACTORY_ENVELOPE_DOMAIN,
+                )
+            )
+            for row in rows:
+                payload = next(opened) if row.stored_payload is not None else None
+                if isinstance(payload, EnvelopeDecodeError):
+                    raise payload
                 result.setdefault(row.ticket_id, []).append(
-                    PendingNotification(
+                    ScanEvent(
                         row.workspace_id,
                         row.project_id,
                         row.ticket_id,
@@ -1353,15 +1379,29 @@ class SqlAlchemyProjectTicketStore:
                         ),
                         row.created_at,
                         row.notification_state,
+                        payload if isinstance(payload, dict) else None,
                     )
                 )
         return result
 
     def append_scan_reminder(
-        self, snapshot: Ticket, *, event_id: str, actor: EventActor, text: str
+        self,
+        snapshot: Ticket,
+        *,
+        event_id: str,
+        actor: EventActor,
+        text: str,
+        waiting: str | None = None,
+        recipient: str | None = None,
     ) -> bool:
         """Append once under the ticket lock, only while its snapshot is current."""
         _check_actor(actor, self._session_ids)
+        if (waiting is None) != (recipient is None):
+            raise TicketStoreError("a waiting wake requires both its label and recipient")
+        if recipient is not None:
+            recipient = self._session_ids.to_public(
+                _stored_session(self._session_ids, recipient, "singleton recipient")
+            )
         key = (current_workspace_id(), snapshot.project_id, snapshot.id)
 
         def write(session: Session) -> bool:
@@ -1374,13 +1414,22 @@ class SqlAlchemyProjectTicketStore:
                 return False
             if not _has_room(row, stage_move=False):
                 return False
+            payload: dict[str, Any] = {"text": text, "system_actor": "board-stall-scanner"}
+            if waiting is not None:
+                if not any(label == {"key": "waiting", "value": waiting} for label in row.labels):
+                    return False
+                row.labels = [label for label in row.labels if label["key"] != "waiting"]
+                payload["changes"] = {"labels": row.labels}
+                payload[BATCH_PAYLOAD_KEY] = {"version": 1, "singleton": recipient}
             event = _append(
                 session,
                 row,
                 "execution",
-                {"text": text, "system_actor": "board-stall-scanner"},
+                payload,
                 actor,
-                NOTIFICATION_DIGEST_PENDING,
+                NOTIFICATION_SINGLETON_PENDING
+                if waiting is not None
+                else NOTIFICATION_DIGEST_PENDING,
                 session_ids=self._session_ids,
             )
             event.id = _require_id(event_id, "event")
