@@ -197,6 +197,15 @@ _DENY_GAP_COMMANDS = [
     "bash -c 'rm -rf /etc'",  # interpreter wrapper
     "bash -n +n -c 'rm -rf /etc'",  # +n turns no-execute back off
     "sh -o noexec +o noexec -c 'rm -rf /etc'",
+    "bash -in -c 'rm -rf /etc'",  # interactive bash ignores -n
+    "bash -ni -c 'rm -rf /etc'",
+    "bash -i -n -c 'rm -rf /etc'",
+    "bash -c -e 'rm -rf /etc'",  # options after -c: body is the first operand
+    "bash -c -- 'git push --force origin main'",
+    "sh -c -x 'rm -rf /etc'",
+    "bash -c -o pipefail 'rm -rf /etc'",
+    "nohup -- rm -rf /etc",  # -- ends the wrapper's options
+    "nohup -- bash -c 'rm -rf /etc'",
     "sh -c 'cd repo && rm -rf /etc'",  # statement chain inside the wrapper
     "bash -c \"sh -c 'rm -rf /etc'\"",  # nested wrappers
     "env rm -rf /etc",  # env wrapper
@@ -251,6 +260,7 @@ def test_blast_radius_denies_destructive_variants(command: str) -> None:
         "env rm -rf build",  # env wrapper
         "/bin/rm -rf build",  # path-qualified command head
         "nohup rm -rf build",  # nohup wrapper
+        "nohup -- git push origin main",  # -- ends the wrapper's options
         "/usr/bin/git push origin main",  # path-qualified git
         "bash -c 'git push origin main'",  # push inside a wrapper
         "rm -rf build-$(date +%F)",  # command substitution in the target

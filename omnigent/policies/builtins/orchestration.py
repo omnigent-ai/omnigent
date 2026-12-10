@@ -173,33 +173,53 @@ def _quote_blind_statements(command: str) -> list[list[str]]:
     return statements
 
 
-def _is_syntax_only_interpreter(tokens: list[str]) -> bool:
+def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool]:
     """
-    Whether a shell-interpreter invocation only parses its ``-c`` string.
+    Resolve the ``-c`` command string of a shell interpreter and whether it runs.
 
-    ``bash -n -c '...'`` (also ``-nc``, ``-cn``, ``-o noexec``) reads the
-    command without running it, so its body must not be classified as executed.
-    Options apply in order, so ``+n`` / ``+o noexec`` switch it back off.
+    Shells take the command string from the first non-option operand, so
+    ``bash -c -e '...'`` and ``bash -c -- '...'`` hide it after the flag. Options
+    apply in order, so ``+n`` / ``+o noexec`` switch no-execute back off.
+    Interactive shells ignore ``-n``, so ``i`` (or ``-o interactive``) never
+    yields a syntax-only result; anything unclear is treated as executing.
 
     :param tokens: Resolved invocation tokens, e.g. ``["bash", "-n", "-c", "x"]``.
-    :returns: True when ``-c`` is given and no-execute is on after the options.
+    :returns: ``(command string, syntax_only)``; the string is ``None`` when
+        *tokens* is not an interpreter ``-c`` invocation.
     """
     if tokens[0].rsplit("/", 1)[-1] not in SHELL_INTERPRETERS:
-        return False
-    noexec = False
-    has_c = False
+        return None, False
+    noexec = interactive = has_c = False
     i = 1
-    while i < len(tokens) and re.fullmatch(r"[-+][A-Za-z]+", tokens[i]):
+    while i < len(tokens):
         tok = tokens[i]
-        if tok[1:] == "o":
-            if i + 1 < len(tokens) and tokens[i + 1] == "noexec":
+        if tok == "--":
+            i += 1
+            break
+        if tok in ("-o", "+o"):
+            name = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if name == "noexec":
                 noexec = tok[0] == "-"
-            i += 1  # -o / +o consume the option name
-        elif "n" in tok:
-            noexec = tok[0] == "-"
-        has_c = has_c or (tok[0] == "-" and "c" in tok[1:])
-        i += 1
-    return has_c and noexec
+            interactive = interactive or (tok[0] == "-" and name == "interactive")
+            i += 2  # the option name is not an operand
+            continue
+        if tok in ("-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if re.fullmatch(r"[-+][A-Za-z]+", tok):
+            if "n" in tok:
+                noexec = tok[0] == "-"
+            interactive = interactive or (tok[0] == "-" and "i" in tok)
+            has_c = has_c or (tok[0] == "-" and "c" in tok)
+            i += 1
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        break
+    if not has_c or i >= len(tokens):
+        return None, False
+    return tokens[i], noexec and not interactive
 
 
 def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
@@ -235,18 +255,24 @@ def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
         except ValueError:
             argv = segment.split()
         resolved = real_invocation_tokens(argv)
+        while resolved and resolved[0] == "--":
+            # ``nohup -- rm ...``: ``--`` only ends the wrapper's options.
+            resolved = real_invocation_tokens(resolved[1:])
         # A leading option means a wrapper's own flags were not modelled; keep
         # the raw tokens so the sudo-aware prefix parsing below still applies.
         if not resolved or is_unresolved_invocation(resolved):
             resolved = argv
         if not resolved:
             continue
-        if _is_syntax_only_interpreter(resolved):
+        body, syntax_only = _interpreter_command_string(resolved)
+        if syntax_only:
             statements.append([resolved[0].rsplit("/", 1)[-1], *resolved[1:]])
             continue
-        inner = unwrap_shell_command(resolved)
-        if inner is not None:
-            statements.extend(_shell_statements(inner, _depth + 1))
+        shared_body = unwrap_shell_command(resolved)
+        bodies = [b for b in dict.fromkeys([body, shared_body]) if b is not None]
+        if bodies:
+            for inner in bodies:
+                statements.extend(_shell_statements(inner, _depth + 1))
             continue
         statements.append([resolved[0].rsplit("/", 1)[-1], *resolved[1:]])
     return statements
