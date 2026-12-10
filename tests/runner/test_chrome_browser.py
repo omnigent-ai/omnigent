@@ -1180,7 +1180,7 @@ def _created_tabs_claimed_by(
     created_ids: list[str],
     claimed: set[str],
 ) -> None:
-    """Hand out *created_ids* as new tabs; another session's viewer claims those in *claimed* first."""
+    """Hand out *created_ids* as new tabs; another session's viewer claims *claimed* first."""
     created = iter(created_ids)
     answer = chrome._result
 
