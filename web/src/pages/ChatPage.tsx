@@ -77,7 +77,8 @@ import {
   ComposerWorkspaceBar,
   ComposerPermissionPicker,
 } from "@/components/composer/ComposerControls";
-import { useAppName } from "@/lib/branding";
+import { useAppName, useServerName } from "@/lib/branding";
+import { formatTabTitle } from "@/lib/serverNames";
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
 import { cn } from "@/lib/utils";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
@@ -521,6 +522,7 @@ export function ChatPage() {
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
   const appName = useAppName();
+  const serverName = useServerName();
   const {
     data: agents,
     error: agentsError,
@@ -903,9 +905,12 @@ export function ChatPage() {
       : (activeSession?.title ?? null);
   useEffect(() => {
     const fallback = effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName;
-    const base = truncateTitle(activeConv?.title || sessionTabTitle || fallback);
+    const base = formatTabTitle(
+      truncateTitle(activeConv?.title || sessionTabTitle || fallback),
+      serverName,
+    );
     document.title = showsWorking ? `● ${base}` : base;
-  }, [activeConv?.title, sessionTabTitle, showsWorking, effectiveConvId, appName]);
+  }, [activeConv?.title, sessionTabTitle, showsWorking, effectiveConvId, appName, serverName]);
 
   const sessionModelOptions = useChatStore((s) => s.codexModelOptions);
   const fallbackPickerKind = modelPickerKindForConv({
