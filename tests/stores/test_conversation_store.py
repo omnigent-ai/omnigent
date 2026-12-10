@@ -39,9 +39,11 @@ from omnigent.session_import import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
+    BOARD_ACCEPTED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_SOURCE_LABEL_KEY,
     ConversationUpdateResult,
 )
 from omnigent.stores.conversation_store.activity_error import (
@@ -334,22 +336,295 @@ def test_fork_drops_sandbox_repo_label(
     assert REQUESTED_HOST_ID_LABEL_KEY not in fork.labels
 
 
+@pytest.mark.parametrize(
+    "label_key",
+    [SCHEDULED_TASK_SOURCE_LABEL_KEY, BOARD_ACCEPTED_LABEL_KEY],
+    ids=["automation_source", "board_acceptance"],
+)
 def test_fork_drops_the_automation_source_label(
     conversation_store: SqlAlchemyConversationStore,
+    label_key: str,
 ) -> None:
-    """Deleting a session deletes the automation its label names, so a fork of an
-    automation's copy must not name that automation too."""
-    from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
-
+    """A fork must not name its source's automation, which deleting the fork would
+    delete, nor carry the acceptance of the source's reviewed work."""
     source = conversation_store.create_conversation()
-    conversation_store.set_labels(
-        source.id, {SCHEDULED_TASK_SOURCE_LABEL_KEY: "st_1", "kept": "yes"}
-    )
+    conversation_store.set_labels(source.id, {label_key: "9999999999", "kept": "yes"})
 
     fork = conversation_store.fork_conversation(source.id)
 
     assert fork.labels["kept"] == "yes"
-    assert SCHEDULED_TASK_SOURCE_LABEL_KEY not in fork.labels
+    assert label_key not in fork.labels
+
+
+def test_board_acceptance_needs_an_unchanged_review(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.stores.conversation_store import board_revision
+
+    session = conversation_store.create_conversation()
+    reviewed = board_revision(session)
+
+    assert conversation_store.accept_board_review(session.id, "stale") is None
+    assert conversation_store.accept_board_review(uuid.uuid4().hex, reviewed) is None
+    stored = conversation_store.accept_board_review(session.id, reviewed)
+    assert stored is not None and stored.startswith(f"{reviewed}:")
+    saved = conversation_store.get_conversation(session.id)
+    assert saved is not None
+    assert saved.labels[BOARD_ACCEPTED_LABEL_KEY] == stored
+    assert saved.updated_at == session.updated_at
+    # Labels and the acceptance itself are not part of the reviewed state.
+    assert board_revision(saved) == reviewed
+
+
+def test_board_acceptance_uses_only_indexed_lookups(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Accept runs inside SQLite's write transaction, so none of its statements
+    may scan a table (docs/DATABASE_BEST_PRACTICES.md, bounded queries)."""
+    from omnigent.stores.conversation_store import board_revision
+
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query-plan check; other engines lock with SELECT ... FOR UPDATE")
+    for _ in range(3):
+        conversation_store.create_conversation()
+    session = conversation_store.create_conversation()
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith(("SELECT", "UPDATE", "DELETE")):
+            statements.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert conversation_store.accept_board_review(session.id, board_revision(session))
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert any(s.lstrip().upper().startswith("UPDATE CONVERSATIONS") for s, _ in statements)
+    with engine.connect() as conn:
+        for statement, parameters in statements:
+            plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+            assert "SCAN " not in plan, (statement, plan)
+
+
+@pytest.mark.parametrize(
+    "writer",
+    [
+        "append",
+        "update_title",
+        "rename_if_matches",
+        "archive",
+        "model_override",
+        "external_id",
+        "restore_settings",
+        "clear_model_override",
+    ],
+)
+def test_activity_writers_drop_the_board_acceptance(
+    conversation_store: SqlAlchemyConversationStore,
+    writer: str,
+) -> None:
+    """Any write that advances updated_at reopens accepted Board work."""
+    from omnigent.stores.conversation_store import board_revision
+
+    conversation_store.set_board_acceptance_gate(lambda: True)
+    session = conversation_store.create_conversation(title="Before")
+    previous = session
+    if writer in ("restore_settings", "clear_model_override"):
+        session = conversation_store.update_conversation(
+            session.id, model_override="claude-sonnet-4-5"
+        )
+        assert session is not None
+    assert conversation_store.accept_board_review(session.id, board_revision(session))
+
+    if writer == "append":
+        conversation_store.append(session.id, [_user_message("more work")])
+    elif writer == "update_title":
+        conversation_store.update_conversation(session.id, title="After")
+    elif writer == "archive":
+        conversation_store.update_conversation(session.id, archived=True)
+    elif writer == "model_override":
+        conversation_store.update_conversation(session.id, model_override="claude-sonnet-4-5")
+    elif writer == "external_id":
+        conversation_store.set_external_session_id(session.id, "external-1")
+    elif writer == "restore_settings":
+        conversation_store.restore_session_settings_if_matches(
+            session.id, previous=previous, attempted=session, restore_model=True
+        )
+    elif writer == "clear_model_override":
+        assert conversation_store.clear_model_override_if_matches(session.id, "claude-sonnet-4-5")
+    else:
+        assert conversation_store.rename_conversation_if_title_matches(
+            session.id, "Before", "After"
+        )
+
+    saved = conversation_store.get_conversation(session.id)
+    assert saved is not None
+    # A fresh stampless value rather than a deletion, so it repeats no earlier value.
+    reopened = saved.labels[BOARD_ACCEPTED_LABEL_KEY]
+    assert reopened.startswith(":")
+    # Later activity leaves reopened work's value alone.
+    conversation_store.append(session.id, [_user_message("later")])
+    later = conversation_store.get_conversation(session.id)
+    assert later is not None and later.labels[BOARD_ACCEPTED_LABEL_KEY] == reopened
+
+
+@pytest.mark.parametrize("accepted_while_on", [False, True], ids=["never_on", "turned_off"])
+def test_activity_skips_board_work_while_the_board_is_off(
+    conversation_store: SqlAlchemyConversationStore,
+    accepted_while_on: bool,
+) -> None:
+    """With the Board off, activity writes neither read nor write its label,
+    including on sessions accepted before it was turned off."""
+    from omnigent.stores.conversation_store import board_revision
+
+    board_on = accepted_while_on
+    conversation_store.set_board_acceptance_gate(lambda: board_on)
+    session = conversation_store.create_conversation()
+    accepted = None
+    if accepted_while_on:
+        accepted = conversation_store.accept_board_review(session.id, board_revision(session))
+        assert accepted
+        board_on = False
+    engine = conversation_store._conv_engine
+    board_statements: list[str] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if BOARD_ACCEPTED_LABEL_KEY in str(parameters):
+            board_statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        conversation_store.append(session.id, [_user_message("more work")])
+        conversation_store.update_conversation(session.id, title="After")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert board_statements == []
+    saved = conversation_store.get_conversation(session.id)
+    assert saved is not None
+    assert saved.labels.get(BOARD_ACCEPTED_LABEL_KEY) == accepted
+
+
+def test_same_second_output_after_review_blocks_accept(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Output committed after the review but stamped in the reviewed second
+    leaves updated_at unchanged; the review's revision still differs, so the
+    Accept is refused."""
+    from omnigent.stores.conversation_store import board_revision, sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 1_700_000_100)
+    session = conversation_store.create_conversation()
+    conversation_store.append(session.id, [_user_message("first output")])
+    reviewed = conversation_store.get_conversation(session.id)
+    assert reviewed is not None
+    conversation_store.append(session.id, [_user_message("more output")])
+
+    saved = conversation_store.get_conversation(session.id)
+    assert saved is not None
+    assert saved.updated_at == reviewed.updated_at == 1_700_000_100
+    assert conversation_store.accept_board_review(session.id, board_revision(reviewed)) is None
+
+
+def test_same_second_output_from_a_writer_without_board_hooks_stales_the_acceptance(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that predates the Board appends output in the accepted second
+    without reopening the label; the stored revision no longer matches, so the
+    Board reads the work as reopened."""
+    from omnigent.stores.conversation_store import board_revision, sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 1_700_000_100)
+    session = conversation_store.create_conversation()
+    conversation_store.append(session.id, [_user_message("first output")])
+    reviewed = conversation_store.get_conversation(session.id)
+    assert reviewed is not None
+    stored = conversation_store.accept_board_review(session.id, board_revision(reviewed))
+    assert stored is not None
+
+    # As on a writer without the reopen hook.
+    conversation_store.set_board_acceptance_gate(lambda: False)
+    conversation_store.append(session.id, [_user_message("unreviewed output")])
+
+    saved = conversation_store.get_conversation(session.id)
+    assert saved is not None
+    assert saved.updated_at == reviewed.updated_at
+    assert saved.labels[BOARD_ACCEPTED_LABEL_KEY] == stored
+    assert stored.split(":")[0] != board_revision(saved)
+
+
+def test_non_activity_append_keeps_the_board_acceptance(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A terminal resource event adds no output: an acceptance moves to the new
+    revision, while other values stay as they are."""
+    from omnigent.stores.conversation_store import board_revision
+
+    conversation_store.set_board_acceptance_gate(lambda: True)
+    session = conversation_store.create_conversation()
+    stored = conversation_store.accept_board_review(session.id, board_revision(session))
+    assert stored is not None
+
+    conversation_store.append(session.id, [_deleted_terminal_event(session.id)])
+
+    saved = conversation_store.get_conversation(session.id)
+    assert saved is not None
+    assert board_revision(saved) != board_revision(session)
+    carried = saved.labels[BOARD_ACCEPTED_LABEL_KEY]
+    assert carried != stored
+    assert carried.startswith(f"{board_revision(saved)}:")
+
+    # A stale acceptance, and a raw revision a server without the Board stored
+    # unchecked, stay as they are.
+    for unchecked in (False, True):
+        unaccepted = board_revision(saved) if unchecked else "stale:9f2c4e1a7b03"
+        conversation_store.set_labels(session.id, {BOARD_ACCEPTED_LABEL_KEY: unaccepted})
+        conversation_store.append(session.id, [_deleted_terminal_event(session.id)])
+        saved = conversation_store.get_conversation(session.id)
+        assert saved is not None
+        assert saved.labels[BOARD_ACCEPTED_LABEL_KEY] == unaccepted
+
+
+def test_delayed_activity_writer_reopens_the_board_acceptance(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An append that sampled its timestamp before Accept but commits after it
+    still reopens the work, whatever updated_at it writes."""
+    from omnigent.stores.conversation_store import board_revision
+
+    conversation_store.set_board_acceptance_gate(lambda: True)
+    session = conversation_store.create_conversation()
+    paused = threading.Event()
+    release = threading.Event()
+    encode = conversation_store._encode_item_data_batch
+
+    def pause_then_encode(raw: list[str]) -> list[Any]:
+        paused.set()
+        assert release.wait(timeout=10)
+        return encode(raw)
+
+    # Encoding runs after append samples its timestamp and before its transaction.
+    monkeypatch.setattr(conversation_store, "_encode_item_data_batch", pause_then_encode)
+    writer = threading.Thread(
+        target=conversation_store.append, args=(session.id, [_user_message("late output")])
+    )
+    writer.start()
+    try:
+        assert paused.wait(timeout=10)
+        assert conversation_store.accept_board_review(session.id, board_revision(session))
+    finally:
+        release.set()
+        writer.join(timeout=10)
+    assert not writer.is_alive()
+
+    saved = conversation_store.get_conversation(session.id)
+    assert saved is not None
+    assert saved.labels[BOARD_ACCEPTED_LABEL_KEY].startswith(":")
 
 
 @pytest.mark.parametrize("closed_by", ["label", "legacy_title"])

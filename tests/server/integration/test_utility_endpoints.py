@@ -105,6 +105,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "session_overview": False,
         "project_kanban": True,
         "vega_lite_charts": False,
+        "session_board": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,
         "workspace_sidebar_v2": False,

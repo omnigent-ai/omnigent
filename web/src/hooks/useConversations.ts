@@ -371,6 +371,12 @@ export interface Conversation {
    */
   pull_requests_synced?: boolean | null;
   /**
+   * Fingerprint of the session state the Board accepts; Accept sends it back
+   * and the server refuses it once the session has changed. Absent on older
+   * servers.
+   */
+  board_revision?: string | null;
+  /**
    * Whether the viewer owns this session and has shared it with anyone else.
    * Absent for non-owners and on older servers; treat absent as "not shared".
    */
@@ -568,12 +574,121 @@ export function withMoveTombstone<
   };
 }
 
+// ── Label-write tombstones ────────────────────────────────────────────
+//
+// A label PATCH reaches `GET /v1/sessions` only after the async reindex. Until
+// then, the latest write of each session's label overrides rows that still show
+// the value it replaced at the state it was made against; nothing else changes.
+export interface LabelWriteTombstone {
+  key: string;
+  /** The label the write replaces; only rows still showing it are overridden. */
+  before: string | undefined;
+  value: string | undefined;
+  /** The acted-on `board_revision`, or `null` on servers without one. */
+  boardRevision: string | null | undefined;
+  /** The acted-on activity time, matched when there is no revision. */
+  updatedAt: number;
+  /** The server answered; streamed rows then win (see `confirmed`). */
+  landed?: boolean;
+  /** A streamed row has shown a written value since it landed; `value` follows it. */
+  confirmed?: boolean;
+}
+
+const labelWrites = new Map<string, Map<string, LabelWriteTombstone>>();
+
+/** Keep `entry` on fetched rows of this session, replacing an earlier write of its label. */
+export function markLabelWrite(id: string, entry: LabelWriteTombstone): void {
+  let entries = labelWrites.get(id);
+  if (!entries) labelWrites.set(id, (entries = new Map()));
+  entries.set(entry.key, entry);
+}
+
+/** Whether `entry` is still the latest write of its label on this session. */
+export function isLatestLabelWrite(id: string, entry: LabelWriteTombstone): boolean {
+  return labelWrites.get(id)?.get(entry.key) === entry;
+}
+
+/** Drop `entry`, unless a newer write replaced it. */
+export function unmarkLabelWrite(id: string, entry: LabelWriteTombstone): void {
+  const entries = labelWrites.get(id);
+  if (entries?.get(entry.key) !== entry) return;
+  entries.delete(entry.key);
+  if (entries.size === 0) labelWrites.delete(id);
+}
+
+/** Whether a write of this label on this session is still tracked. */
+export function hasLabelWrite(id: string, key: string): boolean {
+  return labelWrites.get(id)?.has(key) ?? false;
+}
+
+/**
+ * Drop a landed write once the server's reindex has caught up, then call
+ * `onExpire` unless a newer write or a streamed frame retired it first.
+ */
+export function expireLabelWrite(
+  id: string,
+  entry: LabelWriteTombstone,
+  onExpire?: () => void,
+): void {
+  setTimeout(() => {
+    if (!isLatestLabelWrite(id, entry)) return;
+    unmarkLabelWrite(id, entry);
+    onExpire?.();
+  }, DELETED_TOMBSTONE_MS);
+}
+
+/**
+ * Give a fetched row the labels of its in-flight or recent writes. A streamed
+ * row (`streamed`) comes from the database, so only in-flight writes apply, and
+ * one showing another value after a confirming frame retires a landed write.
+ */
+export function withLabelWrite<
+  T extends {
+    id: string;
+    labels?: Record<string, string> | null;
+    board_revision?: string | null;
+    updated_at?: number;
+  },
+>(row: T, streamed = false): T {
+  const entries = labelWrites.get(row.id);
+  if (!entries || row.labels == null) return row;
+  let labels = row.labels;
+  for (const entry of entries.values()) {
+    const sameState =
+      entry.boardRevision != null
+        ? row.board_revision === entry.boardRevision
+        : row.updated_at === entry.updatedAt;
+    if (streamed && entry.landed) {
+      // Frames come from the database in order. Any value but the replaced one
+      // is the latest write, which lagging list reads then show in its place.
+      const streamedValue = labels[entry.key];
+      if (streamedValue !== undefined && streamedValue !== entry.before) {
+        entry.value = streamedValue;
+        entry.confirmed = true;
+        continue;
+      }
+      if (entry.confirmed) {
+        // A server that reuses values reopened it to the replaced one.
+        unmarkLabelWrite(row.id, entry);
+        continue;
+      }
+      // Otherwise the frame was read before the write committed: keep the write.
+    }
+    if (!sameState) continue;
+    if (labels[entry.key] !== entry.before || entry.before === entry.value) continue;
+    labels = Object.fromEntries(Object.entries(labels).filter(([key]) => key !== entry.key));
+    if (entry.value !== undefined) labels[entry.key] = entry.value;
+  }
+  return labels === row.labels ? row : { ...row, labels };
+}
+
 /** Wipe module-level tombstones between tests. */
 export function clearSessionTombstones(): void {
   unmarkSessionsDeleting();
   unmarkSessionsArchiving();
   for (const id of [...movingSessions.keys()]) unmarkSessionMoving(id);
   clearSessionMuteState();
+  labelWrites.clear();
 }
 
 /**
@@ -594,7 +709,8 @@ function applySessionTombstones(
     deletingSessionIds.size === 0 &&
     archivingSessions.size === 0 &&
     movingSessions.size === 0 &&
-    !hasMuteEntries()
+    !hasMuteEntries() &&
+    labelWrites.size === 0
   )
     return page;
   let changed = false;
@@ -605,7 +721,7 @@ function applySessionTombstones(
       changed = true;
       continue;
     }
-    const conv = reconcileMuteLabel(withMoveTombstone(fetched), readMarker);
+    const conv = reconcileMuteLabel(withMoveTombstone(withLabelWrite(fetched)), readMarker);
     if (conv !== fetched) changed = true;
     const move = movingSessions.get(conv.id);
     if (project && move !== undefined && move.project !== project) {
@@ -1195,7 +1311,7 @@ export function useRenameConversation() {
 /**
  * Snapshot of every cache an optimistic archive overlays — the flat lists,
  * the project folders, and the pinned backfill — captured before the overlay
- * so a failed archive rolls back to exactly this state. Mirrors delete's
+ * so a failed archive puts its sessions' rows back as they were. Mirrors delete's
  * `DeletedListsSnapshot`: restoring the snapshot rather than refetching keeps
  * the rollback off the search-indexed list fetch, which lags the write and
  * would otherwise resurrect a row that DID archive (a bulk partial failure).
@@ -1226,9 +1342,64 @@ function snapshotArchiveLists(
   };
 }
 
-function restoreArchiveLists(queryClient: QueryClient, snapshot: ArchiveListsSnapshot): void {
-  for (const [key, data] of snapshot.lists) queryClient.setQueryData(key, data);
-  queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, snapshot.pinned);
+/**
+ * Snapshot rows with every other session's row as the cache now has it, so a
+ * rollback can't revert newer writes to, or removals of, sessions it didn't
+ * touch. Rolled-back rows keep their in-flight label writes.
+ */
+function keepOtherSessionsCurrent(
+  snapshotRows: Conversation[],
+  currentRows: Conversation[] | undefined,
+  rolledBack: ReadonlySet<string>,
+): Conversation[] {
+  if (currentRows === undefined) return snapshotRows.map((row) => withLabelWrite(row));
+  const current = new Map(currentRows.map((row) => [row.id, row]));
+  return snapshotRows.flatMap((row) => {
+    if (rolledBack.has(row.id)) return [withLabelWrite(row)];
+    const kept = current.get(row.id);
+    return kept ? [kept] : [];
+  });
+}
+
+/** Put back the snapshotted lists for the `rolledBack` sessions. */
+function restoreSnapshotLists(
+  queryClient: QueryClient,
+  snapshot: ArchiveListsSnapshot,
+  rolledBack: ReadonlySet<string>,
+): void {
+  for (const [key, data] of snapshot.lists) {
+    const currentRows = queryClient
+      .getQueryData<ConversationsInfiniteData>(key)
+      ?.pages.flatMap((page) => page.data);
+    queryClient.setQueryData(
+      key,
+      data && {
+        ...data,
+        pages: data.pages.map((page) => ({
+          ...page,
+          data: keepOtherSessionsCurrent(page.data, currentRows, rolledBack),
+        })),
+      },
+    );
+  }
+  const pinned = snapshot.pinned;
+  const currentPinned =
+    queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)?.conversations;
+  queryClient.setQueryData(
+    PINNED_CONVERSATIONS_KEY,
+    pinned && {
+      ...pinned,
+      conversations: keepOtherSessionsCurrent(pinned.conversations, currentPinned, rolledBack),
+    },
+  );
+}
+
+function restoreArchiveLists(
+  queryClient: QueryClient,
+  snapshot: ArchiveListsSnapshot,
+  ids: readonly string[],
+): void {
+  restoreSnapshotLists(queryClient, snapshot, new Set(ids));
   for (const [id, row] of snapshot.backfill) restoreOpenSessionRow(queryClient, id, row);
 }
 
@@ -1305,10 +1476,9 @@ export function useArchiveConversation() {
         if (live !== undefined && live !== marked) return;
         unmarkSessionsArchiving([id], context.marked);
       }
-      // Roll back to exactly the pre-archive caches, synchronously — so the
-      // row (and any dropped pin) returns at once, rather than waiting on a
-      // search-indexed refetch that lags the write.
-      if (context?.snapshot) restoreArchiveLists(queryClient, context.snapshot);
+      // Put the row (and any dropped pin) back synchronously, rather than
+      // waiting on a search-indexed refetch that lags the write.
+      if (context?.snapshot) restoreArchiveLists(queryClient, context.snapshot, [id]);
       reapplyLiveSessionTombstones(queryClient);
       showToast(
         archived
@@ -1412,8 +1582,8 @@ async function paintConversationsDeleted(
 /**
  * Put optimistically-removed rows back after a failed delete.
  *
- * Restores the snapshot wholesale (the same rollback shape
- * `useMoveToProject` uses) rather than re-deriving positions, then
+ * Restores the failed rows from the snapshot rather than re-deriving
+ * positions, keeping other sessions as the cache now has them, then
  * re-splices whatever DID delete — a bulk delete can fail for only part
  * of its selection. The lists are invalidated afterwards so the server
  * reconciles the window the snapshot froze over.
@@ -1431,8 +1601,7 @@ function restoreDeletedConversations(
 ): void {
   unmarkSessionsDeleting(failedIds);
   if (snapshot) {
-    for (const [key, data] of snapshot.lists) queryClient.setQueryData(key, data);
-    queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, snapshot.pinned);
+    restoreSnapshotLists(queryClient, snapshot, new Set([...failedIds, ...deletedIds]));
     if (deletedIds.length > 0) removeConversationsFromLists(queryClient, new Set(deletedIds));
   }
   void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -1684,7 +1853,7 @@ export function useBulkArchiveConversations() {
         unmarkSessionsArchiving(failed, context.marked);
         expireSessionsArchiving(context.marked, succeeded);
       }
-      restoreArchiveLists(queryClient, context.snapshot);
+      restoreArchiveLists(queryClient, context.snapshot, ids);
       if (!archived) {
         for (const id of succeeded) overlayArchivedIntoCaches(queryClient, id, false);
       }
@@ -2500,16 +2669,25 @@ export function useReorderPinnedConversations() {
 
 // ── Mute hooks ────────────────────────────────────────────────────────────────
 
+/** The fields of a cached session copy an overlay can check before writing. */
+export interface CachedLabelCopy {
+  labels?: Record<string, string>;
+  board_revision?: string | null;
+  updated_at?: number;
+}
+
 /**
  * Set or clear one label on every cached copy of a session row, leaving its
- * other labels as each cache has them.
+ * other labels as each cache has them. `isCurrent`, when given, skips copies
+ * it rejects (e.g. ones newer data already replaced).
  */
-function overlayLabelIntoCaches(
+export function overlayLabelIntoCaches(
   queryClient: QueryClient,
   id: string,
   key: string,
   value: string | undefined,
-) {
+  isCurrent: (copy: CachedLabelCopy) => boolean = () => true,
+): void {
   const withLabel = (labels: Record<string, string> | undefined) => {
     const rest = Object.fromEntries(Object.entries(labels ?? {}).filter(([k]) => k !== key));
     return value === undefined ? rest : { ...rest, [key]: value };
@@ -2522,7 +2700,7 @@ function overlayLabelIntoCaches(
       queryKey: listKey,
     })) {
       const row = data?.pages.flatMap((page) => page.data).find((c) => c.id === id);
-      if (!row) continue;
+      if (!row || !isCurrent(row)) continue;
       const { data: next } = mergeItemsIntoPages(
         data,
         new Map([[id, { id, labels: withLabel(row.labels) } satisfies SessionListWireItem]]),
@@ -2532,20 +2710,20 @@ function overlayLabelIntoCaches(
     }
   }
   queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, (old) =>
-    old
+    old?.conversations.some((c) => c.id === id)
       ? {
           ...old,
           conversations: old.conversations.map((c) =>
-            c.id === id ? { ...c, labels: withLabel(c.labels) } : c,
+            c.id === id && isCurrent(c) ? { ...c, labels: withLabel(c.labels) } : c,
           ),
         }
       : old,
   );
   queryClient.setQueryData<Conversation | null>(["conversation-backfill", id], (old) =>
-    old ? { ...old, labels: withLabel(old.labels) } : old,
+    old && isCurrent(old) ? { ...old, labels: withLabel(old.labels) } : old,
   );
   queryClient.setQueryData<Session>(["session", id], (old) =>
-    old ? { ...old, labels: withLabel(old.labels) } : old,
+    old && isCurrent(old) ? { ...old, labels: withLabel(old.labels) } : old,
   );
 }
 

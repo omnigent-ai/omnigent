@@ -126,6 +126,7 @@ const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
   search_snippet: nullable(isString),
   parent_session_id: nullable(isString),
   project_id: nullable(isString),
+  board_revision: nullable(isString),
 };
 
 const hasSavedRowFields = hasFields(SAVED_ROW_FIELDS);

@@ -1,8 +1,10 @@
 """Conversation store — manages conversations and their items."""
 
 import hashlib
+import json
 import logging
 import math
+import secrets
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -153,6 +155,71 @@ PINNED_LABEL_KEY = "omnigent.pinned"
 # A viewer's mute (dimmed row, no notifications). Stored per-user and presented
 # under this bare key exactly like ``PINNED_LABEL_KEY``; deleted on unmute.
 MUTED_LABEL_KEY = "omnigent.muted"
+
+# The web Board's acceptance, written by session PATCH and activity writers (see
+# ``omnigent.server.session_board``); values come from ``board_acceptance_value``.
+BOARD_ACCEPTED_LABEL_KEY = "omnigent.board.accepted"
+
+
+def board_acceptance_value(revision: str | None) -> str:
+    """
+    Build a fresh acceptance label value: ``"<revision>:<write id>"``, or
+    ``":<write id>"`` for reopened work.
+
+    The work stays accepted while the stored revision is the session's current
+    :func:`board_revision`, so a later write by any server reopens it. The random
+    write id keeps any two writes from storing the same value, and marks a value
+    this protocol wrote rather than a raw label a server without it stored.
+
+    :param revision: The accepted :func:`board_revision`, or ``None`` to reopen.
+    :returns: e.g. ``"3f2a9c0d81b4e6f7:9f2c4e1a7b03"`` or ``":9f2c4e1a7b03"``.
+    """
+    return f"{revision or ''}:{secrets.token_hex(6)}"
+
+
+def is_board_acceptance_value(value: str | None) -> bool:
+    """
+    Whether an acceptance label value records an acceptance rather than a reopen.
+
+    :param value: The stored label value, or ``None`` when absent.
+    :returns: ``True`` when the value carries a revision.
+    """
+    return value is not None and value != "" and not value.startswith(":")
+
+
+def board_revision(conversation: Conversation) -> str:
+    """
+    Fingerprint the session state a web Board reviewer accepts.
+
+    Transcript appends advance ``item_revision`` and settings, title and
+    archive writes change their own fields, so the fingerprint tells those
+    apart within one ``updated_at`` second. It reads only conversation-row
+    fields, so a store can compute it inside that row's write transaction; an
+    external-session-id change (a metadata field) and a pending-input
+    replacement (which reuses its position) are therefore not distinguished
+    within a second, though both still drop an existing acceptance. Marker
+    appends advance ``item_revision`` without counting as activity, which can
+    make a review stale without new output; a store moves an existing
+    acceptance to the new revision instead (servers without the Board don't).
+
+    :param conversation: The session row.
+    :returns: A short hex digest, e.g. ``"3f2a9c0d81b4e6f7"``.
+    """
+    state = [
+        conversation.updated_at,
+        conversation.item_revision,
+        conversation.title,
+        conversation.archived,
+        conversation.reasoning_effort,
+        conversation.model_override,
+        conversation.reported_model,
+        conversation.cost_control_mode_override,
+        conversation.subagent_routing_override,
+        conversation.harness_override,
+        conversation.share_workspace_files,
+    ]
+    return hashlib.sha256(json.dumps(state).encode()).hexdigest()[:16]
+
 
 # Marks a top-level fork created as a side chat. A side chat surfaces only as a
 # Workspace-rail tab, so a conversation carrying this label is hidden from the
@@ -366,6 +433,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # A truncated fork's newest item differs; its next append recomputes it.
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
+    # Acceptance covers the source's reviewed work, not the fork's.
+    BOARD_ACCEPTED_LABEL_KEY,
 }
 
 
@@ -762,6 +831,24 @@ class ConversationStore(ABC):
         Stores with a separate public id form override this read at the storage boundary.
         """
         return self.get_conversation(conversation_id) is not None
+
+    # Off until the server wires its session_board gate, so activity writes skip
+    # Board work wherever the Board is off.
+    _board_acceptance_gate: Callable[[], bool] | None = None
+
+    def set_board_acceptance_gate(self, gate: Callable[[], bool]) -> None:
+        """
+        Read ``gate`` on each activity write to decide whether it reopens Board work.
+
+        :param gate: Whether the web Board may be on, read live; e.g. the
+            server's ``session_board`` feature.
+        """
+        self._board_acceptance_gate = gate
+
+    def board_acceptance_enabled(self) -> bool:
+        """Whether activity writes currently reopen accepted Board work."""
+        gate = self._board_acceptance_gate
+        return gate is not None and gate()
 
     def on_delete(
         self, callback: Callable[[Sequence[DeletedConversation]], None]
@@ -1638,6 +1725,26 @@ class ConversationStore(ABC):
             and the actual DB write.
         """
         ...
+
+    def accept_board_review(self, conversation_id: str, reviewed_revision: str) -> str | None:
+        """
+        Store a web Board acceptance unless the session changed since review.
+
+        Stores override this to check and write in one transaction that
+        serializes with activity writers, which reopen the acceptance label
+        (``BOARD_ACCEPTED_LABEL_KEY``) whenever they advance ``updated_at``.
+
+        :param conversation_id: The session being accepted, e.g. ``"conv_abc123"``.
+        :param reviewed_revision: The :func:`board_revision` the user reviewed.
+        :returns: The stored :func:`board_acceptance_value` of the reviewed
+            revision, or ``None`` when the session is missing or changed since review.
+        """
+        conversation = self.get_conversation(conversation_id)
+        if conversation is None or board_revision(conversation) != reviewed_revision:
+            return None
+        value = board_acceptance_value(reviewed_revision)
+        self.set_labels(conversation_id, {BOARD_ACCEPTED_LABEL_KEY: value})
+        return value
 
     @abstractmethod
     def delete_label(

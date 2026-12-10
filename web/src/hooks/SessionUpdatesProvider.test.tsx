@@ -13,6 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import {
   clearSessionTombstones,
+  isLatestLabelWrite,
+  markLabelWrite,
   useArchiveConversation,
   useConversations,
   useMoveToProject,
@@ -1007,6 +1009,161 @@ describe("SessionUpdatesProvider mute recheck", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("SessionUpdatesProvider label write in flight", () => {
+  it("keeps an in-flight label write on frames read before it committed", () => {
+    const client = new QueryClient();
+    const key = ["conversations", "", false];
+    const at = (revision: string, labels: Record<string, string> = {}) => ({
+      ...conv("conv_a"),
+      board_revision: revision,
+      labels,
+    });
+    client.setQueryData<ConversationsInfiniteData>(key, {
+      pages: [
+        {
+          data: [at("rev_a", { accepted: "1" })],
+          first_id: "conv_a",
+          last_id: "conv_a",
+          has_more: false,
+        },
+      ],
+      pageParams: [undefined],
+    });
+    markLabelWrite("conv_a", {
+      key: "accepted",
+      before: undefined,
+      value: "1",
+      boardRevision: "rev_a",
+      updatedAt: 0,
+    });
+    renderProvider(client, ["/"]);
+    const labels = () =>
+      client.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data[0].labels;
+
+    act(() => frameHandler()({ type: "changed", items: [{ ...at("rev_a"), title: "Late" }] }));
+    expect(labels()).toEqual({ accepted: "1" });
+    // Newer activity is the server's answer, not a stale read.
+    act(() => frameHandler()({ type: "changed", items: [at("rev_b")] }));
+    expect(labels()).toEqual({});
+  });
+
+  it.each([
+    // A server that reuses values ends the write.
+    ["the replaced value, after a confirming frame", ["101", ""], false],
+    // Values never repeat, so lagging list reads show the latest write instead.
+    ["another write's value", [":elsewhere"], true],
+    ["another write's value, after a confirming frame", ["101", ":elsewhere"], true],
+  ])("lets frames after a label write landed show %s", async (_case, frames, tracked) => {
+    const client = new QueryClient();
+    const key = ["conversations", "", false];
+    const at = (accepted: string) => ({
+      ...conv("conv_a"),
+      board_revision: "rev_a",
+      labels: { accepted },
+    });
+    client.setQueryData<ConversationsInfiniteData>(key, {
+      pages: [{ data: [at("101")], first_id: "conv_a", last_id: "conv_a", has_more: false }],
+      pageParams: [undefined],
+    });
+    // This tab's Accept of a once-reopened session landed; another tab then reopened it.
+    const accept = {
+      key: "accepted",
+      before: "",
+      value: "101",
+      boardRevision: "rev_a",
+      updatedAt: 0,
+      landed: true,
+    };
+    markLabelWrite("conv_a", accept);
+    renderProvider(client, ["/"]);
+
+    for (const [index, accepted] of frames.entries())
+      act(() =>
+        frameHandler()({ type: "changed", items: [{ ...at(accepted), title: `Frame ${index}` }] }),
+      );
+    expect(client.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data[0].labels).toEqual({
+      accepted: frames.at(-1),
+    });
+    expect(isLatestLabelWrite("conv_a", accept)).toBe(tracked);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [at("")],
+          first_id: "conv_a",
+          last_id: "conv_a",
+          has_more: false,
+        }),
+      })),
+    );
+    const { result } = renderHook(() => useConversations("", false), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={new QueryClient()}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    // A lagging list read still showing the replaced value takes the latest frame's.
+    expect(result.current.data!.pages[0].data[0].labels).toEqual({ accepted: frames.at(-1) });
+  });
+
+  it("keeps a landed label write on list reads after a frame read before it committed", async () => {
+    const client = new QueryClient();
+    const accept = {
+      key: "accepted",
+      before: "",
+      value: "101",
+      boardRevision: "rev_a",
+      updatedAt: 0,
+      landed: true,
+    };
+    const at = (accepted: string) => ({
+      ...conv("conv_a"),
+      board_revision: "rev_a",
+      labels: { accepted },
+    });
+    const key = ["conversations", "", false];
+    client.setQueryData<ConversationsInfiniteData>(key, {
+      pages: [{ data: [at("101")], first_id: "conv_a", last_id: "conv_a", has_more: false }],
+      pageParams: [undefined],
+    });
+    markLabelWrite("conv_a", accept);
+    renderProvider(client, ["/"]);
+    const labels = () =>
+      client.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data[0].labels;
+
+    // A frame read just before the Accept committed, delivered after its response.
+    act(() => frameHandler()({ type: "changed", items: [{ ...at(""), title: "Late" }] }));
+    expect(labels()).toEqual({ accepted: "101" });
+    expect(isLatestLabelWrite("conv_a", accept)).toBe(true);
+    // A list index that has not caught up with the Accept yet.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [at("")],
+          first_id: "conv_a",
+          last_id: "conv_a",
+          has_more: false,
+        }),
+      })),
+    );
+    const { result } = renderHook(() => useConversations("", false), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={new QueryClient()}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.data!.pages[0].data[0].labels).toEqual({ accepted: "101" });
+    // A frame from newer activity is the server's answer, not a stale read.
+    act(() => frameHandler()({ type: "changed", items: [{ ...at(""), board_revision: "rev_b" }] }));
+    expect(labels()).toEqual({ accepted: "" });
   });
 });
 

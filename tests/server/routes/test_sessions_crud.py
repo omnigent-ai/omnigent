@@ -148,18 +148,28 @@ async def test_failed_child_create_is_released_from_its_runner(
     assert runner.lookups[-1] == (child_id, "parent-runner", True)
 
 
+@pytest.mark.parametrize("board_acceptance", [None, "1700000101", ""])
 async def test_native_clear_replacement_keeps_creating_surface(
     client: httpx.AsyncClient,
     db_uri: str,
+    board_acceptance: str | None,
 ) -> None:
-    """A runner-side ``/clear`` replacement keeps the desktop session's surface."""
+    """A runner-side ``/clear`` replacement keeps the desktop session's surface.
+
+    The hook copies every label, including a Board acceptance from an accepted
+    or reopened source; the replacement is created and starts unaccepted."""
     from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.stores.conversation_store import BOARD_ACCEPTED_LABEL_KEY
     from omnigent.telemetry.request_headers import client_user_agent
 
     store = SqlAlchemyConversationStore(db_uri)
     client.headers["X-Omnigent-Client"] = "desktop"
     agent = await create_test_agent(client, name="clear-surface")
+    if board_acceptance is not None:
+        store.set_labels(agent["_session_id"], {BOARD_ACCEPTED_LABEL_KEY: board_acceptance})
     old = (await client.get(f"/v1/sessions/{agent['_session_id']}")).json()
+    if board_acceptance is not None:
+        assert old["labels"][BOARD_ACCEPTED_LABEL_KEY] == board_acceptance
     assert old["labels"][CLIENT_SURFACE_LABEL_KEY] == "desktop"
     del client.headers["X-Omnigent-Client"]
 
@@ -171,6 +181,7 @@ async def test_native_clear_replacement_keeps_creating_surface(
     replacement = store.get_conversation(response.json()["id"])
     assert replacement is not None
     assert replacement.labels[CLIENT_SURFACE_LABEL_KEY] == "desktop"
+    assert BOARD_ACCEPTED_LABEL_KEY not in replacement.labels
 
     # A non-Omnigent caller can't claim a surface through the body label; curl is main's web.
     response = await client.post("/v1/sessions", json=body, headers={"User-Agent": "curl/8"})
@@ -1577,6 +1588,203 @@ async def test_patch_session_pins_and_unpins(
     conv = conv_store.get_conversation(session_id)
     assert conv is not None
     assert user_key not in conv.labels
+
+
+@pytest.fixture()
+def board_on(app: Any) -> None:
+    """Turn on the session Board, which gates acceptance writes."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_board"})
+
+
+async def _listed_session(client: httpx.AsyncClient, session_id: str) -> dict:
+    resp = await client.get("/v1/sessions")
+    assert resp.status_code == 200, resp.text
+    return next(row for row in resp.json()["data"] if row["id"] == session_id)
+
+
+@pytest.mark.usefixtures("board_on")
+async def test_patch_board_acceptance_stores_the_revision_and_keeps_activity_time(
+    client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+) -> None:
+    """The web Board sends the listed ``board_revision`` it reviewed; the server
+    stores that revision with a write id in ``omnigent.board.accepted``.
+    Writing or clearing that label must not count as session activity."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversation
+
+    # Age the row so a same-second bump can't hide a regression.
+    reviewed_at = 1_700_000_000
+    with make_managed_session_maker(get_or_create_engine(db_uri))() as session:
+        session.execute(
+            update(SqlConversation)
+            .where(SqlConversation.id == session_id)
+            .values(updated_at=reviewed_at)
+        )
+        session.commit()
+    reviewed = await _listed_session(client, session_id)
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {"omnigent.board.accepted": reviewed["board_revision"]}},
+    )
+    assert resp.status_code == 200, resp.text
+    accepted = resp.json()["labels"]["omnigent.board.accepted"]
+    assert accepted.startswith(f"{reviewed['board_revision']}:")
+    assert accepted != reviewed["board_revision"]
+    row = await _listed_session(client, session_id)
+    assert row["labels"]["omnigent.board.accepted"] == accepted
+    assert row["updated_at"] == reviewed_at
+    assert row["board_revision"] == reviewed["board_revision"]
+
+    # Reopening stores a revisionless value without bumping the activity time either.
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {"omnigent.board.accepted": ""}},
+    )
+    assert resp.status_code == 200, resp.text
+    reopened = resp.json()["labels"]["omnigent.board.accepted"]
+    assert reopened.startswith(":")
+    row = await _listed_session(client, session_id)
+    assert row["labels"]["omnigent.board.accepted"] == reopened
+    assert row["updated_at"] == reviewed_at
+
+
+@pytest.mark.usefixtures("board_on")
+async def test_activity_after_board_acceptance_reopens_it(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """A rename after Accept reopens the acceptance in its own write (the store
+    tests cover a delayed writer and same-second output)."""
+    reviewed = await _listed_session(client, session_id)
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {"omnigent.board.accepted": reviewed["board_revision"]}},
+    )
+    assert resp.status_code == 200, resp.text
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"title": "Renamed after accept"})
+    assert resp.status_code == 200, resp.text
+
+    row = await _listed_session(client, session_id)
+    assert row["labels"]["omnigent.board.accepted"].startswith(":")
+
+
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_new_session_starts_without_a_seeded_board_acceptance(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    transport: str,
+) -> None:
+    """A new session has had no review, so a copied acceptance label is dropped,
+    whether created from a stored agent or with an uploaded bundle."""
+    from tests._helpers.session import post_session_bundle
+    from tests.server.helpers import build_agent_bundle
+
+    labels = {"omnigent.board.accepted": "9999999999:copied", "kept": "yes"}
+    if transport == "json":
+        agent = await create_test_agent(client, name="board-seed")
+        resp = await client.post("/v1/sessions", json={"agent_id": agent["id"], "labels": labels})
+    else:
+        resp = await post_session_bundle(
+            client.post,
+            "/v1/sessions",
+            build_agent_bundle(name="board_seed"),
+            metadata={"labels": labels},
+        )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    created = SqlAlchemyConversationStore(db_uri).get_conversation(
+        body.get("session_id", body.get("id"))
+    )
+    assert created is not None
+    assert created.labels["kept"] == "yes"
+    assert "omnigent.board.accepted" not in created.labels
+
+
+@pytest.mark.usefixtures("board_on")
+async def test_board_acceptance_must_be_its_own_request(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """Mixed with other changes, an Accept could half-apply, so it is refused whole."""
+    current = await _listed_session(client, session_id)
+    accept = {"omnigent.board.accepted": current["board_revision"]}
+    for body in (
+        {"title": "Renamed", "labels": accept},
+        {"labels": {**accept, "other": "x"}},
+    ):
+        resp = await client.patch(f"/v1/sessions/{session_id}", json=body)
+        assert resp.status_code == 400, resp.text
+    row = await _listed_session(client, session_id)
+    assert row.get("title") == current.get("title")
+    assert "other" not in row["labels"]
+
+
+@pytest.mark.usefixtures("board_on")
+async def test_board_acceptance_of_a_stale_review_is_refused(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """Accepting a revision the session has moved past is a conflict."""
+    reviewed = await _listed_session(client, session_id)
+    resp = await client.patch(f"/v1/sessions/{session_id}", json={"title": "Changed"})
+    assert resp.status_code == 200, resp.text
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {"omnigent.board.accepted": reviewed["board_revision"]}},
+    )
+    assert resp.status_code == 409, resp.text
+    row = await _listed_session(client, session_id)
+    assert "omnigent.board.accepted" not in row["labels"]
+
+
+def test_activity_reopens_board_work_wherever_the_board_may_be_on(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """Activity writes run outside any viewer's scope, so a per-user rollout whose
+    ambient ``enabled`` reads off must still reopen accepted work."""
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False
+
+    store = SqlAlchemyConversationStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=store,
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    )
+    assert not store.board_acceptance_enabled()
+    app.state.feature_flags = PerUserFlags()
+    assert store.board_acceptance_enabled()
+
+
+async def test_board_acceptance_is_refused_while_the_board_is_off(
+    client: httpx.AsyncClient,
+    session_id: str,
+) -> None:
+    """The default-off Board stores no acceptance, so activity never has one to reopen."""
+    reviewed = await _listed_session(client, session_id)
+    for value in (reviewed["board_revision"], ""):
+        resp = await client.patch(
+            f"/v1/sessions/{session_id}", json={"labels": {"omnigent.board.accepted": value}}
+        )
+        assert resp.status_code == 403, resp.text
+    row = await _listed_session(client, session_id)
+    assert "omnigent.board.accepted" not in row["labels"]
 
 
 async def test_archiving_clears_the_callers_pin(

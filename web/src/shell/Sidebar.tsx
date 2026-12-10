@@ -124,6 +124,7 @@ import {
   SmilePlusIcon,
   SquareIcon,
   SquareCheckIcon,
+  SquareKanbanIcon,
   Trash2Icon,
   UserRoundIcon,
   UsersIcon,
@@ -714,6 +715,7 @@ interface SidebarProps {
 function useActiveNavItem(): {
   isNewChatPage: boolean;
   isInboxPage: boolean;
+  isBoardPage: boolean;
   isCanvasPage: boolean;
   isTasksPage: boolean;
   isWorkflowsPage: boolean;
@@ -735,6 +737,7 @@ function useActiveNavItem(): {
   const leaf = segments.at(-1);
   const isExtensionRoute = extensionPathParts(location.pathname) !== null;
   const isInboxPage = !isExtensionRoute && leaf === "inbox";
+  const isBoardPage = !isExtensionRoute && leaf === "board";
   const isCanvasPage =
     !isExtensionRoute && isCanvasPathname(location.pathname, rebasePath("/canvas"));
   // True for both /tasks (list) and /tasks/:taskId (detail). Basename-agnostic:
@@ -759,6 +762,7 @@ function useActiveNavItem(): {
     projectHomeName == null &&
     (gridId == null || !isFeatureEnabled(serverInfo, "grid_sessions_display_ui")) &&
     !isInboxPage &&
+    !isBoardPage &&
     !isCanvasPage &&
     !isTasksPage &&
     !isWorkflowsPage &&
@@ -777,6 +781,7 @@ function useActiveNavItem(): {
   return {
     isNewChatPage,
     isInboxPage,
+    isBoardPage,
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
@@ -958,6 +963,7 @@ function SidebarImpl({
   const usagePageEnabled = navDestinations.usage.enabled;
   const workflowsPageEnabled = isFeatureEnabled(serverInfo, "workflows");
   const canvasEnabled = navDestinations.canvas.enabled;
+  const boardEnabled = isFeatureEnabled(serverInfo, "session_board");
   const [selectionMode, setSelectionMode] = useState(false);
   // Which rows the current selection targets: the flat "Sessions" list, or the
   // sessions nested inside project folders. Set when selection mode is entered
@@ -1240,6 +1246,7 @@ function SidebarImpl({
   const {
     isNewChatPage: isNewChatRoute,
     isInboxPage,
+    isBoardPage,
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
@@ -1993,6 +2000,17 @@ function SidebarImpl({
                 </Link>
               </Button>
               <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />
+              {boardEnabled && (
+                <PrimaryNavLink
+                  to="/board"
+                  label="Board"
+                  icon={SquareKanbanIcon}
+                  active={isBoardPage}
+                  onClick={onNavClick}
+                  componentId="sidebar.board"
+                  testId="board-nav"
+                />
+              )}
               {canvasEnabled && (
                 <PrimaryNavLink
                   to={navDestinations.canvas.to}

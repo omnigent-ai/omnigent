@@ -61,6 +61,7 @@ class Feature(StrEnum):
     SESSION_OVERVIEW = "session_overview"
     PROJECT_KANBAN = "project_kanban"
     VEGA_LITE_CHARTS = "vega_lite_charts"
+    SESSION_BOARD = "session_board"
     PROJECT_REPOSITORY_CREATION = "project_repository_creation"
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
     WORKSPACE_API_SERVER_ACCESS = "workspace_api_server_access"
@@ -427,6 +428,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.VEGA_LITE_CHARTS,
         description="Draw Vega-Lite specs from agents as interactive charts in chat and files",
+        owner="web",
+        review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_BOARD,
+        description="Web Board page: your sessions in columns by work state, with an accept gate",
         owner="web",
         review_by_release="0.27.0",
     ),

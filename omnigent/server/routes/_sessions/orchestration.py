@@ -440,6 +440,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
+from omnigent.server.session_board import drop_board_acceptance_seed
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_level_cap import (
@@ -488,6 +489,7 @@ from omnigent.stores.conversation_store import (
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
+    board_revision,
     muted_label_key,
     muted_labels,
     pinned_label_key,
@@ -1537,6 +1539,7 @@ def _build_session_list_item(
         project_id=conv.project_id,
         pull_request=pull_request,
         pull_requests_synced=pull_requests_synced,
+        board_revision=board_revision(conv),
     )
 
 
@@ -13719,6 +13722,7 @@ async def _create_session_from_existing_agent(
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
     _scope_muted_label_seed(body.labels, user_id)
+    drop_board_acceptance_seed(body.labels)
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
