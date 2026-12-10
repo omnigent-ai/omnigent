@@ -7,7 +7,11 @@ import { authenticatedFetch } from "@/lib/identity";
 import { muteReadMarker, reconcileMuteLabel } from "@/lib/sessionMute";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
-import { findCachedListRow, LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
+import {
+  findCachedListRow,
+  LIST_ROW_QUERY_ROOTS,
+  sessionReadPatches,
+} from "@/lib/sessionListCache";
 
 // Only GET outcomes establish readability; optimistic row writes cannot change it.
 const sessionReadOutcomes = new WeakMap<object, boolean>();
@@ -37,6 +41,8 @@ export async function fetchConversationById(
     .find({ queryKey: ["conversation-backfill", id], exact: true });
   const generation = query ? (sessionReadGenerations.get(query) ?? 0) + 1 : 0;
   if (query) sessionReadGenerations.set(query, generation);
+  const streamed = query?.meta?.sessionUpdates ? ({} as Partial<Conversation>) : undefined;
+  if (query) sessionReadPatches.set(query, streamed);
   const recordOutcome = (readable: boolean) => {
     if (query && sessionReadGenerations.get(query) === generation) {
       sessionReadOutcomes.set(query, readable);
@@ -85,6 +91,7 @@ export async function fetchConversationById(
       archived: wire.archived ?? false,
       parent_session_id: wire.parent_session_id ?? null,
       project_id: wire.project_id ?? null,
+      ...streamed,
     },
     readMarker,
   );

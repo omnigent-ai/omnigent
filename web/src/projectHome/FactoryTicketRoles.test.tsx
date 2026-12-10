@@ -554,90 +554,127 @@ it("keeps file context denied through optimistic mute and rollback until a GET s
   client.clear();
 });
 
-// A cancelled GET can finish after a newer denial and strand the panel and poll.
-it("ignores a cancelled older success after a newer denial and keeps polling", async () => {
-  vi.useFakeTimers();
-  vi.stubGlobal("WebSocket", CardSocket);
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const id = "card-session";
-  const key = ["conversation-backfill", id];
-  const row = {
-    id,
-    object: "conversation",
-    title: "Cached session",
-    created_at: 1,
-    updated_at: 1,
-    labels: {},
-    permission_level: 100,
-    status: "idle",
-  };
-  client.setQueryData(key, row, { updatedAt: 0 });
-  client.setQueryData(["conversations", "", false], {
-    pages: [{ data: [row], first_id: id, last_id: id, has_more: false }],
-    pageParams: [undefined],
-  });
-  let reads = 0;
-  let finishOld!: (response: Response) => void;
-  vi.stubGlobal("fetch", async (input: string | Request) => {
-    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
-    if (url.pathname !== `/v1/sessions/${id}`) return new Response("{}");
-    reads++;
-    if (reads === 1) {
-      return new Promise<Response>((resolve) => {
-        finishOld = resolve;
-      });
+// Streamed patches must neither starve validation nor authorize a cancelled older success.
+it.each([false, true])(
+  "preserves validation and polling (continuous frames: %s)",
+  async (continuous) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", CardSocket);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const id = "card-session";
+    const key = ["conversation-backfill", id];
+    const row = {
+      id,
+      object: "conversation",
+      title: "Cached session",
+      created_at: 1,
+      updated_at: 1,
+      labels: {},
+      permission_level: 100,
+      status: "idle",
+    };
+    if (!continuous) client.setQueryData(key, row, { updatedAt: 0 });
+    client.setQueryData(["conversations", "", false], {
+      pages: [{ data: continuous ? [] : [row], first_id: id, last_id: id, has_more: false }],
+      pageParams: [undefined],
+    });
+    let reads = 0;
+    let finishOld!: (response: Response) => void;
+    vi.stubGlobal("fetch", async (input: string | Request) => {
+      const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+      if (url.pathname !== `/v1/sessions/${id}`) return new Response("{}");
+      reads++;
+      if (continuous) {
+        const snapshot = { ...row, archived: false };
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(new Response(JSON.stringify(snapshot))), 6_000);
+        });
+      }
+      if (reads === 1) {
+        return new Promise<Response>((resolve) => {
+          finishOld = resolve;
+        });
+      }
+      return new Response("{}", { status: 403 });
+    });
+    function App() {
+      return (
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/projects/Demo"]}>
+            <SessionUpdatesProvider>
+              <Readable />
+            </SessionUpdatesProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
     }
-    return new Response("{}", { status: 403 });
-  });
-  function App() {
-    return (
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/projects/Demo"]}>
-          <SessionUpdatesProvider>
-            <Readable />
-          </SessionUpdatesProvider>
-        </MemoryRouter>
-      </QueryClientProvider>
-    );
-  }
-  await pollingPolicy(true);
-  const view = render(<App />);
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(300);
-  });
-  expect(reads).toBe(1);
-  const socket = CardSocket.instances.at(-1)!;
-  await act(async () => {
-    await client.cancelQueries({ queryKey: key });
-    await client.refetchQueries({ queryKey: key });
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(reads).toBe(2);
-  expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
-  await act(async () => {
-    finishOld(new Response(JSON.stringify(row)));
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  view.rerender(<App />);
-  expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
-  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
-  await act(async () => {
-    // A normal cache patch clears the query error, but cannot authorize reads.
-    socket.open();
-    socket.emit({ type: "snapshot", items: [{ ...row, status: "running" }] });
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(client.getQueryState(key)?.error).toBeNull();
-  expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
-  const beforeFallback = reads;
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(30_010);
-  });
-  expect(reads).toBe(beforeFallback + 1);
-  expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
-  view.unmount();
-  client.clear();
-});
+    await pollingPolicy(true);
+    const view = render(<App />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(reads).toBe(1);
+    const socket = CardSocket.instances.at(-1)!;
+    if (continuous) {
+      await act(async () => {
+        socket.open();
+        socket.emit({ type: "snapshot", items: [row] });
+      });
+      const frame = { ...row, archived: true, status: "running", title: "Streamed title" };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(4_000);
+        socket.emit({ type: "changed", items: [frame] });
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+      expect
+        .soft(client.getQueryData(key))
+        .toMatchObject({ archived: true, status: "running", title: "Streamed title" });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+        socket.emit({ type: "changed", items: [{ ...frame, title: "Second frame" }] });
+        await vi.advanceTimersByTimeAsync(4_000);
+        socket.emit({ type: "changed", items: [{ ...frame, title: "Third frame" }] });
+      });
+      expect(reads).toBe(1);
+      expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+      expect(client.getQueryData(key)).toMatchObject({ archived: true, title: "Third frame" });
+      view.unmount();
+      client.clear();
+      return;
+    }
+    await act(async () => {
+      await client.cancelQueries({ queryKey: key });
+      await client.refetchQueries({ queryKey: key });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(reads).toBe(2);
+    expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
+    await act(async () => {
+      finishOld(new Response(JSON.stringify(row)));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    view.rerender(<App />);
+    expect(client.getQueryState(key)?.error?.message).toMatch(/^403/);
+    expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    await act(async () => {
+      // A normal cache patch clears the query error, but cannot authorize reads.
+      socket.open();
+      socket.emit({ type: "snapshot", items: [{ ...row, status: "running" }] });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(client.getQueryState(key)?.error).toBeNull();
+    expect.soft(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    const beforeFallback = reads;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_010);
+    });
+    expect(reads).toBe(beforeFallback + 1);
+    expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+    view.unmount();
+    client.clear();
+  },
+);
 
 // A freshly remembered row has no GET provenance when a previously null id activates.
 it("validates a freshly remembered session immediately when its id activates", async () => {
