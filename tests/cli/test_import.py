@@ -206,6 +206,47 @@ def test_import_command_retries_from_the_last_compaction_when_rejected_as_too_la
     assert resent["external_session_id"] == session_id
 
 
+@pytest.mark.parametrize("batch", [False, True], ids=["session", "batch"])
+@respx.mock
+def test_import_command_notes_a_session_cut_to_fit_the_import_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch: bool
+) -> None:
+    """A thread the loader cuts to fit the item cap gets the same note as a refused body."""
+    from omnigent.session_import import local as local_import
+
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+    session_id = "019e96aa-0be2-7343-8d3b-6f914d60936c"
+    rollout = CodexRollout(session_id, cwd="/repo")
+    rollout.turn(1, "before compaction", "answer 1")
+    rollout.append(
+        "compacted",
+        {"message": "summary", "replacement_history": [codex_message("user", "summary")]},
+    )
+    rollout.turn(2, "after compaction", "answer 2")
+    rollout.write(
+        tmp_path / ".codex" / "sessions" / "2026" / "10" / "02" / f"rollout-x-{session_id}.jsonl"
+    )
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_cut", "status": "imported", "item_count": 3}
+        )
+    )
+
+    selector = ["--last", "1"] if batch else ["--session", session_id]
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "codex", *selector],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "only its history from the last compaction onward" in result.output
+    posted = json.loads(route.calls.last.request.content)["items"]
+    assert [item["type"] for item in posted] == ["compaction", "message", "message"]
+
+
 @respx.mock
 def test_import_command_sends_force_override(tmp_path: Path) -> None:
     """The force flag asks the server to replace the previous source import."""

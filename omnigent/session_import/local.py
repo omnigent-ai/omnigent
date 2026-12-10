@@ -1101,16 +1101,17 @@ def load_codex_session(
     items, workspace = _codex_items_from_records(
         chain(inherited, [] if first is None else [first], own_records)
     )
-    items = _codex_items_within_import_cap(items)
-    if not items:
+    capped = _codex_items_within_import_cap(items)
+    if not capped:
         raise SessionImportNotFoundError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="codex",
         external_session_id=session_id,
         workspace=workspace,
-        items=tuple(items),
+        items=tuple(capped),
         native_title=_codex_native_title(home, session_id, thread_row),
         archived=_codex_thread_archived(home, thread_row, rollout_path),
+        trimmed=len(capped) < len(items),
     )
 
 
