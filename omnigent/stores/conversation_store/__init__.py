@@ -277,6 +277,14 @@ CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 # Server-owned: creation has reserved the role but can still roll back.
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
+PROJECT_IDENTITY_RESTART_LABEL_KEY = "omnigent.project_identity_restart"
+
+
+def project_identity_restart_claim_is_active(value: str | None) -> bool:
+    timestamp = value.partition(":")[0] if value else ""
+    return timestamp.isdecimal() and time.time() - int(timestamp) < 180
+
+
 FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
 FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
@@ -318,6 +326,7 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.last_context_window",
         "omnigent.startup",
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        PROJECT_IDENTITY_RESTART_LABEL_KEY,
     }
 )
 

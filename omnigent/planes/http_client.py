@@ -20,10 +20,13 @@ from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
+    ROLE_SESSION_RESTART_PATH,
     PlaneError,
     RoleSessionAuthority,
     RoleSessionReply,
     RoleSessionRequest,
+    RoleSessionRestartReply,
+    RoleSessionRestartRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
     TurnDeliveryReply,
@@ -189,6 +192,87 @@ class HttpRoleSessions(_HttpPlaneClient):
         """Keep the unused session until a remote discard endpoint is available."""
         _record_kept_role_session()
         _logger.debug("Remote discard is unavailable; keeping role session %s", session_id)
+
+    async def restart(self, request: RoleSessionRestartRequest) -> RoleSessionRestartReply:
+        if self._clock() < self._auth_retry_at:
+            raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
+        if request.authority is None:
+            request = request.model_copy(update={"authority": RoleSessionAuthority.capture()})
+        headers = (
+            {OMNIGENT_SLICE_KEY_HEADER: request.host_id} if request.host_id is not None else {}
+        )
+        try:
+            async with asyncio.timeout(65):
+                for attempt in range(2):
+                    try:
+                        response = await self._client.post(
+                            ROLE_SESSION_RESTART_PATH,
+                            json=request.model_dump(),
+                            headers=headers,
+                            timeout=65,
+                        )
+                    except httpx.RequestError:
+                        break
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        break
+                    if not isinstance(body, dict):
+                        break
+                    if response.status_code == 400:
+                        if (
+                            body.get("code") == ErrorCode.WRONG_REPLICA
+                            and body.get("slice_key_header") == OMNIGENT_SLICE_KEY_HEADER
+                            and "slice_key" in body
+                            and (body["slice_key"] is None or isinstance(body["slice_key"], str))
+                        ):
+                            headers = (
+                                {OMNIGENT_SLICE_KEY_HEADER: body["slice_key"]}
+                                if body["slice_key"] is not None
+                                else {}
+                            )
+                            if attempt == 0:
+                                continue
+                        break
+                    if response.status_code == 401 and body.get("code") == "account_revoked":
+                        raise OmnigentError(
+                            "Account authority has been revoked", code=ErrorCode.UNAUTHORIZED
+                        )
+                    if response.status_code in (401, 403):
+                        self._auth_retry_at = self._clock() + 60.0
+                        raise OmnigentError(
+                            "Plane authentication failed", code=ErrorCode.FORBIDDEN
+                        )
+                    if response.status_code == 200:
+                        try:
+                            return RoleSessionRestartReply.model_validate(body)
+                        except ValidationError:
+                            break
+                    if (
+                        response.status_code in (404, 405)
+                        and response.headers.get(PLANE_API_HEADER)
+                        and (response.status_code == 405 or body.get("code") == "not_found")
+                    ):
+                        raise OmnigentError(
+                            "The session plane is too old to restart role sessions",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if response.status_code in (404, 409, 422, 503):
+                        code = {
+                            404: ErrorCode.NOT_FOUND,
+                            409: ErrorCode.CONFLICT,
+                            422: ErrorCode.INVALID_INPUT,
+                            503: ErrorCode.RUNNER_UNAVAILABLE,
+                        }[response.status_code]
+                        if isinstance(body.get("message"), str):
+                            raise OmnigentError(body["message"], code=code)
+                    break
+        except TimeoutError:
+            pass
+        raise OmnigentError(
+            "The role session restart outcome is unknown; check it before retrying",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
 
     async def _require_delegation_support(
         self, headers: dict[str, str], *, recovering: bool

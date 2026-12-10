@@ -14,7 +14,9 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.planes.api import (
     PLANE_API_HEADER,
     PLANE_API_VERSION,
+    RoleSessionAuthority,
     RoleSessionRequest,
+    RoleSessionRestartRequest,
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import HttpTurnDelivery
@@ -35,6 +37,12 @@ TOKEN = "plane-test-token"
 PROJECT = "a" * 32
 WORKSPACE = 41
 FIXTURE_HASHES = {
+    "restart-role-session.reply.json": (
+        "6d8821a05536e4832ecfa718ae916a23b9be382b02a1eb00e1dfe6b67ff1266c"
+    ),
+    "restart-role-session.request.json": (
+        "138ad268cf6651beddb51a8eb288c5358912113fdc9e3b5c8ce0f0a13969bd35"
+    ),
     "role-created.request.json": (
         "509cfa78d832d93fa9476cfd4d3a903170ab0f419a3b0240e014626758cb08b8"
     ),
@@ -211,6 +219,7 @@ async def test_delivery_acceptance_grid(
         "/internal/v1/turns/withdraw-forwards",
         "/internal/v1/role-sessions",
         "/internal/v1/role-sessions/delegated",
+        "/internal/v1/role-sessions/restart",
     ],
 )
 async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, path: str) -> None:
@@ -278,6 +287,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                     "user_id": None,
                     "session_id": "d" * 32,
                     "binding_id": "e" * 32,
+                    "started_by": None,
                 },
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
@@ -547,7 +557,7 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
 
 def test_v1_wire_fixtures_are_immutable() -> None:
     # Keep old-wire bytes fixed; breaking edits belong in a new version directory.
-    for prefix in ("turn-", "role-", "withdraw-"):
+    for prefix in ("turn-", "role-", "restart-", "withdraw-"):
         assert_fixture_hashes(
             prefix,
             {name: digest for name, digest in FIXTURE_HASHES.items() if name.startswith(prefix)},
@@ -722,6 +732,75 @@ async def test_role_transport_failure_grid_preserves_the_claim(
         elif failure == "delegation-malformed":
             assert probes == 1
     assert attempts == [request.start_key] * budget
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer,budget,expected",
+    [
+        ("old", 1, ErrorCode.INVALID_INPUT),
+        ("rerouted", 2, None),
+        ("lost", 1, ErrorCode.RUNNER_UNAVAILABLE),
+    ],
+)
+async def test_restart_transport_refuses_old_peers_and_only_reroutes_safe_misses(
+    peer: str, budget: int, expected: str | None
+) -> None:
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.planes.http_client import HttpRoleSessions
+
+    attempts: list[httpx.Request] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        if peer == "lost":
+            raise httpx.ReadTimeout("Restart acknowledgement lost", request=request)
+        if peer == "old":
+            return httpx.Response(
+                404,
+                headers={PLANE_API_HEADER: "1.2"},
+                json={"code": "not_found", "message": "Plane route not found"},
+            )
+        if len(attempts) == 1:
+            return httpx.Response(
+                400,
+                json={
+                    "code": ErrorCode.WRONG_REPLICA,
+                    "message": "Wrong replica",
+                    "slice_key_header": OMNIGENT_SLICE_KEY_HEADER,
+                    "slice_key": "f" * 32,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"session_id": "c" * 32, "restarted": True, "recovered": False},
+        )
+
+    body = RoleSessionRestartRequest(
+        workspace_id=WORKSPACE,
+        project_id=PROJECT,
+        identity_id="b" * 32,
+        session_id="c" * 32,
+        host_id="d" * 32,
+        runner_id="e" * 32,
+        user_id=None,
+        started_by=None,
+        authority=RoleSessionAuthority(user_id="owner@example.com", generation=None),
+    )
+    async with HttpRoleSessions(token=TOKEN, transport=httpx.MockTransport(server)) as client:
+        if expected is None:
+            assert (await client.restart(body)).restarted
+        else:
+            with pytest.raises(OmnigentError) as error:
+                await client.restart(body)
+            assert error.value.code == expected
+    assert len(attempts) == budget
+    assert attempts[0].headers[OMNIGENT_SLICE_KEY_HEADER] == body.host_id
+    payload = json.loads(attempts[0].content)
+    assert payload["user_id"] is None and payload["started_by"] is None
+    assert payload["authority"]["generation"] is None
+    if peer == "rerouted":
+        assert attempts[1].headers[OMNIGENT_SLICE_KEY_HEADER] == "f" * 32
 
 
 async def _queue_forward(inputs: ManagedStartupInputs, session_id: str, binding: str) -> str:

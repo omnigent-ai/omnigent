@@ -21,8 +21,10 @@ from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
+    ROLE_SESSION_RESTART_PATH,
     PlaneError,
     RoleSessionRequest,
+    RoleSessionRestartRequest,
     SessionEventsRequest,
     TurnDeliveryReply,
     TurnDeliveryRequest,
@@ -77,7 +79,11 @@ def _create_internal_app(
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
         if not factory_may_be_enabled(owner_app.state.feature_flags):
-            if request.url.path.rstrip("/") in (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH):
+            if request.url.path.rstrip("/") in (
+                ROLE_SESSION_PATH,
+                DELEGATED_ROLE_SESSION_PATH,
+                ROLE_SESSION_RESTART_PATH,
+            ):
                 return _error(503, "retry", "Role session creation is unavailable")
             if disabled_is_gone:
                 return _error(404, "gone", "Factory delivery is disabled")
@@ -90,7 +96,11 @@ def _create_internal_app(
 
     @app.exception_handler(Exception)
     async def unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        if _request.url.path.rstrip("/") in (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH):
+        if _request.url.path.rstrip("/") in (
+            ROLE_SESSION_PATH,
+            DELEGATED_ROLE_SESSION_PATH,
+            ROLE_SESSION_RESTART_PATH,
+        ):
             _logger.error("Session-plane request failed")
             return _error(503, "retry", "Plane request is unavailable")
         _logger.error("%s failed", operation)
@@ -98,7 +108,11 @@ def _create_internal_app(
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        if _request.url.path.rstrip("/") in (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH):
+        if _request.url.path.rstrip("/") in (
+            ROLE_SESSION_PATH,
+            DELEGATED_ROLE_SESSION_PATH,
+            ROLE_SESSION_RESTART_PATH,
+        ):
             return _error(422, "invalid", "Invalid plane request")
         return _error(422, "invalid", f"Invalid {operation.lower()} request")
 
@@ -180,6 +194,39 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     async def delegated_role_support() -> dict[str, bool]:
         return {"starter_authority": True}
 
+    async def run_role_action(request: Request, action: Any) -> Any:
+        try:
+            return await action()
+        except WrongReplicaError as exc:
+            from omnigent.server.app import _wrong_replica_error_body
+
+            return JSONResponse(_wrong_replica_error_body(request, exc), status_code=400)
+        except OmnigentError as exc:
+            status, code = {
+                ErrorCode.UNAUTHORIZED: (401, "account_revoked"),
+                ErrorCode.NOT_FOUND: (404, "gone"),
+                ErrorCode.CONFLICT: (409, "conflict"),
+                ErrorCode.INVALID_INPUT: (422, "invalid"),
+                ErrorCode.FORBIDDEN: (422, "invalid"),
+                ErrorCode.RUNNER_UNAVAILABLE: (503, "retry"),
+            }.get(exc.code, (503, "retry"))
+            return _error(status, code, exc.message)
+
+    @app.post(ROLE_SESSION_RESTART_PATH)
+    async def restart_role_session(request: Request, body: RoleSessionRestartRequest) -> Any:
+        with (
+            workspace_scope(body.workspace_id),
+            account_authority_scope(
+                body.authority.user_id if body.authority else None,
+                body.authority.generation if body.authority else None,
+            ),
+        ):
+            if not factory_may_be_enabled(session_app.state.feature_flags):
+                return _error(503, "retry", "Role session restart is unavailable")
+            return await run_role_action(
+                request, lambda: session_app.state.role_session_create.restart(body)
+            )
+
     @app.post(ROLE_SESSION_PATH)
     @app.post(DELEGATED_ROLE_SESSION_PATH)
     async def role_session(request: Request, body: RoleSessionRequest) -> Any:
@@ -193,21 +240,9 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if not factory_may_be_enabled(session_app.state.feature_flags):
                 return _error(503, "retry", "Role session creation is unavailable")
             try:
-                return await session_app.state.role_session_create.create(body)
-            except WrongReplicaError as exc:
-                from omnigent.server.app import _wrong_replica_error_body
-
-                return JSONResponse(_wrong_replica_error_body(request, exc), status_code=400)
-            except OmnigentError as exc:
-                status, code = {
-                    ErrorCode.UNAUTHORIZED: (401, "account_revoked"),
-                    ErrorCode.NOT_FOUND: (404, "gone"),
-                    ErrorCode.CONFLICT: (409, "conflict"),
-                    ErrorCode.INVALID_INPUT: (422, "invalid"),
-                    ErrorCode.FORBIDDEN: (422, "invalid"),
-                    ErrorCode.RUNNER_UNAVAILABLE: (503, "retry"),
-                }.get(exc.code, (503, "retry"))
-                return _error(status, code, exc.message)
+                return await run_role_action(
+                    request, lambda: session_app.state.role_session_create.create(body)
+                )
             except ValueError:
                 return _error(503, "retry", "Role session creation is unavailable")
 

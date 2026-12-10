@@ -12155,6 +12155,7 @@ def _reject_server_reserved_label_seed(
         FACTORY_STOPPED_BY_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        PROJECT_IDENTITY_RESTART_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
 
@@ -12171,6 +12172,7 @@ def _reject_server_reserved_label_seed(
         for key in (
             PROJECT_IDENTITY_LABEL_KEY,
             PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            PROJECT_IDENTITY_RESTART_LABEL_KEY,
             ROLE_APPROVAL_REQUIRED_LABEL_KEY,
         )
     ):

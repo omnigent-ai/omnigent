@@ -2,12 +2,14 @@
 
 import asyncio
 import logging
+import secrets
 import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from fastapi import Request
 from pydantic import ValidationError
 
@@ -23,6 +25,8 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.planes.api import (
     RoleSessionReply,
     RoleSessionRequest,
+    RoleSessionRestartReply,
+    RoleSessionRestartRequest,
     SessionEventsRequest,
     TurnDeliveryRequest,
 )
@@ -31,7 +35,10 @@ from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
+    FACTORY_STARTED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_RESTART_LABEL_KEY,
+    project_identity_restart_claim_is_active,
 )
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -313,6 +320,23 @@ class InProcessRoleSessions:
                 )
             return await self._join(request)
 
+    async def restart(self, request: RoleSessionRestartRequest) -> RoleSessionRestartReply:
+        with ExitStack() as stack:
+            if request.starter_authority is not None:
+                stack.enter_context(
+                    target_account_scope(
+                        request.starter_authority.user_id,
+                        request.starter_authority.generation,
+                    )
+                )
+            if request.authority is not None:
+                stack.enter_context(
+                    account_authority_scope(
+                        request.authority.user_id, request.authority.generation
+                    )
+                )
+            return await self._restart(request)
+
     async def discard(self, session_id: str) -> None:
         """Archive a private candidate, retaining and counting it if archival fails."""
         try:
@@ -320,6 +344,215 @@ class InProcessRoleSessions:
         except Exception:
             _record_kept_role_session()
             _logger.warning("Failed to archive losing role session %s", session_id, exc_info=True)
+
+    async def _restart(self, request: RoleSessionRestartRequest) -> RoleSessionRestartReply:
+        if request.workspace_id != current_workspace_id():
+            raise OmnigentError("Role session not found", code=ErrorCode.NOT_FOUND)
+        if not self._app.state.factory_enabled_for(request.user_id):
+            raise OmnigentError(
+                "Role session restart is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+        factory = self._app.state.factory
+        projects = factory._project_store if factory is not None else None
+        project = (
+            await asyncio.to_thread(projects.get, request.project_id, user_id=request.user_id)
+            if projects is not None
+            else None
+        )
+        if project is None or factory_settings(project.config).get("enabled") is not True:
+            raise OmnigentError(
+                "Role session restart is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+
+        async def current(*, runner_may_change: bool = False) -> Conversation:
+            session = await asyncio.to_thread(
+                self._conversations.get_conversation, request.session_id
+            )
+            if (
+                session is None
+                or session.archived
+                or is_session_closed(session.labels, session.title)
+                or session.project_id != request.project_id
+                or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != request.identity_id
+                or session.host_id != request.host_id
+                or (not runner_may_change and session.runner_id != request.runner_id)
+            ):
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            if self._app.state.permission_store is not None:
+                owner = await asyncio.to_thread(
+                    self._conversations.get_session_owner, session.id, owner_only=True
+                )
+                if owner != request.user_id:
+                    raise OmnigentError("Role session not found", code=ErrorCode.NOT_FOUND)
+            return session
+
+        session = await current()
+        from omnigent.runtime import pending_elicitations
+
+        def refuse_pending(candidate: Conversation) -> None:
+            if max(
+                candidate.pending_elicitation_count or 0,
+                pending_elicitations.count_for(candidate.id),
+            ) or session_routes._blocked_on_for(candidate.id, candidate.blocked_on):
+                raise OmnigentError(
+                    "The teammate is waiting for a person's approval or input",
+                    code=ErrorCode.CONFLICT,
+                )
+
+        from omnigent.server.routes import sessions as session_routes
+        from omnigent.server.routes.sessions.routes_events import (
+            _raise_if_runner_on_another_replica,
+        )
+
+        refuse_pending(session)
+        previous_claim = session.labels.get(PROJECT_IDENTITY_RESTART_LABEL_KEY)
+        if project_identity_restart_claim_is_active(previous_claim):
+            raise OmnigentError("The role session is restarting; retry", code=ErrorCode.CONFLICT)
+        claim = f"{int(time.time())}:{secrets.token_hex(16)}"
+        claimed = await asyncio.to_thread(
+            self._conversations.replace_label_if,
+            session.id,
+            PROJECT_IDENTITY_RESTART_LABEL_KEY,
+            expected=previous_claim,
+            value=claim,
+        )
+        if not claimed:
+            raise OmnigentError("The role session is restarting; retry", code=ErrorCode.CONFLICT)
+
+        async def restart() -> RoleSessionRestartReply:
+            fresh = await current()
+            refuse_pending(fresh)
+            runner_router = self._app.state.runner_router
+            if session_routes._intentional_stop_sessions.get(fresh.id) == fresh.runner_id:
+                raise OmnigentError(
+                    "The teammate is being stopped by a person", code=ErrorCode.CONFLICT
+                )
+            runner_client = await session_routes._get_runner_client(
+                fresh.id, runner_router, conversation=fresh, for_control=True
+            )
+            recovered = runner_client is None
+            if runner_client is None:
+                await _raise_if_runner_on_another_replica(
+                    fresh, self._app.state, self._conversations
+                )
+                runner_client, fresh = await session_routes.ensure_runner_connected(
+                    session_id=fresh.id,
+                    conv=fresh,
+                    app_state=self._app.state,
+                    conversation_store=self._conversations,
+                    runner_router=runner_router,
+                    raise_host_refusal=True,
+                )
+                if runner_client is None:
+                    raise OmnigentError(
+                        "The role session's runner is unavailable; retry the request",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+            else:
+                delivered = await session_routes._stop_session_via_runner(fresh.id, runner_router)
+                if not delivered:
+                    raise OmnigentError(
+                        "The role session stopped before its restart was confirmed; retry",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+            from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+            from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
+
+            initializer = getattr(self._app.state, "runner_session_initializer", None)
+            try:
+                response = await asyncio.wait_for(
+                    runner_client.delete(
+                        f"/v1/sessions/{fresh.id}",
+                        timeout=30.0,
+                        extensions={CANCEL_ON_ABANDON: True},
+                    ),
+                    timeout=30.0,
+                )
+            except (TimeoutError, httpx.HTTPError, ConnectionError) as exc:
+                nonlocal release_claim
+                release_claim = False
+                raise OmnigentError(
+                    "The role session restart outcome is unknown; retry in a few minutes",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                ) from exc
+            except asyncio.CancelledError:
+                release_claim = False
+                raise
+            finally:
+                if initializer is not None:
+                    retired = initializer.invalidate_session(fresh.id)
+                    if retired:
+                        await asyncio.gather(*retired, return_exceptions=True)
+            if response.status_code not in (200, 204, 404):
+                raise OmnigentError(
+                    "The role session could not be stopped for restart",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+
+            fresh = await current(runner_may_change=recovered)
+            labels = await asyncio.to_thread(
+                self._conversations.get_labels, fresh.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,)
+            )
+            if labels.get(PROJECT_IDENTITY_RESTART_LABEL_KEY) != claim:
+                raise OmnigentError("The role restart changed; retry", code=ErrorCode.CONFLICT)
+            terminal_ready = await session_routes._ensure_runner_session_initialized(
+                fresh.id,
+                fresh,
+                runner_client,
+                self._conversations,
+                initializer=initializer,
+                suppress_recovery_turn=True,
+                require_success=True,
+                trigger="factory_explicit_restart",
+            )
+            if not terminal_ready and await _NativeTerminalCheck()(fresh):
+                outcome = await session_routes._ensure_native_terminal_ready(
+                    runner_client,
+                    fresh.id,
+                    fresh,
+                    persist_resource_event=False,
+                    runner_router=runner_router,
+                )
+                if outcome.error is not None:
+                    raise OmnigentError(outcome.error.message, code=ErrorCode.RUNNER_UNAVAILABLE)
+            await session_routes._ensure_runner_relay_ready(
+                fresh.id,
+                fresh.runner_id,
+                runner_client,
+                self._conversations,
+                conversation=fresh,
+            )
+            await current(runner_may_change=recovered)
+            if request.started_by is not None:
+                await asyncio.to_thread(
+                    self._conversations.set_labels,
+                    fresh.id,
+                    {FACTORY_STARTED_BY_LABEL_KEY: request.started_by},
+                )
+            return RoleSessionRestartReply(
+                session_id=fresh.id, restarted=True, recovered=recovered
+            )
+
+        release_claim = True
+        try:
+            async with asyncio.timeout(60):
+                return await restart()
+        except TimeoutError as exc:
+            raise OmnigentError(
+                "The role session restart did not become ready; retry the request",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            ) from exc
+        finally:
+            if release_claim:
+                await asyncio.shield(
+                    asyncio.to_thread(
+                        self._conversations.replace_label_if,
+                        session.id,
+                        PROJECT_IDENTITY_RESTART_LABEL_KEY,
+                        expected=claim,
+                        value=None,
+                    )
+                )
 
     async def _discard(self, session_id: str) -> None:
         with self._starts_lock:

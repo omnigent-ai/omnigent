@@ -39,7 +39,7 @@ from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
-from omnigent.factory.identity_sessions import start_identity_session
+from omnigent.factory.identity_sessions import restart_identity_session, start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
 from omnigent.factory.intake import FileTicket, file_ticket
 from omnigent.factory.notifications import tool_turn, turn_level
@@ -153,6 +153,7 @@ class _IdentityStart(_Arguments):
         max_length=_ID_MAX_CHARS,
         description="The identity to start; the Lead (orchestrator) can't be.",
     )
+    restart: bool = False
 
 
 class _ArtifactSave(_Arguments):
@@ -361,9 +362,8 @@ async def _start(call: _Call, arguments: BaseModel) -> dict[str, Any]:
         raise OmnigentError(
             "This server can't start sessions here", code=ErrorCode.RUNNER_UNAVAILABLE
         )
-    return await start_identity_session(
-        call.request, call.factory, call.caller, arguments.identity_id
-    )
+    action = restart_identity_session if arguments.restart else start_identity_session
+    return await action(call.request, call.factory, call.caller, arguments.identity_id)
 
 
 async def _artifact_save(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -613,8 +613,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "identity_session",
         "Start an identity's session, or get its live one, to hand it a workstream; then "
-        "message that session. The session runs with the identity's own settings. Only "
-        "the owner's sessions may, and never for the Lead." + _SCOPE,
+        "message that session. With restart=true, the current Lead may restart a stuck "
+        "configured teammate and waits for its fresh terminal to be ready. The session "
+        "keeps its identity, history, worktree and settings. Never targets the Lead." + _SCOPE,
         _IdentityStart,
         _start,
     ),

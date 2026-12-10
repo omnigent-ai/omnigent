@@ -45,12 +45,15 @@ from omnigent.planes.api import (
     RoleSessionAuthority,
     RoleSessionReply,
     RoleSessionRequest,
+    RoleSessionRestartRequest,
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_RESTART_LABEL_KEY,
+    project_identity_restart_claim_is_active,
 )
 from omnigent.telemetry.surface import resolve_session_surface
 from omnigent.tools.browser_agent_tools import (
@@ -63,6 +66,37 @@ _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
 _ROLE_START_WAIT = 40.0
+
+
+def _live_router(
+    factory: FactoryRuntime, caller: FactoryCaller, *, refresh_project: bool = False
+) -> tuple[Any, ProjectIdentity, Conversation] | None:
+    project = (
+        factory.project(caller.project.id, refresh_gate=False)
+        if refresh_project
+        else caller.project
+    )
+    if project is None:
+        return None
+    router_id = router_identity(factory, project)
+    router = (
+        factory.identities.get_identity(project.id, router_id) if router_id is not None else None
+    )
+    live = (
+        factory.live_identity_session(project, router, read_only=True)
+        if router is not None
+        else None
+    )
+    if router is None or live is None or live.id != caller.source_session_id:
+        return None
+    return project, router, live
+
+
+def _reject_restarting(session: Conversation) -> None:
+    if project_identity_restart_claim_is_active(
+        session.labels.get(PROJECT_IDENTITY_RESTART_LABEL_KEY)
+    ):
+        raise OmnigentError("The role session is restarting; retry", code=ErrorCode.CONFLICT)
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -111,6 +145,7 @@ async def _ready_role_session(
                     started.session_id,
                 )
         raise
+    _reject_restarting(selected)
     if not live_selection(selected):
         await asyncio.to_thread(
             factory.identities.release_active_session, project_id, identity_id, started.session_id
@@ -193,31 +228,10 @@ async def start_identity_session(
     *,
     created_identity_id: str | None = None,
 ) -> dict[str, Any]:
-    def is_live_router(*, refresh_project: bool = False) -> bool:
-        project = (
-            factory.project(caller.project.id, refresh_gate=False)
-            if refresh_project
-            else caller.project
-        )
-        if project is None:
-            return False
-        router_id = router_identity(factory, project)
-        router = (
-            factory.identities.get_identity(project.id, router_id)
-            if router_id is not None
-            else None
-        )
-        live = (
-            factory.live_identity_session(project, router, read_only=True)
-            if router is not None
-            else None
-        )
-        return live is not None and live.id == caller.source_session_id
-
     router_start = (
         not caller.is_owner
         and caller.source_session_id is not None
-        and await asyncio.to_thread(is_live_router)
+        and await asyncio.to_thread(_live_router, factory, caller) is not None
     )
     manager_start = (
         not caller.is_owner
@@ -253,8 +267,98 @@ async def start_identity_session(
             started_by=caller.user_id if manager_start or router_start else None,
             starter_authority=starter_authority,
             router_start=router_start,
-            router_check=(lambda: is_live_router(refresh_project=True)) if router_start else None,
+            router_check=(lambda: _live_router(factory, caller, refresh_project=True) is not None)
+            if router_start
+            else None,
         )
+
+
+async def restart_identity_session(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+) -> dict[str, Any]:
+    role_sessions = request.app.state.role_sessions
+    if role_sessions is None:
+        raise OmnigentError(
+            "The project plane needs a session-plane client to restart role sessions",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    await asyncio.to_thread(
+        factory.require_coordination, caller.source_session_id, "Restarting identity sessions"
+    )
+
+    def current_target() -> tuple[Any, ProjectIdentity, Conversation]:
+        routed = _live_router(factory, caller, refresh_project=True)
+        if routed is None:
+            raise OmnigentError(
+                "Only the project's current Lead can restart a teammate",
+                code=ErrorCode.FORBIDDEN,
+            )
+        project, router, _ = routed
+        target = factory.identities.get_identity(project.id, identity_id)
+        if target is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        if identity_key(target.id) == LEAD_IDENTITY_UUID or identity_key(
+            target.id
+        ) == identity_key(router.id):
+            raise OmnigentError("The Lead cannot restart itself", code=ErrorCode.FORBIDDEN)
+        factory.check_identity_start(
+            project,
+            target,
+            source_session_id=caller.source_session_id,
+            from_agent=True,
+        )
+        session = factory.live_identity_session(project, target, read_only=True)
+        if session is None:
+            raise OmnigentError(
+                "This teammate has no live session to restart",
+                code=ErrorCode.CONFLICT,
+            )
+        return project, target, session
+
+    project, target, session = await asyncio.to_thread(current_target)
+    starter_authority = RoleSessionAuthority.capture()
+    scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
+    with ExitStack() as stack:
+        if starter_authority is not None:
+            stack.enter_context(
+                target_account_scope(starter_authority.user_id, starter_authority.generation)
+            )
+        stack.enter_context(scope)
+        current_project, current_identity, current_session = await asyncio.to_thread(
+            current_target
+        )
+        if (
+            current_project.id != project.id
+            or current_identity.id != target.id
+            or current_session.id != session.id
+            or current_session.host_id != session.host_id
+            or current_session.runner_id != session.runner_id
+        ):
+            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+        restarted = await role_sessions.restart(
+            RoleSessionRestartRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project.id,
+                identity_id=target.id,
+                session_id=session.id,
+                host_id=session.host_id,
+                runner_id=session.runner_id,
+                user_id=project.user_id,
+                started_by=caller.user_id,
+                authority=RoleSessionAuthority.capture(),
+                starter_authority=starter_authority,
+            )
+        )
+    return {
+        "object": "project.identity.session",
+        "identity_id": api_identity_id(target.id),
+        "session_id": restarted.session_id,
+        "restarted": True,
+        "recovered": restarted.recovered,
+    }
 
 
 async def _start_identity_session(
@@ -387,6 +491,7 @@ async def _start_identity_session(
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
         ):
+            _reject_restarting(existing)
             return None
         settings = settings_for(snapshot)
         if settings[1] is not None:
@@ -422,6 +527,7 @@ async def _start_identity_session(
             and existing.project_id == project.id
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
         ):
+            _reject_restarting(existing)
             return identity.active_session_id, RoleSessionReply(
                 session_id=existing.id, joined=True
             )

@@ -7,11 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.stores.conversation_store import DeliveryClaim
 
-PLANE_API_VERSION = "1.2"
+PLANE_API_VERSION = "1.3"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 ROLE_SESSION_PATH = "/internal/v1/role-sessions"
 DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
+ROLE_SESSION_RESTART_PATH = ROLE_SESSION_PATH + "/restart"
 ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
 
 
@@ -190,10 +191,35 @@ class RoleSessionReply(BaseModel):
     joined: bool
 
 
+class RoleSessionRestartRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    identity_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    session_id: str
+    host_id: str | None = None
+    runner_id: str | None = None
+    user_id: str | None = None
+    started_by: str | None = None
+    authority: RoleSessionAuthority | None = None
+    starter_authority: RoleSessionAuthority | None = None
+
+
+class RoleSessionRestartReply(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    session_id: str
+    restarted: Literal[True] = True
+    recovered: bool = False
+
+
 class RoleSessions(Protocol):
     """Create a session without exposing session writes to the project plane."""
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply: ...
+
+    async def restart(self, request: RoleSessionRestartRequest) -> RoleSessionRestartReply: ...
 
     async def discard(self, session_id: str) -> None:
         """Archive a losing role session without removing its work, when supported."""

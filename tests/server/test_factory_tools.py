@@ -21,6 +21,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.tools import TOOLS, FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.planes.api import RoleSessionRestartReply
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -473,6 +474,66 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     else:
         assert session.labels[FACTORY_STARTED_BY_LABEL_KEY] == BOB
     assert conversations.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == BOB
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+async def test_only_the_live_router_explicitly_restarts_a_teammate(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    form: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    _use_role_form(client, form)
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    lead = await _start(client, project_id, "orchestrator")
+    target = await _start(client, project_id, identity_id)
+    assert lead.status_code == target.status_code == 200
+    source_id = lead.json()["session_id"]
+    token = f"runner-{uuid.uuid4().hex}"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_runner_id(source_id, token_bound_runner_id(token))
+    source = {
+        **HEADERS,
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    restart = AsyncMock(
+        return_value=RoleSessionRestartReply(
+            session_id=target.json()["session_id"], restarted=True
+        )
+    )
+    monkeypatch.setattr(client._transport.app.state.role_sessions, "restart", restart)
+
+    failed, result = await _call(
+        client, source, "identity_session", identity_id=identity_id, restart=True
+    )
+
+    assert not failed and result == {
+        "object": "project.identity.session",
+        "identity_id": identity_id,
+        "session_id": target.json()["session_id"],
+        "restarted": True,
+        "recovered": False,
+    }
+    sent = restart.await_args.args[0]
+    assert (sent.project_id, sent.identity_id, sent.session_id, sent.started_by) == (
+        project_id,
+        identity_id,
+        target.json()["session_id"],
+        ALICE,
+    )
+    failed, self_restart = await _call(
+        client, source, "identity_session", identity_id="orchestrator", restart=True
+    )
+    assert failed and "cannot restart itself" in self_restart
+    non_router = _agent_in(db_uri, project_id)
+    failed, refused = await _call(
+        client, non_router, "identity_session", identity_id=identity_id, restart=True
+    )
+    assert failed and "current Lead" in refused
+    assert restart.await_count == 1
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
