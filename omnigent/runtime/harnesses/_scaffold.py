@@ -1337,9 +1337,12 @@ class HarnessApp:
             )
         except TimeoutError:
             return _error_response(status.HTTP_504_GATEWAY_TIMEOUT, "session_settings_timeout")
-        except LiveSettingsRejectedError as exc:
+        except LiveSettingsRejectedError:
             return JSONResponse(
-                {"error": "session_settings_rejected", "detail": str(exc)},
+                {
+                    "error": "session_settings_rejected",
+                    "detail": "The agent rejected the requested session settings.",
+                },
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
         except Exception:

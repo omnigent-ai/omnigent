@@ -10000,10 +10000,10 @@ async def test_handle_model_options_probes_acp_slug_dedups_and_caches(
     _cleanup_host(host)
 
 
-async def test_handle_model_options_acp_probe_failure_does_not_poison_cache(
+async def test_handle_model_options_acp_probe_failure_does_not_respawn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Failed ACP host probe closes executor and does not cache the failure."""
+    """A failed configured probe is closed and stays disabled until host restart."""
     from omnigent.inner import acp_executor
     from omnigent.onboarding import acp_auth
 
@@ -10035,15 +10035,13 @@ async def test_handle_model_options_acp_probe_failure_does_not_poison_cache(
         HostModelOptionsFrame(request_id="req_fail", harness="acp:antigravity")
     )
     assert failed.status == "failed"
-    assert "acp:antigravity" not in host._acp_model_options_cache
     assert closes == 1
 
     recovered = await host._handle_model_options(
         HostModelOptionsFrame(request_id="req_ok", harness="acp:antigravity")
     )
-    assert recovered.status == "ok"
-    assert recovered.models == [{"id": "recovered-model", "displayName": "Recovered"}]
-    assert closes == 2
+    assert recovered.status == "failed"
+    assert attempts == closes == 1
     _cleanup_host(host)
 
 

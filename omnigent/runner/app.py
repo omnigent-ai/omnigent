@@ -11032,6 +11032,7 @@ def _build_spawn_env_from_spec(
             env = _build_acp_cli_spawn_env(
                 effective_spec, harness=harness, cwd=cwd, workdir=workdir, session_id=session_id
             )
+            env["HARNESS_ACP_DEFAULT_MODEL"] = ""
         else:
             builder_path = spawn_env_builders().get(harness)
             if builder_path is not None:

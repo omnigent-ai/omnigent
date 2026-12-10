@@ -44,6 +44,33 @@ def _conv(**overrides: object) -> Conversation:
     return Conversation(**defaults)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("harness", ["grok", "jcode"])
+async def test_acp_cli_reset_restores_vendor_model(harness: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+    env = _build_spawn_env_from_spec(spec, harness, model_override="override")
+    assert env is not None
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="test",
+            model=env["HARNESS_ACP_MODEL"],
+            default_model=env["HARNESS_ACP_DEFAULT_MODEL"],
+        )
+    )
+    executor._initial_model = "vendor-default"
+    executor._active_model = "override"
+    executor._rpc = AsyncMock(return_value={"result": {}})
+    await executor._apply_model_override("session", None, explicit=True)
+    assert executor._active_model == "vendor-default"
+
+
 def test_resolve_harness_is_acp_detects_canonical_acp() -> None:
     """An explicit ``harness_override: acp`` matches.
 
@@ -570,12 +597,19 @@ async def test_acp_lookup_failure_is_single_attempt(failure: str | int) -> None:
     cold_probe.assert_not_awaited()
     assert "conv_fail" not in orch._acp_dynamic_options_probed
     assert "conv_fail" not in orch._model_options_cache
+    if failure in ("transport", "timeout"):
+        request.reset_mock()
+        await helpers._load_model_options(MagicMock(get=request), "conv_native", "/model-options")
+        request.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bound", [False, True])
-async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug(bound: bool) -> None:
-    """Fix 3: Sleeping ACP sessions probe the host preserving ``acp:<slug>``."""
+@pytest.mark.parametrize("embedded", [True, False])
+async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug(
+    bound: bool, embedded: bool
+) -> None:
+    """Cold sessions use their routing host only for a host-defined launch."""
 
     from omnigent.server.routes._sessions import helpers
 
@@ -586,7 +620,11 @@ async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug(bound
             type="omnigent",
             config={
                 "harness": "acp:antigravity",
-                "acp_agent": {"name": "Antigravity", "command": "agy acp"},
+                **(
+                    {"acp_agent": {"name": "Embedded", "command": "other-agent"}}
+                    if embedded
+                    else {}
+                ),
             },
         ),
     )
@@ -598,7 +636,9 @@ async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug(bound
     from unittest.mock import AsyncMock
 
     runner = MagicMock(get=AsyncMock(return_value=MagicMock(status_code=204))) if bound else None
-    conv = _conv(id="conv_sleep", host_id="host_1")
+    conv = _conv(id="conv_sleep", kind="sub_agent", parent_conversation_id="parent")
+    conversations = MagicMock()
+    conversations.get_conversation.return_value = _conv(id="parent", host_id="host_1")
 
     host_calls: list[tuple[str, str, str]] = []
 
@@ -620,18 +660,19 @@ async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug(bound
             harness="acp",
             agent_cache=cache,
             list_acp_models=True,
+            conversation_store=conversations,
         )
         assert options == []
         task = orch._model_options_inflight.get("conv_sleep")
         assert task is not None
         await asyncio.gather(task)
 
-    assert host_calls == [("conv_sleep", "host_1", "acp:antigravity")]
+    assert host_calls == ([] if embedded else [("conv_sleep", "host_1", "acp:antigravity")])
 
 
 @pytest.mark.asyncio
 async def test_host_model_options_route_preserves_acp_slug() -> None:
-    """Fix 3: ``/hosts/{host_id}/harnesses/{harness}/model-options`` keeps ``acp:<slug>``."""
+    """The host model options route keeps ``acp:<slug>``."""
     from types import SimpleNamespace
 
     import httpx

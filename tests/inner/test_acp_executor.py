@@ -2594,7 +2594,9 @@ async def test_spawned_agent_leads_its_own_process_group(tmp_path: Path) -> None
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @pytest.mark.asyncio
-async def test_close_reaps_the_agents_forked_children(tmp_path: Path) -> None:
+async def test_close_reaps_the_agents_forked_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``close()`` stops the agent's descendants, not just the handle it holds.
 
     Under a sandbox the handle is the seatbelt ``run_launcher`` wrapper, which
@@ -2604,7 +2606,8 @@ async def test_close_reaps_the_agents_forked_children(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     agent_path = tmp_path / "forking_agent.py"
     agent_path.write_text(
-        "import pathlib, subprocess, sys, time\n"
+        "import pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
         f"pathlib.Path({str(pid_file)!r}).write_text(str(kid.pid))\n"
         "time.sleep(300)\n"
@@ -2622,6 +2625,7 @@ async def test_close_reaps_the_agents_forked_children(tmp_path: Path) -> None:
     grandchild = int(pid_file.read_text())
     assert _proc.process_alive(grandchild)
 
+    monkeypatch.setattr(acp_executor_module, "_ACP_TERMINATION_TIMEOUT_SECONDS", 0.2)
     await ex.close()
 
     deadline = time.monotonic() + 10.0
@@ -3186,14 +3190,15 @@ def test_config_options_parses_grouped_models_and_thought_level_efforts() -> Non
     )
 
 
-def test_config_options_preserves_literal_none_over_off_alias() -> None:
+@pytest.mark.asyncio
+async def test_config_options_preserves_literal_none_over_off_alias() -> None:
     """When an agent offers both ``none`` and ``off``, ``none`` maps to itself."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     ex._note_config_options(
         [
             {
                 "id": "reasoning_effort",
-                "currentValue": "none",
+                "currentValue": "high",
                 "options": [
                     {"value": "off", "name": "Off"},
                     {"value": "none", "name": "None"},
@@ -3204,7 +3209,11 @@ def test_config_options_preserves_literal_none_over_off_alias() -> None:
     )
 
     assert ex._effort_canonical_to_wire["none"] == "none"
-    assert ex._effort_canonical_to_wire["off"] == "off"
+    assert "off" not in ex._effort_canonical_to_wire
+    rpc = AsyncMock(return_value={"result": {}})
+    ex._rpc = rpc
+    await ex._apply_effort_override("session", "none")
+    assert rpc.await_args.args[1]["value"] == "none"
     assert ex._active_effort == "none"
 
 
@@ -3335,8 +3344,8 @@ async def test_apply_live_settings_switches_model_and_effort_and_restores_initia
                         {
                             "id": "thinking",
                             "category": "thought_level",
-                            "currentValue": "MEDIUM",
-                            "options": [{"value": "MEDIUM"}, {"value": "EXTRA_HIGH"}],
+                            "currentValue": "LOW",
+                            "options": [{"value": "LOW"}, {"value": "EXTRA_HIGH"}],
                         },
                     ]
                 }
@@ -3362,14 +3371,13 @@ async def test_apply_live_settings_switches_model_and_effort_and_restores_initia
         ),
     ]
 
-    # Resetting effort (effort=None) restores _initial_effort ("medium" -> "MEDIUM").
     calls.clear()
     res_reset = await ex.apply_live_settings(effort=None, apply_effort=True)
-    assert res_reset == {"active_model": "ag-flash", "active_effort": "medium", "applied": True}
+    assert res_reset == {"active_model": "ag-flash", "active_effort": "low", "applied": True}
     assert calls == [
         (
             "session/set_config_option",
-            {"sessionId": "sid-live", "configId": "thinking", "value": "MEDIUM"},
+            {"sessionId": "sid-live", "configId": "thinking", "value": "LOW"},
         )
     ]
 

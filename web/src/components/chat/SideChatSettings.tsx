@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
@@ -36,7 +36,7 @@ import {
   shouldShowEffortPicker,
 } from "@/lib/composerCapabilities";
 import { isEditorLevel } from "@/lib/permissionsApi";
-import { updateSession } from "@/lib/sessionsApi";
+import { getSessionSlim, updateSession } from "@/lib/sessionsApi";
 import { parentIdFromLabels } from "@/lib/sessionHost";
 import { sideChatSettingsMutationKey, type SideChatModelSettings } from "@/lib/sideChat";
 import type { Session } from "@/lib/types";
@@ -125,20 +125,28 @@ export function SideChatSettings({
     harness: session.harness,
     acpHarnessIds,
   });
+  const acpSettings = kind === "acp" || probeIsAcp;
   const { data: hostOptions } = useHostModelOptions(
     session.hostId ?? parent?.hostId ?? null,
     probeHarness ?? "",
     settingsSupported &&
       !session.inferenceConfigured &&
-      (!probeIsAcp || configOpen) &&
+      !acpSettings &&
       probeHarness !== null &&
       sessionOptions.length === 0,
-    probeIsAcp ? { poll: false } : undefined,
   );
+  const { data: discovered } = useQuery({
+    queryKey: ["side-chat-acp-models", session.id, session.modelOverride, state.llmModel],
+    queryFn: ({ signal }) => getSessionSlim(session.id, { listAcpModels: true, signal }),
+    enabled: settingsSupported && configOpen && !session.inferenceConfigured && acpSettings,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
   // Share the main composer's host catalog while the session has no model list.
   const options =
     !session.inferenceConfigured && sessionOptions.length === 0
-      ? (hostOptions ?? sessionOptions)
+      ? ((acpSettings ? discovered?.codexModelOptions : hostOptions) ?? sessionOptions)
       : sessionOptions;
   const resolvedKind = modelPickerKindForConv(capabilities, options);
   const family = sdkEffortFamilyForHarness(session.harness, families);

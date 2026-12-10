@@ -13554,18 +13554,9 @@ async def _load_model_options(
     delays = () if acp else _facade._MODEL_OPTIONS_RETRY_DELAYS_S
     for attempt in range(len(delays) + 1):
         try:
-            resp = await runner_client.get(path, timeout=timeout_s)
-        except (httpx.TimeoutException, httpx.TransportError, ConnectionError):
-            if attempt < len(delays):
-                await asyncio.sleep(delays[attempt])
-                continue
-            _logger.debug(
-                "Runner model-options query failed for %s",
-                session_id,
-                extra={"session_id": session_id},
-            )
-            return
-        except httpx.HTTPError:
+            request = runner_client.get(path, timeout=timeout_s)
+            resp = await asyncio.wait_for(request, timeout_s) if acp else await request
+        except (TimeoutError, httpx.HTTPError, ConnectionError):
             _logger.debug(
                 "Runner model-options query failed for %s",
                 session_id,
@@ -13799,14 +13790,11 @@ def _resolve_acp_probe_harness_impl(
     """Resolve the raw ACP harness id for *conv* without collapsing ``acp:<slug>``."""
     if conv is None:
         return None
-    if conv.harness_override:
-        from omnigent.harness_aliases import resolve_acp_probe_harness
+    from omnigent.harness_aliases import resolve_acp_probe_harness
 
-        return resolve_acp_probe_harness(conv.harness_override)
     if conv.agent_id is None:
-        return None
+        return resolve_acp_probe_harness(conv.harness_override) if conv.harness_override else None
     try:
-        from omnigent.harness_aliases import resolve_acp_probe_harness
         from omnigent.runtime import get_agent_cache
 
         if agents_by_id is not None:
@@ -13833,7 +13821,9 @@ def _resolve_acp_probe_harness_impl(
             sub = _find_spec_by_name(spec, conv.sub_agent_name)
             if sub is not None:
                 executor = sub.executor
-        raw = (
+        if "acp_agent" in executor.config or "acp_agent" in spec.executor.config:
+            return None
+        raw = conv.harness_override or (
             executor.config.get("harness") or spec.executor.config.get("harness") or executor.type
         )
         return resolve_acp_probe_harness(raw) if isinstance(raw, str) else None

@@ -413,5 +413,5 @@ async def test_scaffold_post_live_session_settings_returns_400_on_rejected_error
     assert resp.status_code == 400, resp.text
     assert resp.json() == {
         "error": "session_settings_rejected",
-        "detail": "model foo rejected by agent",
+        "detail": "The agent rejected the requested session settings.",
     }

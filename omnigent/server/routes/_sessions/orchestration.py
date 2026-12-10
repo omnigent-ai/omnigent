@@ -15643,16 +15643,26 @@ async def _fetch_model_options(
                 return cached or []
 
             async def load_cold_catalog() -> None:
-                if conv.host_id is None or cached:
+                if cached:
                     return
-                probe_harness = _resolve_acp_probe_harness_impl(
-                    conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+                probe_harness = await asyncio.to_thread(
+                    _resolve_acp_probe_harness_impl,
+                    conv,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    agent=agent,
                 )
-                await _load_model_options_from_host(
-                    session_id, conv.host_id, probe_harness or "acp"
-                )
+                if probe_harness is None or not is_acp_harness(probe_harness):
+                    return
+                host_id = conv.host_id
+                if host_id is None and conversation_store is not None:
+                    host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+                if host_id is not None:
+                    await _load_model_options_from_host(session_id, host_id, probe_harness)
 
-            if runner_client is None and (conv.host_id is None or cached):
+            if runner_client is None and (
+                cached or (conv.host_id is None and conversation_store is None)
+            ):
                 return cached or []
             if (
                 session_id in _acp_dynamic_options_probed

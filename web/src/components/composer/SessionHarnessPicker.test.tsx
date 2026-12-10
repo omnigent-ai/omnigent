@@ -90,6 +90,10 @@ it("makes one best-effort ACP catalog request per settings open", async () => {
   expect(lookup).not.toHaveBeenCalled();
   fireEvent.click(screen.getByTestId("composer-agent-edit"));
   await waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
+  expect(lookup).toHaveBeenCalledWith("active", {
+    listAcpModels: true,
+    signal: expect.any(AbortSignal),
+  });
   rerender(openSessionPicker(undefined, "acp"));
   fireEvent.focus(window);
   window.dispatchEvent(new Event("online"));

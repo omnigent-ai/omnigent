@@ -4393,8 +4393,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           setterFor(conversationId)({ sessionReasoningEffort: null });
           return;
         }
-        await updateSession(conversationId, { reasoningEffort: effort });
-        pick.confirm(effort);
+        const updated = await updateSession(conversationId, { reasoningEffort: effort });
+        const actual = updated.reasoningEffort === undefined ? effort : updated.reasoningEffort;
+        pick.confirm(actual);
+        if (actual !== effort) {
+          setterFor(conversationId)((state) =>
+            state.sessionReasoningEffort === effort ? { sessionReasoningEffort: actual } : {},
+          );
+        }
       } catch (err) {
         // Adopt the server's settled effort, not an earlier unconfirmed pick; keep a newer pick.
         const settled = await settledSessionSetting(conversationId, "reasoningEffort", pick);

@@ -5384,6 +5384,12 @@ describe("NewChatLandingScreen", () => {
 
     const trigger = screen.getByTestId("new-chat-landing-agent-select");
     expect(trigger).toHaveTextContent(/traex/i);
+    openAgentModels("a_traex");
+    expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "acp:traex", true, {
+      poll: false,
+    });
+    closeMenu();
+    expect(trigger).toHaveTextContent(/traex/i);
     expect(trigger).not.toHaveTextContent("Models unavailable");
   });
 

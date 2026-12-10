@@ -558,7 +558,10 @@ it.each([false, true])("hides native settings before a child exists (draft=%s)",
   expect(screen.queryByRole("button", { name: "Side chat model and effort" })).toBeNull();
 });
 
-it("probes host model options for an ACP side chat with empty session models", async () => {
+it("requests the child ACP session catalog only when settings open", async () => {
+  const discover = vi
+    .spyOn(sessionsApi, "getSessionSlim")
+    .mockResolvedValue({ ...child, codexModelOptions: models });
   const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(async (url) => {
     if (String(url) === "/v1/sessions/side/agent") {
       return new Response(
@@ -599,7 +602,13 @@ it("probes host model options for an ACP side chat with empty session models", a
   );
   await user.click(screen.getByTestId("side-chat-model-edit"));
   await waitFor(() =>
-    expect(fetch).toHaveBeenCalledWith("/v1/hosts/host/harnesses/acp%3Aantigravity/model-options"),
+    expect(discover).toHaveBeenCalledWith("side", {
+      listAcpModels: true,
+      signal: expect.any(AbortSignal),
+    }),
+  );
+  expect(fetch).not.toHaveBeenCalledWith(
+    "/v1/hosts/host/harnesses/acp%3Aantigravity/model-options",
   );
   await user.click(screen.getByRole("menuitemcheckbox", { name: "Model B" }));
   await waitFor(() =>

@@ -1599,7 +1599,7 @@ class HostProcess:
         # Short-lived in-memory cache + single-flight deduplication for live
         # ACP pre-launch probes (avoids respawning external ACP binaries on UI
         # polling/retries).
-        self._acp_model_options_cache: dict[str, tuple[float, list[dict[str, object]]]] = {}
+        self._acp_model_options_cache: dict[str, tuple[float, list[dict[str, object]] | None]] = {}
         self._acp_model_options_inflight: dict[str, asyncio.Task[ModelOptionsResult | None]] = {}
         # Discovery belongs to the daemon so connection retries share one
         # in-flight probe and registration waits for bounded discovery.
@@ -4692,11 +4692,12 @@ class HostProcess:
         try:
             payload = await asyncio.wait_for(executor.probe_model_options(), timeout=12.0)
         except Exception:
+            self._acp_model_options_cache[harness] = (time.monotonic(), None)
             _logger.warning("ACP model catalog probe failed for %s", harness, exc_info=True)
             return None
         finally:
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(executor.close(), timeout=3.0)
+                await executor.close()
 
         raw_models = payload.get("models") if isinstance(payload, dict) else None
         rows = (
@@ -4705,8 +4706,7 @@ class HostProcess:
             else []
         )
         routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
-        if rows:
-            self._acp_model_options_cache[harness] = (time.monotonic(), rows)
+        self._acp_model_options_cache[harness] = (time.monotonic(), rows)
         return ModelOptionsResult(models=rows, routable_models=routable)
 
     async def _probed_acp_model_options(self, harness: str) -> ModelOptionsResult | None:
@@ -4715,6 +4715,8 @@ class HostProcess:
         cached = self._acp_model_options_cache.get(harness)
         if cached is not None:
             cached_at, rows = cached
+            if rows is None:
+                return None
             if (time.monotonic() - cached_at) < cache_ttl_s:
                 routable = [
                     row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]
@@ -4822,7 +4824,11 @@ class HostProcess:
             )
 
         if is_acp_harness(harness):
-            probed = await self._probed_acp_model_options(harness)
+            try:
+                probed = await self._probed_acp_model_options(harness)
+            except Exception:
+                _logger.warning("ACP model options unavailable", exc_info=True)
+                probed = None
             if probed is not None:
                 return HostModelOptionsResultFrame(
                     request_id=frame.request_id,

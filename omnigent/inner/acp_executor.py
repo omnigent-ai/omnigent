@@ -203,7 +203,7 @@ def _canonicalize_acp_effort(raw_value: str | None) -> str | None:
     normalized = raw_value.strip().lower().replace(" ", "_")
     if not normalized:
         return None
-    return _EFFORT_CANONICAL_ALIASES.get(normalized, normalized)
+    return _EFFORT_CANONICAL_ALIASES.get(normalized)
 
 
 def _flatten_config_option_choices(options_raw: object) -> list[_AcpJsonObject]:
@@ -585,6 +585,7 @@ class AcpExecutor(Executor):
         self._session_models: list[_AcpJsonObject] = []
         self._config_models: list[_AcpJsonObject] = []
         self._initial_effort: str | None = None
+        self._model_effort_defaults: dict[str, str] = {}
         self._effort_overridden: bool = False
         self._active_effort: str | None = None
         self._active_effort_wire: str | None = None
@@ -1146,10 +1147,10 @@ class AcpExecutor(Executor):
                     if efforts_list:
                         item["supportedReasoningEfforts"] = efforts_list
                 default_eff = entry.get("defaultReasoningEffort")
-                if isinstance(default_eff, str) and default_eff.strip():
-                    item["defaultReasoningEffort"] = (
-                        _canonicalize_acp_effort(default_eff) or default_eff.strip().lower()
-                    )
+                if isinstance(default_eff, str) and (
+                    default := _canonicalize_acp_effort(default_eff)
+                ):
+                    item["defaultReasoningEffort"] = default
                 parsed.append(item)
             if parsed:
                 self._session_models = parsed
@@ -1697,6 +1698,7 @@ class AcpExecutor(Executor):
         self._session_id = None
         self._initial_model = None
         self._initial_effort = None
+        self._model_effort_defaults.clear()
         self._effort_overridden = False
         self._active_effort = None
         self._active_effort_wire = None
@@ -1847,13 +1849,15 @@ class AcpExecutor(Executor):
                 effort_option = opt
                 effort_priority = prio
 
+        reported_model = model_option.get("currentValue") if model_option else None
+        if (
+            isinstance(reported_model, str)
+            and reported_model
+            and reported_model != self._active_model
+        ):
+            self._record_model_switch(reported_model)
         if effort_option is None:
-            self._effort_config_option_id = None
-            self._active_effort = self._active_effort_wire = None
-            self._initial_effort = None
-            self._effort_options = []
-            self._effort_canonical_to_wire.clear()
-            self._effort_wire_to_canonical.clear()
+            self._clear_effort_options()
         echoed_effort = False
         if effort_option is not None:
             effort_opt_id = effort_option["id"]
@@ -1873,11 +1877,12 @@ class AcpExecutor(Executor):
                 wire_val = choice["value"].strip()
                 if not wire_val:
                     continue
-                if wire_val.lower() in ("off", "disabled") and "none" in raw_values:
-                    canon = wire_val.lower()
-                else:
-                    canon = _canonicalize_acp_effort(wire_val) or wire_val.lower()
+                canon = _canonicalize_acp_effort(wire_val)
+                if canon is None:
+                    continue
                 w2c[wire_val] = canon
+                if wire_val.lower() in ("off", "disabled") and "none" in raw_values:
+                    continue
                 if canon not in c2w:
                     c2w[canon] = wire_val
                     row: dict[str, str] = {"reasoningEffort": canon}
@@ -1885,10 +1890,12 @@ class AcpExecutor(Executor):
                     if isinstance(desc, str) and desc.strip():
                         row["description"] = desc.strip()
                     parsed_efforts.append(row)
-            if parsed_efforts:
+            if isinstance(effort_option.get("options"), list):
                 self._effort_options = parsed_efforts
                 self._effort_canonical_to_wire = c2w
                 self._effort_wire_to_canonical = w2c
+                if self._initial_effort not in c2w:
+                    self._initial_effort = None
             current_eff = effort_option.get("currentValue")
             if isinstance(current_eff, str) and current_eff.strip():
                 echoed_effort = True
@@ -1896,7 +1903,7 @@ class AcpExecutor(Executor):
                 self._active_effort_wire = wire_curr
                 self._active_effort = self._effort_wire_to_canonical.get(
                     wire_curr,
-                    _canonicalize_acp_effort(wire_curr) or wire_curr.lower(),
+                    _canonicalize_acp_effort(wire_curr),
                 )
                 # Delayed initial config_option_update can establish the agent's
                 # true default effort as long as no override has run yet.
@@ -2025,7 +2032,7 @@ class AcpExecutor(Executor):
             else None
         )
         if echoed_model is None:
-            self._active_model = model
+            self._record_model_switch(model)
         elif (available or explicit) and echoed_model != model:
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
@@ -2033,6 +2040,21 @@ class AcpExecutor(Executor):
         logger.info(
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
+
+    def _clear_effort_options(self) -> None:
+        self._effort_config_option_id = None
+        self._active_effort = self._active_effort_wire = self._initial_effort = None
+        self._effort_options = []
+        self._effort_canonical_to_wire.clear()
+        self._effort_wire_to_canonical.clear()
+
+    def _record_model_switch(self, model: str) -> None:
+        if self._active_model and self._initial_effort:
+            self._model_effort_defaults[self._active_model] = self._initial_effort
+        self._active_model = model
+        self._clear_effort_options()
+        self._initial_effort = self._model_effort_defaults.get(model)
+        self._effort_overridden = False
 
     async def _apply_effort_override(self, session_id: str, effort: str | None) -> None:
         """Warm-switch the agent's thought/reasoning effort via ``session/set_config_option``."""
@@ -2047,7 +2069,6 @@ class AcpExecutor(Executor):
             self._active_effort == target and not self._effort_canonical_to_wire
         ):
             return
-        self._effort_overridden = True
         response = await self._rpc(
             _AGENT_METHOD_SET_CONFIG_OPTION,
             {
@@ -2058,6 +2079,7 @@ class AcpExecutor(Executor):
         )
         if "error" in response:
             raise _AcpModelSwitchError(f"ACP agent rejected reasoning effort {target!r}.")
+        self._effort_overridden = True
         result = response.get("result")
         echoed_effort = False
         if isinstance(result, dict) and isinstance(result.get("configOptions"), list):
@@ -2221,7 +2243,7 @@ class AcpExecutor(Executor):
                 response["error"].get("message", response["error"]),
             )
             return
-        self._active_model = model
+        self._record_model_switch(model)
         logger.info(
             "acp[%s] model set to %s via %s (transcript kept)",
             self._config.name,
@@ -2549,8 +2571,18 @@ class AcpExecutor(Executor):
                 # agent it forked. A bare terminate() orphans the agent.
                 _proc.terminate_tree(self._proc)
                 await asyncio.wait_for(self._proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                _proc.kill_tree(self._proc)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._proc.wait(), timeout=_ACP_CLEANUP_HEADROOM_SECONDS
+                    )
+                raise
             except Exception:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     _proc.kill_tree(self._proc)
+                    await asyncio.wait_for(
+                        self._proc.wait(), timeout=_ACP_CLEANUP_HEADROOM_SECONDS
+                    )
             finally:
                 self._proc = None

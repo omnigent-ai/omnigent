@@ -179,7 +179,9 @@ from omnigent.server.routes._sessions.common import (
     _EXTERNAL_CONVERSATION_ITEM_TYPE,
     _FORK_HISTORY_NATIVE_HARNESSES,
     _TURN_LEVEL_CAP_LABEL,
+    _acp_dynamic_options_probed,
     _logger,
+    _model_options_stale,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -5624,6 +5626,8 @@ def register_core_routes(
                     updated.model_override,
                     conversation_store,
                 )
+            if session_id in _acp_dynamic_options_probed:
+                _model_options_stale.add(session_id)
         if requested_codex_collaboration_mode is not None and live_forward:
             _codex_plan_enabled = _codex_plan_mode_enabled(requested_codex_collaboration_mode)
             _runner_result = await _forward_session_change_to_runner(
