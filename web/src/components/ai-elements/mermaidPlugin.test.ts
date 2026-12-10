@@ -53,16 +53,28 @@ it("keeps sanitized HTML labels valid XML while preserving the Mermaid render co
   expect(svg.querySelector("p")?.textContent).toBe("ClientSecond line & 日本語");
 });
 
-it("loads Mermaid with the first diagram, once for every diagram after it", async () => {
+it("loads Mermaid once, for the first diagrams and every diagram after them", async () => {
   const mermaid = await freshPlugin();
   mockUpstreamRender();
-  const instance = mermaid.getMermaid({ theme: "default" });
+  const light = mermaid.getMermaid({ theme: "default" });
+  const dark = mermaid.getMermaid({ theme: "dark" });
   expect(upstream.loads).toBe(0);
 
-  await instance.render("first", "flowchart LR\n  A --> B");
-  await mermaid.getMermaid().render("second", "flowchart LR\n  B --> C");
+  // Two diagrams start rendering before Mermaid's code has loaded.
+  const first = await Promise.all([
+    light.render("light", "flowchart LR\n  A --> B"),
+    dark.render("dark", "flowchart LR\n  B --> C"),
+  ]);
+  await mermaid.getMermaid().render("later", "flowchart LR\n  C --> D");
   expect(upstream.loads).toBe(1);
-  expect(upstream.render).toHaveBeenCalledTimes(2);
+  expect(upstream.getMermaid.mock.calls).toEqual([
+    [{ theme: "default" }],
+    [{ theme: "dark" }],
+    [undefined],
+  ]);
+  const diagram = { svg: expect.stringContaining('viewBox="0 0 10 10"') };
+  expect(first).toEqual([diagram, diagram]);
+  expect(upstream.render.mock.calls.map(([id]) => id)).toEqual(["light", "dark", "later"]);
 });
 
 it("renders with the config given to initialize", async () => {
@@ -75,7 +87,7 @@ it("renders with the config given to initialize", async () => {
   expect(upstream.getMermaid).toHaveBeenCalledWith({ theme: "dark" });
 });
 
-it("fails a diagram whose code doesn't load, and loads it again for the next", async () => {
+it("fails a diagram whose code doesn't load, and tries the import again for the next", async () => {
   const mermaid = await freshPlugin(1);
   mockUpstreamRender();
 

@@ -1,4 +1,5 @@
 // @vitest-environment node
+// Keeps Mermaid out of startup: app code may load it only through import(), on the first diagram.
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
