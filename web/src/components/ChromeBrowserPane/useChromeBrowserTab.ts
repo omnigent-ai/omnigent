@@ -216,7 +216,11 @@ export function useChromeBrowserTab(conversationId: string) {
     (id: string) =>
       update((previous) => ({
         ...previous,
-        pick: id,
+        // The tab on screen needs no switch, unless a new tab opening would take its place.
+        pick:
+          id === previous.shown && !previous.opening.some((tab) => !tab.failed && !tab.cancelled)
+            ? null
+            : id,
         opening: previous.opening.map((tab) => ({ ...tab, show: false })),
       })),
     [update],
@@ -264,6 +268,8 @@ export function useChromeBrowserTab(conversationId: string) {
         return {
           ...previous,
           open: true,
+          // A new tab keeps the Chrome browser open, whatever closing its last tab would do.
+          closingLast: null,
           pick: null,
           opening: joined
             ? opening

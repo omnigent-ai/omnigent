@@ -1,0 +1,89 @@
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { takeChromeBrowserNewTabs } from "@/lib/chromeBrowserCommands";
+import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import type { ChromeBrowserTab } from "./chromeBrowserProtocol";
+import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
+
+const TABS = [
+  { id: "t1", title: "Home", url: "https://example.com/" },
+  { id: "t2", title: "Docs", url: "https://example.org/" },
+];
+const blank = (id: string) => ({ id, title: "about:blank", url: "about:blank" });
+
+beforeEach(() => {
+  localStorage.clear();
+  resetChromeBrowserTabsForTests();
+  writeSessionWorkspaceState("conv_h", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+});
+afterEach(() => {
+  takeChromeBrowserNewTabs("conv_h");
+});
+
+/** A new tab sent on a connection that went, then the next connection's first report. */
+function settleAfterReconnect(url: string | undefined, tabsAfter: ChromeBrowserTab[]) {
+  const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+  const results: unknown[] = [];
+  act(() => result.current.openTab(url === undefined ? {} : { url }, (each) => results.push(each)));
+  act(() => result.current.markNewTabSent());
+  act(() =>
+    result.current.applyReport({
+      tabs: tabsAfter,
+      shownTabId: tabsAfter[0]?.id ?? null,
+      tabControls: true,
+      firstOfConnection: true,
+    }),
+  );
+  return { results, rail: result.current };
+}
+
+describe("useChromeBrowserTab after a reconnect", () => {
+  it.each([
+    ["the one blank tab, for a blank one", undefined, [...TABS, blank("n1")], { ok: true }],
+    [
+      "two blank tabs, for a blank one",
+      undefined,
+      [...TABS, blank("n1"), blank("n2")],
+      { ok: false, reason: "failed" },
+    ],
+    [
+      "the page asked for among pages of its site",
+      "https://example.net/a",
+      [
+        ...TABS,
+        { id: "n1", title: "A", url: "https://example.net/a" },
+        { id: "n2", title: "B", url: "https://example.net/b" },
+      ],
+      { ok: true },
+    ],
+    [
+      "two other pages of its site",
+      "https://example.net/a",
+      [
+        ...TABS,
+        { id: "n1", title: "X", url: "https://example.net/x" },
+        { id: "n2", title: "Y", url: "https://example.net/y" },
+      ],
+      { ok: false, reason: "failed" },
+    ],
+    ["nothing new", "https://example.net/a", TABS, { ok: false, reason: "failed" }],
+    // After a Chrome restart its own blank tab can't be told from one asked for.
+    [
+      "only Chrome's blank tab after a restart",
+      undefined,
+      [blank("b9")],
+      { ok: false, reason: "failed" },
+    ],
+    [
+      "only Chrome's blank tab after a restart, for a page",
+      "https://example.net/a",
+      [blank("b9")],
+      { ok: false, reason: "failed" },
+    ],
+  ])("settles a new tab when the host has %s", (_case, url, tabsAfter, expected) => {
+    const { results, rail } = settleAfterReconnect(url, tabsAfter);
+
+    expect(results).toEqual([expected]);
+    expect(rail.opening.some((tab) => tab.url === url && !tab.restoreId)).toBe(false);
+  });
+});

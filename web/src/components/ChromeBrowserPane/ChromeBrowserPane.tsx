@@ -262,6 +262,11 @@ interface RailConnection {
   newTabsAwaited: Set<string>[];
   /** Tabs this connection's new tabs opened as. */
   opened: Set<string>;
+  /**
+   * The shown tab a close was sent for. The host handles messages in order, so the next tab
+   * it shows is that close's replacement or neighbor, not a new tab asked for after it.
+   */
+  closingShown: string | null;
 }
 
 function newRailConnection(): RailConnection {
@@ -273,6 +278,7 @@ function newRailConnection(): RailConnection {
     closesSent: new Set(),
     newTabsAwaited: [],
     opened: new Set(),
+    closingShown: null,
   };
 }
 
@@ -457,6 +463,8 @@ export function ChromeBrowserPane({
     for (const id of closing) {
       if (rail.closesSent.has(id) || !listed(id)) continue;
       rail.closesSent.add(id);
+      // With a new tab still awaited, the host shows that first; then this tab is no longer shown.
+      if (id === state.tabId && rail.newTabsAwaited.length === 0) rail.closingShown = id;
       send({ type: "close_tab", id });
     }
   }, [dropNewTabs, send]);
@@ -681,6 +689,13 @@ export function ChromeBrowserPane({
           // The rail's oldest new tab has opened once the host shows a tab it didn't have.
           const rail = railRef.current;
           const shownId = message.state.tabId;
+          // The pick reached the host; should a new tab take its place, it is sent again.
+          if (shownId !== null && shownId === rail.pickSent) rail.pickSent = null;
+          // The tab shown in place of a closed one isn't a new tab the rail asked for.
+          if (rail.closingShown !== null && shownId !== rail.closingShown) {
+            rail.closingShown = null;
+            if (shownId !== null) for (const known of rail.newTabsAwaited) known.add(shownId);
+          }
           let openedTabId: string | undefined;
           if (
             shownId !== null &&
@@ -721,7 +736,10 @@ export function ChromeBrowserPane({
             const rail = railRef.current;
             if (failed.action === "new_tab") rail.newTabsAwaited.shift();
             // The rail may ask again: for a close, once the user closes the tab again.
-            if (failed.action === "close_tab" && failed.tabId) rail.closesSent.delete(failed.tabId);
+            if (failed.action === "close_tab" && failed.tabId) {
+              rail.closesSent.delete(failed.tabId);
+              if (rail.closingShown === failed.tabId) rail.closingShown = null;
+            }
             if (failed.action === "select_tab" && failed.tabId === rail.pickSent) {
               rail.pickSent = null;
             }
