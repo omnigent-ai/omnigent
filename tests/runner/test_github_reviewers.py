@@ -126,6 +126,8 @@ def _pr_data() -> dict[str, object]:
             {"id": "LA_1", "name": "size/XS", "color": "EDEDED", "description": "Tiny"},
             {"id": "LA_2", "name": "bug", "color": "d73a4a", "description": ""},
         ],
+        "projectItems": [],
+        "milestone": None,
         "mergeStateStatus": "CLEAN",
         "autoMergeRequest": None,
         "additions": 120,

@@ -142,6 +142,20 @@ export interface PullRequestLabel {
   description: string | null;
 }
 
+/** A project the PR is in, with its Status field's value when the project has one. */
+export interface PullRequestProject {
+  title: string;
+  status: string | null;
+}
+
+/** The PR's milestone. */
+export interface PullRequestMilestone {
+  title: string;
+  /** ISO 8601 due date, or null when the milestone has none. */
+  due_on: string | null;
+  url: string | null;
+}
+
 /** A `gh pr merge` method. */
 export type PullRequestMergeMethod = "merge" | "squash" | "rebase";
 
@@ -186,6 +200,10 @@ export interface PullRequest {
   reviewers?: PullRequestReviewer[];
   /** The PR's labels; absent from older hosts and providers that don't report them. */
   labels?: PullRequestLabel[];
+  /** The projects the PR is in; absent from older hosts and providers that don't report them. */
+  projects?: PullRequestProject[];
+  /** Null when the PR has no milestone; absent when the host can't report it. */
+  milestone?: PullRequestMilestone | null;
   /** GitHub's `mergeStateStatus`, e.g. "CLEAN" or "BLOCKED"; null when unreported.
    *  Absent from older hosts and providers that don't report it. */
   merge_state_status?: string | null;

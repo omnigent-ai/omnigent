@@ -1,4 +1,5 @@
-"""GitHub PR label editing: shaping, the repository list, edits, and request validation."""
+"""GitHub PR labels, projects, and milestone: shaping, the repository list, edits, and
+request validation."""
 
 from __future__ import annotations
 
@@ -69,6 +70,100 @@ def test_shape_labels_keeps_valid_colors_and_skips_malformed_entries() -> None:
     ]
     assert github._shape_labels(None) == []
     assert github._shape_labels({"name": "bug"}) == []
+
+
+def test_shape_planning_keeps_titles_and_skips_malformed_entries() -> None:
+    assert github._shape_projects(
+        [
+            None,
+            {"title": ""},
+            {"status": {"name": "Done"}},
+            {"title": "Roadmap", "status": {"optionId": "1", "name": "In progress"}},
+            {"title": "Triage", "status": {"name": ""}},
+            {"title": "Backlog", "status": None},
+        ]
+    ) == [
+        {"title": "Roadmap", "status": "In progress"},
+        {"title": "Triage", "status": None},
+        {"title": "Backlog", "status": None},
+    ]
+    assert github._shape_projects(None) == []
+
+    enterprise = PullRequestRef.from_url(ENTERPRISE_PR_URL)
+    assert github._shape_milestone(
+        {"number": 3, "title": "v1.2", "dueOn": "2026-12-31T00:00:00Z"}, enterprise
+    ) == {
+        "title": "v1.2",
+        "due_on": "2026-12-31T00:00:00Z",
+        "url": "https://ghe.example.com/acme/widgets/milestone/3",
+    }
+    assert github._shape_milestone({"number": True, "title": "v2", "dueOn": ""}, enterprise) == {
+        "title": "v2",
+        "due_on": None,
+        "url": None,
+    }
+    assert github._shape_milestone({"number": 3, "title": "v3"}, None)["url"] is None
+    assert github._shape_milestone(None, enterprise) is None
+    assert github._shape_milestone({"number": 3, "title": ""}, enterprise) is None
+
+
+@pytest.mark.parametrize("path", ["workspace", "reference"])
+def test_both_read_paths_report_projects_and_milestone(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    data: dict[str, object] = {
+        "number": 17,
+        "url": PR_URL,
+        "state": "OPEN",
+        "projectItems": [{"title": "Roadmap", "status": {"name": "Todo"}}],
+        "milestone": {"number": 4, "title": "v1.0", "dueOn": None},
+    }
+    monkeypatch.setattr(github, "_gh_pr_view", lambda *_args, **_kwargs: data)
+    monkeypatch.setattr(github, "_list_accounts", lambda _root: (True, []))
+    monkeypatch.setattr(github, "_account_token_for", lambda _root: None)
+    monkeypatch.setattr(github, "_git", lambda *_args, **_kwargs: (0, "branch\n", ""))
+    monkeypatch.setattr(github.shutil, "which", lambda _name: "/usr/bin/gh")
+    monkeypatch.setattr(github, "_pr_token", lambda _root, _reference: None)
+
+    def read() -> dict[str, object]:
+        if path == "workspace":
+            return github._workspace_github_info("/workspace")["pr"]
+        return github._reference_info("/workspace", PullRequestRef.from_url(PR_URL))["pr"]
+
+    pr = read()
+    assert pr["projects"] == [{"title": "Roadmap", "status": "Todo"}]
+    assert pr["milestone"] == {
+        "title": "v1.0",
+        "due_on": None,
+        "url": "https://github.com/acme/widgets/milestone/4",
+    }
+
+    data["milestone"] = None
+    del data["projectItems"]
+    pr = read()
+    assert pr["milestone"] is None
+    # A field an older gh dropped stays out of the payload, so the panel omits it.
+    assert "projects" not in pr
+
+
+def test_an_old_gh_without_project_items_keeps_the_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(argv)
+        fields = argv[-1].split(",")
+        if "projectItems" in fields:
+            return 1, "", 'Unknown JSON field: "projectItems"\nAvailable fields:\n  title'
+        return 0, json.dumps(dict.fromkeys(fields) | {"title": "t"}), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+
+    data = github._gh_pr_view([], github._PR_VIEW_FIELDS, cwd="/workspace")
+
+    assert data is not None and data["title"] == "t"
+    assert "projectItems" not in data
+    # Only the refused field is dropped; the milestone is still read.
+    assert "milestone" in calls[-1][-1].split(",")
 
 
 def test_repo_labels_lists_as_the_pr_account_sorted_by_name(
