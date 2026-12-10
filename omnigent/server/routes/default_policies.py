@@ -171,10 +171,7 @@ def create_default_policies_router(
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
-    # The store is synchronous, so reads run in a worker and a slow database
-    # doesn't stall the event loop. Writes stay inline: the store's duplicate-name
-    # check and insert aren't atomic on every backend, and running them on the
-    # loop keeps one process's creates and renames from interleaving.
+    # Store reads run in a worker so a slow database doesn't stall the event loop.
 
     @router.post("/policies")
     async def create_policy(
