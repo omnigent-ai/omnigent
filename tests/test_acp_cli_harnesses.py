@@ -283,16 +283,13 @@ def test_grok_row_passes_through_its_api_key(monkeypatch: pytest.MonkeyPatch) ->
 # ---------------------------------------------------------------------------
 
 
-# Rows whose vendor behavior earns their own thin wrap, which injects an
-# AcpExtension into the same shared ACP executor. Listing one here is deliberate:
-# it declares the wrap module and every capability that differs from the generic
-# "acp" profile, so a vendor cannot quietly diverge on resume, auth, effort, or
-# anything else.
+# Vendor wraps: module plus every capability that differs from the generic "acp"
+# profile, so a row cannot quietly diverge on any other axis.
 _VENDOR_WRAPS: dict[str, tuple[str, dict[str, object]]] = {
     "antigravity-acp": (
         "omnigent.inner.antigravity_acp.harness",
         {
-            "instruction_delivery": InstructionDelivery.AGENT_STARTUP_ADDITIVE,
+            "instruction_delivery": InstructionDelivery.COMPOSED_SESSION_SNAPSHOT,
             "shell_tool_name": "run_command",
         },
     ),

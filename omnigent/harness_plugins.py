@@ -774,10 +774,10 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
 # same generic wrap as the "acp" harness, so they share its declared profile.
 for _acp_cli_name in ACP_CLI_HARNESSES:
     _BUILTIN_CAPABILITIES[_acp_cli_name] = _BUILTIN_CAPABILITIES["acp"]
-# agy appends the Omnigent system prompt to its own at session start.
+# agy receives the composed instructions once, appended to its system prompt.
 _BUILTIN_CAPABILITIES["antigravity-acp"] = dataclasses.replace(
     _BUILTIN_CAPABILITIES["acp"],
-    instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
+    instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
     shell_tool_name="run_command",
 )
 

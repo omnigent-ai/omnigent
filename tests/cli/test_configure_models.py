@@ -2203,10 +2203,7 @@ def test_overview_truncates_long_status_for_narrow_terminal(isolated_config, mon
         ("5", "_manage_hermes_harness"),
         ("8", "_manage_qwen_harness"),
         ("9", "_manage_goose_harness"),
-        # 10 is Devin's NATIVE row (devin-native), in the slot its builtin ACP
-        # row used to hold. The ACP path is deprecated (not offered), so 11-13
-        # are the remaining builtin ACP CLI rows (Antigravity ACP, Grok Build,
-        # Jcode; sorted by id); every row after them sits one lower.
+        # 10 is devin-native; 11-13 are the builtin ACP CLI rows, sorted by id.
         ("10", "_manage_devin_harness"),
         ("11", "_show_acp_cli_harness"),
         ("12", "_show_acp_cli_harness"),
