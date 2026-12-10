@@ -652,6 +652,8 @@ function FactoryProjectHome({
                 homeSpaceId !== null ? (
                   <FactoryProjectHomeSpace
                     key={homeSpaceId}
+                    projectId={projectId}
+                    projectName={projectName}
                     spaceId={homeSpaceId}
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}

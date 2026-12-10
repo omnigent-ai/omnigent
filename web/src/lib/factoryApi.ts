@@ -1024,6 +1024,21 @@ export function listTickets(
   );
 }
 
+/** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
+export function listProjectTickets(
+  projectId: string,
+  options: { stageId?: string; after?: string | null; limit: number },
+  signal?: AbortSignal,
+): Promise<Page<Ticket>> {
+  return ticketPage(
+    projectPath(
+      projectId,
+      `/tickets${query({ stage_id: options.stageId, after: options.after, limit: options.limit })}`,
+    ),
+    signal,
+  );
+}
+
 /** One page of tickets in a stage's lane. */
 const CELL_PAGE = 10;
 
