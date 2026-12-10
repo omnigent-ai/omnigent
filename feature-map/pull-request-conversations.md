@@ -120,6 +120,10 @@ together in Comments.
   opens the browser's own menu, whose **Copy Link Address** copies the link,
   and Shift or middle clicks keep the browser's own handling. A
   comment with no link of its own, such as a review's body, shows plain text.
+- `sidebar-flyout-link-click`: With `pull_requests_v2`, a plain click on the PR
+  number in a sidebar row's hover card follows the same setting for the session
+  on screen, even when its chat shows no PR link or its host is offline. Another
+  row's PR opens its code host, without switching sessions.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
