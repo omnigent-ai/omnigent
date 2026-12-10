@@ -48,7 +48,12 @@ from omnigent.cli import _build_resume_parts
 from omnigent.cli_diagnostics import suppresses_recovery_hint
 from omnigent.inner.databricks_executor import DatabricksCredentials
 from omnigent.models.model_resolver import ModelResolutionError
-from omnigent.server_rejection import RATE_LIMITED_EXIT_CODE, rejection_of
+from omnigent.server_rejection import (
+    BAN_DETAIL,
+    BANNED_EXIT_CODE,
+    RATE_LIMITED_EXIT_CODE,
+    rejection_of,
+)
 from omnigent.session_host import SessionRoutingTransport, get_session_host
 from omnigent.spec import load as load_spec
 from omnigent.spec import validate as validate_spec
@@ -4476,6 +4481,14 @@ def test_server_get_waits_out_a_rate_limit_only_when_asked(
 
 
 @pytest.mark.parametrize(
+    ("status", "headers", "body", "exit_code"),
+    [
+        (429, {"retry-after": "3600"}, {}, RATE_LIMITED_EXIT_CODE),
+        (403, {}, {"detail": BAN_DETAIL}, BANNED_EXIT_CODE),
+    ],
+    ids=["limit-outlasts-budget", "banned"],
+)
+@pytest.mark.parametrize(
     "lookup",
     [
         lambda base_url: chat_module._wrapper_label_for_conversation(
@@ -4485,29 +4498,37 @@ def test_server_get_waits_out_a_rate_limit_only_when_asked(
     ],
     ids=["wrapper-probe", "session-lookup"],
 )
-def test_startup_lookup_exits_rate_limited_once_the_limit_outlasts_the_budget(
-    monkeypatch: pytest.MonkeyPatch, lookup: Callable[[str], object]
+def test_startup_lookup_stops_at_a_rejection_it_cannot_wait_out(
+    monkeypatch: pytest.MonkeyPatch,
+    lookup: Callable[[str], object],
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, str],
+    exit_code: int,
 ) -> None:
-    """A 429 that outlasts the retry budget ends the command as rate limited (exit 75).
+    """A 429 that outlasts the retry budget, or a ban, ends the command after one request.
 
     The wrapper probe stops too, rather than guessing the session is not a wrapper one.
     """
     sent: list[str] = []
+    sleeps: list[float] = []
 
     def _get(url: str, **kwargs: object) -> httpx.Response:
         sent.append(url)
         return httpx.Response(
-            429, headers={"retry-after": "3600"}, request=httpx.Request("GET", url)
+            status, headers=headers, json=body, request=httpx.Request("GET", url)
         )
 
     monkeypatch.setattr(chat_module.httpx, "get", _get)
+    monkeypatch.setattr("omnigent.server_rejection.time.sleep", sleeps.append)
 
     with pytest.raises(click.ClickException) as excinfo:
         lookup("https://example.com")
 
     rejection = rejection_of(excinfo.value)
-    assert rejection is not None and rejection.exit_code == RATE_LIMITED_EXIT_CODE
+    assert rejection is not None and rejection.exit_code == exit_code
     assert sent == ["https://example.com/v1/sessions/conv_1"]
+    assert sleeps == []
 
 
 def test_prepare_chat_session_via_daemon_reports_unparseable_proxy_env(
