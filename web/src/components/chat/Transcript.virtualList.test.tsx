@@ -349,16 +349,17 @@ it("keeps actions visible only on a final assistant message while idle", () => {
   const view = render(messageList(bubbles, false, true));
   const copyButtons = screen.getAllByRole("button", { name: "Copy" });
 
-  expect(actionFooter(copyButtons[0]!)).toHaveClass("md:opacity-0");
+  expect(actionFooter(copyButtons[0]!)).toHaveClass(
+    "md:opacity-[var(--message-actions-opacity,0)]",
+  );
   expect(actionFooter(copyButtons[1]!)).toHaveClass("opacity-100");
   expect(actionFooter(copyButtons[1]!)).not.toHaveClass(
-    "md:opacity-0",
-    "md:group-hover:opacity-100",
+    "md:opacity-[var(--message-actions-opacity,0)]",
   );
 
   view.rerender(messageList(bubbles, false, false));
   expect(actionFooter(screen.getAllByRole("button", { name: "Copy" })[1]!)).toHaveClass(
-    "md:opacity-0",
+    "md:opacity-[var(--message-actions-opacity,0)]",
   );
 });
 
@@ -369,7 +370,7 @@ it("keeps the final reply's actions hover-only while a follow-up is queued", () 
   try {
     render(messageList([bubble, assistantBubble], false, true));
     const replyCopy = screen.getAllByRole("button", { name: "Copy" }).at(-1)!;
-    expect(actionFooter(replyCopy)).toHaveClass("md:opacity-0");
+    expect(actionFooter(replyCopy)).toHaveClass("md:opacity-[var(--message-actions-opacity,0)]");
   } finally {
     useChatStore.setState({ queuedMessages: [] });
   }
@@ -397,7 +398,7 @@ it("keeps every action row hover-only when the final message is from the user", 
   render(messageList([assistantBubble, bubble], false, true));
 
   for (const button of screen.getAllByRole("button", { name: "Copy" })) {
-    expect(actionFooter(button)).toHaveClass("md:opacity-0");
+    expect(actionFooter(button)).toHaveClass("md:opacity-[var(--message-actions-opacity,0)]");
   }
 });
 

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from playwright.sync_api import Page, expect
 
+from tests._helpers.polling import poll_until
 from tests.e2e_ui.conftest import _server_state, configure_mock_llm
 
 # Two items per turn: more than the initial window plus one older page, so
@@ -239,6 +240,107 @@ def test_thumb_dragged_past_the_end_waits_for_the_pointer_to_return(
     assert scroll_top() < bottom
     assert thumb_top() < resting_thumb
     page.mouse.up()
+
+
+# --- Scrolling back and forth under a resting pointer frees the rows it unmounts ---
+
+_RESCROLL_VIEWPORT = {"width": 1280, "height": 900}
+_RESCROLL_CYCLES = 4
+_RESCROLL_STEPS = 8
+# Unmounted rows are about 100 nodes each and a re-scroll passes dozens of them; a
+# leak-free transcript stays within a few hundred nodes across the measured cycles.
+_MAX_NODE_GROWTH = 1_000
+
+# Every painted frame: which rows are mounted and which bubble the pointer is over.
+_TRACK_HOVER = """
+() => {
+  window.__seenRows = new Set();
+  window.__hoveredBubbles = new Set();
+  const tick = () => {
+    for (const row of document.querySelectorAll('[data-index]'))
+      window.__seenRows.add(row.getAttribute('data-bubble-key'));
+    const hovered = document.querySelector('[data-testid="message-bubble"]:hover');
+    const row = hovered && hovered.closest('[data-index]');
+    if (row) window.__hoveredBubbles.add(row.getAttribute('data-bubble-key'));
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+"""
+
+# Opacity of the fading action row that holds a bubble's Copy button.
+_ACTIONS_OPACITY = """
+(bubble) => {
+  const copy = [...bubble.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Copy');
+  for (let el = copy; el && el !== bubble; el = el.parentElement) {
+    const style = getComputedStyle(el);
+    if (style.transitionProperty.split(', ').includes('opacity')) return style.opacity;
+  }
+  return null;
+}
+"""
+
+
+def test_rescrolling_history_frees_unmounted_rows_and_keeps_hover_actions(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """Rows that unmount under a resting pointer are freed; hovering still reveals actions."""
+    base_url, session_id = seeded_session
+    _seed_turns(session_id)
+    page_fetches: list[str] = []
+    page.on(
+        "request",
+        lambda request: page_fetches.append(request.url) if "after=" in request.url else None,
+    )
+    page.set_viewport_size(_RESCROLL_VIEWPORT)
+    page.goto(f"{base_url}/c/{session_id}")
+    expect(page.get_by_text(_NEWEST_REPLY).first).to_be_visible(timeout=30_000)
+    assert page.evaluate(_TAG_SCROLLER), "transcript did not overflow; seed more turns"
+    page.wait_for_timeout(500)
+
+    # Hover reveals an older reply's actions, which rest hidden.
+    older_reply = page.locator('[data-testid="message-bubble"][data-role="assistant"]').nth(-2)
+    page.mouse.move(_RESCROLL_VIEWPORT["width"] - 5, _RESCROLL_VIEWPORT["height"] - 5)
+    poll_until(lambda: older_reply.evaluate(_ACTIONS_OPACITY) == "0", timeout_s=10, interval_s=0.1)
+    older_reply.hover()
+    poll_until(lambda: older_reply.evaluate(_ACTIONS_OPACITY) == "1", timeout_s=10, interval_s=0.1)
+
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Performance.enable")
+
+    def live_nodes() -> int:
+        cdp.send("HeapProfiler.collectGarbage")
+        metrics = cdp.send("Performance.getMetrics")["metrics"]
+        return int(next(m["value"] for m in metrics if m["name"] == "Nodes"))
+
+    # The pointer rests over the transcript while the wheel moves rows under it.
+    page.mouse.move(_RESCROLL_VIEWPORT["width"] // 2, _RESCROLL_VIEWPORT["height"] // 2)
+    page.evaluate(_TRACK_HOVER)
+    nodes_after_cycle: list[int] = []
+    for cycle in range(_RESCROLL_CYCLES):
+        # The first pass also pages in older history; later passes revisit loaded rows.
+        for _ in range(_RESCROLL_STEPS * (2 if cycle == 0 else 1)):
+            for _ in range(6):
+                page.mouse.wheel(0, -1500)
+                page.wait_for_timeout(40)
+            page.wait_for_timeout(350)
+        for _ in range(40):
+            page.mouse.wheel(0, 50_000)
+            page.wait_for_timeout(40)
+        page.wait_for_timeout(1500)
+        nodes_after_cycle.append(live_nodes())
+
+    seen_rows = page.evaluate("() => window.__seenRows.size")
+    hovered = page.evaluate("() => window.__hoveredBubbles.size")
+    mounted = page.locator("[data-index]").count()
+    assert page_fetches, "scrolling back never paged in older history"
+    assert seen_rows > 3 * mounted, (seen_rows, mounted)
+    assert hovered >= 10, f"the pointer passed over only {hovered} bubbles"
+    growth = nodes_after_cycle[-1] - nodes_after_cycle[1]
+    assert growth <= _MAX_NODE_GROWTH, (
+        f"{growth} DOM nodes still alive after re-scrolling loaded history: {nodes_after_cycle}"
+    )
 
 
 # --- Tool-heavy transcripts: the view holds while pages land and stops with the reader ---

@@ -1313,9 +1313,14 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
       ? "opacity-100"
       : isMobile
         ? "invisible opacity-0"
-        : "opacity-40 transition-opacity md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100",
+        : "opacity-40 transition-opacity md:opacity-[var(--message-actions-opacity,0)] md:group-focus-within:opacity-100",
   };
 }
+
+// Hovering a bubble reveals its actions through an inherited variable. With a descendant
+// styled by the bubble's :hover (`group-hover:`) and any `X:hover + Y` rule on the page,
+// Chromium keeps each hovered bubble alive after the virtualized transcript unmounts it.
+const MESSAGE_ACTIONS_HOVER_REVEAL = "md:hover:[--message-actions-opacity:1]";
 
 // How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
 const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
@@ -1447,6 +1452,7 @@ function UserBubble({
       // A rate-limited send was already on screen: it doesn't enter again as it waits or resends.
       className={cn(
         "max-w-[640px]",
+        MESSAGE_ACTIONS_HOVER_REVEAL,
         bubble.pending && !isRateLimitedBubbleId(bubble.itemId) && "animate-user-message-enter",
       )}
       onClick={toggleActions}
@@ -1910,6 +1916,7 @@ function AssistantBubble({
         onClick={toggleActions}
         className={cn(
           "mobile-app:gap-0",
+          MESSAGE_ACTIONS_HOVER_REVEAL,
           spansFullColumn ? "max-w-full" : "max-w-[var(--chat-prose-width)]",
         )}
       >
