@@ -2826,6 +2826,82 @@ async def test_external_subagent_start_adopts_unlabeled_title_collision(
     assert again.json()["child_session_id"] == seeded_id
 
 
+_EXPLORE_SUBAGENT_START = {
+    "type": "external_subagent_start",
+    "data": {
+        "subagent_id": "a5c7effac5a9a35ab",
+        "agent_type": "Explore",
+        "description": "Trace the auth flow",
+        "tool_use_id": "toolu_016PwCnwmHv8h7kVpWLVd9YX",
+    },
+}
+
+
+async def test_external_subagent_start_is_idempotent_for_an_archived_child(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A re-sent start for a sub-agent whose session was archived returns that
+    child, which stays archived.
+
+    A restarted runner re-registers every sub-agent in Claude's transcript. The
+    archived child still holds its title in the ``(parent, title)`` unique check,
+    so a lookup that skipped archived rows made every retry a 500.
+    """
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+    )
+    events_url = f"/v1/sessions/{parent['id']}/events"
+    child_id = (await client.post(events_url, json=_EXPLORE_SUBAGENT_START)).json()[
+        "child_session_id"
+    ]
+    archived = await client.patch(f"/v1/sessions/{child_id}", json={"archived": True})
+    assert archived.status_code == 200, archived.text
+
+    again = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
+
+    assert again.status_code in (200, 202), f"unexpected status {again.status_code}: {again.text}"
+    assert again.json()["child_session_id"] == child_id
+    assert (await client.get(f"/v1/sessions/{child_id}")).json()["archived"] is True
+
+
+async def test_external_subagent_start_conflicts_when_the_colliding_child_vanishes(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A title collision whose row is gone by the time it's looked up answers a
+    retryable 409, never a 500.
+    """
+    from omnigent.server.routes._sessions import helpers
+
+    agent = await create_test_agent(client)
+    parent = await _create_session(
+        client,
+        agent["id"],
+        labels={"omnigent.wrapper": "claude-code-native-ui"},
+    )
+    seeded = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent["id"],
+            "title": "Explore:a5c7effac5a9a35ab",
+        },
+    )
+    assert seeded.status_code == 201, seeded.text
+    # The colliding row disappears between the insert's check and the title lookup.
+    monkeypatch.setattr(helpers, "_find_subagent_child_by_title", lambda *_args: None)
+
+    resp = await client.post(f"/v1/sessions/{parent['id']}/events", json=_EXPLORE_SUBAGENT_START)
+
+    assert resp.status_code == 409, f"unexpected status {resp.status_code}: {resp.text}"
+    assert resp.json()["error"]["code"] == "conflict"
+
+
 async def test_external_subagent_start_idempotency_pages_beyond_first_100(
     client: httpx.AsyncClient,
 ) -> None:

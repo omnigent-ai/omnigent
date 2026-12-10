@@ -4045,7 +4045,7 @@ def _find_claude_native_subagent_child(
     # existing row for an older ``subagent_id`` and fall through to
     # ``create_conversation``, which then trips the
     # ``(parent, title)`` unique constraint instead of returning the
-    # existing child id.
+    # existing child id. Archived children count too: the unique check does.
     after: str | None = None
     while True:
         page = conversation_store.list_conversations(
@@ -4053,6 +4053,7 @@ def _find_claude_native_subagent_child(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4218,7 +4219,8 @@ def _find_subagent_child_by_title(
     only be found by the title itself. Native sub-agent titles embed the
     stable harness-side id (e.g. ``"Explore:a5c7effac5a9a35ab"``,
     ``"codex-native-ui-subagent:<thread_id>"``), so an exact title match
-    under the same parent identifies the same physical sub-agent.
+    under the same parent identifies the same physical sub-agent. Archived
+    children are included, since they hold their title in the unique index.
 
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
@@ -4233,6 +4235,7 @@ def _find_subagent_child_by_title(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
+            include_archived=True,
         )
         for child in page.data:
             if child.title == title:
@@ -4430,7 +4433,7 @@ async def _persist_external_subagent_start(
             runner_id=parent_conv.runner_id,
             sub_agent_name=agent_type,
         )
-    except NameAlreadyExistsError:
+    except NameAlreadyExistsError as exc:
         # The (parent, title) unique index fired: the row already exists
         # but the label-based idempotency lookup above missed it — either
         # a concurrent POST won the insert race, or an earlier POST died
@@ -4447,7 +4450,11 @@ async def _persist_external_subagent_start(
             title,
         )
         if adopted is None:
-            raise
+            # The colliding row went away before the lookup; a retry creates or finds it.
+            raise OmnigentError(
+                f"sub-agent {subagent_id!r} is being registered concurrently; retry",
+                code=ErrorCode.CONFLICT,
+            ) from exc
         await asyncio.to_thread(conversation_store.set_labels, adopted.id, labels)
         # The POST that created this orphan died before reaching the
         # ``session.created`` publish below, so live clients (the web
