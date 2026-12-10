@@ -1055,6 +1055,24 @@ class ConversationStore(ABC):
         """
         ...
 
+    def get_conversations_for_list(self, conversation_ids: list[str]) -> dict[str, Conversation]:
+        """
+        Fetch a batch of conversations for a session list.
+
+        Same rows and values as :meth:`get_conversations`, except that a store
+        may leave out the fields in
+        :data:`~omnigent.entities.conversation.LIST_OMITTED_FIELDS`, which no
+        session-list row shows. Those fields then raise
+        :class:`~omnigent.entities.conversation.OmittedListFieldError` when
+        read. This default reads full rows.
+
+        :param conversation_ids: Conversation ids to fetch, e.g.
+            ``["conv_abc123"]``. Duplicates are tolerated.
+        :returns: Mapping ``{conversation_id: Conversation}`` for the ids
+            that resolve to a row.
+        """
+        return self.get_conversations(conversation_ids)
+
     @abstractmethod
     def list_child_conversation_ids_by_parent(
         self,

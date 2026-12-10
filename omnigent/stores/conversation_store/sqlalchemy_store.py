@@ -101,6 +101,7 @@ from omnigent.entities import (
     SlashCommandData,
     parse_item_data,
 )
+from omnigent.entities.conversation import ListConversation
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
@@ -363,6 +364,8 @@ def _to_conversation(
     row: SqlConversation,
     meta: SqlConversationMetadata | None = None,
     labels: dict[str, str] | None = None,
+    *,
+    for_list: bool = False,
 ) -> Conversation:
     """
     Convert a :class:`SqlConversation` ORM row (plus optional metadata) to a
@@ -383,14 +386,37 @@ def _to_conversation(
         ``None`` rather than forcing a second query); this
         maps to an empty dict on the entity. Populated
         callers pass the JOINed ``{key: value}`` map.
+    :param for_list: Build a :class:`ListConversation` from rows that carry
+        only the list columns: the fields in :data:`LIST_OMITTED_FIELDS` are
+        neither read nor decoded.
     :returns: A :class:`Conversation` dataclass instance.
     """
-    session_state, session_todos = _decode_session_state(meta.session_state if meta else None)
-    session_usage: dict[str, Any] = {}
-    if meta and meta.session_usage:
-        session_usage = json.loads(meta.session_usage)
+    blobs: dict[str, Any] = {}
+    if not for_list:
+        session_state, session_todos = _decode_session_state(meta.session_state if meta else None)
+        blobs = {
+            "session_state": session_state,
+            "session_todos": session_todos,
+            "session_usage": (
+                json.loads(meta.session_usage) if meta and meta.session_usage else {}
+            ),
+            "inference_snapshot": (
+                json.loads(meta.inference_snapshot)
+                if meta and meta.inference_snapshot is not None
+                else None
+            ),
+            # NULL → None; a stored JSON array (e.g. ``"[]"`` or
+            # ``'["--foo"]'``) decodes back to a list. ``"[]"`` is a
+            # non-empty, truthy string, so an explicitly-empty arg list
+            # round-trips as ``[]`` and stays distinct from NULL/None.
+            "terminal_launch_args": (
+                json.loads(meta.terminal_launch_args)
+                if meta and meta.terminal_launch_args is not None
+                else None
+            ),
+        }
     overrides = _decode_session_overrides(row.session_overrides)
-    return Conversation(
+    return (ListConversation if for_list else Conversation)(
         id=row.id,
         created_at=row.created_at,
         updated_at=row.updated_at,
@@ -406,16 +432,8 @@ def _to_conversation(
         runner_id=meta.runner_id if meta else None,
         host_id=meta.host_id if meta else None,
         labels=labels if labels is not None else {},
-        session_state=session_state,
-        session_usage=session_usage,
-        session_todos=session_todos,
         reasoning_effort=overrides["reasoning_effort"],
         model_override=overrides["model_override"],
-        inference_snapshot=(
-            json.loads(meta.inference_snapshot)
-            if meta and meta.inference_snapshot is not None
-            else None
-        ),
         reported_model=overrides["reported_model"],
         cost_control_mode_override=overrides["cost_control_mode_override"],
         subagent_routing_override=overrides["subagent_routing_override"],
@@ -425,15 +443,6 @@ def _to_conversation(
         sub_agent_name=meta.sub_agent_name if meta else None,
         task_summary=meta.task_summary if meta else None,
         external_session_id=meta.external_session_id if meta else None,
-        # NULL → None; a stored JSON array (e.g. ``"[]"`` or
-        # ``'["--foo"]'``) decodes back to a list. ``"[]"`` is a
-        # non-empty, truthy string, so an explicitly-empty arg list
-        # round-trips as ``[]`` and stays distinct from NULL/None.
-        terminal_launch_args=(
-            json.loads(meta.terminal_launch_args)
-            if meta and meta.terminal_launch_args is not None
-            else None
-        ),
         workspace=meta.workspace if meta else None,
         git_branch=meta.git_branch if meta else None,
         archived=row.archived,
@@ -450,6 +459,7 @@ def _to_conversation(
         project_id=meta.project_id if meta else None,
         side_chat_parent_id=meta.side_chat_parent_id if meta else None,
         family_id=meta.family_id if meta else None,
+        **blobs,
     )
 
 
@@ -2153,6 +2163,91 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row,
                 meta_by_id.get(row.id),
                 labels_by_conv.get(row.id, {}),
+            )
+            for row in rows
+        }
+
+    def get_conversations_for_list(self, conversation_ids: list[str]) -> dict[str, Conversation]:
+        """
+        Read list rows as :class:`ListConversation` s, without per-session blobs.
+
+        Selects only the columns a session-list row uses, so the per-session
+        blobs (state, usage, inference snapshot, launch args) are neither read
+        nor decoded. See the base method for the contract.
+
+        A subclass, or an instance patch, that changes how
+        :meth:`get_conversations` resolves rows (mapping ids, filtering rows)
+        keeps serving list reads through it: this narrow read mirrors only this
+        class's own :meth:`get_conversations`.
+
+        :param conversation_ids: Conversation ids to fetch, e.g.
+            ``["conv_abc123"]``. Duplicates are tolerated.
+        :returns: Mapping ``{conversation_id: Conversation}`` for the ids
+            that resolve to a row.
+        """
+        if (
+            type(self).get_conversations is not SqlAlchemyConversationStore.get_conversations
+            or "get_conversations" in vars(self)
+        ):
+            return self.get_conversations(conversation_ids)
+        if not conversation_ids:
+            return {}
+        unique_ids = list(set(conversation_ids))
+        with self._conv_session("get_conversations_for_list") as session:
+            rows = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.created_at,
+                    SqlConversation.updated_at,
+                    SqlConversation.title,
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.next_position,
+                    SqlConversation.agent_id,
+                    SqlConversation.session_overrides,
+                    SqlConversation.archived,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(unique_ids),
+                )
+            ).all()
+            labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows])
+        meta_rows: list[Any] = []
+        if rows:
+            with self._session("get_conversations_for_list") as meta_sess:
+                meta_rows = list(
+                    meta_sess.execute(
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.runner_id,
+                            SqlConversationMetadata.host_id,
+                            SqlConversationMetadata.sub_agent_name,
+                            SqlConversationMetadata.task_summary,
+                            SqlConversationMetadata.external_session_id,
+                            SqlConversationMetadata.workspace,
+                            SqlConversationMetadata.git_branch,
+                            SqlConversationMetadata.live_status,
+                            SqlConversationMetadata.pending_elicitation_count,
+                            SqlConversationMetadata.runner_last_seen,
+                            SqlConversationMetadata.background_work_running,
+                            SqlConversationMetadata.blocked_on,
+                            SqlConversationMetadata.project_id,
+                            SqlConversationMetadata.side_chat_parent_id,
+                            SqlConversationMetadata.family_id,
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_([row.id for row in rows]),
+                        )
+                    ).all()
+                )
+        meta_by_id = {m.id: m for m in meta_rows}
+        # The selected rows carry every column ``_to_conversation`` reads in list mode.
+        return {
+            row.id: _to_conversation(
+                cast(SqlConversation, row),
+                cast(SqlConversationMetadata | None, meta_by_id.get(row.id)),
+                labels_by_conv.get(row.id, {}),
+                for_list=True,
             )
             for row in rows
         }

@@ -1,0 +1,675 @@
+"""Tests for the shared, rebuild-on-change tick of ``WS /v1/sessions/updates``.
+
+All of one user's update sockets on a process share one read of their watched
+rows per tick, the user's own rows are read without their per-session blobs,
+and only rows whose inputs moved are built again. These tests pin what that
+must not change: every row equals a full read of it, every input still moves
+its row, sockets of different users, admin views or agent scopes never share,
+and the shared state lives only as long as its sockets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any
+
+import cachetools
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import omnigent.server.routes.sessions as sessions_routes
+import omnigent.server.routes.sessions.routes_core as routes_core
+from omnigent.db.db_models import workspace_scope
+from omnigent.entities.conversation import (
+    LIST_OMITTED_FIELDS,
+    ListConversation,
+    OmittedListFieldError,
+)
+from omnigent.runtime import pending_elicitations, pending_inputs
+from omnigent.server import session_updates_hub
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, AdminViewMiddleware, UnifiedAuthProvider
+from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import STARTUP_LABEL, pinned_label_key
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
+from tests._helpers.websocket import receive_json_before
+
+ALICE = "alice@example.com"
+BOB = "bob@example.com"
+_AGENT = "087b7cb7ac30abf4debfaa578d052ec6"
+_TICK_S = 0.05
+
+
+@pytest.fixture
+def fast_rescan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", _TICK_S)
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 3600)
+
+
+@pytest.fixture
+def stores(
+    db_uri: str,
+) -> tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore]:
+    return (
+        SqlAlchemyConversationStore(db_uri),
+        SqlAlchemyAgentStore(db_uri),
+        SqlAlchemyPermissionStore(db_uri),
+    )
+
+
+@pytest.fixture
+def comment_store(db_uri: str) -> SqlAlchemyCommentStore:
+    return SqlAlchemyCommentStore(db_uri)
+
+
+@pytest.fixture
+def liveness_state() -> dict[str, SessionLiveness]:
+    return {}
+
+
+@pytest.fixture
+def app(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+    liveness_state: dict[str, SessionLiveness],
+    comment_store: SqlAlchemyCommentStore,
+) -> FastAPI:
+    conversation_store, agent_store, permission_store = stores
+
+    def _liveness_lookup(ids: list[str]) -> dict[str, SessionLiveness]:
+        return {
+            sid: liveness_state.get(sid, SessionLiveness(runner_online=True, host_online=None))
+            for sid in ids
+        }
+
+    app = FastAPI()
+    app.add_middleware(AdminViewMiddleware)
+    app.include_router(
+        create_sessions_router(
+            conversation_store=conversation_store,
+            agent_store=agent_store,
+            auth_provider=UnifiedAuthProvider(source="header"),
+            permission_store=permission_store,
+            liveness_lookup=_liveness_lookup,
+            comment_store=comment_store,
+        ),
+        prefix="/v1",
+    )
+    return app
+
+
+def _seed(
+    stores: tuple[SqlAlchemyConversationStore, SqlAlchemyAgentStore, SqlAlchemyPermissionStore],
+    *,
+    owner: str = ALICE,
+    title: str = "session",
+    **create: Any,
+) -> str:
+    conversation_store, agent_store, permission_store = stores
+    if agent_store.get(_AGENT) is None:
+        agent_store.create(agent_id=_AGENT, name="test-agent", bundle_location=f"{_AGENT}/bundle")
+    conv = conversation_store.create_conversation(title=title, agent_id=_AGENT, **create)
+    permission_store.ensure_user(owner)
+    permission_store.grant(owner, conv.id, LEVEL_OWNER)
+    return conv.id
+
+
+def _frames(ws: Any, seconds: float) -> list[dict[str, Any]]:
+    """Every frame that arrives within *seconds*."""
+    frames: list[dict[str, Any]] = []
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            frames.append(receive_json_before(ws, deadline))
+        except TimeoutError:
+            return frames
+
+
+def _next_changed(ws: Any, session_id: str, timeout: float = 5.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        frame = receive_json_before(ws, deadline)
+        if frame["type"] == "changed":
+            for item in frame["items"]:
+                if item["id"] == session_id:
+                    return item
+
+
+def _watch(ws: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
+    ws.send_text(json.dumps({"type": "watch", "session_ids": ids}))
+    deadline = time.monotonic() + 10
+    while True:
+        frame = receive_json_before(ws, deadline)
+        if frame["type"] == "snapshot":
+            return {item["id"]: item for item in frame["items"]}
+
+
+def _hubs_for(user: str, admin_view: bool = True) -> list[session_updates_hub.SessionUpdatesHub]:
+    return [hub for key, hub in session_updates_hub._hubs.items() if key[:2] == (user, admin_view)]
+
+
+def _hub(user: str = ALICE, admin_view: bool = True) -> session_updates_hub.SessionUpdatesHub:
+    [hub] = _hubs_for(user, admin_view)
+    return hub
+
+
+# ── every row kind: the list read builds the same row as a full read ──────
+
+
+def test_light_rows_match_full_rows_for_every_row_kind(
+    app: FastAPI,
+    stores,
+    db_uri: str,
+    comment_store: SqlAlchemyCommentStore,
+    liveness_state: dict[str, SessionLiveness],
+    fast_rescan: None,
+) -> None:
+    """A tick's rows, read without blobs and built once, equal the snapshot's full read."""
+    from omnigent.stores.session_pull_request_store import (
+        FetchedState,
+        PullRequestReport,
+        SessionPullRequestStore,
+    )
+
+    conversation_store, _, permission_store = stores
+    plain = _seed(stores, title="plain")
+    labelled = _seed(stores, title="labelled")
+    conversation_store.set_labels(
+        labelled, {"team": "infra", pinned_label_key(ALICE): "1721760000000"}
+    )
+    archived = _seed(stores, title="archived")
+    conversation_store.update_conversation(archived, archived=True)
+    running = _seed(stores, title="running")
+    waiting = _seed(stores, title="waiting on a prompt")
+    with_pr = _seed(stores, title="with PR")
+    url = "https://github.com/example/one/pull/7"
+    SessionPullRequestStore(db_uri).apply_report(
+        with_pr,
+        [
+            PullRequestReport(
+                url=url,
+                provider="github",
+                host="github.com",
+                repository="example/one",
+                number=7,
+                relationship="created",
+                first_seen_at=1.0,
+                last_seen_at=1.0,
+            )
+        ],
+        fetched=FetchedState(url=url, number=7, state="OPEN", is_draft=False, title="Fix"),
+        requested_at=time.time(),
+        complete=True,
+    )
+    commented = _seed(stores, title="with comments")
+    comment_store.add(
+        conversation_id=commented, path="a.py", body="look", start_index=0, end_index=3
+    )
+    parent = _seed(stores, title="parent")
+    child = conversation_store.create_conversation(
+        kind="sub_agent", title="coder:child", parent_conversation_id=parent, agent_id=_AGENT
+    )
+    offline = _seed(
+        stores, title="offline host", runner_id="runner-1", host_id=_AGENT, workspace="/w"
+    )
+    conversation_store.set_pending_elicitation_count(offline, 2)
+    liveness_state[offline] = SessionLiveness(runner_online=False, host_online=False)
+    starting = _seed(stores, title="starting")
+    conversation_store.set_labels(starting, {STARTUP_LABEL: "pending"})
+    blobs = _seed(
+        stores,
+        title="all blobs set",
+        terminal_launch_args=["--flag"],
+        inference_snapshot={"provider": "x", "models": ["a", "b"]},
+        reasoning_effort="high",
+        harness_override="codex-native",
+    )
+    conversation_store.set_session_usage(blobs, {"total_cost_usd": 1.5})
+    conversation_store.set_session_state(blobs, {"policy": {"n": 1}})
+    shared = _seed(stores, owner=BOB, title="shared with alice")
+    permission_store.ensure_user(ALICE)
+    permission_store.grant(ALICE, shared, LEVEL_READ)
+    ids = [
+        plain,
+        labelled,
+        archived,
+        running,
+        waiting,
+        with_pr,
+        commented,
+        parent,
+        offline,
+        starting,
+        blobs,
+        shared,
+    ]
+    cache = sessions_routes._session_status_cache
+    blocked = sessions_routes._session_blocked_on_cache
+    cache[running] = "running"
+    cache[waiting] = "waiting"
+    blocked[waiting] = "permission prompt"
+    cache[child.id] = "running"
+    try:
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            snapshot = _watch(ws, ids)
+            assert set(snapshot) == set(ids)
+            # Several ticks pass: any row the list read builds differently is a frame.
+            assert [frame["type"] for frame in _frames(ws, _TICK_S * 8)] == []
+            hub = _hub()
+            for session_id in ids:
+                assert hub.rows[session_id][1] == snapshot[session_id], session_id
+    finally:
+        for key in (running, waiting, child.id):
+            cache.pop(key, None)
+        blocked.pop(waiting, None)
+
+
+# ── the list read: blobs left out loudly; everything else as a full read ──
+
+
+def test_list_read_omits_blobs_loudly_and_matches_a_full_read(stores) -> None:
+    conversation_store = stores[0]
+    session_id = _seed(
+        stores,
+        title="blobs",
+        terminal_launch_args=["--x"],
+        inference_snapshot={"models": ["m"]},
+        runner_id="r1",
+    )
+    conversation_store.set_session_usage(session_id, {"total_cost_usd": 2.0})
+    conversation_store.set_session_state(session_id, {"k": "v"})
+    conversation_store.set_labels(session_id, {"a": "1"})
+    full = conversation_store.get_conversations([session_id])[session_id]
+    light = conversation_store.get_conversations_for_list([session_id])[session_id]
+    assert isinstance(light, ListConversation)
+    for name in LIST_OMITTED_FIELDS:
+        with pytest.raises(OmittedListFieldError):
+            getattr(light, name)
+        with pytest.raises(OmittedListFieldError):
+            getattr(light, name, None)
+    kept = [*routes_core._LIST_ROW_FIELDS, "labels"]
+    assert {name: getattr(light, name) for name in kept} == {
+        name: getattr(full, name) for name in kept
+    }
+
+
+def test_list_read_delegates_to_an_overridden_get_conversations(db_uri: str, stores) -> None:
+    """A store that changes how rows resolve keeps serving list reads through it."""
+    session_id = _seed(stores)
+    sentinel = stores[0].get_conversations([session_id])
+
+    class _MappingStore(SqlAlchemyConversationStore):
+        def get_conversations(self, conversation_ids, *, label_keys=None):  # type: ignore[override]
+            del label_keys
+            return dict.fromkeys(conversation_ids, sentinel[session_id])
+
+    mapped = _MappingStore(db_uri)
+    with recorded_statements(db_uri) as statements:
+        assert mapped.get_conversations_for_list(["mapped-id"]) == {
+            "mapped-id": sentinel[session_id]
+        }
+    assert statements == [], "the list read ran its own SQL under an overriding store"
+
+    patched = SqlAlchemyConversationStore(db_uri)
+    patched.get_conversations = lambda ids, **_: {"patched": sentinel[session_id]}  # type: ignore[method-assign]
+    with recorded_statements(db_uri) as statements:
+        assert patched.get_conversations_for_list(["x"]) == {"patched": sentinel[session_id]}
+    assert statements == []
+
+
+def test_tick_calls_only_the_pinned_store_reads(
+    app: FastAPI, stores, comment_store: SqlAlchemyCommentStore, fast_rescan: None, monkeypatch
+) -> None:
+    """The reads a tick makes; a new one needs every store that subclasses these checked."""
+    conversation_store, agent_store, permission_store = stores
+    ids = [_seed(stores, title=f"s{n}") for n in range(3)]
+    calls: list[str] = []
+
+    def spy(owner: object, name: str, label: str) -> None:
+        original = getattr(owner, name)
+
+        def recorded(*args: Any, **kwargs: Any) -> Any:
+            calls.append(label)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, recorded)
+
+    # Class-level, so the list read's override check still sees the base method.
+    spy(SqlAlchemyConversationStore, "get_conversations", "conversations.get_conversations")
+    for name in (
+        "get_conversations_for_list",
+        "list_child_conversation_ids_by_parent",
+        "get_session_families",
+    ):
+        spy(conversation_store, name, f"conversations.{name}")
+    for name in ("list_for_sessions", "is_admin"):
+        spy(permission_store, name, f"permissions.{name}")
+    spy(agent_store, "get_many", "agents.get_many")
+    spy(comment_store, "get_comments_fingerprints", "comments.get_comments_fingerprints")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        _watch(ws, ids)
+        calls.clear()
+        _frames(ws, _TICK_S * 6)
+    assert set(calls) == {
+        "conversations.get_conversations_for_list",
+        "conversations.list_child_conversation_ids_by_parent",
+        "permissions.list_for_sessions",
+        "permissions.is_admin",
+        "agents.get_many",
+        "comments.get_comments_fingerprints",
+    }
+
+
+def test_rows_shared_with_the_user_keep_the_full_read(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch
+) -> None:
+    """Only the user's own rows skip their blobs; a shared row reads as before."""
+    _, _, permission_store = stores
+    own = _seed(stores, title="mine")
+    shared = _seed(stores, owner=BOB, title="bob's")
+    permission_store.ensure_user(ALICE)
+    permission_store.grant(ALICE, shared, LEVEL_READ)
+    full_reads: list[list[str]] = []
+    original = SqlAlchemyConversationStore.get_conversations
+
+    def recorded(self, conversation_ids, **kwargs):  # type: ignore[no-untyped-def]
+        full_reads.append(sorted(conversation_ids))
+        return original(self, conversation_ids, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversations", recorded)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        _watch(ws, [own, shared])
+        full_reads.clear()
+        _frames(ws, _TICK_S * 6)
+    assert full_reads and all(read == [shared] for read in full_reads)
+
+
+# ── every input still moves its row ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["blocked_on", "read_state", "pending_input", "pending_prompt", "child_status", "liveness"],
+)
+def test_each_in_memory_input_moves_its_row(
+    app: FastAPI, stores, liveness_state, fast_rescan: None, source: str
+) -> None:
+    conversation_store = stores[0]
+    session_id = _seed(stores, title="watched", runner_id="runner-1")
+    child = conversation_store.create_conversation(
+        kind="sub_agent", title="coder:c", parent_conversation_id=session_id, agent_id=_AGENT
+    )
+    cleanup: list[Any] = []
+    try:
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            before = _watch(ws, [session_id])[session_id]
+            _frames(ws, _TICK_S * 4)
+            if source == "blocked_on":
+                sessions_routes._session_status_cache[session_id] = "running"
+                sessions_routes._session_blocked_on_cache[session_id] = "permission prompt"
+                cleanup += [
+                    lambda: sessions_routes._session_status_cache.pop(session_id, None),
+                    lambda: sessions_routes._session_blocked_on_cache.pop(session_id, None),
+                ]
+            elif source == "read_state":
+                sessions_routes._set_read_state(ALICE, session_id, 123, True)
+                cleanup.append(lambda: sessions_routes._prune_session_read_state(session_id))
+            elif source == "pending_input":
+                pending_id = pending_inputs.record(
+                    session_id, [{"type": "input_text", "text": "x"}]
+                )
+                cleanup.append(lambda: pending_inputs.resolve(session_id, pending_id))
+            elif source == "pending_prompt":
+                event = {"type": "response.elicitation_request", "elicitation_id": "el-1"}
+                pending_elicitations.record_publish(session_id, event)
+                cleanup.append(
+                    lambda: pending_elicitations.record_publish(
+                        session_id,
+                        {"type": "response.elicitation_resolved", "elicitation_id": "el-1"},
+                    )
+                )
+            elif source == "child_status":
+                sessions_routes._session_status_cache[child.id] = "running"
+                cleanup.append(lambda: sessions_routes._session_status_cache.pop(child.id, None))
+            else:
+                liveness_state[session_id] = SessionLiveness(runner_online=False, host_online=True)
+            after = _next_changed(ws, session_id)
+    finally:
+        for undo in cleanup:
+            undo()
+    assert after != before
+
+
+def test_usage_only_writes_send_nothing(app: FastAPI, stores, fast_rescan: None) -> None:
+    conversation_store = stores[0]
+    session_id = _seed(stores, title="busy")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        _watch(ws, [session_id])
+        _frames(ws, _TICK_S * 4)
+        for spent in range(5):
+            conversation_store.set_session_usage(session_id, {"total_cost_usd": float(spent)})
+        assert _frames(ws, _TICK_S * 8) == []
+
+
+def test_state_that_moves_while_a_row_is_built_is_built_again(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch
+) -> None:
+    """A row whose state moved while it was built is rebuilt next tick, even if it moves back.
+
+    The row is built while another writer briefly marks it running. Its
+    payload then says running, but the inputs recorded before the build say
+    idle. Once the writer puts it back to idle, those inputs match again, so a
+    tick that trusted them would keep the running payload for good.
+    """
+    conversation_store = stores[0]
+    session_id = _seed(stores, title="racing")
+    original = routes_core._build_session_list_item
+    armed = {"flip": False}
+
+    def build_mid_write(*args: Any, **kwargs: Any) -> Any:
+        if armed["flip"] and args[0].id == session_id:
+            armed["flip"] = False
+            sessions_routes._session_status_cache[session_id] = "running"
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(routes_core, "_build_session_list_item", build_mid_write)
+    try:
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            assert _watch(ws, [session_id])[session_id]["status"] == "idle"
+            _frames(ws, _TICK_S * 4)
+            armed["flip"] = True
+            conversation_store.update_conversation(session_id, title="renamed")
+            raced = _next_changed(ws, session_id)
+            assert (raced["title"], raced["status"]) == ("renamed", "running")
+            sessions_routes._session_status_cache.pop(session_id, None)
+            assert _next_changed(ws, session_id)["status"] == "idle"
+    finally:
+        sessions_routes._session_status_cache.pop(session_id, None)
+
+
+# ── sharing: one read per user and tick, never across users or views ────
+
+
+def test_one_users_sockets_share_each_ticks_read(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch
+) -> None:
+    conversation_store = stores[0]
+    ids = [_seed(stores, title=f"s{n}") for n in range(3)]
+    reads: list[list[str]] = []
+    original = conversation_store.get_conversations_for_list
+
+    def recorded(conversation_ids: list[str]) -> Any:
+        reads.append(list(conversation_ids))
+        return original(conversation_ids)
+
+    monkeypatch.setattr(conversation_store, "get_conversations_for_list", recorded)
+    with (
+        # One portal, so both sockets run on one event loop as on a server.
+        TestClient(app) as client,
+        client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as a,
+        client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as b,
+    ):
+        _watch(a, ids[:2])
+        _watch(b, ids[1:])
+        reads.clear()
+        _frames(a, _TICK_S * 6)
+        ticks = len(reads)
+        # One read of the union per tick, however many sockets wait on it.
+        assert ticks and all(sorted(read) == sorted(ids) for read in reads)
+        conversation_store.update_conversation(ids[1], title="renamed")
+        assert _next_changed(a, ids[1])["title"] == "renamed"
+        assert _next_changed(b, ids[1])["title"] == "renamed"
+    assert _hubs_for(ALICE) == []
+
+
+def test_admin_view_and_users_never_share(app: FastAPI, stores, fast_rescan: None) -> None:
+    ids = [_seed(stores, title="s")]
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as a,
+        client.websocket_connect(
+            "/v1/sessions/updates",
+            headers={"X-Forwarded-Email": ALICE, "Cookie": "omnigent_admin_view=off"},
+        ) as b,
+        client.websocket_connect("/v1/sessions/updates", headers={"X-Forwarded-Email": BOB}) as c,
+    ):
+        for ws in (a, b, c):
+            _watch(ws, ids)
+        assert _hub(ALICE, True) is not _hub(ALICE, False)
+        assert _hub(BOB, True) not in (_hub(ALICE, True), _hub(ALICE, False))
+    assert _hubs_for(ALICE, True) == _hubs_for(ALICE, False) == _hubs_for(BOB, True) == []
+
+
+def test_agent_scoped_sockets_read_on_their_own(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch
+) -> None:
+    class _NoHidden:
+        def hidden_ids(self, connection: object, convs: list[Any]) -> set[str]:
+            return set()
+
+    app.state.agent_session_scope = _NoHidden()
+    monkeypatch.setattr(routes_core, "agent_scope_enabled", lambda connection: True)
+    session_id = _seed(stores, title="scoped")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        _watch(ws, [session_id])
+        assert _hubs_for(ALICE) == []
+        stores[0].update_conversation(session_id, title="still fresh")
+        assert _next_changed(ws, session_id)["title"] == "still fresh"
+
+
+# ── the hub itself ────────────────────────────────────────────────────────
+
+
+async def test_hub_registry_is_bounded_and_workspace_scoped() -> None:
+    backing = session_updates_hub._hubs._backing
+    assert isinstance(backing, cachetools.LRUCache)
+    assert backing.maxsize == session_updates_hub._MAX_HUBS
+    with workspace_scope(1):
+        first, leave_first = session_updates_hub.join_hub(("u", True), list)
+    with workspace_scope(2):
+        second, leave_second = session_updates_hub.join_hub(("u", True), list)
+    assert first is not second
+    with workspace_scope(1):
+        leave_first()
+        assert _hubs_for("u") == []
+    with workspace_scope(2):
+        assert _hubs_for("u") == [second]
+        leave_second()
+        assert _hubs_for("u") == []
+
+
+async def test_hub_leaves_the_registry_with_its_last_member() -> None:
+    hub, leave_a = session_updates_hub.join_hub(("solo", True), lambda: ["a"])
+    same, leave_b = session_updates_hub.join_hub(("solo", True), lambda: ["b", "a"])
+    assert same is hub
+    assert hub.watched() == ["a", "b"]
+    leave_a()
+    assert _hubs_for("solo") == [hub]
+    leave_b()
+    assert _hubs_for("solo") == []
+
+
+async def test_members_share_one_read_in_the_callers_task() -> None:
+    hub = session_updates_hub.SessionUpdatesHub()
+    gate = asyncio.Event()
+    readers: list[asyncio.Task[Any] | None] = []
+
+    async def read(watched: list[str]) -> dict[str, Any]:
+        readers.append(asyncio.current_task())
+        await gate.wait()
+        return {"a": {"id": "a"}}
+
+    first = asyncio.create_task(hub.tick(1.0, read))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(hub.tick(1.0, read))
+    await asyncio.sleep(0)
+    gate.set()
+    assert await first == await second == {"a": {"id": "a"}}
+    # One read, run by the first member's own task: the hub has no task.
+    assert readers == [first]
+
+
+async def test_a_member_rereads_when_the_reading_member_goes_away() -> None:
+    hub = session_updates_hub.SessionUpdatesHub()
+    started = asyncio.Event()
+    calls: list[int] = []
+
+    async def read(watched: list[str]) -> dict[str, Any]:
+        calls.append(len(calls))
+        if len(calls) == 1:
+            started.set()
+            await asyncio.Event().wait()  # the leader's socket closes while it reads
+        return {"a": {"n": len(calls)}}
+
+    leader = asyncio.create_task(hub.tick(2.0, read))
+    await started.wait()
+    follower = asyncio.create_task(hub.tick(2.0, read))
+    await asyncio.sleep(0)
+    leader.cancel()
+    assert await follower == {"a": {"n": 2}}
+    assert calls == [0, 1]
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+
+
+async def test_a_failed_read_reaches_every_member() -> None:
+    hub = session_updates_hub.SessionUpdatesHub()
+    gate = asyncio.Event()
+
+    async def read(watched: list[str]) -> dict[str, Any]:
+        await gate.wait()
+        raise RuntimeError("store down")
+
+    first = asyncio.create_task(hub.tick(3.0, read))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(hub.tick(3.0, read))
+    await asyncio.sleep(0)
+    gate.set()
+    for task in (first, second):
+        with pytest.raises(RuntimeError, match="store down"):
+            await task
