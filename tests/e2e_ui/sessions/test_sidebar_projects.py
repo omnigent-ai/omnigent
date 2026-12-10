@@ -296,11 +296,15 @@ def test_new_project_icon_picker_shows_loading_until_emojis_render(
         .first
     )
 
+    released_batches = 0
+
     def rendered_after_releasing_held_scripts() -> bool:
+        nonlocal released_batches
         if emoji.is_visible():
             return True
         if held:
             expect(loading).to_be_visible(timeout=5_000)
+            released_batches += 1
             while held:
                 held.pop().continue_()
         return False
@@ -312,6 +316,7 @@ def test_new_project_icon_picker_shows_loading_until_emojis_render(
             held.pop().continue_()
         page.unroute("**/assets/*.js")
     expect(emoji).to_be_visible()
+    assert released_batches, "the picker rendered without fetching any held script"
 
 
 # Below the 1181px breakpoint the shell uses the mobile layout. The phone

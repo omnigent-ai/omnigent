@@ -16,11 +16,9 @@ import { useUpdateProjectConfig } from "@/hooks/useConversations";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import { cn } from "@/lib/utils";
 
-// Both the picker component and its dataset are dynamically imported so they
-// stay out of the initial bundle and off the static graph (tests that render a
-// closed picker never touch the emoji JSON, which Node refuses under vitest).
-// They load together so Suspense covers the dataset too: emoji-mart renders
-// nothing at all until its data resolves.
+// The picker and its dataset load lazily and together: both stay off the static graph
+// (vitest refuses the emoji JSON), and Suspense covers the data because emoji-mart
+// renders nothing until it resolves.
 const Picker = lazy(async () => {
   const [{ default: EmojiMartPicker }, { default: data }] = await Promise.all([
     import("@emoji-mart/react"),
