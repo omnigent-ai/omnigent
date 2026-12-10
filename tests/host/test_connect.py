@@ -11177,6 +11177,7 @@ def test_startup_begins_the_zygote_before_the_host_exists(
     # The zygote is POSIX-only; pin the platform so the handoff runs everywhere.
     monkeypatch.setattr(runner_zygote, "IS_POSIX", True)
     monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 2)
     _patch_connect(monkeypatch, _ConnectSpy([asyncio.CancelledError()]))
     run_host_process(
         server_url="https://omnigent.example.com",

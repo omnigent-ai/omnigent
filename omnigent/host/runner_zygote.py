@@ -443,16 +443,22 @@ def runner_zygote_enabled() -> bool:
 
 
 def prestart_runner_zygote() -> ZygoteManager | None:
-    """Begin starting the runner zygote on a background thread.
+    """Begin starting the runner zygote on a background thread, when a CPU is spare for it.
 
-    Lets the zygote's import overlap startup work that waits on the network.
-    A failed start is left for the host's own start to retry and, if it fails
-    again, to latch the direct-spawn fallback.
+    Lets the zygote's import overlap the host process's own imports and the
+    startup work that waits on the network. With one usable CPU that import
+    would instead take the CPU from the host and bring it online later, so
+    the start is left to the host process. A failed start is left for the
+    host's own start to retry and, if it fails again, to latch the
+    direct-spawn fallback.
+
+    The caller owns the manager until a host adopts it, and must
+    :meth:`ZygoteManager.discard` it on an exit before that.
 
     :returns: The manager to hand to the host process, or ``None`` when the
-        zygote is disabled.
+        zygote is disabled or the host process should start it.
     """
-    if not runner_zygote_enabled():
+    if not runner_zygote_enabled() or _proc.usable_cpu_count() < 2:
         return None
     zygote = ZygoteManager()
 
@@ -462,19 +468,3 @@ def prestart_runner_zygote() -> ZygoteManager | None:
 
     threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
     return zygote
-
-
-def prestart_runner_zygote_before_imports() -> ZygoteManager | None:
-    """Begin the zygote start ahead of the host process's own heavy imports.
-
-    Only with two or more usable CPUs: on one, the zygote's import would take
-    the CPU from the host's and bring the host online later. The caller owns
-    the manager until a host adopts it, and must :meth:`ZygoteManager.discard`
-    it on every exit.
-
-    :returns: The manager to pass to ``run_host_process``, or ``None`` to
-        leave the start to it.
-    """
-    if _proc.usable_cpu_count() < 2:
-        return None
-    return prestart_runner_zygote()

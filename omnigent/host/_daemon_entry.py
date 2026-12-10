@@ -106,11 +106,11 @@ def main() -> None:
         )
         return
 
-    from omnigent.host.runner_zygote import prestart_runner_zygote_before_imports
+    from omnigent.host.runner_zygote import prestart_runner_zygote
 
     workspace_lock: DaemonLifecycleLock | None = None
     # Overlaps the zygote's import with the probes and the host's own imports below.
-    zygote = prestart_runner_zygote_before_imports()
+    zygote = prestart_runner_zygote()
     try:
         from omnigent.host.identity import load_or_create_host_identity
 

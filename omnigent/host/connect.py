@@ -7597,7 +7597,8 @@ def _serve_host_until_exit(
     from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
-    # Overlaps the zygote's runner-graph import with the broker round trips below.
+    # Overlaps the zygote's runner-graph import with the broker round trips below,
+    # unless the entry point already began it or one CPU leaves it to the host.
     zygote = zygote or prestart_runner_zygote()
     # The host cannot dial until both brokers answer, so the GitHub request is in
     # flight while the Databricks one runs here.

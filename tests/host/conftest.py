@@ -9,10 +9,10 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _one_usable_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep in-process host entry points from spawning a real zygote ahead of their imports.
+    """Keep in-process host startup from spawning a real zygote ahead of the host.
 
-    With one usable CPU the entry points leave the zygote start to the host,
-    which these tests fake. Tests of the earlier start ask for ``early_zygotes``.
+    With one usable CPU, startup leaves the zygote start to the host, which
+    these tests fake. Tests of the earlier start ask for ``early_zygotes``.
     """
     monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 1)
 

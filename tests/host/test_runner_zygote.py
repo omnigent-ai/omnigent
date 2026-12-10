@@ -1093,7 +1093,7 @@ def test_discard_stops_a_started_zygote(manager: ZygoteManager) -> None:
     [(1, "1", False), (2, "1", True), (2, "0", False)],
     ids=["one-cpu", "two-cpus", "opted-out"],
 )
-def test_start_before_imports_needs_two_usable_cpus(
+def test_prestart_needs_two_usable_cpus(
     monkeypatch: pytest.MonkeyPatch, usable_cpus: int, enabled: str, starts: bool
 ) -> None:
     """One usable CPU, or the opt-out, leaves the zygote start to the host process."""
@@ -1104,7 +1104,7 @@ def test_start_before_imports_needs_two_usable_cpus(
     monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, enabled)
     monkeypatch.setattr(_proc, "usable_cpu_count", lambda: usable_cpus)
 
-    handed_over = runner_zygote.prestart_runner_zygote_before_imports()
+    handed_over = runner_zygote.prestart_runner_zygote()
 
     if starts:
         assert handed_over is zygote

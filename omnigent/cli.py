@@ -10667,10 +10667,10 @@ def host(
     # prompt over an error.
     stopped_cleanly = False
     workspace_lock = None
-    from omnigent.host.runner_zygote import prestart_runner_zygote_before_imports
+    from omnigent.host.runner_zygote import prestart_runner_zygote
 
     # Overlaps the zygote's import with the sign-in checks and the host's own imports below.
-    zygote = prestart_runner_zygote_before_imports()
+    zygote = prestart_runner_zygote()
     try:
         from omnigent.host.connect import run_host_process
 
