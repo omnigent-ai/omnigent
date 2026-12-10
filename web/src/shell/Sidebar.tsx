@@ -6666,8 +6666,9 @@ function SessionTooltipDetails({
   // The stored state may be old while the host is offline; say how old.
   const asOf = fromStored ? stateAsOf(stored?.state_checked_at) : null;
   const branch = conversation.git_branch ?? github?.branch ?? null;
-  // Older hosts send no provider, meaning GitHub.
-  const provider = github ? normalizePullRequestInfo(github).provider : (stored?.provider ?? null);
+  // Older hosts send no provider, meaning GitHub; an unavailable answer names none.
+  const provider =
+    (github ? normalizePullRequestInfo(github).provider : null) ?? stored?.provider ?? null;
   const prUrl = pr?.url ?? association?.url ?? stored?.url ?? null;
   const { repoUrl, branchUrl } = sessionCodeHostLinks({
     provider,

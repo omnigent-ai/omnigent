@@ -6096,9 +6096,16 @@ describe("Sidebar view options", () => {
     },
     // Offline: only the server's stored PR, on an Enterprise host no live info names.
     { row: "conv_gh", url: "https://ghe.example.com/acme/app/pull/7", inSidebar: true },
+    // The host answers that it can't read the checkout, naming no provider.
+    {
+      row: "conv_gh",
+      url: "https://ghe.example.com/acme/app/pull/7",
+      inSidebar: true,
+      unavailable: true,
+    },
   ])(
     "opens a card's PR in the sidebar only for the session on screen: $row, $url",
-    async ({ row, url, inSidebar }) => {
+    async ({ row, url, inSidebar, unavailable }) => {
       const live = url.startsWith("https://github.com/");
       usePullRequestInfoMock.mockReturnValue(
         live
@@ -6111,7 +6118,11 @@ describe("Sidebar view options", () => {
                 pr: { number: 419, state: "OPEN", url },
               },
             }
-          : { data: undefined },
+          : {
+              data: unavailable
+                ? { object: "session.github.info", available: false, provider: null }
+                : undefined,
+            },
       );
       const stored = live
         ? {}
@@ -6157,6 +6168,10 @@ describe("Sidebar view options", () => {
 
       fireEvent.pointerEnter(screen.getByRole("link", { name: row }), { pointerType: "mouse" });
       const prLink = await screen.findByRole("link", { name: live ? "#419" : "#7" });
+      expect(within(screen.getByTestId("session-tooltip-repo")).getByRole("link")).toHaveAttribute(
+        "href",
+        live ? "https://github.com/omnigent-ai/omnigent" : "https://ghe.example.com/acme/app",
+      );
       // A click the app doesn't take follows the link to the code host.
       expect(fireEvent.click(prLink)).toBe(!inSidebar);
       if (inSidebar) {
