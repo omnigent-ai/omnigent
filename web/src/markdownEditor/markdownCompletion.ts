@@ -44,23 +44,34 @@ const PULL_REQUEST_QUERY = /^[A-Za-z0-9_.-]*$/;
 const PULL_REQUEST_TEXT = /^[A-Za-z0-9_.-]{1,100}$/;
 // An emoji name as GitHub spells them, such as `+1`, `thinking` or `woman_technologist`.
 const EMOJI_CHARACTER = /[A-Za-z0-9_+-]/;
-// Two characters before it lists, so a lone `:` or `:)` stays quiet.
-const EMOJI_QUERY = /^[A-Za-z0-9_+-]{2,}$/;
+// Two name characters before it lists, so `:` or `:D` alone stays quiet; `-1` is the only name
+// that starts with a hyphen, so `:-D` and `:-P` stay quiet too.
+const EMOJI_QUERY = /^(?:-1|[A-Za-z0-9_+][A-Za-z0-9_+-]+)$/;
 // What may come right before a trigger: GitHub links neither `a@b` nor `a#1`.
 const BOUNDARY = /[\s([{"'>*_~]/;
 
-// A line that's code by its start: indented four spaces, or a fence's own line.
-const CODE_LINE = /^(?: {4}| {0,3}(?:```|~~~))/;
+// A line that's code by its start: indented four spaces or a tab, or a fence's own line.
+const CODE_LINE = /^(?: {4}| {0,3}\t| {0,3}(?:```|~~~))/;
+
+/** Whether `line` ends inside a code span: a run of backticks that no run as long closes. */
+function endsInCodeSpan(line: string): boolean {
+  let open = 0;
+  for (const run of line.match(/`+/g) ?? []) {
+    if (open === 0) open = run.length;
+    else if (run.length === open) open = 0;
+  }
+  return open !== 0;
+}
 
 /**
- * Whether the trigger at `offset` looks like code on its own line: on a code line, inside an odd
- * run of backticks, or in a link's target being typed. Only this line is read, so a check stays
+ * Whether the trigger at `offset` looks like code on its own line: on a code line, inside an open
+ * code span, or in a link's target being typed. Only this line is read, so a check stays
  * cheap; a token inside a fenced block's body still completes, and Escape or ⌘Z undoes it.
  */
 function looksLikeCode(value: string, offset: number): boolean {
   const line = value.slice(value.lastIndexOf("\n", offset - 1) + 1, offset);
   if (CODE_LINE.test(line)) return true;
-  if ((line.match(/`/g)?.length ?? 0) % 2 === 1) return true;
+  if (endsInCodeSpan(line)) return true;
   const target = line.lastIndexOf("](");
   return target !== -1 && !line.slice(target).includes(")");
 }

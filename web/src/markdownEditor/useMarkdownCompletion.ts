@@ -104,11 +104,7 @@ export function useMarkdownCompletion(
   }, [people.people, searched.pullRequests, shown, source?.pullRequests]);
 
   const loading =
-    shown?.kind === "person"
-      ? people.pending
-      : shown?.kind === "pullRequest"
-        ? searched.searching
-        : false;
+    shown?.kind === "person" ? people.pending : shown?.kind === "pullRequest" && searched.searching;
   // Shown while it lists something, reads, or says a typed query found nothing.
   const open = !!shown && (items.length > 0 || loading || shown.query !== "");
   // The first item is active until the arrows pick another that's still listed.

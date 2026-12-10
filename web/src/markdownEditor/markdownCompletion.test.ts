@@ -32,6 +32,7 @@ describe("completionTokenAt", () => {
     ["@oc| later", { kind: "person", query: "oc" }],
     ["here :thinkin|", { kind: "emoji", query: "thinkin" }],
     [":+1|", { kind: "emoji", query: "+1" }],
+    [":-1|", { kind: "emoji", query: "-1" }],
     ["(:woman_tech|", { kind: "emoji", query: "woman_tech" }],
   ])("completes %s", (text, expected) => {
     expect(tokenIn(text)).toMatchObject(expected);
@@ -57,6 +58,11 @@ describe("completionTokenAt", () => {
     ["at 10:30|"],
     ["https:ex|"],
     ["`:thinkin|"],
+    ["``a :thinkin|"],
+    ["\t:thinkin|"],
+    ["``a @oc|"],
+    ["\t@oc|"],
+    ["ha :-D|"],
     [":thin|king"],
   ])("leaves %s alone", (text) => {
     expect(tokenIn(text)).toBeNull();
@@ -66,6 +72,7 @@ describe("completionTokenAt", () => {
     ["after a closed code span", "`code` @oc|"],
     ["on the line after an unclosed backtick", "a ` b\n@oc|"],
     ["after a closed double-backtick span", "`` code `` @oc|"],
+    ["after a closed double-backtick span holding a backtick", "`` a ` b `` @oc|"],
     ["with three spaces of indent", "   @oc|"],
     // Only the token's own line is read: a fenced block's body completes, by design.
     ["inside a fenced block's body", "```\n@oc|"],
