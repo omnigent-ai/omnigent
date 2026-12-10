@@ -1,28 +1,20 @@
 """A default session GET must not hydrate every spawn-tree member to sum its cost.
 
-``GET /v1/sessions/{id}`` with its defaults (``include_usage=true``) shows the
-session's cost including every sub-agent below it. That sum needs each tree
-member's id, parent and ``session_usage`` and nothing else, yet a store
-without a narrow tree read lists the whole tree as full rows: every member's
-conversation row, labels and metadata, with the metadata's compressed blobs
-(the inference snapshot among them) decoded, on the server's executor
-threads, on every poll. A client polling a parent with a hundred sub-agents
-pays for that a hundred times per request.
+``GET /v1/sessions/{id}`` (``include_usage=true`` by default) shows the
+session's cost including every sub-agent below it. The sum needs each
+member's id, parent and ``session_usage`` only; listing the tree as full rows
+instead hydrates every member's row, labels and metadata blobs on each poll.
 
-This drives the real server process. A parent with 100 sub-agent sessions
-(90 children, 10 grandchildren, a tenth of them archived) is created through
-the sessions API, and each member gets the usage, labels and inference
-snapshot a real member carries. The test then polls the parent with the
-default GET and, interleaved in the same batches, with the same GET minus the
-roll-up (``include_usage=false``). It reads the server process's CPU time
-(``/proc/<pid>/stat`` utime+stime, which covers every thread, plus reaped and
-live children), nets out an idle window of the same length, and asserts that
-the roll-up adds at most ``_MAX_ROLLUP_CPU_RATIO`` times the CPU of the
-request without it. Comparing two requests measured in the same batches on
-the same machine keeps the budget independent of how fast the CI runner is.
-
-Every response must carry the cost and per-model usage summed from the seeded
-data, including archived members::
+A real server holds a parent with 100 sub-agents (90 children, 10
+grandchildren, a tenth archived) created through the sessions API, each with
+realistic usage, labels and an inference snapshot. The test polls the default
+GET and, in the same interleaved batches, the same GET with
+``include_usage=false``. It asserts on the ratio of the server's CPU time per
+request (``/proc`` utime+stime over every thread and child, idle netted out),
+so the budget doesn't depend on the runner's speed. Measured on a 32-core
+Linux box: about 3.6x when the roll-up lists full rows, about 1.45x when the
+store reads ids, parents and usage alone. Every response must carry the cost
+and per-model usage summed from the seed::
 
     .venv/bin/python -m pytest tests/e2e/test_session_usage_rollup_server_cpu_e2e.py -v -s
 """
@@ -65,12 +57,10 @@ _WARMUP_CALLS = 10
 _BATCHES = 7
 _CALLS_PER_WINDOW = 40
 
-# The default GET may cost at most this multiple of the same GET without the
-# usage roll-up, in server CPU time per request (median of the batches).
-# Measured on a 32-core Linux box: about 3.6x when the roll-up lists all 101
-# members as full rows, about 1.45x when the store reads only ids, parents
-# and usage.
+# Budget for default-GET CPU over include_usage=false CPU, median of the batches.
 _MAX_ROLLUP_CPU_RATIO = 2.2
+# Batches whose idle-corrected CPU isn't positive are re-measured, at most this often.
+_MAX_INVALID_BATCHES = 3
 
 _PID_FILE_ENV = "ROLLUP_CPU_TEST_PID_FILE"
 _BOOTSTRAP = (
@@ -158,6 +148,21 @@ class _Window:
         """Server CPU per request, less what the idle server used over as long a time."""
         idle_rate = self.idle_cpu_s / self.idle_wall_s if self.idle_wall_s else 0.0
         return (self.cpu_s - idle_rate * self.wall_s) / self.calls * 1000
+
+
+def _cpu_ratio(default: _Window, slim: _Window) -> float | None:
+    """
+    A batch's default-GET over ``include_usage=false`` CPU ratio, or ``None`` if it's unusable.
+
+    Netting out idle CPU can leave a sample at or below zero when the idle
+    window over-estimates the server's background work. Dividing by such a
+    sample gives a meaningless ratio, a negative one that would pass the
+    budget, or no ratio at all, so the batch is measured again instead.
+    """
+    default_ms, slim_ms = default.net_cpu_ms_per_call, slim.net_cpu_ms_per_call
+    if default_ms <= 0 or slim_ms <= 0:
+        return None
+    return default_ms / slim_ms
 
 
 @dataclass
@@ -413,11 +418,13 @@ def test_default_session_get_rollup_cpu_stays_flat_on_a_100_member_tree(tmp_path
         _check_snapshot(client.get(default_path).json(), seeded, with_usage=True)
 
         batches: list[dict[str, Any]] = []
+        rejected: list[dict[str, Any]] = []
         defaults: list[_Window] = []
         slims: list[_Window] = []
-        for batch in range(_BATCHES):
+        attempt = 0
+        while len(batches) < _BATCHES:
             order = [(default_path, True), (slim_path, False)]
-            if batch % 2:
+            if attempt % 2:
                 order.reverse()
             windows = {
                 with_usage: _run_window(client, pid, path, seeded, with_usage=with_usage)
@@ -427,22 +434,31 @@ def test_default_session_get_rollup_cpu_stays_flat_on_a_100_member_tree(tmp_path
             for window in windows.values():
                 window.idle_cpu_s, window.idle_wall_s = idle_cpu, idle_wall
             default, slim = windows[True], windows[False]
+            batch_ratio = _cpu_ratio(default, slim)
+            row = {
+                "batch": attempt,
+                "loadavg_1m": os.getloadavg()[0],
+                "default_cpu_ms": round(default.net_cpu_ms_per_call, 3),
+                "slim_cpu_ms": round(slim.net_cpu_ms_per_call, 3),
+                "ratio": None if batch_ratio is None else round(batch_ratio, 3),
+                "default_threads_ms": {
+                    name: round(seconds / default.calls * 1000, 3)
+                    for name, seconds in default.threads_s.items()
+                },
+                "idle_cpu_ms_per_s": round(idle_cpu / idle_wall * 1000, 3),
+            }
+            attempt += 1
+            if batch_ratio is None:
+                rejected.append(row)
+                if len(rejected) > _MAX_INVALID_BATCHES:
+                    pytest.fail(
+                        f"{len(rejected)} batches had a server CPU sample at or below zero after "
+                        f"netting out idle CPU, so no ratio could be measured: {rejected}"
+                    )
+                continue
             defaults.append(default)
             slims.append(slim)
-            batches.append(
-                {
-                    "batch": batch,
-                    "loadavg_1m": os.getloadavg()[0],
-                    "default_cpu_ms": round(default.net_cpu_ms_per_call, 3),
-                    "slim_cpu_ms": round(slim.net_cpu_ms_per_call, 3),
-                    "ratio": round(default.net_cpu_ms_per_call / slim.net_cpu_ms_per_call, 3),
-                    "default_threads_ms": {
-                        name: round(seconds / default.calls * 1000, 3)
-                        for name, seconds in default.threads_s.items()
-                    },
-                    "idle_cpu_ms_per_s": round(idle_cpu / idle_wall * 1000, 3),
-                }
-            )
+            batches.append(row)
 
     ratio = statistics.median(row["ratio"] for row in batches)
     default_latencies = [latency for window in defaults for latency in window.latencies_s]
@@ -469,6 +485,7 @@ def test_default_session_get_rollup_cpu_stays_flat_on_a_100_member_tree(tmp_path
             sum(window.calls for window in defaults) / sum(window.wall_s for window in defaults), 2
         ),
         "batches": batches,
+        "rejected_batches": rejected,
     }
     print(f"SESSION_ROLLUP_CPU {json.dumps(summary)}")
     assert ratio <= _MAX_ROLLUP_CPU_RATIO, (
@@ -479,3 +496,24 @@ def test_default_session_get_rollup_cpu_stays_flat_on_a_100_member_tree(tmp_path
         "request. The roll-up needs only each member's id, parent and usage; listing full "
         f"rows hydrates every member's labels and metadata blobs on each poll. {summary}"
     )
+
+
+def test_batches_whose_idle_corrected_cpu_is_not_positive_are_rejected() -> None:
+    """A sample netted to zero or below yields no ratio, so it can't pass the budget."""
+
+    def window(cpu_s: float, idle_cpu_s: float) -> _Window:
+        return _Window(
+            calls=40,
+            cpu_s=cpu_s,
+            wall_s=1.0,
+            latencies_s=[],
+            threads_s={},
+            idle_cpu_s=idle_cpu_s,
+            idle_wall_s=1.0,
+        )
+
+    # Idle at 0.2 CPU-s/s: the reference nets to -2.5 ms/call, or exactly 0.
+    assert _cpu_ratio(window(0.5, 0.2), window(0.1, 0.2)) is None
+    assert _cpu_ratio(window(0.5, 0.2), window(0.2, 0.2)) is None
+    assert _cpu_ratio(window(0.1, 0.2), window(0.5, 0.2)) is None
+    assert _cpu_ratio(window(0.5, 0.1), window(0.3, 0.1)) == pytest.approx(2.0)

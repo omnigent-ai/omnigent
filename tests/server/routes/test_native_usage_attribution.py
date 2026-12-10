@@ -782,6 +782,15 @@ class _UsagePageStore(SqlAlchemyConversationStore):
         return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
 
 
+class _FullRowStore(_UsagePageStore):
+    """The SQL store with its usage read declined, so the roll-up lists full rows."""
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> None:
+        return None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
 @pytest.mark.parametrize(
@@ -812,7 +821,7 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
     )
     from omnigent.server.schemas import SessionEventInput
 
-    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    store = _UsagePageStore(db_uri) if usage_read else _FullRowStore(db_uri)
     tree = _seed_usage_tree(store)
     row = store.get_conversation(tree.leaf)
     assert row is not None
@@ -837,8 +846,7 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
 
     tree_scans = _conversation_tree_scans(statements)
     assert len(tree_scans) == expected_tree_scans, tree_scans
-    if usage_read:
-        assert store.full_tree_listings == 0
+    assert (store.full_tree_listings == 0) if usage_read else (store.full_tree_listings > 0)
     # leaf = 4.5 + grandchild 16; mid adds 2; root adds 1 + sibling 8. The
     # sibling gets no event, and context_tokens rides only on the leaf's own.
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
@@ -866,7 +874,7 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
 
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
-    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    store = _UsagePageStore(db_uri) if usage_read else _FullRowStore(db_uri)
     tree = _seed_usage_tree(store)
     events = [
         {"type": "response.in_progress", "response": {"id": "turn-1", "model": "m1"}},
@@ -890,8 +898,7 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
 
     tree_scans = _conversation_tree_scans(statements)
     assert len(tree_scans) == 1, tree_scans
-    if usage_read:
-        assert store.full_tree_listings == 0
+    assert (store.full_tree_listings == 0) if usage_read else (store.full_tree_listings > 0)
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
         (tree.leaf, 20.5),
         (tree.mid, 22.5),

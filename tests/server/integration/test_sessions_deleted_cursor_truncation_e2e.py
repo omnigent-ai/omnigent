@@ -158,9 +158,20 @@ class _DeleteCursorBetweenPages:
         return page
 
 
+class _FullRowStore(SqlAlchemyConversationStore):
+    """The SQL store with its usage read declined, so the roll-up lists full rows."""
+
+    def list_spawn_tree_usage_page(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    "store_type", [SqlAlchemyConversationStore, _FullRowStore], ids=["usage-read", "full-rows"]
+)
 def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    store_type: type[SqlAlchemyConversationStore],
 ) -> None:
     """A concurrent delete must not silently under-count the spend seed.
 
@@ -171,9 +182,10 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     page-1 cursor row lands between the two page fetches. The dead cursor
     restarts the tree read, so the seed must come back as *exactly* the
     surviving tree's spend — a truncated total moves budget gates and can
-    allow an over-budget tool call.
+    allow an over-budget tool call. Holds whether the store serves the
+    usage read or the roll-up lists full rows.
     """
-    store = SqlAlchemyConversationStore(db_uri)
+    store = store_type(db_uri)
     root = store.create_conversation(title="usage-root")
     store.set_session_usage(root.id, {"total_cost_usd": 1.0})
     # Small pages keep the tree a couple of pages long without thousands of rows.

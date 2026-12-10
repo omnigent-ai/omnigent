@@ -5267,13 +5267,11 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> PagedList[SpawnTreeUsage]:
         """Page the tree's ids, parents and usage for the usage roll-up.
 
-        Reads the same members as ``list_conversations(kind=None,
-        root_conversation_id=..., include_archived=True)``: every row on the
-        ``(workspace_id, root_conversation_id, id)`` index, archived and
-        every kind included. Pages run in id order and resume strictly after
-        *after*. Like the full-row listing, a cursor that has left the tree
-        (deleted, or recreated under another root) raises rather than paging
-        on, so the roll-up restarts its walk.
+        Members are every row on the ``(workspace_id, root_conversation_id,
+        id)`` index, archived and every kind included. Pages run in id order
+        and resume strictly after *after*, which each later page first checks
+        is still in this tree: a cursor deleted, or recreated under another
+        root, raises, so the roll-up restarts its walk.
 
         :raises StaleCursorError: If *after* is no longer in the tree.
         """

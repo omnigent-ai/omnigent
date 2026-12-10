@@ -10,12 +10,11 @@ a separate database.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, event
+from sqlalchemy import delete
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id, workspace_scope
@@ -24,6 +23,7 @@ from omnigent.errors import StaleCursorError
 from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.util.uuid import InvalidUuidError
+from tests._helpers.statements import recorded_statements
 
 _OTHER_WORKSPACE = 424242
 # A decimal id: not a spelling the UUID id columns accept.
@@ -35,17 +35,7 @@ def _cid(n: int) -> str:
     return f"{n:032x}"
 
 
-# The tree under ROOT, in id order (pages run in id order):
-#   01 root (archived)
-#   ├── 02 read        leaf
-#   ├── 03 cursor      leaf; the last member of a three-member first page
-#   ├── 04 branch      archived
-#   │   └── 05 mid
-#   │       └── 06 unread  leaf
-#   └── 07 quiet       no usage recorded
-#       └── 08 bare    no metadata row at all
-# A sibling tree (0a → 0b) shares no root with it, and another workspace holds
-# a tree whose root reuses ROOT's id.
+# Member ids in id order; the ``seeded`` fixture docstring draws the trees.
 ROOT, READ, CURSOR, BRANCH, MID, UNREAD, QUIET, BARE = (_cid(n) for n in range(1, 9))
 SIBLING_ROOT, SIBLING_CHILD = _cid(0x0A), _cid(0x0B)
 OTHER_WORKSPACE_CHILD = _cid(0x0C)
@@ -84,7 +74,21 @@ def store(request: pytest.FixtureRequest) -> SqlAlchemyConversationStore:
 
 @pytest.fixture()
 def seeded(store: SqlAlchemyConversationStore) -> SqlAlchemyConversationStore:
-    """*store* holding the trees drawn above."""
+    """
+    *store* holding these trees, ids in id order (pages run in id order)::
+
+        01 root (archived)
+        ├── 02 read        leaf
+        ├── 03 cursor      leaf; the last member of a three-member first page
+        ├── 04 branch      archived
+        │   └── 05 mid
+        │       └── 06 unread  leaf
+        └── 07 quiet       no usage recorded
+            └── 08 bare    no metadata row at all
+
+    A sibling tree (0a → 0b) shares no root with it, and another workspace
+    holds a tree whose root reuses ROOT's id.
+    """
     store.create_conversation(conversation_id=ROOT)
     for child, parent in _PARENTS.items():
         store.create_conversation(
@@ -399,26 +403,6 @@ def test_session_usage_restarts_when_the_cursor_leaves_the_tree_mid_walk(
     assert usage["total_cost_usd"] == sum(_COSTS.values()) - _COSTS[CURSOR]
 
 
-@contextmanager
-def _capture_selects(store: SqlAlchemyConversationStore) -> Iterator[list[str]]:
-    """Collect every SELECT either of *store*'s databases runs, whitespace-normalized."""
-    statements: list[str] = []
-
-    def capture(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        normalized = " ".join(statement.split())
-        if normalized.startswith("SELECT"):
-            statements.append(normalized)
-
-    engines = {store._conv_engine, store._engine}
-    for engine in engines:
-        event.listen(engine, "before_cursor_execute", capture)
-    try:
-        yield statements
-    finally:
-        for engine in engines:
-            event.remove(engine, "before_cursor_execute", capture)
-
-
 def test_each_page_reads_ids_parents_and_usage_alone(
     seeded: SqlAlchemyConversationStore,
 ) -> None:
@@ -428,16 +412,19 @@ def test_each_page_reads_ids_parents_and_usage_alone(
     No labels and no other metadata columns: the roll-up needs neither, and
     decoding them for every member is the work this read exists to skip.
     """
-    with _capture_selects(seeded) as selects:
+    with recorded_statements(engines=[seeded._conv_engine, seeded._engine]) as statements:
         pages = _walk(seeded, ROOT, limit=3)
 
     assert len(pages) == 3
-    member_reads = [s for s in selects if "FROM conversations" in s]
-    metadata_reads = [s for s in selects if "FROM omnigent_conversation_metadata" in s]
-    assert len(member_reads) == 3 + 2, member_reads
-    assert len(metadata_reads) == 3, metadata_reads
-    assert len(selects) == len(member_reads) + len(metadata_reads), selects
-    assert not any("conversation_labels" in s for s in selects)
-    for statement in member_reads + metadata_reads:
-        columns = statement.split(" FROM ", 1)[0]
-        assert "inference_snapshot" not in columns and "session_state" not in columns, columns
+    selects = [" ".join(s.split()) for s in statements if s.lstrip().startswith("SELECT")]
+    projections = [s.split(" FROM ", 1) for s in selects]
+    member_page = "conversations.id, conversations.parent_conversation_id"
+    cursor_check = "conversations.id"
+    usage_read = "omnigent_conversation_metadata.id, omnigent_conversation_metadata.session_usage"
+    # Page 1: members, usage. Pages 2 and 3: cursor check, members, usage.
+    assert [columns.removeprefix("SELECT ") for columns, _ in projections] == [
+        member_page,
+        usage_read,
+        *([cursor_check, member_page, usage_read] * 2),
+    ], selects
+    assert not any("conversation_labels" in source for _, source in projections)
