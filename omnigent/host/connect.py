@@ -4093,6 +4093,9 @@ class HostProcess:
             )
         except ChromeProfileInUseError as exc:
             return str(exc)
+        except OSError as exc:
+            _logger.exception("Could not prepare the host-owned Chrome")
+            return f"The host couldn't start its Chrome: {exc}"
         if chrome_browser is None:
             return _CHROME_BROWSER_EXTERNAL
         self._attach_chrome_browser(chrome_browser)
@@ -4100,7 +4103,9 @@ class HostProcess:
             await self._run_chrome_browser()
         except Exception as exc:
             _logger.exception("Could not start the host-owned Chrome")
-            await self._turn_chrome_browser_off()
+            # The start's own failure is what the owner needs to see, whatever the rollback does.
+            with contextlib.suppress(Exception):
+                await self._turn_chrome_browser_off()
             return f"The host couldn't start its Chrome: {exc}"
         _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser.cdp_url}")
         return None
@@ -4113,18 +4118,27 @@ class HostProcess:
         chrome_browser, setup = self._chrome_browser, self._chrome_profile_setup
         if chrome_browser is None:
             return
-        # Runners launched while it ran keep its address; this tells them it's gone.
-        await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, True)
-        if setup is not None:
-            with contextlib.suppress(Exception):
-                await setup.close()
-        await chrome_browser.stop()
-        # After the stop, so a stop signal meanwhile still stops Chrome.
-        crash_reporting.set_signal_exit_callback(None)
-        # Also after it: the orphan reaper skips Chrome's pid only while it is attached.
-        self._chrome_browser = None
+        # Before the first await, so no setup, reset or copy starts meanwhile: a reset's
+        # profile wipe would erase the marker below.
         self._chrome_profile_setup = None
         self._chrome_sign_in_copier = None
+        try:
+            if setup is not None:
+                with contextlib.suppress(Exception):
+                    await setup.close()
+            # Runners launched while it ran keep its address; this tells them it's gone.
+            try:
+                await asyncio.to_thread(
+                    record_host_chrome_turned_off, chrome_browser.state_file, True
+                )
+            except OSError:
+                _logger.warning("Could not record that the host's Chrome is off", exc_info=True)
+            await chrome_browser.stop()
+        finally:
+            # After the stop, so a stop signal meanwhile still stops Chrome, and the orphan
+            # reaper, which skips Chrome's pid only while it is attached, leaves its exit alone.
+            crash_reporting.set_signal_exit_callback(None)
+            self._chrome_browser = None
         _print_host_status("Chrome browser: host-owned Chrome turned off")
 
     async def _handle_chrome_browser_config(
@@ -5860,7 +5874,12 @@ class HostProcess:
             watch_for_resume(self._on_resume_from_suspend), name="host-suspend-watch"
         )
         self._workspace_binding = self._bind_workspace_socket()
-        await self._run_chrome_browser()
+        try:
+            await self._run_chrome_browser()
+        except Exception:
+            _logger.exception("Could not start the host-owned Chrome")
+            with contextlib.suppress(Exception):
+                await self._turn_chrome_browser_off()
         # Warm the runner zygote now: start() blocks on its one-time import
         # of the runner graph (~1-2s), which otherwise lands inside the first
         # session launch of the daemon's life. Best-effort — a failure

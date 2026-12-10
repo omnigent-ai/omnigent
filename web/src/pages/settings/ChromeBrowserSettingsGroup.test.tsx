@@ -4,12 +4,12 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type * as IdentityModule from "@/lib/identity";
 import {
   ChromeBrowserSettingsGroup,
   formFromSetting,
   settingFromForm,
 } from "./ChromeBrowserSettingsGroup";
-import { getHostChrome, type HostChromeResult, saveHostChrome } from "./chromeBrowserHostChromeApi";
 import { getHostProfileSetup, saveHostProfileSetup } from "./chromeBrowserProfileSetupApi";
 
 vi.mock("./chromeBrowserProfileSetupApi", () => ({
@@ -17,22 +17,43 @@ vi.mock("./chromeBrowserProfileSetupApi", () => ({
   saveHostProfileSetup: vi.fn(),
 }));
 
-vi.mock("./chromeBrowserHostChromeApi", () => ({
-  getHostChrome: vi.fn(),
-  saveHostChrome: vi.fn(),
+/** The server's host_chrome route: each handler answers `[http status, JSON body]`. */
+const hostChromeRoute = vi.hoisted(() => ({
+  get: vi.fn<(url: string) => Promise<[number, unknown]>>(),
+  put: vi.fn<(url: string, body: unknown) => Promise<[number, unknown]>>(),
 }));
 
-/** A host's answer about its own Chrome; off, set by nothing, unless *fields* say otherwise. */
-function hostChrome(fields: Partial<HostChromeResult> = {}): HostChromeResult {
-  return {
-    status: "ok",
-    enabled: false,
-    saved: false,
-    requestedByFlag: false,
-    external: false,
-    answered: true,
-    ...fields,
-  };
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (!url.endsWith("/chrome_browser/host_chrome")) throw new Error(`unexpected fetch ${url}`);
+    const [status, body] =
+      init?.method === "PUT"
+        ? await hostChromeRoute.put(url, JSON.parse(String(init.body)))
+        : await hostChromeRoute.get(url);
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  },
+}));
+
+const HOST_CHROME_URL = "/v1/hosts/h1/chrome_browser/host_chrome";
+
+/** The route's answer about a host's own Chrome; off, set by nothing, unless *fields* say otherwise. */
+function hostChrome(fields: Record<string, unknown> = {}): [number, unknown] {
+  return [
+    200,
+    {
+      status: "ok",
+      enabled: false,
+      saved: false,
+      requested_by_flag: false,
+      external: false,
+      ...fields,
+    },
+  ];
 }
 
 const hosts = vi.hoisted(() => ({
@@ -65,8 +86,8 @@ const SAVED = {
 beforeEach(() => {
   vi.mocked(getHostProfileSetup).mockReset();
   vi.mocked(saveHostProfileSetup).mockReset();
-  vi.mocked(getHostChrome).mockReset().mockResolvedValue(hostChrome());
-  vi.mocked(saveHostChrome).mockReset();
+  hostChromeRoute.get.mockReset().mockResolvedValue(hostChrome());
+  hostChromeRoute.put.mockReset();
   hosts.list = [
     { host_id: "h1", name: "laptop", status: "online" },
     { host_id: "h2", name: "build-box", status: "offline" },
@@ -416,24 +437,25 @@ describe("the host's own Chrome", () => {
     document.querySelector<HTMLElement>('[data-settings-item="chrome-browser-host-chrome"]')!;
 
   it("turns the picked host's Chrome on and off, as the host reports it", async () => {
-    vi.mocked(saveHostChrome).mockImplementation(async (_host, enabled) =>
-      hostChrome({ enabled, saved: enabled }),
-    );
+    hostChromeRoute.put.mockImplementation(async (_url, body) => {
+      const { enabled } = body as { enabled: boolean };
+      return hostChrome({ enabled, saved: enabled });
+    });
     const user = userEvent.setup();
     renderGroup();
 
     const toggle = await screen.findByRole("switch", { name: "Run a Chrome browser on this host" });
-    expect(getHostChrome).toHaveBeenCalledWith("h1");
+    expect(hostChromeRoute.get).toHaveBeenCalledWith(HOST_CHROME_URL);
     expect(toggle).not.toBeChecked();
     await user.click(toggle);
-    expect(saveHostChrome).toHaveBeenCalledWith("h1", true);
+    expect(hostChromeRoute.put).toHaveBeenCalledWith(HOST_CHROME_URL, { enabled: true });
     expect(toggle).toBeChecked();
     expect(within(hostChromeRow()).getByRole("status")).toHaveTextContent(
       "Sessions started from now on get this host's Chrome browser",
     );
 
     await user.click(toggle);
-    expect(saveHostChrome).toHaveBeenLastCalledWith("h1", false);
+    expect(hostChromeRoute.put).toHaveBeenLastCalledWith(HOST_CHROME_URL, { enabled: false });
     expect(toggle).not.toBeChecked();
     expect(within(hostChromeRow()).getByRole("status")).toHaveTextContent(
       "The host stopped its Chrome",
@@ -441,15 +463,18 @@ describe("the host's own Chrome", () => {
   });
 
   it("keeps the host's state and says why when the host refuses", async () => {
-    vi.mocked(getHostChrome).mockResolvedValue(hostChrome({ enabled: true, saved: true }));
-    vi.mocked(saveHostChrome).mockResolvedValue(
-      hostChrome({
+    hostChromeRoute.get.mockResolvedValue(hostChrome({ enabled: true, saved: true }));
+    hostChromeRoute.put.mockResolvedValue([
+      409,
+      {
         status: "busy",
         enabled: true,
         saved: true,
+        requested_by_flag: false,
+        external: false,
         error: "Browser setup, a reset or a sign-in copy is running.",
-      }),
-    );
+      },
+    ]);
     const user = userEvent.setup();
     renderGroup();
 
@@ -463,21 +488,22 @@ describe("the host's own Chrome", () => {
   });
 
   it("shows a save the host couldn't keep, and keeps the switch when the host never answered", async () => {
-    vi.mocked(saveHostChrome)
-      .mockResolvedValueOnce(
-        hostChrome({
+    hostChromeRoute.put
+      .mockResolvedValueOnce([
+        502,
+        {
           status: "failed",
           enabled: true,
+          saved: false,
+          requested_by_flag: false,
+          external: false,
           error: "The Chrome browser changed, but it won't last a restart.",
-        }),
-      )
-      .mockResolvedValueOnce(
-        hostChrome({
-          status: "error",
-          answered: false,
-          error: "host did not change the host's Chrome browser within 30s",
-        }),
-      );
+        },
+      ])
+      .mockResolvedValueOnce([
+        504,
+        { detail: "host did not change the host's Chrome browser within 30s" },
+      ]);
     const user = userEvent.setup();
     renderGroup();
 
@@ -494,9 +520,7 @@ describe("the host's own Chrome", () => {
   });
 
   it("explains a host started with the flag, and one that uses the user's own Chrome", async () => {
-    vi.mocked(getHostChrome).mockResolvedValue(
-      hostChrome({ requestedByFlag: true, external: true }),
-    );
+    hostChromeRoute.get.mockResolvedValue(hostChrome({ requested_by_flag: true, external: true }));
     renderGroup();
 
     const toggle = await screen.findByRole("switch", { name: "Run a Chrome browser on this host" });
@@ -506,16 +530,66 @@ describe("the host's own Chrome", () => {
     expect(row.getByText(/started with --chrome-browser/)).toBeInTheDocument();
   });
 
-  it("offers no switch on a host too old to turn its Chrome on here", async () => {
-    vi.mocked(getHostChrome).mockResolvedValue(
-      hostChrome({ status: "not_supported", answered: false }),
-    );
-    renderGroup();
-
+  it("offers no switch on a host or server too old to turn its Chrome on here", async () => {
+    hostChromeRoute.get.mockResolvedValue([409, { status: "not_supported", error: "Update it." }]);
+    const { unmount } = renderGroup();
     expect(await within(hostChromeRow()).findByRole("alert")).toHaveTextContent(
-      "too old to turn its Chrome browser on here",
+      "host's Omnigent is too old",
     );
     expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+    unmount();
+
+    // A server without the route answers a bare 404.
+    hostChromeRoute.get.mockResolvedValue([404, { detail: "Not Found" }]);
+    renderGroup();
+    expect(await within(hostChromeRow()).findByRole("alert")).toHaveTextContent(
+      "This server is too old",
+    );
+  });
+
+  it("reads the host again when it comes back online after a failed read", async () => {
+    hostChromeRoute.get.mockResolvedValueOnce([
+      409,
+      { status: "offline", error: "This host isn't connected to this server." },
+    ]);
+    const { rerender } = renderGroup();
+    expect(await within(hostChromeRow()).findByRole("alert")).toHaveTextContent("isn't connected");
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+
+    hosts.list = [{ host_id: "h1", name: "laptop", status: "offline" }];
+    rerender(
+      <MemoryRouter>
+        <ChromeBrowserSettingsGroup />
+      </MemoryRouter>,
+    );
+    hosts.list = [{ host_id: "h1", name: "laptop", status: "online" }];
+    rerender(
+      <MemoryRouter>
+        <ChromeBrowserSettingsGroup />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("switch", { name: "Run a Chrome browser on this host" }),
+    ).toBeEnabled();
+    expect(within(hostChromeRow()).queryByRole("alert")).not.toBeInTheDocument();
+    expect(hostChromeRoute.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("picks the host a Chrome browser tab's link names", async () => {
+    hosts.list = [
+      { host_id: "h1", name: "laptop", status: "online" },
+      { host_id: "h3", name: "desktop", status: "online" },
+    ];
+    render(
+      <MemoryRouter initialEntries={["/settings/general?host=h3"]}>
+        <ChromeBrowserSettingsGroup />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole("switch", { name: "Run a Chrome browser on this host" });
+    expect(hostChromeRoute.get).toHaveBeenCalledWith("/v1/hosts/h3/chrome_browser/host_chrome");
+    expect(hostChromeRoute.get).not.toHaveBeenCalledWith(HOST_CHROME_URL);
   });
 });
 

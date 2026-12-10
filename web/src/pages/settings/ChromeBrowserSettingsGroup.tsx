@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useHosts } from "@/hooks/useHosts";
+import { useSearchParams } from "@/lib/routing";
 import {
   CHROME_BROWSER_HOST_CHROME_ENTRY,
   CHROME_BROWSER_PROFILE_SETUP_ENTRY,
@@ -219,7 +220,13 @@ export function ChromeBrowserSettingsGroup() {
     () => (hosts ?? []).filter((host) => host.status === "online"),
     [hosts],
   );
-  const [pickedHostId, setPickedHostId] = useState<string | null>(null);
+  // The Chrome browser tab's link names its session's host.
+  const [searchParams] = useSearchParams();
+  const requestedHostId = searchParams.get("host");
+  const [pickedHostId, setPickedHostId] = useState<string | null>(requestedHostId);
+  useEffect(() => {
+    if (requestedHostId !== null) setPickedHostId(requestedHostId);
+  }, [requestedHostId]);
   // The first online host is picked once; after that the pick never changes by itself, so a
   // host dropping offline while its form has edits doesn't swap the form to another machine.
   const hostId = pickedHostId ?? onlineHosts[0]?.host_id ?? null;
@@ -318,6 +325,17 @@ function switchedNotice(enabled: boolean): string {
     : "Off. The host stopped its Chrome, and its sessions' Chrome browser tabs now say none is set up.";
 }
 
+/** Why the switch can't show: an old host or server, or the read's own error. */
+function loadErrorText(result: HostChromeResult): string {
+  if (result.status === "not_supported") {
+    return "This host's Omnigent is too old to turn its Chrome browser on here. Update Omnigent on the host, or start it with omnigent host --chrome-browser.";
+  }
+  if (result.status === "server_not_supported") {
+    return "This server is too old to turn a host's Chrome browser on here. Update the server, or start the host with omnigent host --chrome-browser.";
+  }
+  return result.error ?? "Couldn't read whether this host runs a Chrome browser.";
+}
+
 /** The switch for one host's own Chrome, under the machine picker. */
 function HostChromeSetting({
   hostId,
@@ -335,23 +353,22 @@ function HostChromeSetting({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  // Read again each time the host comes back online, so a read that failed while it was away
+  // doesn't leave the switch missing.
   useEffect(() => {
+    if (offline) return;
     let current = true;
     void getHostChrome(hostId).then((result) => {
       if (!current) return;
-      if (result.answered) setState(result);
-      else {
-        setLoadError(
-          result.status === "not_supported"
-            ? "This host's Omnigent is too old to turn its Chrome browser on here. Update Omnigent on the host, or start it with omnigent host --chrome-browser."
-            : (result.error ?? "Couldn't read whether this host runs a Chrome browser."),
-        );
-      }
+      if (result.answered) {
+        setState(result);
+        setLoadError(null);
+      } else setLoadError(loadErrorText(result));
     });
     return () => {
       current = false;
     };
-  }, [hostId]);
+  }, [hostId, offline]);
 
   const toggle = async (enabled: boolean) => {
     setBusy(true);

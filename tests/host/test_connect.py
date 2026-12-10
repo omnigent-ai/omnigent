@@ -1713,7 +1713,14 @@ async def test_settings_turns_host_owned_chrome_on_and_off_without_a_restart(
         assert (copying.status, copying.enabled) == ("busy", True)
         host._chrome_sign_in_copier._copying = False
 
-        assert await _switch(host, "r6", save=True, enabled=False) == ("ok", False, False)
+        # A reset sent while Chrome turns off is refused, so its wipe can't erase the marker.
+        turning_off = asyncio.create_task(_switch(host, "r6", save=True, enabled=False))
+        await asyncio.sleep(0)
+        reset = await host._handle_chrome_profile_frame(
+            HostChromeProfileResetFrame(request_id="r6-reset", session_id="conv_1")
+        )
+        assert reset.status == "unavailable"
+        assert await turning_off == ("ok", False, False)
         assert host._chrome_browser is None and chrome.pid is None
         assert crash_reporting._signal_exit_callback is None
         assert await launched_cdp_url() is None
@@ -1747,6 +1754,9 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
     def broken_recovery(_self: ChromeProfileSetup) -> None:
         raise OSError("disk unreadable")
 
+    def full_disk(_state_file: Path, _turned_off: bool) -> None:
+        raise OSError("No space left on device")
+
     try:
         with patch.object(ChromeProfileSetup, "recover_interrupted", broken_recovery):
             failed = await host._handle_chrome_browser_config(
@@ -1755,6 +1765,20 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         assert (failed.status, failed.enabled, failed.saved) == ("unavailable", False, False)
         assert failed.error is not None and "disk unreadable" in failed.error
         assert host._chrome_browser is None and await launched_cdp_url() is None
+
+        # The state file can't be written at the start nor during the rollback.
+        with patch(
+            "omnigent.runner.chrome_browser_state.record_host_chrome_turned_off", full_disk
+        ):
+            disk_full = await host._handle_chrome_browser_config(
+                HostChromeBrowserConfigFrame(request_id="r1b", save=True, enabled=True)
+            )
+        assert (disk_full.status, disk_full.enabled) == ("unavailable", False)
+        assert disk_full.error is not None and "No space left" in disk_full.error
+        assert host._chrome_browser is None and await launched_cdp_url() is None
+        # Nothing stays half attached, so the next request starts Chrome afresh.
+        assert await _switch(host, "r1c", save=True, enabled=True) == ("ok", True, True)
+        assert await _switch(host, "r1d", save=True, enabled=False) == ("ok", False, False)
 
         config_file.parent.mkdir(parents=True, exist_ok=True)
         config_file.write_text("host: [unclosed\n", encoding="utf-8")

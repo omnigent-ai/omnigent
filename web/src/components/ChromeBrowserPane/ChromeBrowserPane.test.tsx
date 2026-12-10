@@ -6,7 +6,7 @@ import type * as HostModule from "@/lib/host";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
-import { getHostChrome } from "@/pages/settings/chromeBrowserHostChromeApi";
+import type * as IdentityModule from "@/lib/identity";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import {
   cancelChromeBrowserSetup,
@@ -28,7 +28,27 @@ vi.mock("./chromeBrowserSetupApi", () => ({
   copySignIns: vi.fn(),
 }));
 
-vi.mock("@/pages/settings/chromeBrowserHostChromeApi", () => ({ getHostChrome: vi.fn() }));
+// The server's host_chrome route, as the tab's hint asks it: `[http status, JSON body]`.
+const hostChromeRoute = vi.hoisted(() => ({
+  get: vi.fn<(url: string) => Promise<[number, unknown]>>(),
+}));
+
+vi.mock("@/lib/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    authenticatedFetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (!url.endsWith("/chrome_browser/host_chrome"))
+        return actual.authenticatedFetch(input, init);
+      const [status, body] = await hostChromeRoute.get(url);
+      return new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  };
+});
 
 const NO_MENU_OPTIONS = { signIn: false, copySignIns: false };
 const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
@@ -173,14 +193,9 @@ beforeEach(() => {
     vi.mocked(call).mockReset();
   }
   serverHasSetup = true;
-  vi.mocked(getHostChrome).mockReset().mockResolvedValue({
-    status: "not_supported",
-    enabled: false,
-    saved: false,
-    requestedByFlag: false,
-    external: false,
-    answered: false,
-  });
+  hostChromeRoute.get
+    .mockReset()
+    .mockResolvedValue([409, { status: "not_supported", error: "Update the host." }]);
   vi.mocked(startChromeBrowserSetup).mockResolvedValue({ status: "started" });
   vi.mocked(getChromeBrowserSetup).mockResolvedValue({ status: "idle" });
   vi.mocked(cancelChromeBrowserSetup).mockResolvedValue({ status: "ok" });
@@ -415,11 +430,10 @@ describe("ChromeBrowserPane", () => {
       status: "ok",
       enabled: false,
       saved: false,
-      requestedByFlag: false,
+      requested_by_flag: false,
       external: false,
-      answered: true,
     };
-    vi.mocked(getHostChrome).mockResolvedValue(answer);
+    hostChromeRoute.get.mockResolvedValue([200, answer]);
     const { unmount } = render(
       <MemoryRouter>
         <ChromeBrowserPane conversationId="conv_hint" />
@@ -429,15 +443,18 @@ describe("ChromeBrowserPane", () => {
     act(() => socket().drop(4404));
 
     expect(await screen.findByText(/Run a Chrome browser on this host/)).toBeInTheDocument();
-    expect(getHostChrome).toHaveBeenCalledWith("host_hint");
+    expect(hostChromeRoute.get).toHaveBeenCalledWith(
+      "/v1/hosts/host_hint/chrome_browser/host_chrome",
+    );
+    // Settings opens with this session's host picked under Machine.
     expect(screen.getByRole("link", { name: "Open Settings" })).toHaveAttribute(
       "href",
-      "/settings/general#chrome-browser-host-chrome",
+      "/settings/general?host=host_hint#chrome-browser-host-chrome",
     );
     unmount();
 
     // Turned on after the session's runner started: it shows at the next start.
-    vi.mocked(getHostChrome).mockResolvedValue({ ...answer, enabled: true, saved: true });
+    hostChromeRoute.get.mockResolvedValue([200, { ...answer, enabled: true, saved: true }]);
     render(
       <MemoryRouter>
         <ChromeBrowserPane conversationId="conv_hint" />

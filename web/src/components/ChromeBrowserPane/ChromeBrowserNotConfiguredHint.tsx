@@ -7,6 +7,12 @@ import { getHostChrome, type HostChromeResult } from "@/pages/settings/chromeBro
 import { CHROME_BROWSER_HOST_CHROME_ENTRY } from "@/pages/settings/search/catalog/general";
 import { settingsItemPath } from "@/pages/settings/search/settingsControl";
 
+/** The switch's Settings row, with this session's host picked under Machine. */
+function settingsPathForHost(hostId: string): string {
+  const [page, hash] = settingsItemPath(CHROME_BROWSER_HOST_CHROME_ENTRY).split("#");
+  return `${page}?host=${encodeURIComponent(hostId)}#${hash}`;
+}
+
 const BUTTON = "rounded-md border border-input px-2 py-1 text-foreground text-xs hover:bg-card";
 
 /** Asks the session's host once; shows nothing for a host that's too old, or another's host. */
@@ -32,7 +38,9 @@ export function ChromeBrowserNotConfiguredHint({
     };
   }, [hostId]);
 
-  if (result === null || result.status !== "ok" || result.external) return null;
+  if (hostId === null || result === null || result.status !== "ok" || result.external) {
+    return null;
+  }
   if (result.enabled) {
     // A runner started while it was off has no address for it until the session starts again.
     return (
@@ -53,7 +61,7 @@ export function ChromeBrowserNotConfiguredHint({
         Turn on <span className="text-foreground">Run a Chrome browser on this host</span> in
         Settings to give it one.
       </p>
-      <Link to={settingsItemPath(CHROME_BROWSER_HOST_CHROME_ENTRY)} className={BUTTON}>
+      <Link to={settingsPathForHost(hostId)} className={BUTTON}>
         Open Settings
       </Link>
     </>

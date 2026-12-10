@@ -3,7 +3,7 @@
 import { callHostChromeBrowserRoute } from "./hostChromeBrowserRoute";
 
 export interface HostChromeResult {
-  /** `ok`, or why not: `busy`, `unavailable`, `failed`, `not_supported`, `offline`, `forbidden`, `error`… */
+  /** `ok`, or why not: `busy`, `unavailable`, `failed`, `not_supported`, `server_not_supported`, `offline`, `forbidden`, `error`… */
   status: string;
   /** Whether the host runs its own Chrome for the Chrome browser tab now. */
   enabled: boolean;

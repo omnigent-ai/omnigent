@@ -494,7 +494,7 @@ def create_chrome_browser_setup_router(
             request,
             host_id,
             capability=CAP_CHROME_BROWSER_CONFIG,
-            too_old="This host is too old to turn its Chrome browser on here. Update it.",
+            too_old="This host is too old to manage its Chrome browser here. Update it.",
         )
         if isinstance(conn, JSONResponse):
             return conn

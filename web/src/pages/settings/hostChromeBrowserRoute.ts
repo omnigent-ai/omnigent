@@ -4,7 +4,10 @@ import { errorText, UNREACHABLE } from "@/components/ChromeBrowserPane/chromeBro
 import { authenticatedFetch } from "@/lib/identity";
 
 export interface HostChromeBrowserAnswer {
-  /** The route's `status`; `forbidden` for anyone but the host's owner, `error` when unreachable. */
+  /**
+   * The route's `status`; `forbidden` for anyone but the host's owner, `server_not_supported`
+   * from a server without the route, `error` when unreachable.
+   */
   status: string;
   /** The JSON body's fields; empty when there was none. */
   fields: Record<string, unknown>;
@@ -32,6 +35,10 @@ export async function callHostChromeBrowserRoute(
   const fields = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
   // The host's owner, not the session's: errorText's own 403 text names sessions.
   if (response.status === 403) return { status: "forbidden", fields, error: notOwner };
+  // The routes answer every 404 with a status; a bare one means a server without them.
+  if (response.status === 404 && typeof fields.status !== "string") {
+    return { status: "server_not_supported", fields, error: errorText(fields, 404) };
+  }
   const status = typeof fields.status === "string" ? fields.status : "error";
   return status === "ok"
     ? { status, fields }

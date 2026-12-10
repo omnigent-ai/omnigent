@@ -27,6 +27,7 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 - Add sign-ins: the tab's toolbar **⋯** > **Add sign-ins…** > **Sign in in a Chrome window** > **Open sign-in window**, for the owner of a host that can open the window. The tab then shows the setting-up card with the close-the-window steps; a window closed without an account shows the reason with **Try again** at the same start page.
 - Settings: **General** > **Links** > **Default browser**, only with the feature on.
 - Settings: **General** > **Chrome browser** > **Run a Chrome browser on this host** and **Advanced: profile setup**, only with the feature on; pick the host under **Machine**.
+- From the tab: when a host can run its own Chrome but doesn't, the "No Chrome browser is set up" state shows the host's owner **Open Settings**, which opens that row with the session's host picked under **Machine** (`?host=`). When the host's Chrome is already on, it shows **Retry** instead. Viewers, hosts too old for the switch, and hosts using the user's own Chrome show neither.
 - Reopen: the tab stays in the rail's tab strip until closed, including after a reload.
 - Panel picker: when the rail is too narrow for its tab strip, the panel picker lists **Chrome browser** among the open tabs.
 - Close: the tab's close button; desktop Close (⌘W / Ctrl+W) while the rail has focus and the Chrome browser is on screen; or a tab's right-click **Close other tabs** / **Close all tabs**.
