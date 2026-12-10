@@ -440,7 +440,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (changeFeed.state === 'unsupported') {
       feedWatchers.forEach(function (record) {
-        record.poll();
+        record.resume();
       });
     }
     watches.forEach(function (handle) {
@@ -460,8 +460,31 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         throw error;
       });
     }
-    return new Promise(function (resolve) {
-      shownWaiters.push(resolve);
+    var signal = options && options.signal;
+    return new Promise(function (resolve, reject) {
+      // A poll cancelled while it waits (its watch was disposed) stops waiting then, rather
+      // than being kept until the page shows.
+      function cancelled() {
+        var at = shownWaiters.indexOf(shown);
+        if (at !== -1) {
+          shownWaiters.splice(at, 1);
+        }
+        reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
+      }
+      function shown() {
+        if (signal) {
+          signal.removeEventListener('abort', cancelled);
+        }
+        resolve();
+      }
+      if (signal && signal.aborted) {
+        cancelled();
+        return;
+      }
+      shownWaiters.push(shown);
+      if (signal) {
+        signal.addEventListener('abort', cancelled);
+      }
     }).then(function () {
       return pollCall(method, params, options, watchRead);
     });
@@ -954,6 +977,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }
             clearTimeout(timer);
             poll();
+          },
+          // The page shows again: a read that waited for that is this one, so only a watch
+          // with none under way reads.
+          resume: function () {
+            if (!inFlight) {
+              record.poll();
+            }
           },
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {

@@ -3608,32 +3608,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected: str,
         status: str | None,
     ) -> bool:
-        item = self.get_item(conversation_id, item_id)
-        if item is None or item.response_id != PENDING_INPUT_RESPONSE_ID:
-            return False
+        match = (
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+            SqlConversationItem.id == item_id,
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            SqlConversationItem.status == encode_item_status(expected),
+        )
+        statement = (
+            delete(SqlConversationItem).where(*match)
+            if status is None
+            else update(SqlConversationItem)
+            .where(*match)
+            .values(status=encode_item_status(status))
+        )
 
         def write(session: Session) -> bool:
+            # Settlement decides from the statuses it reads under this lock, so a
+            # transition must not slip between its read and its deletes.
             self._lock_conversation(session, conversation_id)
-            row = session.get(
-                SqlConversationItem,
-                (
-                    current_workspace_id(),
-                    conversation_id,
-                    item_id,
-                    item.created_at,
-                ),
-            )
-            if (
-                row is None
-                or row.response_id != PENDING_INPUT_RESPONSE_ID
-                or row.status != encode_item_status(expected)
-            ):
-                return False
-            if status is None:
-                session.delete(row)
-            else:
-                row.status = encode_item_status(status)
-            return True
+            result = cast("CursorResult[Any]", session.execute(statement))
+            return result.rowcount > 0
 
         return run_write_transaction(
             self._conv_session_immediate, "transition_pending_input", write
