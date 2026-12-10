@@ -16,6 +16,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeMessageDelta,
     prepare_bridge_dir,
 )
+from omnigent.util.http_retry import RateLimitGate
 
 
 @dataclass
@@ -389,3 +390,35 @@ async def test_post_external_output_text_delta_sends_expected_payload(tmp_path: 
             },
         )
     ]
+
+
+async def test_a_rate_limited_session_drops_previews_instead_of_posting_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 429 closes the session's gate, and later previews are dropped until it opens."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    bridge_dir = prepare_bridge_dir("conv_x", bridge_id="b1", workspace=tmp_path)
+    gate = RateLimitGate()
+    captured: list[_CapturedDeltaPost] = []
+    seen: dict[tuple[str, int], None] = {}
+    state = forwarder.DeltaForwardState()
+    async with _delta_capture_client(captured, status_code=429) as client:
+        for index in range(3):
+            _write_deltas_file(
+                bridge_dir,
+                [{"message_id": "m1", "index": index, "final": False, "delta": f"part {index}"}],
+            )
+            state = await forwarder._forward_available_deltas(
+                client=client,
+                session_id="conv_x",
+                bridge_dir=bridge_dir,
+                state=state,
+                seen_keys=seen,
+                rate_limit_gate=gate,
+            )
+
+    # Only the first poll's preview was sent; its 429 held back the next two.
+    assert len(captured) == 1
+    assert gate.remaining_s() > 0
+    # The dropped previews still advance the cursor, so none is replayed later.
+    assert state.byte_offset == os.path.getsize(bridge_dir / "message_deltas.jsonl")

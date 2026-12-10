@@ -1154,6 +1154,11 @@ class _PostRetryTracker:
         self._max_delay_s = max(0.0, max_delay_s)
         self._entries: dict[str, _PostRetryEntry] = {}
 
+    @property
+    def rate_limit_gate(self) -> RateLimitGate | None:
+        """The rate-limit gate this tracker shares with the session's other posts, if any."""
+        return self._rate_limit_gate
+
     def retry_delay_s(self, key: str) -> float | None:
         """
         Return remaining delay for ``key`` if a retry is not due yet.
@@ -1724,6 +1729,7 @@ async def forward_claude_transcript_to_session(
                             state=delta_state,
                             seen_keys=seen_delta_keys,
                             batch_capability=delta_batch_capability,
+                            rate_limit_gate=rate_limit_gate,
                         )
                         # Mint a pending token for any PreCompact that first
                         # became visible THIS poll, before the transcript items
@@ -1835,6 +1841,7 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
                         )
                         # Pane-only signals share one throttled capture.
                         await _forward_pane_signals(
@@ -6052,6 +6059,7 @@ async def _forward_available_items(
         session_id=session_id,
         dedupe=dedupe,
         model=status_model or result.latest_model,
+        rate_limit_gate=retry_tracker.rate_limit_gate,
     )
     # Mirror a TUI-side `/rename` to the web session list. Claude writes the
     # operator's title as a `custom-title` metadata record, which renders no
@@ -6437,6 +6445,8 @@ async def _post_delta_batch(
             try:
                 await _post_external_output_text_delta(client, session_id=session_id, delta=delta)
             except httpx.HTTPError as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    raise  # rate limited: the caller drops the rest and holds back later posts
                 _logger.debug(
                     "Dropping Claude streamed delta after HTTP failure; session=%s "
                     "message_id=%s index=%s http_status=%s",
@@ -6472,6 +6482,7 @@ async def _forward_available_deltas(
     state: DeltaForwardState,
     seen_keys: dict[tuple[str, int], None],
     batch_capability: _SessionEventBatchCapability | None = None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> DeltaForwardState:
     """
     Forward newly appended assistant-text deltas to the active session.
@@ -6492,6 +6503,8 @@ async def _forward_available_deltas(
     :param seen_keys: In-memory ``(message_id, index)`` dedupe ring,
         mutated in place. Guards the rare file-truncation rewind where
         the reader restarts from offset ``0``.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is
+        closed, previews are dropped instead of posted.
     :returns: The updated delta cursor state (offset advanced past the
         records just read).
     """
@@ -6516,6 +6529,12 @@ async def _forward_available_deltas(
         nonlocal pending, pending_bytes
         if not pending:
             return
+        if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
+            # Previews are transient and the final items carry the text, so a
+            # rate-limited session drops them instead of posting them.
+            pending = []
+            pending_bytes = 2
+            return
         try:
             await _post_delta_batch(
                 client,
@@ -6523,7 +6542,10 @@ async def _forward_available_deltas(
                 deltas=pending,
                 batch_capability=batch_capability,
             )
+            if rate_limit_gate is not None:
+                rate_limit_gate.reset()
         except httpx.HTTPError as exc:
+            _record_rate_limit(rate_limit_gate, exc)
             _logger.debug(
                 "Dropping %d Claude streamed deltas after HTTP failure; session=%s http_status=%s",
                 len(pending),
@@ -7170,12 +7192,23 @@ async def _post_title_change_if_new(
         )
 
 
+def _record_rate_limit(gate: RateLimitGate | None, exc: httpx.HTTPError) -> None:
+    """Close *gate* for a 429 that a post outside the retry trackers received."""
+    if (
+        gate is not None
+        and isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.status_code == 429
+    ):
+        gate.record_rate_limit(exc.response)
+
+
 async def _post_model_change_if_new(
     client: httpx.AsyncClient,
     *,
     session_id: str,
     dedupe: _ForwardDedupeState,
     model: str | None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Report the observed model to ``reported_model``, verbatim and deduped.
@@ -7200,11 +7233,15 @@ async def _post_model_change_if_new(
         polls, so passing ``None`` does NOT clear it — it just means "no
         fresh observation," and a previously-observed-but-unposted model
         is still reconciled (retried) here.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
+        the change waits for a later poll.
     """
     model = concrete_reported_model(model)
     if model is not None:
         dedupe.observed_model = model
     if dedupe.observed_model is None or dedupe.observed_model == dedupe.posted_model:
+        return
+    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
     try:
         await _post_external_model_change(
@@ -7213,7 +7250,10 @@ async def _post_model_change_if_new(
             model=dedupe.observed_model,
         )
         dedupe.posted_model = dedupe.observed_model
-    except httpx.HTTPError:
+        if rate_limit_gate is not None:
+            rate_limit_gate.reset()
+    except httpx.HTTPError as exc:
+        _record_rate_limit(rate_limit_gate, exc)
         # Leave posted_model behind observed_model so the next poll retries.
         _logger.warning(
             "Failed to mirror model change to Omnigent session=%s; model pill / "
@@ -7230,6 +7270,7 @@ async def _forward_model_from_status(
     session_id: str,
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Report the statusLine's active model to ``reported_model`` each poll.
@@ -7262,6 +7303,7 @@ async def _forward_model_from_status(
         session_id=session_id,
         dedupe=dedupe,
         model=model.strip() if isinstance(model, str) and model.strip() else None,
+        rate_limit_gate=rate_limit_gate,
     )
 
 
