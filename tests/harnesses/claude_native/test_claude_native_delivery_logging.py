@@ -316,7 +316,7 @@ def test_tmux_failure_diagnostics_are_content_free(
             raise FileNotFoundError(2, private, private)
         return SimpleNamespace(returncode=1, stderr=private, stdout="")
 
-    monkeypatch.setattr("subprocess.run", run)
+    monkeypatch.setattr(bridge, "_run_tmux_client", run)
 
     @delivery_diagnostics.trace_delivery(
         session_id_reader=lambda _: "owned-session",
@@ -355,7 +355,7 @@ def test_tmux_cleanup_failure_preserves_first_operation(
             SimpleNamespace(returncode=2, stderr="cleanup failed", stdout=""),
         ]
     )
-    monkeypatch.setattr("subprocess.run", lambda *args, **kwargs: next(failures))
+    monkeypatch.setattr(bridge, "_run_tmux_client", lambda *args, **kwargs: next(failures))
 
     @delivery_diagnostics.trace_delivery(
         session_id_reader=lambda _: None, cancelled_error=bridge.ClaudeInjectionCancelled
