@@ -6187,7 +6187,7 @@ describe("Sidebar view options", () => {
     mockConversations([conv("conv_genie", "genie", { harness: "genie" })]);
     renderGroupingSidebar();
 
-    fireEvent.pointerMove(screen.getByRole("link", { name: "conv_genie" }), {
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_genie" }), {
       pointerType: "mouse",
     });
     const tooltip = await screen.findByTestId("session-tooltip-content");
