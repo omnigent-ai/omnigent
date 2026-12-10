@@ -1383,6 +1383,36 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(new Set(ids).size).toBe(1);
     });
 
+    it("resends an idle session's refused first send without waiting for a status reconcile", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      const posts = answerPosts([
+        () => {
+          // A stray "running" edge lands while the refused POST is open.
+          handleSessionEvent({
+            type: "session_status",
+            conversationId: "conv_existing",
+            status: "running",
+          });
+          return rateLimited();
+        },
+        () => mockResponse({ queued: true, item_id: "item_1" }),
+      ]);
+
+      await useChatStore.getState().send("hi", "agent_xyz");
+
+      expect(useChatStore.getState().sessionStatus).toBe("idle");
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
     it("keeps a send that was waiting its turn behind the refused one", async () => {
       vi.useFakeTimers();
       onTestFinished(() => {

@@ -3246,6 +3246,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // the bubble pending until the agent actually reads it.
     const sentMidTurn =
       targetState?.isNativeTerminalSession === true && targetState.sessionStatus === "running";
+    // What a rate-limit requeue puts back: the refused send changed nothing on the server.
+    const sessionStatusBeforeSend = targetState?.sessionStatus ?? "idle";
     const alreadyStreaming =
       opts?.reusePendingTempId != null
         ? false
@@ -3968,12 +3970,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // caller owns the error UX (it surfaces the failure elsewhere).
           failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
         }
-        // A message a rate limit put back in the queue changed nothing on the server.
+        // A message a rate limit put back in the queue changed nothing on the server, so
+        // its session reads as before this send; a stray status edge meanwhile is undone.
         const requeued = rateLimitedHere || waitsBehindHold || budgetSpent;
         failSet({
           status: "idle",
           ...(requeued
-            ? {}
+            ? { sessionStatus: sessionStatusBeforeSend }
             : {
                 sessionStatus: "idle" as const,
                 backgroundTaskCount: 0,
