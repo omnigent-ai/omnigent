@@ -14485,6 +14485,58 @@ describe("chatStore — client-side message queue", () => {
       },
     );
 
+    it("keeps a background send that waited its turn behind a rate-limited message", async () => {
+      seedSession("conv_other", []);
+      const posted: string[] = [];
+      let refuseFirst: (() => void) | undefined;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events") && init?.method === "POST") {
+          const text = (JSON.parse(String(init.body)) as { data: { content: { text: string }[] } })
+            .data.content[0]!.text;
+          posted.push(text);
+          if (text === "first") {
+            return new Promise<Response>((resolve) => {
+              refuseFirst = () =>
+                resolve(
+                  new Response(
+                    JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }),
+                    {
+                      status: 429,
+                      headers: { "Content-Type": "application/json", "Retry-After": "1" },
+                    },
+                  ),
+                );
+            });
+          }
+          return mockResponse({ queued: true, item_id: "item_next" });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      useChatStore.getState().enqueueMessage("first");
+      useChatStore.getState().enqueueMessage("second");
+      useChatStore.getState().steerMessage(useChatStore.getState().queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(refuseFirst).toBeDefined());
+      await useChatStore.getState().switchTo("conv_other");
+
+      // The sidebar reads the left session idle, so its background flush takes "second",
+      // which waits its turn behind "first".
+      seedConversationsCache([conv("conv_abc", "idle"), conv("conv_other", "idle")]);
+      useChatStore.getState().flushBackgroundQueues();
+      await tick();
+      refuseFirst!();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
+          "first",
+          "second",
+        ]),
+      );
+      expect(posted).toEqual(["first"]);
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit?.resendAt).toEqual(
+        expect.any(Number),
+      );
+    });
+
     it("keeps failed messages with their conversation and pauses background flushing after a switch", async () => {
       seedSession("conv_other", []);
       let failPost: (() => void) | undefined;
@@ -15061,6 +15113,37 @@ describe("chatStore — background cross-session flush", () => {
     useChatStore.getState().flushBackgroundQueues();
     await tick();
     expect(posts).toBe(2);
+  });
+
+  it("stops a rate-limit resend that fails otherwise in the background, for an explicit retry", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "was rate limited",
+          conversationId: "conv_bg",
+          rateLimit: { retries: 1, since: Date.now(), resendAt: null, order: 1 },
+        },
+      ],
+    });
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return mockResponse({}, { ok: false, status: 503 });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+    );
+    expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toBeUndefined();
+    expect(posts).toBe(1);
   });
 
   it("re-queues a failed head ahead of its own successors (FIFO preserved)", async () => {

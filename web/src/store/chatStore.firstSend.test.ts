@@ -1385,6 +1385,28 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages).toEqual([]);
     });
 
+    it("keeps sends waiting their turn in order behind a message held for its host", async () => {
+      idleSession();
+      const hostOffline = () =>
+        mockResponse(
+          { error: { code: "host_offline", message: "The host for this session is offline." } },
+          { ok: false, status: 503 },
+        );
+      answerPosts([hostOffline, hostOffline]);
+
+      await Promise.all([
+        useChatStore.getState().send("A", "agent_xyz"),
+        useChatStore.getState().send("B", "agent_xyz"),
+      ]);
+
+      expect(useChatStore.getState().queuedMessages.map((m) => [m.text, m.waitingForHost])).toEqual(
+        [
+          ["A", true],
+          ["B", true],
+        ],
+      );
+    });
+
     it("gives up at once when the limiter's wait outlasts the budget", async () => {
       idleSession();
       answerPosts([

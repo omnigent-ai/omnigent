@@ -2988,6 +2988,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // the next trigger backs off instead of hammering a failing runner.
       void (async () => {
         await waitForPrior();
+        // A send refused for a rate limit while this one waited: wait behind it.
+        if (rateLimitHoldsQueue(get().queuedMessages, conversationId)) throw new QueueHeldError();
         // Reuse prior successful uploads so cooldown-paced retries do not
         // orphan blobs that already landed.
         const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? []);
@@ -3001,11 +3003,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       })()
         .catch((err: unknown) => {
+          if (err instanceof QueueHeldError) {
+            queueBehindHold(head);
+            return;
+          }
           // Rate limited: wait and retry on the same terms as a foreground send.
           if (err instanceof ApiError && err.status === 429) {
             requeueRateLimited(head, err, head.rateLimit);
             return;
           }
+          // A rate-limit resend that failed otherwise may have arrived: it waits for Retry.
+          const requeued =
+            head.rateLimit === undefined
+              ? head
+              : { ...head, rateLimit: undefined, requiresRetry: true };
           backgroundFlushCooldownUntil.set(
             conversationId,
             Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS,
@@ -3016,7 +3027,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             return {
               queuedMessages: [
                 ...st.queuedMessages.slice(0, at),
-                head,
+                requeued,
                 ...st.queuedMessages.slice(at),
               ],
             };
@@ -3329,8 +3340,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       await waitForPrior();
       opts?.signal?.throwIfAborted();
       if (initialDraft && !initialSendPending()) return;
-      // An earlier send refused while this one waited holds the queue: wait behind it.
-      if (!opts?.external && holdsQueue(get().queuedMessages, submitConversationId)) {
+      // An earlier send refused for a rate limit while this one waited: wait behind it.
+      if (!opts?.external && rateLimitHoldsQueue(get().queuedMessages, submitConversationId)) {
         throw new QueueHeldError();
       }
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
@@ -4825,6 +4836,16 @@ function waitsForHost(queuedMessages: QueuedMessage[], conversationId: string | 
   return queuedMessages.some((m) => m.conversationId === conversationId && m.waitingForHost);
 }
 
+/** Whether a message of the conversation is waiting out a rate limit before it sends again. */
+function rateLimitHoldsQueue(
+  queuedMessages: QueuedMessage[],
+  conversationId: string | null,
+): boolean {
+  return queuedMessages.some(
+    (m) => m.conversationId === conversationId && (m.rateLimit?.resendAt ?? null) !== null,
+  );
+}
+
 /** Whether a conversation's queue is held: for its offline host, or out a rate limit's wait. */
 function holdsQueue(queuedMessages: QueuedMessage[], conversationId: string | null): boolean {
   return queuedMessages.some(
@@ -4923,11 +4944,11 @@ function insertRefused(message: QueuedMessage & { rateLimit: { order: number } }
  * message, so it doesn't overtake it.
  */
 function queueBehindHold(message: QueuedMessage): void {
-  rateLimitOrderSeq += 1;
-  insertRefused({
-    ...message,
-    rateLimit: { retries: 0, resendAt: null, order: rateLimitOrderSeq },
-  });
+  // One refused before keeps its place among the refused.
+  const rateLimit = message.rateLimit
+    ? { ...message.rateLimit, resendAt: null }
+    : { retries: 0, resendAt: null, order: (rateLimitOrderSeq += 1) };
+  insertRefused({ ...message, rateLimit });
 }
 
 /**
