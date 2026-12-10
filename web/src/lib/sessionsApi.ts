@@ -23,6 +23,7 @@ import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentT
 import { timezoneRequestHeaders } from "./timezones";
 import { parseBackgroundTasks } from "./sse";
 import { muteReadMarker, reconcileMuteLabel } from "./sessionMute";
+import { parseRetryAfterMs } from "./throttleWindow";
 import type {
   BackgroundTaskInfo,
   ModelUsage,
@@ -483,27 +484,7 @@ export class ApiError extends Error {
   }
 }
 
-const IMF_FIXDATE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
-
-/**
- * Parse a `Retry-After` header, either delta-seconds or an HTTP date.
- *
- * @param value - The header value, or `null` when absent.
- * @param now - Clock for the HTTP-date form.
- * @returns Milliseconds to wait, or `null` when absent or malformed.
- */
-export function parseRetryAfterMs(value: string | null, now: number = Date.now()): number | null {
-  if (value === null) return null;
-  const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1_000;
-  // Only IMF-fixdate, the form RFC 9110 requires senders to use. Date.parse
-  // accepts far more ("-1", "Mon 1", "January 1, 2027"), and a misread hint
-  // would skip or stretch the backoff; anything else falls back to it.
-  if (!IMF_FIXDATE.test(trimmed)) return null;
-  const date = Date.parse(trimmed);
-  return Number.isNaN(date) ? null : Math.max(0, date - now);
-}
+export { parseRetryAfterMs };
 
 /**
  * Build an {@link ApiError} from a non-OK response, preferring the

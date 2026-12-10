@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import random
 import time
@@ -88,7 +89,16 @@ def jittered_retry_delay(
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
-    value = response.headers.get("retry-after")
+    return parse_retry_after(response.headers.get("retry-after"))
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Return a ``Retry-After`` header value in seconds, or ``None`` when unusable.
+
+    :param value: The header value, delta-seconds or an HTTP date, e.g. ``"3"``.
+    :returns: A positive delay, e.g. ``3.0``; ``None`` for a missing, malformed,
+        zero or past value.
+    """
     if value is None:
         return None
     try:
@@ -104,3 +114,29 @@ def _retry_after_seconds(response: httpx.Response) -> float | None:
     if not math.isfinite(delay) or delay <= 0:
         return None
     return delay
+
+
+def rate_limit_close_hint(reason: str | None) -> tuple[bool, float | None]:
+    """Return whether a 1013 close reason is a server rate limit, and its hint.
+
+    Rate-limited and shed sockets close with 1013 and a compact JSON reason, e.g.
+    ``{"code": "rate_limited", "limit": "ws_messages", "retry_after_s": 5}``. Other
+    1013 closes, such as a handshake timeout, carry plain text and are not limits.
+
+    :param reason: The close reason text, or ``None``.
+    :returns: ``(True, seconds)`` for a rate-limit payload, with ``None`` seconds
+        when it has no positive ``retry_after_s``; ``(False, None)`` otherwise.
+    """
+    try:
+        payload = json.loads(reason or "")
+    except ValueError:
+        return False, None
+    if not isinstance(payload, dict) or (
+        payload.get("code") not in ("rate_limited", "load_shed") and "retry_after_s" not in payload
+    ):
+        return False, None
+    hint = payload.get("retry_after_s")
+    if isinstance(hint, bool) or not isinstance(hint, (int, float)):
+        return True, None
+    delay = float(hint)
+    return True, (delay if math.isfinite(delay) and delay > 0 else None)

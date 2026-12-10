@@ -84,3 +84,27 @@ def test_transport_failure_retry_uses_jitter(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(http_retry.random, "uniform", lambda low, high: high / 2)
 
     assert http_retry.jittered_retry_delay(None, backoff=2.0, max_delay=10.0) == 3.0
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        pytest.param(
+            '{"code":"rate_limited","limit":"ws_messages","retry_after_s":5}',
+            (True, 5.0),
+            id="int",
+        ),
+        pytest.param('{"code":"load_shed","retry_after_s":2.5}', (True, 2.5), id="float"),
+        pytest.param('{"code":"rate_limited"}', (True, None), id="no-hint"),
+        pytest.param('{"retry_after_s":0}', (True, None), id="zero"),
+        pytest.param('{"retry_after_s":true}', (True, None), id="bool"),
+        pytest.param('{"code":"rate_limited","retry_after_s":"5"}', (True, None), id="string"),
+        pytest.param('{"code":"other"}', (False, None), id="other-code"),
+        pytest.param("[5]", (False, None), id="not-an-object"),
+        pytest.param("hello timeout", (False, None), id="plain-text"),
+        pytest.param(None, (False, None), id="missing"),
+    ],
+)
+def test_rate_limit_close_hint(reason: str | None, expected: tuple[bool, float | None]) -> None:
+    """Only the server's JSON rate-limit reason marks a 1013 close as a limit."""
+    assert http_retry.rate_limit_close_hint(reason) == expected
