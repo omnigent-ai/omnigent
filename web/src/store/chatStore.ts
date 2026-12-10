@@ -8276,7 +8276,13 @@ export async function startStreamPump(
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
       // Once the stream drops, a stop still waiting can't tell if its turn ended meanwhile.
       if (hasConnected) dropUnconfirmedStop(id, set, controller);
-      const reuse = takeCarried();
+      let reuse = takeCarried();
+      // Presence changed while the handoff ran: open a stream that reports the current flag.
+      if (reuse !== null && reuse.idle !== presenceIdle.idleNow()) {
+        reuse.attempt.abort();
+        void reuse.response.body?.cancel().catch(() => {});
+        reuse = null;
+      }
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
       // failedOpens at 0, so it reconnects instantly with no delay, unless
@@ -8408,10 +8414,12 @@ export async function startStreamPump(
             // No first frame: the replacement is dead, so reopen.
             if (first === null) return fallBack();
             const joined = first.position;
+            // Switch right after the old stream delivers the replacement's joining position,
+            // so the pump gets what one stream joining there delivers: the replacement's
+            // connect snapshot, then every later event. An old stream already past it can't.
             const proven =
               joined !== null &&
-              joined.token === live.position?.token &&
-              (await live.reached(joined, HANDOFF_CATCHUP_TIMEOUT_MS, next.signal));
+              (await live.switchAt(joined, frames, HANDOFF_CATCHUP_TIMEOUT_MS, next.signal));
             if (old.signal.aborted) return;
             if (!proven) {
               // Unproven, but open: the replacement becomes the reconnect's stream, read
@@ -8432,11 +8440,10 @@ export async function startStreamPump(
               old.abort();
               return;
             }
-            // Proven: the old stream delivered everything before the replacement joined.
+            // Switched: the old stream delivered everything before the replacement joined.
             void untouched.cancel().catch(() => {});
             untouched = null;
             old.signal.removeEventListener("abort", abortNext);
-            live.switchTo(frames);
             adopted = true;
             attempt = next;
             liveAttempt = next;
