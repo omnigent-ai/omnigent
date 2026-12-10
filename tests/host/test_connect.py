@@ -11106,6 +11106,55 @@ async def test_run_prestarts_zygote_before_first_launch(
     assert zygote.stop_calls == 1
 
 
+def test_startup_begins_the_zygote_before_the_host_exists(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Startup begins the zygote ahead of its network waits; the host adopts and stops it."""
+    from omnigent.host import connect as host_connect
+    from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+
+    started = threading.Event()
+    zygotes: list[_FakeZygote] = []
+    started_before_credentials: list[bool] = []
+
+    class _StartingZygote(_FakeZygote):
+        unreaped_pid = None
+
+        def start(self) -> None:
+            super().start()
+            started.set()
+
+    def _build_zygote() -> _FakeZygote:
+        zygotes.append(_StartingZygote(fail_at="none", running=True))
+        return zygotes[-1]
+
+    def _begin_github_setup(*_args: object) -> Callable[[], None]:
+        started_before_credentials.append(started.wait(timeout=10))
+        return lambda: None
+
+    monkeypatch.setattr(host_connect, "ZygoteManager", _build_zygote)
+    monkeypatch.setattr(
+        "omnigent.git_credential_github.begin_host_github_setup", _begin_github_setup
+    )
+    # Disabled: nothing is started and the host builds none of its own.
+    assert host_connect._prestart_runner_zygote() is None
+    assert zygotes == []
+
+    # The zygote is POSIX-only; pin the platform so the handoff runs everywhere.
+    monkeypatch.setattr(host_connect, "IS_POSIX", True)
+    monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
+    _patch_connect(monkeypatch, _ConnectSpy([asyncio.CancelledError()]))
+    run_host_process(
+        server_url="https://omnigent.example.com",
+        config_path=tmp_path / "config.yaml",
+    )
+
+    assert started_before_credentials == [True]
+    assert len(zygotes) == 1
+    assert zygotes[0].start_calls >= 1
+    assert zygotes[0].stop_calls == 1
+
+
 class _CollectingWs:
     """Duck-typed tunnel connection capturing every frame sent on it."""
 

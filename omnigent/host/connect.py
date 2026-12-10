@@ -1445,6 +1445,7 @@ class HostProcess:
         chrome_browser: ChromeBrowserHost | None = None,
         chrome_browser_requested: bool = False,
         config_path: Path | None = None,
+        zygote: ZygoteManager | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1463,6 +1464,8 @@ class HostProcess:
         :param chrome_browser_requested: Whether ``--chrome-browser`` was passed.
         :param config_path: The host's ``config.yaml``, where Settings turns
             host-owned Chrome on or off; the global config when ``None``.
+        :param zygote: A runner zygote the caller already began starting (see
+            :func:`_prestart_runner_zygote`); the host builds its own when ``None``.
         """
         self._chrome_browser: ChromeBrowserHost | None = None
         self._chrome_profile_setup: ChromeProfileSetup | None = None
@@ -1636,11 +1639,10 @@ class HostProcess:
         # latches so future launches take the direct Popen path, while
         # ``_zygote`` is retained so a still-running zygote is reaped on daemon
         # shutdown. The zygote is an optimization, never required.
-        _zygote_optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
-        self._zygote_enabled = IS_POSIX and not (
-            _zygote_optout is not None and not env_truthy(_zygote_optout)
-        )
-        self._zygote: ZygoteManager | None = ZygoteManager() if self._zygote_enabled else None
+        self._zygote_enabled = _runner_zygote_enabled()
+        self._zygote: ZygoteManager | None = zygote if self._zygote_enabled else None
+        if self._zygote is None and self._zygote_enabled:
+            self._zygote = ZygoteManager()
         self._zygote_disabled = False
         # Warms the zygote at daemon start so the first launch doesn't pay
         # its one-time import; see run().
@@ -7392,6 +7394,34 @@ def _generate_ucode_configs() -> None:
     )
 
 
+def _runner_zygote_enabled() -> bool:
+    """Whether runners fork from the zygote: POSIX, unless the opt-out env var is falsy."""
+    optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
+    return IS_POSIX and not (optout is not None and not env_truthy(optout))
+
+
+def _prestart_runner_zygote() -> ZygoteManager | None:
+    """Begin starting the runner zygote on a background thread.
+
+    Lets the zygote's import overlap startup work that waits on the network.
+    A failed start is left for :meth:`HostProcess._ensure_zygote_started` to
+    retry and, if it fails again, to latch the direct-spawn fallback.
+
+    :returns: The manager to hand to :class:`HostProcess`, or ``None`` when the
+        zygote is disabled.
+    """
+    if not _runner_zygote_enabled():
+        return None
+    zygote = ZygoteManager()
+
+    def start() -> None:
+        with contextlib.suppress(ZygoteUnavailable):
+            zygote.start()
+
+    threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
+    return zygote
+
+
 def run_host_process(
     server_url: str,
     config_path: Path | None = None,
@@ -7580,6 +7610,8 @@ def _serve_host_until_exit(
     from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
+    # Overlaps the zygote's runner-graph import with the broker round trips below.
+    zygote = _prestart_runner_zygote()
     # The host cannot dial until both brokers answer, so the GitHub request is in
     # flight while the Databricks one runs here.
     finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
@@ -7624,6 +7656,7 @@ def _serve_host_until_exit(
         chrome_browser=chrome_browser_host,
         chrome_browser_requested=chrome_browser,
         config_path=path,
+        zygote=zygote,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:

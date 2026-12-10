@@ -132,7 +132,8 @@ for pid in targets:
     except PermissionError as exc:
         print(f"could not terminate preserved omnigent host pid {pid}: {exc}")
 
-time.sleep(0.5)
+if targets:
+    time.sleep(0.5)
 for pid in targets:
     try:
         os.kill(pid, 0)
