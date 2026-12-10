@@ -53,7 +53,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 _SEARCHER = "searcher@example.com"
 
@@ -1088,6 +1088,54 @@ def test_update_conversation_with_changes_reports_model_changes(
     )
     assert clear_no_op is not None
     assert clear_no_op.model_override_changed is False
+
+
+def test_update_conversation_with_changes_skips_write_for_identical_values(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Resending current values writes nothing; a real change still writes and stamps."""
+    from omnigent.db.db_models import SqlConversation
+
+    conv = conversation_store.create_conversation(labels={"existing": "kept"})
+    settings: dict[str, Any] = {
+        "title": "Chat",
+        "reasoning_effort": "high",
+        "model_override": "model-a",
+        "cost_control_mode_override": "on",
+        "subagent_routing_override": "off",
+        "harness_override": "pi",
+        "share_workspace_files": True,
+    }
+    assert conversation_store.update_conversation_with_changes(conv.id, **settings) is not None
+    # Backdate the stamp so a redundant write would show up as an UPDATE.
+    with conversation_store._conv_session("test_setup") as session:
+        session.get(SqlConversation, (0, conv.id)).updated_at = 1
+    before = conversation_store.get_conversation(conv.id)
+    assert before is not None
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        identical = conversation_store.update_conversation_with_changes(conv.id, **settings)
+
+    assert identical is not None
+    assert [statement for statement in statements if is_write_statement(statement)] == []
+    assert identical.conversation == before
+    assert identical.reasoning_effort_changed is False
+    assert identical.model_override_changed is False
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        renamed = conversation_store.update_conversation_with_changes(
+            conv.id, **{**settings, "title": "Renamed"}
+        )
+
+    assert renamed is not None
+    writes = [statement for statement in statements if is_write_statement(statement)]
+    assert len(writes) == 1
+    assert writes[0].startswith("UPDATE conversations SET ")
+    assert "title=" in writes[0] and "updated_at=" in writes[0]
+    assert renamed.conversation.title == "Renamed"
+    assert renamed.conversation.updated_at > before.updated_at
+    assert renamed.conversation.reasoning_effort == "high"
+    assert renamed.conversation.labels == before.labels
 
 
 def test_update_conversation_with_changes_missing_conversation(
