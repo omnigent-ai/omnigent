@@ -44,6 +44,7 @@ import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
 import { FactoryTicketUnreadDivider } from "./FactoryTicketUnreadDivider";
+import { payloadPersonMentions } from "./factoryPersonMentions";
 
 interface ProgrammaticScroll {
   scroller: HTMLElement | Window;
@@ -376,7 +377,11 @@ function ActivityEntry({
         </div>
         {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
         {body !== null && (
-          <FoldedTicketMarkdown sessionId={fileSessionId} projectId={projectId}>
+          <FoldedTicketMarkdown
+            sessionId={fileSessionId}
+            projectId={projectId}
+            personMentions={payloadPersonMentions(event.payload)}
+          >
             {body}
           </FoldedTicketMarkdown>
         )}

@@ -1021,7 +1021,7 @@ describe("Expanded Factory ticket", () => {
     expect(within(content).getByRole("button", { name: "Copy T-1495" })).toBeVisible();
     expectPullRequestDraft();
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
-    expect(within(properties).getByText("Owner")).toBeVisible();
+    expect(within(properties).getByText("Owner", { selector: "dt" })).toBeVisible();
     expect(within(properties).getByText("Unavailable on this server")).toBeVisible();
     expect(within(properties).queryByText("Cost")).toBeNull();
     fireEvent.keyDown(within(properties).getByRole("combobox", { name: "Stage" }), {
@@ -1422,6 +1422,7 @@ describe("Factory ticket assignee", () => {
 
 describe("Factory ticket owner", () => {
   it("pages existing people, refuses stale changes and keeps mounted drafts through handoff", async () => {
+    identity.owner = "owner@example.com";
     let owner = "owner@example.com";
     let refuse = true;
     let reloadFails = false;
@@ -1456,6 +1457,15 @@ describe("Factory ticket owner", () => {
     });
     renderHome(true);
     let panel = await openTicketCard();
+    const details = await within(panel).findByRole("region", { name: "Ticket details" });
+    await waitFor(() =>
+      expect(within(details).getByRole("button", { name: "Ticket owner" })).toHaveTextContent(
+        "Owner (you)",
+      ),
+    );
+    const requester = within(details).getByText("Requested by").nextElementSibling;
+    expect(requester).toHaveTextContent("you");
+    expect(requester?.querySelector('[data-testid="factory-avatar"]')).not.toBeNull();
     fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
     let description = within(panel).getByRole("textbox", { name: "Description" });
     let comment = within(panel).getByRole("textbox", { name: "Comment" });
@@ -1465,12 +1475,12 @@ describe("Factory ticket owner", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
     let chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
     fireEvent.click(await within(chooser).findByRole("button", { name: "More people" }));
-    fireEvent.click(await within(chooser).findByRole("button", { name: target }));
+    fireEvent.click(await within(chooser).findByRole("button", { name: "Next next@example.test" }));
     expect(await within(chooser).findByRole("alert")).toHaveTextContent("Owner changed");
     reloadFails = true;
     fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));
     expect(await within(chooser).findByText("Reload unavailable")).toBeInTheDocument();
-    expect(within(chooser).getByRole("button", { name: target })).toBeDisabled();
+    expect(within(chooser).getByRole("button", { name: "Next next@example.test" })).toBeDisabled();
     fireEvent.keyDown(chooser, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("dialog", { name: "Choose ticket owner" })).toBeNull(),
@@ -1478,7 +1488,7 @@ describe("Factory ticket owner", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
     chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
     expect(within(chooser).getByText("Reload unavailable")).toBeInTheDocument();
-    expect(within(chooser).getByRole("button", { name: target })).toBeDisabled();
+    expect(within(chooser).getByRole("button", { name: "Next next@example.test" })).toBeDisabled();
     expect(description).toHaveValue("Keep my description draft");
     expect(comment).toHaveValue("Keep my comment");
     fireEvent.keyDown(chooser, { key: "Escape" });
@@ -1492,7 +1502,7 @@ describe("Factory ticket owner", () => {
     comment = within(panel).getByRole("textbox", { name: "Comment" });
     fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
     chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
-    expect(within(chooser).getByRole("button", { name: target })).toBeDisabled();
+    expect(within(chooser).getByRole("button", { name: "Next next@example.test" })).toBeDisabled();
     expect(recorded.filter((r) => r.path === ticketPath + "/owner")).toHaveLength(1);
     reloadFails = false;
     fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));
@@ -1502,9 +1512,9 @@ describe("Factory ticket owner", () => {
     refuse = false;
     fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
     chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
-    fireEvent.click(await within(chooser).findByRole("button", { name: target }));
+    fireEvent.click(await within(chooser).findByRole("button", { name: "Next next@example.test" }));
     await waitFor(() =>
-      expect(within(panel).getByRole("button", { name: "Ticket owner" })).toHaveTextContent(target),
+      expect(within(panel).getByRole("button", { name: "Ticket owner" })).toHaveTextContent("Next"),
     );
     expect(description).toHaveValue("Keep my description draft");
     expect(comment).toHaveValue("Keep my comment");
@@ -1535,9 +1545,7 @@ describe("Factory ticket owner", () => {
       renderHome(true);
       const panel = await openTicketCard();
       expect(
-        await within(panel).findByText(
-          supported ? "responsible@example.test" : "Unavailable on this server",
-        ),
+        await within(panel).findByText(supported ? "Responsible" : "Unavailable on this server"),
       ).toBeInTheDocument();
       expect(within(panel).queryByRole("button", { name: "Ticket owner" })).toBeNull();
       expect(recorded.some((r) => r.path.includes("owner-candidates"))).toBe(false);

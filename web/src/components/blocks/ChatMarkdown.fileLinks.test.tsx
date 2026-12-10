@@ -17,7 +17,7 @@ import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
-import { mentionPillMarkdown } from "@/lib/mentionPills";
+import { mentionPillMarkdown, type PersonMentionForm } from "@/lib/mentionPills";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
@@ -109,7 +109,10 @@ function renderMarkdown(
   viewer: typeof FILE_VIEWER = FILE_VIEWER,
   serverInfo: ServerInfo | "loading" = "loading",
   // The window's file action host, as the app shell mounts it with the tabs sidebar.
-  { host = serverInfo !== "loading" }: { host?: boolean } = {},
+  {
+    host = serverInfo !== "loading",
+    personMentions = [],
+  }: { host?: boolean; personMentions?: readonly PersonMentionForm[] } = {},
 ): void {
   changedPaths = changed;
   openFile.mockClear();
@@ -121,7 +124,9 @@ function renderMarkdown(
       <CapabilitiesContext.Provider value={serverInfo}>
         <FileViewerContext.Provider value={viewer}>
           {host && <FileActionHost />}
-          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+          <FilePathAwareMessageResponse personMentions={personMentions}>
+            {markdown}
+          </FilePathAwareMessageResponse>
         </FileViewerContext.Provider>
       </CapabilitiesContext.Provider>
     </QueryClientProvider>,
@@ -685,6 +690,33 @@ describe("mention pills from tagged files", () => {
     expect(openFile).toHaveBeenLastCalledWith("src/a.ts");
     fireEvent.click(span);
     expect(openFile).toHaveBeenLastCalledWith("src/b.ts");
+  });
+});
+
+describe("person mention pills", () => {
+  it("chips trusted plain text without changing code, links, URLs or authored markers", () => {
+    const marker = '[@CEO](#mention "omnigent-mention:person:CEO")';
+    renderMarkdown(
+      "Ask @Serena Ruan. `@Serena Ruan` ``@Serena Ruan``\n" +
+        "~~~\n@Serena Ruan\n~~~\n````\n@Serena Ruan\n````\n" +
+        "[linked @Serena Ruan](https://example.test/@serena) " +
+        `https://example.test/@serena ${marker}`,
+      [],
+      FILE_VIEWER,
+      "loading",
+      { personMentions: [{ form: "serena ruan", label: "Serena Ruan" }] },
+    );
+
+    const pill = screen.getByTestId("person-mention-pill");
+    expect(pill).toHaveTextContent("@Serena Ruan");
+    expect(pill).toHaveTextContent("SR");
+    expect(pill.closest("a")).toBeNull();
+    expect(screen.getAllByText("@Serena Ruan")).toHaveLength(5);
+    expect(screen.getByRole("link", { name: "linked @Serena Ruan" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@CEO" })).toBeVisible();
+    expect(
+      screen.queryByText("@CEO", { selector: '[data-testid="person-mention-pill"]' }),
+    ).toBeNull();
   });
 });
 

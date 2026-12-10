@@ -484,6 +484,60 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     assert (await call("GET", human_path + "/pull-requests"))["data"] == [{"url": url.lower()}]
 
 
+async def test_activity_resolves_visible_person_mentions_without_changing_stored_comments(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    ticket = await call("POST", title="Mention presentation")
+    text = f"Thanks @Bob. Keep `@Alice`, @{BOB}, and @unknown as written."
+
+    posted = await call("POST", f"/{ticket['id']}/comments", text=text)
+    expected = [
+        {"form": "bob", "label": "Bob"},
+        {"form": BOB, "label": "Bob"},
+    ]
+    assert posted["comment"]["payload"]["person_mentions"] == expected
+
+    stored = board.factory.tickets.list_events(board.project, ticket["id"]).items[-1]
+    assert stored.payload == {"text": text, "audience": "human"}
+    activity = (await call("GET", f"/{ticket['id']}/events"))["data"][-1]
+    assert activity["payload"]["person_mentions"] == expected
+
+    project = board.factory.project(board.project)
+    assert project is not None
+    hidden = "charlie@example.test"
+    board.factory.grant_project(project, hidden, LEVEL_READ, actor=ALICE)
+    hidden_comment = await call("POST", f"/{ticket['id']}/comments", text="Ask @Charlie.")
+    assert hidden_comment["comment"]["payload"]["person_mentions"] == [
+        {"form": "charlie", "label": "Charlie"}
+    ]
+    reader_activity = await call("GET", f"/{ticket['id']}/events", user=AS_BOB)
+    assert "person_mentions" not in reader_activity["data"][-1]["payload"]
+
+    calls = 0
+    project_members = board.factory.project_members
+
+    def count_members(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return project_members(*args, **kwargs)
+
+    monkeypatch.setattr(board.factory, "project_members", count_members)
+    code_ticket = await call("POST", title="Code mention")
+    code_path = f"/{code_ticket['id']}"
+    await call("POST", code_path + "/comments", text="~~~\n@Bob\n~~~ and ``@Bob``")
+    await call("GET", code_path + "/events")
+    assert calls == 0
+
+    def fail_members(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("lookup unavailable")
+
+    monkeypatch.setattr(board.factory, "project_members", fail_members)
+    fallback = await call("GET", f"/{ticket['id']}/events")
+    assert "person_mentions" not in fallback["data"][-1]["payload"]
+
+
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:
     """Guards public search and paging; request parsing and database continuation interact."""
     call = board.request
