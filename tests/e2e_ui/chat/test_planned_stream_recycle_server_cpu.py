@@ -80,9 +80,7 @@ pytestmark = [
 
 # Server heartbeat, patched from 15 s so each 25 s clock step sees fresh bytes.
 _HEARTBEAT_S = 1.0
-# The session-updates socket rescans every watched session every 4 s: server work unrelated
-# to stream recycles, and changing under T-1909. Stretched past the test's span so no round
-# counts it.
+# Exclude session-update rescans from recycle measurements.
 _UPDATES_RESCAN_S = 3600.0
 _BOOTSTRAP = (
     "import omnigent.server.routes._sessions.helpers as _helpers\n"
@@ -814,6 +812,10 @@ def test_a_stream_that_stops_delivering_is_backfilled_at_its_recycle(
     tab.advance(10_000, step_ms=1_000, wait_s=0.25)
     tab.run_until(lambda: tab.opens.count(stack.viewed) > before)
     _expect_once(tab.page, text)
+    # One stream for the recycle, proven or not, so the server sets up one stream (and runs its
+    # connect snapshot once), as a reopen does.
+    tab.advance(5_000, step_ms=1_000, wait_s=0.25)
+    assert tab.opens.count(stack.viewed) - before == 1
 
 
 def _refuse_next_stream(page: Page, session_id: str, retry_after_s: int) -> list[float]:

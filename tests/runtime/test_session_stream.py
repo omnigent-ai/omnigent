@@ -613,10 +613,15 @@ async def test_publisher_threads_racing_a_join_leave_no_gap_between_subscribers(
     await anext(old)
     token, start_seq = _token_and_seq(old_at)
     gate = threading.Barrier(threads + 1)
+    # Each publisher holds its second half until the new subscriber has joined, so the join
+    # lands mid-burst however the threads are scheduled.
+    joined = threading.Event()
 
     def publish_burst(thread_index: int) -> None:
         gate.wait()
         for index in range(per_thread):
+            if index == per_thread // 2:
+                joined.wait(timeout=30.0)
             session_stream.publish(conv_id, {"type": "test.event", "t": thread_index, "i": index})
 
     async def drain(
@@ -637,11 +642,13 @@ async def test_publisher_threads_racing_a_join_leave_no_gap_between_subscribers(
         # Join while the threads publish: after the burst has started.
         head = await drain(old, old_at, 10)
         await anext(new)
+        joined.set()
         new_token, joined_seq = _token_and_seq(new_at)
         assert new_token == token
         from_old = head + await drain(old, old_at, total - len(head))
         from_new = await drain(new, new_at, start_seq + total - joined_seq)
     finally:
+        joined.set()
         for worker in workers:
             worker.join(timeout=10.0)
         await old.aclose()
