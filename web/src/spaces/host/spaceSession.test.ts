@@ -303,6 +303,7 @@ describe("space session", () => {
 
   it("links nothing for a reopen whose answer comes after another session took the space's actions", async () => {
     let answerSession: () => void = () => {};
+    let answerNewLink: () => void = () => {};
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
         res(ctx.json({ session_id: "s_1", version: "v" })),
@@ -322,21 +323,31 @@ describe("space session", () => {
             answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
           }),
       ),
-      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
-        res(ctx.json({ items: [] })),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+      rest.put(
+        `${API}/app-1/sessions/s_2`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerNewLink = () => resolve(res(ctx.json({ items: [] })));
+          }),
       ),
     );
     openSpaceAtKnownSession(EDITOR, "s_1", navigate);
 
     // The viewer starts another session from the space meanwhile, which takes its actions.
-    await adoptStartedSpaceSession("app-1", "s_2");
+    // Its link is still on its way when the reopen's answer comes.
+    const adopted = adoptStartedSpaceSession("app-1", "s_2");
+    await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_2`);
     expect(knownSpaceSession("app-1")).toBeNull();
     answerSession();
     await new Promise<void>((resolve) => {
       setTimeout(resolve, 20);
     });
+    // The late answer sends no link that could land after the new session's and undo it.
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
 
-    // The late answer does not put the space's actions back on the older session.
+    answerNewLink();
+    await adopted;
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(1);
     expect(knownSpaceSession("app-1")).toBeNull();

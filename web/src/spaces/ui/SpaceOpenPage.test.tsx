@@ -221,7 +221,6 @@ describe("a space's link", () => {
     expect(linkSpaceToSession).toHaveBeenLastCalledWith("board", "conv_7", true, {});
   });
 
-  const VIEWER = { ...BOARD, permissions: { ...BOARD.permissions, publish: false } };
   it.each<[string, (queryClient: QueryClient) => void]>([
     [
       "the sidebar no longer lists that session",
@@ -237,21 +236,42 @@ describe("a space's link", () => {
       "that session's spaces are not loaded",
       (queryClient) => queryClient.removeQueries({ queryKey: sessionSpacesKey("conv_7") }),
     ],
-    [
-      "the viewer can no longer edit the space",
-      (queryClient) => {
-        vi.mocked(getSpace).mockResolvedValue(VIEWER);
-        queryClient.setQueryData(spaceKey("board"), VIEWER);
-      },
-    ],
-  ])("looks the space's session up, as on a first open, when %s", async (_label, change) => {
+  ])("waits for the space's session, as on a first open, when %s", async (_label, change) => {
     const { queryClient } = await openOnce();
     change(queryClient);
+    let answerLookup: (sessionId: string) => void = () => {};
+    vi.mocked(getSpaceSession).mockReturnValue(
+      new Promise((resolve) => {
+        answerLookup = resolve;
+      }),
+    );
 
     fireEvent.click(screen.getByRole("link", { name: "Board" }));
 
-    // The open that looks the session up ran again, in place of going straight to conv_7.
-    await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalledTimes(2));
+    // The page stays on the space's link until the server says which session is the space's.
+    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledTimes(2));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+    expect(screen.getByText("Opening space…")).toBeVisible();
+
+    await act(async () => answerLookup("conv_7"));
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
+    expect(linkSpaceToSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("opens New session, asking for no session, once the viewer can no longer edit the space", async () => {
+    const { queryClient } = await openOnce();
+    const viewer = { ...BOARD, permissions: { ...BOARD.permissions, publish: false } };
+    vi.mocked(getSpace).mockResolvedValue(viewer);
+    queryClient.setQueryData(spaceKey("board"), viewer);
+
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+
+    // A viewer who can't edit has no space session: the session known from before is not used.
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("space_start=board"),
+    );
+    expect(getSpaceSession).toHaveBeenCalledTimes(1);
+    expect(linkSpaceToSession).toHaveBeenCalledTimes(1);
   });
 
   it("leaves the sidebar as it was when opened from inside Omnigent", async () => {

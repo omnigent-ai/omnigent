@@ -126,11 +126,14 @@ async function showSpaceInSession(
   sessionId: string,
   options: { handlesActions?: boolean } = {},
 ): Promise<void> {
+  // Another session is about to take the space's actions: the remembered one is forgotten
+  // before the request goes out, so a check still under way for it links nothing after this.
+  if (options.handlesActions !== false && lastOpenedBeside.get(appId)?.sessionId !== sessionId) {
+    lastOpenedBeside.delete(appId);
+  }
   const apps = await linkSpaceToSession(appId, sessionId, true, options);
   sessionSpacesListeners.forEach((listener) => listener(sessionId, apps));
   if (options.handlesActions !== false) {
-    // Another session may be the space's now: its link looks the session up again.
-    if (lastOpenedBeside.get(appId)?.sessionId !== sessionId) lastOpenedBeside.delete(appId);
     shownForActionsListeners.forEach((listener) => listener(appId, sessionId));
   }
 }
