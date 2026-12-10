@@ -5497,7 +5497,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # binding + per-session override blob) and Omnigent (metadata).
         def update_ap(
             ap_sess: Session,
-        ) -> tuple[SqlConversation, dict[str, str], bool, bool] | None:
+        ) -> tuple[SqlConversation, bool, bool] | None:
             row_query = select(SqlConversation).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.id == conversation_id,
@@ -5507,13 +5507,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             row = ap_sess.scalar(row_query)
             if not row:
                 return None
+            # Only real value changes write the row and stamp ``updated_at``, which
+            # drives sidebar ordering; a PATCH resending current values is a no-op.
             ap_changed = False
-            if title is not None:
+            if title is not None and (title or "") != row.title:
                 row.title = title or ""
                 ap_changed = True
             # This pure JSON merge stays beside the locked read so partial updates
             # preserve keys changed by another writer. It is deterministic on replay.
             overrides = _decode_session_overrides(row.session_overrides)
+            original_overrides = dict(overrides)
             overrides_changed = False
             reasoning_effort_changed = False
             model_override_changed = False
@@ -5559,15 +5562,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             if share_workspace_files is not None:
                 overrides["share_workspace_files"] = "on" if share_workspace_files else None
                 overrides_changed = True
-            if overrides_changed:
+            if overrides_changed and overrides != original_overrides:
                 row.session_overrides = _encode_session_overrides(overrides)
                 ap_changed = True
             if archived is not None:
                 # archived lives on the AP conversations row; a visible state change.
                 # Record the archive time as a label on the false->true transition
                 # only, so a redundant re-archive PATCH can't reset the retention
-                # clock; unarchiving clears it. Same transaction as the flag, and
-                # ahead of the _fetch_labels below, so the response carries it.
+                # clock; unarchiving clears it. Same transaction as the flag.
                 if archived and not row.archived:
                     _upsert_labels(
                         ap_sess, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
@@ -5590,8 +5592,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                 if archived:
                     self._clear_stuck_tool_call_labels(conversation_id, session=ap_sess)
-                row.archived = archived
-                ap_changed = True
+                if row.archived != archived:
+                    row.archived = archived
+                    ap_changed = True
             if label_updates:
                 if label_updates.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)
@@ -5603,8 +5606,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ap_changed = True
             if ap_changed:
                 row.updated_at = now
-            labels = _fetch_labels(ap_sess, conversation_id)
-            return row, labels, reasoning_effort_changed, model_override_changed
+            return row, reasoning_effort_changed, model_override_changed
 
         ap_result = run_write_transaction(
             self._conv_session_immediate,
@@ -5613,7 +5615,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if ap_result is None:
             return None
-        row, labels, reasoning_effort_changed, model_override_changed = ap_result
+        row, reasoning_effort_changed, model_override_changed = ap_result
+        meta: SqlConversationMetadata | None = None
         if terminal_launch_args is not None:
             recreated_metadata_kind = encode_conversation_kind(
                 "sub_agent" if row.parent_conversation_id else "default"
@@ -5646,8 +5649,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "update_conversation_metadata",
                 update_metadata,
             )
-        else:
-            meta = self._get_meta(conversation_id)
+        # Labels are read after commit so the conversation row lock is not held for it.
+        with (
+            shared_read_scope(),
+            self._conv_session("select_updated_conversation_labels") as labels_session,
+        ):
+            labels = _fetch_labels(labels_session, conversation_id)
+            if meta is None:
+                meta = self._get_meta(conversation_id)
         return ConversationUpdateResult(
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,

@@ -21,10 +21,14 @@ _UI_MS = 20_000
 _ROUND_TRIP_MS = 150
 # How long a link may take to answer once the space shows, before it counts as never answered.
 _LINK_ANSWER_MS = 5_000
-# The page's location and whether a space frame is on screen, sampled on each poll.
-_SAMPLE_JS = (
-    """() => [location.pathname, document.querySelector('iframe[title^="Space:"]') !== null]"""
-)
+# The page's location and whether a space frame is on screen, sampled on each poll. A frame kept
+# off screen for a space the viewer left is in the page too, and is not on screen.
+_SAMPLE_JS = """() => [
+  location.pathname,
+  [...document.querySelectorAll('iframe[title^="Space:"]')].some(
+    (frame) => frame.closest('[data-testid="space-frame-parking"]') === null,
+  ),
+]"""
 
 
 @dataclass

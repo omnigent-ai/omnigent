@@ -3623,6 +3623,8 @@ async def test_notification_outcomes_count_real_delivery_skip_and_failure(
     worker = FactoryNotifications(board.factory, deliver, clock=board.worker._clock)
     worker._enabled = lambda: board.flags.enabled(Feature.FACTORY)
     board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "-factory"})
+    # Finish ticket-creation usage writes before recording the disabled worker's SQL.
+    assert await asyncio.to_thread(board.factory._stores["usage_delivery"].flush)
     with recorded_statements(board.db_uri) as statements:
         assert not await worker.run_pass()
     assert statements == [] and notification_outcomes() == {} and board.sent.turns == []
