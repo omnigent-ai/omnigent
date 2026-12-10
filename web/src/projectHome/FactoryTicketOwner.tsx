@@ -101,7 +101,19 @@ export function FactoryTicketOwner({
                 <span className="truncate">{ownerLabel}</span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent aria-label="Choose ticket owner" className="space-y-2">
+            <PopoverContent
+              aria-label="Choose ticket owner"
+              className="space-y-2"
+              onOpenAutoFocus={(event) => {
+                // Start on the first actionable control, not a disabled row's focusable wrapper.
+                const first = (
+                  event.currentTarget as HTMLElement | null
+                )?.querySelector<HTMLElement>("button:not(:disabled)");
+                if (!first) return;
+                event.preventDefault();
+                first.focus();
+              }}
+            >
               <h2 className="text-sm font-medium">Assign responsibility</h2>
               <p className="text-xs text-muted-foreground">
                 Existing project members only. Requester and access stay unchanged.
@@ -124,34 +136,48 @@ export function FactoryTicketOwner({
                           page.data.map((person) => person.user_id),
                         ),
                       ),
-                    ].map((user) => (
-                      <Tooltip key={user}>
-                        {/* The span keeps the tooltip reachable when the row is disabled. */}
-                        <TooltipTrigger asChild>
-                          <span className="block">
-                            <Button
-                              variant={user === owner ? "secondary" : "ghost"}
-                              size="sm"
-                              className="w-full justify-start"
-                              aria-label={`${ownerDisplay(user, viewerId)} ${user}`}
-                              disabled={write.isPending || stale || conflict || user === owner}
-                              onClick={() =>
-                                write.mutate(
-                                  { owner_id: user, expected_owner_id: expected },
-                                  { onSuccess: () => setOpen(false) },
-                                )
+                    ].map((user) => {
+                      const rowName = `${ownerDisplay(user, viewerId)} ${user}`;
+                      const rowDisabled = write.isPending || stale || conflict || user === owner;
+                      return (
+                        <Tooltip key={user}>
+                          {/* A disabled row's wrapper takes focus and hover, so its email stays reachable. */}
+                          <TooltipTrigger asChild>
+                            <span
+                              className={
+                                rowDisabled
+                                  ? "block rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring [&_[disabled]]:pointer-events-none"
+                                  : "block"
                               }
+                              role={rowDisabled ? "group" : undefined}
+                              tabIndex={rowDisabled ? 0 : undefined}
+                              aria-label={rowDisabled ? rowName : undefined}
+                              aria-disabled={rowDisabled || undefined}
                             >
-                              <FactoryAvatar name={personName(user)} colorKey={user} />
-                              <span className="min-w-0 truncate">
-                                {ownerDisplay(user, viewerId)}
-                              </span>
-                            </Button>
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent side="right">{user}</TooltipContent>
-                      </Tooltip>
-                    ))}
+                              <Button
+                                variant={user === owner ? "secondary" : "ghost"}
+                                size="sm"
+                                className="w-full justify-start"
+                                aria-label={rowName}
+                                disabled={rowDisabled}
+                                onClick={() =>
+                                  write.mutate(
+                                    { owner_id: user, expected_owner_id: expected },
+                                    { onSuccess: () => setOpen(false) },
+                                  )
+                                }
+                              >
+                                <FactoryAvatar name={personName(user)} colorKey={user} />
+                                <span className="min-w-0 truncate">
+                                  {ownerDisplay(user, viewerId)}
+                                </span>
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent side="right">{user}</TooltipContent>
+                        </Tooltip>
+                      );
+                    })}
                   </TooltipProvider>
                   {people.data.pages.every((page) => !page.data.length) && (
                     <p className="text-xs">No eligible people in this project.</p>

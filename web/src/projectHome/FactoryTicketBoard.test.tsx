@@ -1510,6 +1510,24 @@ describe("Factory ticket owner", () => {
     fireEvent.focus(nextRow);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(target);
     fireEvent.blur(nextRow);
+    // The disabled current owner's email must stay reachable by Tab and hover, without activating it.
+    const keys = userEvent.setup();
+    nextRow.focus();
+    await keys.tab({ shift: true });
+    const currentRow = within(chooser).getByRole("group", {
+      name: "Owner (you) owner@example.com",
+    });
+    expect(currentRow).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("owner@example.com");
+    const ownerWrites = () => recorded.filter((r) => r.path === ticketPath + "/owner").length;
+    await keys.keyboard("{Enter} ");
+    expect(ownerWrites()).toBe(0);
+    currentRow.blur();
+    await keys.hover(currentRow);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("owner@example.com");
+    await keys.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Choose ticket owner" })).toBeInTheDocument();
     fireEvent.click(nextRow);
     expect(await within(chooser).findByRole("alert")).toHaveTextContent("Owner changed");
     reloadFails = true;
