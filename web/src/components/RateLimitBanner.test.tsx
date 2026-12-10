@@ -177,6 +177,53 @@ it("recovers on that one more try when the limit has lifted by then", async () =
   expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
 });
 
+it("skips a queued read that recovered while an earlier one was read again", async () => {
+  const client = new QueryClient();
+  let slowReads = 0;
+  let releaseSlow: (() => void) | undefined;
+  function SlowRead() {
+    useQuery({
+      queryKey: ["slow"],
+      queryFn: () => {
+        slowReads += 1;
+        if (slowReads === 1) return Promise.reject(new Error("429 Too Many Requests"));
+        return new Promise<number>((resolve) => {
+          releaseSlow = () => resolve(1);
+        });
+      },
+      retry: false,
+    });
+    return null;
+  }
+  render(
+    <QueryClientProvider client={client}>
+      <SlowRead />
+      <FailedRead name="second" />
+      <RateLimitBanner />
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await vi.runOnlyPendingTimersAsync();
+  });
+  expect(reads).toBe(1);
+  refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
+
+  await act(async () => {
+    vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
+    noteAnswered();
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  expect(slowReads).toBe(2);
+  // The second read recovers on its own while the first is still being read.
+  act(() => client.setQueryData(["second"], 1));
+  await act(async () => {
+    releaseSlow?.();
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  expect(reads).toBe(1);
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
+});
+
 function AlwaysFailingRead({ name, error }: { name: string; error: Error }) {
   useQuery({
     queryKey: [name],

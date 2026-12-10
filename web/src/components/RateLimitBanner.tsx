@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { type QueryClient, useQueryClient } from "@tanstack/react-query";
+import { type Query, type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Spinner } from "@/components/ui/spinner";
 import { retryRateLimitedConversationLoads } from "@/store/chatStore";
 import { isRetryableRequestError } from "@/lib/queryRetry";
@@ -22,12 +22,17 @@ export const RATE_LIMIT_MESSAGE = "Too many requests right now.";
  * own paced schedule. Resolves true when it stopped on a new 429.
  */
 async function refreshWhatFailed(queryClient: QueryClient): Promise<boolean> {
-  const failed = queryClient.getQueryCache().findAll({
-    type: "active",
-    predicate: (query) =>
-      query.state.status === "error" && isRetryableRequestError(query.state.error),
-  });
-  for (const query of failed) {
+  const cache = queryClient.getQueryCache();
+  const stillFailed = (query: Query): boolean =>
+    cache.get(query.queryHash) === query &&
+    query.isActive() &&
+    query.state.status === "error" &&
+    query.state.fetchStatus !== "fetching" &&
+    isRetryableRequestError(query.state.error);
+  for (const query of cache.findAll({ predicate: stillFailed })) {
+    // While an earlier read was re-read, this one may have recovered, left the
+    // screen or started a fetch of its own.
+    if (!stillFailed(query)) continue;
     const refusalsBefore = rateLimitRefusalCount();
     try {
       // Sequential by design: stop at the first read the server refuses again.
