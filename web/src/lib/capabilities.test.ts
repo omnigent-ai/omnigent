@@ -373,8 +373,10 @@ describe("resolveServerInfo after a failed read", () => {
     expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
     await vi.advanceTimersByTimeAsync(999);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Each 429 also holds the page's rate-limit wait, the backoff stretched by its
+    // midpoint jitter: reads at 1.125, 3.375, 7.875, 16.875, 34.875 s, then every 33.75 s.
     await vi.advanceTimersByTimeAsync(31_000 - 999 + 20 * 30_000);
-    expect(fetchMock).toHaveBeenCalledTimes(26);
+    expect(fetchMock).toHaveBeenCalledTimes(23);
   });
 
   it("keeps growing the waits when every throttled answer asks for 1 s", async () => {
@@ -390,8 +392,9 @@ describe("resolveServerInfo after a failed read", () => {
     await vi.advanceTimersByTimeAsync(5 * 60_000);
 
     const gaps = readAt.slice(1).map((at, index) => at - readAt[index]);
-    // The hint (1 s plus its jitter), then the backoff once it is longer, up to 30 s.
-    expect(gaps.slice(0, 7)).toEqual([1_125, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    // The page's rate-limit wait: the growing backoff (never the 1 s hint alone), up to
+    // its 30 s cap, stretched by its midpoint jitter.
+    expect(gaps.slice(0, 7)).toEqual([1_125, 2_250, 4_500, 9_000, 18_000, 33_750, 33_750]);
   });
 
   it("serves the fallback and retries without waiting for a stalled error body", async () => {

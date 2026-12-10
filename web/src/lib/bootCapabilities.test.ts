@@ -136,8 +136,9 @@ describe("followServerInfo", () => {
       settled,
     } = await freshProbe();
     expect(await settled).toBe(freshFallback);
-    // Past the first retry's backoff, at most 1.5 s.
-    await vi.advanceTimersByTimeAsync(1_500);
+    // Past the first retry's wait: a 1 s backoff jittered to at most 1.5 s, which the
+    // page's rate-limit wait stretches by up to a quarter.
+    await vi.advanceTimersByTimeAsync(1_875);
     const recovered = getCachedServerInfo();
     expect(recovered).not.toBe(freshFallback);
 
@@ -160,7 +161,7 @@ describe("followServerInfo", () => {
     await settled;
     expect(setInfo).toHaveBeenLastCalledWith(freshFallback);
 
-    await vi.advanceTimersByTimeAsync(1_500);
+    await vi.advanceTimersByTimeAsync(1_875);
     expect(setInfo).toHaveBeenLastCalledWith(getCachedServerInfo());
     expect(getCachedServerInfo()).not.toBe(freshFallback);
     stop();
