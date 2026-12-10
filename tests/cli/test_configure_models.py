@@ -37,6 +37,7 @@ load-bearing behavior — it has dedicated coverage below.
 
 from __future__ import annotations
 
+import io
 import os
 import tomllib
 from pathlib import Path
@@ -163,6 +164,15 @@ def _harnesses_installed(monkeypatch, tmp_path):
         ),
     )
     monkeypatch.setenv("GENIE_HOME", str(tmp_path / "genie-home"))
+    # Genie's sign-in first checks for a Databricks CLI profile. Default to a CLI with a
+    # profile, so a real ``databricks`` on PATH is never run and Genie's sign-in opens.
+    monkeypatch.setattr(
+        "omnigent.onboarding.setup.find_databricks_cli", lambda: "/fake/databricks"
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.setup.list_cli_profile_hosts",
+        lambda **_kwargs: {"DEFAULT": "https://workspace.example.com"},
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -2416,6 +2426,165 @@ def test_genie_drill_in_stops_when_the_install_is_declined(
     monkeypatch.setattr("omnigent.onboarding.interactive.select", _explode)
 
     cli_config._manage_genie_harness()
+
+
+def _stub_genie_sign_in(
+    monkeypatch: pytest.MonkeyPatch, *, menu_choices: list[int], profiles: dict[str, str] | None
+) -> dict[str, list]:
+    """Stub Genie's menu, its ``genie`` sign-in and the CLI profile listing.
+
+    :param menu_choices: Answers for the Genie menu, in order.
+    :param profiles: What ``list_cli_profile_hosts`` returns; ``None`` when unreadable.
+    :returns: The recorded ``statuses`` shown on the menu and the ``genie_runs``.
+    """
+    from omnigent.onboarding import setup
+
+    recorded: dict[str, list] = {"statuses": [], "genie_runs": []}
+    choices = iter(menu_choices)
+    signed_in = {"value": False}
+
+    def _select(title: str, options: list[str], **kwargs: object) -> int:
+        assert title == "Genie"
+        recorded["statuses"].append(kwargs.get("status"))
+        return next(choices)
+
+    def _sign_in(key: str) -> bool:
+        recorded["genie_runs"].append(key)
+        signed_in["value"] = True
+        return True
+
+    monkeypatch.setattr("omnigent.onboarding.interactive.select", _select)
+    monkeypatch.setattr("omnigent.onboarding.harness_install.harness_login", _sign_in)
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.genie_onboarded", lambda: signed_in["value"]
+    )
+    monkeypatch.setattr(setup, "list_cli_profile_hosts", lambda **_kwargs: profiles)
+    return recorded
+
+
+@pytest.mark.parametrize("profiles", [{}, {"stale": ""}], ids=["none", "no-host"])
+def test_genie_sign_in_creates_a_profile_when_none_has_a_host(
+    monkeypatch: pytest.MonkeyPatch, profiles: dict[str, str]
+) -> None:
+    """With no profile that has a host, setup signs in a workspace, then opens Genie."""
+    from omnigent import cli_config
+    from omnigent.onboarding import setup
+
+    recorded = _stub_genie_sign_in(monkeypatch, menu_choices=[0], profiles=profiles)
+    prompts: list[str] = []
+
+    def _prompt(label: str, **_kwargs: object) -> str:
+        prompts.append(label)
+        return "workspace.example.com/browse?o=1"
+
+    logins: list[tuple[str, str]] = []
+
+    def _login(url: str, *, console: object = None, purpose: str = "") -> str:
+        logins.append((url, purpose))
+        return "workspace"
+
+    monkeypatch.setattr("omnigent.onboarding.interactive.prompt_text", _prompt)
+    monkeypatch.setattr(setup, "login_databricks_workspace", _login)
+
+    cli_config._manage_genie_harness()
+
+    assert len(prompts) == 1
+    assert logins == [("https://workspace.example.com", "Genie Code CLI sign-in")]
+    assert recorded["genie_runs"] == ["genie"]
+
+
+@pytest.mark.parametrize(
+    "profiles",
+    [{"DEFAULT": "https://workspace.example.com"}, None],
+    ids=["profile-exists", "listing-unreadable"],
+)
+def test_genie_sign_in_changes_nothing_when_a_profile_exists_or_listing_fails(
+    monkeypatch: pytest.MonkeyPatch, profiles: dict[str, str] | None
+) -> None:
+    """A profile, or an unreadable listing, means no prompt and no login; Genie opens."""
+    from omnigent import cli_config
+    from omnigent.onboarding import setup
+
+    recorded = _stub_genie_sign_in(monkeypatch, menu_choices=[0], profiles=profiles)
+
+    def _explode(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("asked for a workspace or signed in despite a usable listing")
+
+    monkeypatch.setattr("omnigent.onboarding.interactive.prompt_text", _explode)
+    monkeypatch.setattr(setup, "login_databricks_workspace", _explode)
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["genie_runs"] == ["genie"]
+
+
+def test_genie_sign_in_goes_back_on_a_blank_workspace_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blank URL returns to Genie's menu without signing in to a workspace or opening Genie."""
+    from omnigent import cli_config
+    from omnigent.onboarding import setup
+
+    recorded = _stub_genie_sign_in(monkeypatch, menu_choices=[0, 1], profiles={})
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n"))  # Enter on an empty line
+
+    def _explode(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("signed in to a workspace after a blank URL")
+
+    monkeypatch.setattr(setup, "login_databricks_workspace", _explode)
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["genie_runs"] == []
+    assert recorded["statuses"] == ["✗ Not signed in", "✗ Not signed in"]
+
+
+def test_genie_sign_in_reports_a_failed_profile_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed ``databricks auth login`` shows a status and does not open Genie."""
+    from click import ClickException
+
+    from omnigent import cli_config
+    from omnigent.onboarding import setup
+
+    recorded = _stub_genie_sign_in(monkeypatch, menu_choices=[0, 1], profiles={})
+    monkeypatch.setattr(
+        "omnigent.onboarding.interactive.prompt_text",
+        lambda *_a, **_k: "https://workspace.example.com",
+    )
+
+    def _fail(*_args: object, **_kwargs: object) -> str:
+        raise ClickException("`databricks auth login` failed for https://workspace.example.com")
+
+    monkeypatch.setattr(setup, "login_databricks_workspace", _fail)
+
+    cli_config._manage_genie_harness()
+
+    assert recorded["genie_runs"] == []
+    assert recorded["statuses"] == [
+        "✗ Not signed in",
+        "✗ Databricks sign-in did not complete",
+    ]
+
+
+def test_genie_sign_in_shows_install_guidance_without_a_databricks_cli(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With no ``databricks`` CLI, setup shows the install guidance and starts no login."""
+    from omnigent import cli_config
+    from omnigent.onboarding import setup
+
+    recorded = _stub_genie_sign_in(monkeypatch, menu_choices=[0, 1], profiles={})
+    monkeypatch.setattr(setup, "find_databricks_cli", lambda: None)
+
+    def _explode(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("started a Databricks login without the CLI")
+
+    monkeypatch.setattr("omnigent.onboarding.interactive.prompt_text", _explode)
+    monkeypatch.setattr(setup, "login_databricks_workspace", _explode)
+
+    cli_config._manage_genie_harness()
+
+    assert "install.sh" in capsys.readouterr().out
+    assert recorded["genie_runs"] == []
+    assert recorded["statuses"] == ["✗ Not signed in", "✗ Databricks CLI not installed"]
 
 
 def test_overview_status_color_distinguishes_missing_from_unconfigured(

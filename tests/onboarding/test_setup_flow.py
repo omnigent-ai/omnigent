@@ -575,6 +575,7 @@ def _cli_returns(
     )
 
 
+@pytest.mark.usefixtures("databricks_config_file")
 @pytest.mark.parametrize(
     "exc", [OSError("exec failed"), subprocess.TimeoutExpired("databricks", 10)]
 )
@@ -591,6 +592,7 @@ def test_existing_profile_hosts_is_empty_when_cli_cannot_run(
     assert setup_mod._existing_profile_hosts() == {}
 
 
+@pytest.mark.usefixtures("databricks_config_file")
 @pytest.mark.parametrize(
     ("returncode", "stdout"),
     [
@@ -608,6 +610,7 @@ def test_existing_profile_hosts_is_empty_for_unusable_cli_output(
     assert setup_mod._existing_profile_hosts() == {}
 
 
+@pytest.mark.usefixtures("databricks_config_file")
 def test_existing_profile_hosts_skips_malformed_entries(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = (
         '{"profiles": [{"name": "ok", "host": "https://ok"}, "junk",'

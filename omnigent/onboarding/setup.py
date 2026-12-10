@@ -100,6 +100,11 @@ def detect_conflicting_env_vars() -> list[str]:
     return [v for v in _CONFLICTING_ENV_VARS if os.environ.get(v)]
 
 
+DATABRICKS_CLI_INSTALL_HINT = (
+    "curl -fsSL https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh | sh"
+)
+
+
 def find_databricks_cli() -> str | None:
     """Locate the ``databricks`` binary on ``$PATH``.
 
@@ -108,37 +113,50 @@ def find_databricks_cli() -> str | None:
     return shutil.which("databricks")
 
 
-def _existing_profile_hosts() -> dict[str, str]:
+def list_cli_profile_hosts(*, skip_validate: bool = False) -> dict[str, str] | None:
     """
-    Return ``{profile_name: host}`` from ``~/.databrickscfg``.
+    Return ``{profile_name: host}`` from the Databricks CLI's profile list.
 
-    Shells out to ``databricks auth profiles --output json``. Returns
-    ``{}`` on any failure so callers can treat "no CLI" / "no config" /
-    "bad config" identically.
+    Shells out to ``databricks auth profiles --output json``. ``None`` means the
+    list could not be read (no CLI, a failed or timed-out command, or unreadable
+    output), which callers must not treat as "no profiles". ``{}`` means there is
+    no config file, or the CLI read it and found no profile with a host.
 
-    :returns: Mapping of profile name to workspace host.
+    :param skip_validate: Pass ``--skip-validate``, which lists profiles without
+        checking each one against its workspace. Validation is slower and can
+        hit the timeout; Genie's own picker lists with it skipped.
+    :returns: Mapping of profile name to workspace host, or ``None``.
     """
     cli = find_databricks_cli()
     if cli is None:
+        return None
+    if not _databrickscfg_path().exists():
+        # The CLI exits non-zero here, but a fresh machine simply has no profiles.
         return {}
+    argv = [cli, "auth", "profiles", "--output", "json"]
+    if skip_validate:
+        argv.insert(3, "--skip-validate")
     try:
         result = subprocess.run(
-            [cli, "auth", "profiles", "--output", "json"],
+            argv,
             capture_output=True,
             text=True,
             check=False,
             timeout=10.0,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return {}
+        return None
     if result.returncode != 0:
-        return {}
+        return None
     try:
         payload = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return {}
-    profiles = payload.get("profiles") if isinstance(payload, dict) else None
+        return None
+    if not isinstance(payload, dict):
+        return None
+    profiles = payload.get("profiles")
     if not isinstance(profiles, list):
+        # ``{"profiles": null}`` is what the CLI prints when no profile has a host.
         return {}
     out: dict[str, str] = {}
     for entry in profiles:
@@ -149,6 +167,18 @@ def _existing_profile_hosts() -> dict[str, str]:
         ):
             out[entry["name"]] = entry["host"]
     return out
+
+
+def _existing_profile_hosts() -> dict[str, str]:
+    """
+    Return ``{profile_name: host}`` from ``~/.databrickscfg``, or ``{}``.
+
+    Returns ``{}`` on any failure so callers can treat "no CLI" / "no config" /
+    "bad config" identically.
+
+    :returns: Mapping of profile name to workspace host.
+    """
+    return list_cli_profile_hosts() or {}
 
 
 def _host_matches(a: str, b: str) -> bool:
@@ -521,15 +551,20 @@ def _derive_workspace_profile_name(workspace_url: str, existing: dict[str, str])
     return first_label or netloc or "databricks"
 
 
-def login_databricks_workspace(workspace_url: str, *, console: Console | None = None) -> str:
+def login_databricks_workspace(
+    workspace_url: str,
+    *,
+    console: Console | None = None,
+    purpose: str = "Databricks model serving (Unity Gateway)",
+) -> str:
     """Ensure ``~/.databrickscfg`` has an authed profile for *workspace_url*.
 
     Runs ``databricks auth login --host <workspace_url> --profile <name>``
     for a single workspace and returns the profile name, so the caller can
-    persist a ``kind: databricks`` provider keyed on it. This is the only
-    place Omnigent triggers a Databricks CLI login: it fires solely when
-    a user explicitly adds a Databricks provider in
-    ``omnigent setup --no-internal-beta``, never on a bare ``omnigent run``.
+    persist a ``kind: databricks`` provider keyed on it. Omnigent triggers a
+    Databricks CLI login only from ``omnigent setup``: when a user adds a
+    Databricks provider, or when Genie's sign-in needs a profile and none
+    exists. Never on a bare ``omnigent run``.
 
     Idempotent: when a profile already points at this host (the OAuth token
     cache is host-keyed, so the login is still valid), it is reused without
@@ -542,6 +577,8 @@ def login_databricks_workspace(workspace_url: str, *, console: Console | None = 
         slash is stripped.
     :param console: Rich console for progress output; a fresh
         :class:`~rich.console.Console` is created when ``None``.
+    :param purpose: One-line description shown while logging in, e.g.
+        ``"Genie Code CLI sign-in"``.
     :returns: The ``~/.databrickscfg`` profile name now authenticated for
         the workspace, e.g. ``"oss"``.
     :raises click.ClickException: If the ``databricks`` CLI is not on PATH,
@@ -556,14 +593,9 @@ def login_databricks_workspace(workspace_url: str, *, console: Console | None = 
     workspace_url = normalize_workspace_url(workspace_url)
     cli = find_databricks_cli()
     if cli is None:
-        installer = (
-            "curl -fsSL "
-            "https://raw.githubusercontent.com/databricks/setup-cli/main/install.sh "
-            "| sh"
-        )
         raise click.ClickException(
             "`databricks` CLI not on PATH — required to authenticate the workspace.\n"
-            f"  Install with:\n    {installer}"
+            f"  Install with:\n    {DATABRICKS_CLI_INSTALL_HINT}"
         )
 
     existing = _existing_profile_hosts()
@@ -581,7 +613,7 @@ def login_databricks_workspace(workspace_url: str, *, console: Console | None = 
     spec = ProfileSpec(
         name=profile,
         host=workspace_url,
-        purpose="Databricks model serving (Unity Gateway)",
+        purpose=purpose,
         # The user is adding this workspace specifically for model serving, so
         # it's a gateway workspace.
         is_model_gateway=True,

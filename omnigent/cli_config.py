@@ -40,6 +40,8 @@ from omnigent.onboarding.ucode_setup import (
 from omnigent.util.tmux_compat import MIN_TMUX_VERSION, MIN_TMUX_VERSION_HINT, tmux_version
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
     from omnigent._runner_startup import RunnerStartupProgress
     from omnigent.onboarding.ambient import DetectedProvider
     from omnigent.onboarding.openclaw_config import OpenClawDiscovery, SourceKind
@@ -2723,12 +2725,67 @@ def _manage_kiro_harness() -> None:
                 status = "✗ kiro-cli binary not found"
 
 
+def _ensure_databricks_profile_for_genie(console: Console) -> str | None:
+    """Create a Databricks CLI profile when none exists, before Genie's sign-in opens.
+
+    Genie's sign-in only picks an existing profile, so with none it dead-ends.
+    With no profile that has a host, ask for a workspace URL and sign in with
+    ``databricks auth login``. With any profile, or when the list can't be read,
+    change nothing and let Genie choose.
+
+    :param console: Rich console for the prompt copy and the login output.
+    :returns: ``None`` when Genie may open. Otherwise the status line for the Genie
+        menu, and Genie must not open.
+    """
+    from rich.markup import escape
+
+    from omnigent.onboarding.databricks_config import normalize_workspace_url
+    from omnigent.onboarding.interactive import prompt_text
+    from omnigent.onboarding.setup import (
+        DATABRICKS_CLI_INSTALL_HINT,
+        find_databricks_cli,
+        list_cli_profile_hosts,
+        login_databricks_workspace,
+    )
+
+    if find_databricks_cli() is None:
+        console.print(
+            "\n  Genie needs the Databricks CLI, which isn't installed. Install it with:\n"
+            f"    [bold]{DATABRICKS_CLI_INSTALL_HINT}[/bold]\n"
+            "  then re-open this menu.\n"
+        )
+        return "✗ Databricks CLI not installed"
+    hosts = list_cli_profile_hosts(skip_validate=True)
+    if hosts is None or any(host.strip() for host in hosts.values()):
+        return None
+    console.print(
+        "\n  [dim]Genie signs in with a Databricks CLI profile, and this machine has none. "
+        "Sign in to a workspace to create one; Genie then asks you to pick it.[/dim]"
+    )
+    entered = prompt_text(
+        "Databricks workspace URL (e.g. https://workspace.example.com)", default=""
+    ).strip()
+    if not entered:
+        return "✗ Not signed in"
+    if not entered.startswith(("http://", "https://")):
+        entered = f"https://{entered}"
+    try:
+        login_databricks_workspace(
+            normalize_workspace_url(entered), console=console, purpose="Genie Code CLI sign-in"
+        )
+    except click.ClickException as error:
+        console.print(f"  [red]{escape(error.format_message())}[/red]")
+        return "✗ Databricks sign-in did not complete"
+    return None
+
+
 def _manage_genie_harness() -> None:
     """Install, sign-in, and workspace status for Genie Code CLI.
 
     Genie signs in through its own onboarding (bare ``genie``), which writes the
     chosen Databricks profile to ``$GENIE_HOME/config.toml``; Omnigent stores no
-    Genie credential.
+    Genie credential. Before Genie opens, a Databricks CLI profile must exist, so
+    setup creates one when there is none.
 
     :returns: None. Side effects: may run Genie's installer and ``genie`` in the
         foreground.
@@ -2770,6 +2827,10 @@ def _manage_genie_harness() -> None:
         )
         if idx < 0 or rows[idx].action == "back":
             return
+        profile_status = _ensure_databricks_profile_for_genie(console)
+        if profile_status is not None:
+            status = profile_status
+            continue
         console.print(
             "\n  Genie will ask you to pick a Databricks CLI profile. When its chat screen "
             "opens, type [bold]/quit[/bold] to come back here.\n"
