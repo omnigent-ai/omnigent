@@ -3559,6 +3559,36 @@ describe("useBulkDeleteConversations", () => {
     return { queryClient, rendered };
   }
 
+  it("still stops then deletes every session when the first eight stops and deletes fail", async () => {
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+    const firstEight = new Set(ids.slice(0, 8));
+    const events: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]!.split(/[/?]/)[0]!;
+      const step = init?.method === "DELETE" ? "delete" : "stop";
+      events.push(`${step}:${id}`);
+      if (step === "stop" && firstEight.has(id)) throw new TypeError("Failed to fetch");
+      if (step === "delete" && (firstEight.has(id) || id === "conv_15")) {
+        return mockResponse({}, { ok: false, status: 500 });
+      }
+      return mockResponse(step === "stop" ? { queued: false } : { deleted: true });
+    });
+
+    const { rendered } = renderBulkDeleteHook();
+    rendered.result.current.mutate({ ids });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    // A failed stop is best-effort: every session is still stopped once, then deleted once.
+    for (const id of ids) {
+      expect(events.filter((event) => event === `stop:${id}`)).toHaveLength(1);
+      expect(events.filter((event) => event === `delete:${id}`)).toHaveLength(1);
+      expect(events.indexOf(`delete:${id}`)).toBeGreaterThan(events.indexOf(`stop:${id}`));
+    }
+    const error = rendered.result.current.error as BulkConversationMutationError;
+    expect(error.failed).toEqual([...ids.slice(0, 8), "conv_15"]);
+    expect(error.succeeded).toEqual(ids.filter((id) => !firstEight.has(id) && id !== "conv_15"));
+  });
+
   it("works on at most 8 sessions at once, each stopped before it is deleted", async () => {
     const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
     const events: string[] = [];
@@ -3672,6 +3702,27 @@ describe("useBulkStopSessions", () => {
     const rendered = renderHook(() => useBulkStopSessions(), { wrapper });
     return { invalidateSpy, rendered };
   }
+
+  it("still stops the rest when the first eight stops fail", async () => {
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+    const failing = new Set([...ids.slice(0, 8), "conv_12"]);
+    const stopped: string[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      const id = url.split("/v1/sessions/")[1]!.split(/[/?]/)[0]!;
+      stopped.push(id);
+      return failing.has(id)
+        ? mockResponse({}, { ok: false, status: 500 })
+        : mockResponse({ queued: false });
+    });
+
+    const { rendered } = renderBulkStopHook();
+    rendered.result.current.mutate(ids);
+    await waitFor(() =>
+      expect(rendered.result.current.isSuccess || rendered.result.current.isError).toBe(true),
+    );
+
+    expect([...stopped].sort()).toEqual([...ids].sort());
+  });
 
   it("keeps at most 8 stops in flight", async () => {
     const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
