@@ -5648,6 +5648,7 @@ describe("Factory project tools", () => {
   });
 
   it("opens any active team member beside the board and keeps full-session links", async () => {
+    const user = userEvent.setup();
     serve({
       owned: true,
       level: LEVEL_EDIT,
@@ -5698,8 +5699,10 @@ describe("Factory project tools", () => {
     expect(fireEvent.click(designer, { ctrlKey: true })).toBe(true);
     expect(screen.getByTestId("location")).toHaveTextContent("?tool=team");
     expect(screen.queryByRole("complementary")).toBeNull();
-    fireEvent.click(designer);
-    await screen.findByRole("complementary", { name: "Designer chat" });
+    designer.focus();
+    await user.keyboard("{Enter}");
+    const designerPanel = await screen.findByRole("complementary", { name: "Designer chat" });
+    expect(designerPanel).toHaveFocus();
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
     expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Designer");
     expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
@@ -5738,6 +5741,28 @@ describe("Factory project tools", () => {
     fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
     const reviewer = await screen.findByRole("dialog", { name: "Team" });
     expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+  });
+
+  it("keeps keyboard focus on a Team session opened beside a ticket", async () => {
+    const user = userEvent.setup();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`);
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    const designer = await within(team).findByRole("link", { name: "Designer" });
+    await within(screen.getByTestId("factory-ticket-board")).findByRole("link", {
+      name: /Fix the login redirect/,
+    });
+
+    designer.focus();
+    await user.keyboard("{Enter}");
+
+    expect(await screen.findByRole("complementary", { name: "Designer chat" })).toHaveFocus();
   });
 
   /** The roster with *initial* as the ordered reviewers (none for an older server), and writes. */

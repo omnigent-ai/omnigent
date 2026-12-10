@@ -420,9 +420,11 @@ function FactoryProjectHome({
   );
   useLayoutEffect(() => {
     const active = document.activeElement;
-    if (phone && sessionPanelId !== null && previousSessionPanel.current === null) {
-      sessionPanelRef.current?.focus();
-    }
+    const sessionPanelTakesFocus =
+      sessionPanelId !== null &&
+      previousSessionPanel.current === null &&
+      (phone || teamOpenedSession.current === sessionPanelId);
+    if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
     const previousSessionId = previousSessionPanel.current;
     if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
       const returnTo = sessionPanelReturnTarget(previousSessionId, previousSessionWasLead.current);
@@ -438,7 +440,12 @@ function FactoryProjectHome({
     ) {
       panelRef.current?.focus();
     }
-    if (ticketId === null && previousTicket.current !== null && active === document.body) {
+    if (
+      !sessionPanelTakesFocus &&
+      ticketId === null &&
+      previousTicket.current !== null &&
+      active === document.body
+    ) {
       if (boardHidden) {
         boardRef.current
           ?.querySelector<HTMLAnchorElement>(
