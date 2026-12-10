@@ -1363,10 +1363,8 @@ async def _drive_keeps_offline_host_selected(
                     state = await page.evaluate(_OFFLINE_HOST_MENU_STATE, offline_names)
                 except PlaywrightError as snapshot_error:
                     state = {"snapshot_error": str(snapshot_error)}
-                pytest.fail(
-                    f"{error}\nOffline host menu state:\n{json.dumps(state, indent=2)}",
-                    pytrace=False,
-                )
+                error.add_note(f"Offline host menu state:\n{json.dumps(state, indent=2)}")
+                raise
             await expect(more).to_have_count(0)
             assert await offline.evaluate("el => el.scrollHeight > el.clientHeight")
             await offline.evaluate("el => { el.scrollTop = el.scrollHeight; }")
@@ -1424,10 +1422,11 @@ async def _drive_keeps_offline_host_selected(
                 assert create_bodies[0]["host_id"] == alpha_id
         except BaseException:
             if artifact_dir is not None:
-                artifact_dir.mkdir(parents=True, exist_ok=True)
-                with contextlib.suppress(PlaywrightError):
+                with contextlib.suppress(OSError):
+                    artifact_dir.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(PlaywrightError, OSError):
                     await page.screenshot(path=str(artifact_dir / "test-failed-1.png"))
-                with contextlib.suppress(PlaywrightError):
+                with contextlib.suppress(PlaywrightError, OSError):
                     await page.context.tracing.stop(path=str(artifact_dir / "trace.zip"))
             raise
         finally:
