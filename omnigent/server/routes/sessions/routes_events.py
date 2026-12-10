@@ -390,6 +390,12 @@ from omnigent.util.session_lifecycle import (
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
+# A session's turn-starting inputs hold this until dispatched, so inputs that
+# wait for the same runner are stored in the order they arrived. Entries go
+# away once no request holds or waits for them.
+_send_order_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceScopedCache(
+    weakref.WeakValueDictionary
+)
 # One shared Resume attempt per session, split by caller for side chats; see
 # _retry_session_single_flight.
 _RetryFlight = tuple[str, str | None]
@@ -526,6 +532,15 @@ class _SessionEventBodyLimitRoute(APIRoute):
             return message
 
         await super().handle(scope, receive_bounded, send)
+
+
+def _send_order_lock(session_id: str) -> asyncio.Lock:
+    """Return the process-local lock that keeps one session's inputs in send order."""
+    lock = _send_order_locks.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _send_order_locks[session_id] = lock
+    return lock
 
 
 def _retry_recovery_lock(session_id: str) -> asyncio.Lock:
@@ -1381,7 +1396,7 @@ def register_events_routes(
         await require_session_events(
             request, session_id, body if isinstance(body, list) else [body]
         )
-        with contextlib.ExitStack() as in_flight:
+        async with contextlib.AsyncExitStack() as in_flight:
             if isinstance(body, list):
                 # A sub-agent transcript arrives as one array of up to 100 items with a
                 # 10 s client timeout, and persisting it per entry on a store with
@@ -1430,6 +1445,7 @@ def register_events_routes(
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
                 manager_alias=manager_alias,
+                in_send_order=True,
             )
 
     router.include_router(event_router)
@@ -1614,13 +1630,14 @@ def register_events_routes(
         request: Request | _RunnerEventContext | StartupInputContext,
         session_id: str,
         body: SessionEventInput,
-        in_flight: contextlib.ExitStack | None = None,
+        in_flight: contextlib.AsyncExitStack | None = None,
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
         delta_authorization: tuple[str | None, Any] | None = None,
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
+        in_send_order: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1710,6 +1727,11 @@ def register_events_routes(
         :param in_flight: When given, the session is marked as having a
             dispatch in flight once the caller is authorized, for the rest
             of the request.
+        :param in_send_order: With ``in_flight``, a turn-starting input also
+            holds the session's send-order lock for the rest of the request,
+            so inputs that wait for the same runner are stored in arrival
+            order. Only a single-event request sets it: a batch holding it
+            per entry would wait on itself.
         :returns: ``{"queued": True, "item_id": "..."}`` for
             item-typed events, where ``item_id`` is the persisted
             conversation item id also emitted by
@@ -1924,6 +1946,9 @@ def register_events_routes(
             # Marked only after authorization, so an unauthorized caller
             # cannot flip a session to "running" even transiently.
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
+            if in_send_order:
+                # Inputs waiting for one runner resume together; take turns in arrival order.
+                await in_flight.enter_async_context(_send_order_lock(session_id))
         created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
         if body_created_by is not None:
