@@ -40,7 +40,7 @@ buttons and `navigator.clipboard` paths still work.)
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm run type-check   # tsc --noEmit
+pnpm run type-check   # bun check
 pnpm run test         # vitest run
 pnpm run build        # esbuild -> dist/extension.js
 pnpm run package      # @vscode/vsce package -> omnigent-vscode-<version>.vsix

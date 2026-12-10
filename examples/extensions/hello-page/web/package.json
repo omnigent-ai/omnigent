@@ -5,12 +5,13 @@
   "type": "module",
   "scripts": {
     "build": "vite build && node scripts/ensure-newline.mjs",
-    "type-check": "tsc --noEmit"
+    "type-check": "bun check"
   },
   "dependencies": {
     "@omnigent/extension-sdk": "workspace:*"
   },
   "devDependencies": {
+    "bun": "catalog:",
     "typescript": "~6.0.2",
     "vite": "catalog:"
   }

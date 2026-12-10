@@ -13,9 +13,10 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "type-check": "tsc -p tsconfig.json --noEmit"
+    "type-check": "bun check -p tsconfig.json"
   },
   "devDependencies": {
+    "bun": "catalog:",
     "typescript": "~6.0.2"
   }
 }

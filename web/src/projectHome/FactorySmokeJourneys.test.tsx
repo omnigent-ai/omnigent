@@ -363,11 +363,11 @@ function serve({
     if (path === `${TICKET}/pull-requests`) return json(page(state.outputs));
     if (path === `${TICKET}/pull-requests/status`)
       return json(
-        page(
+        page<TicketPullRequestRead>(
           state.statuses ??
             state.outputs.map(({ url }) => ({
               url,
-              state: "OPEN" as const,
+              state: "OPEN",
               is_draft: false,
               merge_state_status: null,
               checks_supported: true,

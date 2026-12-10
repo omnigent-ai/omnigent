@@ -30,6 +30,7 @@ packageExtensions:
       vitest: '*'
 
 catalog:
+  bun: 1.4.5
   react: ^18.2.0
   react-dom: ^18.2.0
   # KaTeX 0.18.11 was accidentally published with breaking changes.
@@ -136,6 +137,7 @@ allowBuilds:
   '@bufbuild/buf': false
   '@google/genai': true
   '@vscode/vsce-sign': true
+  bun: true
   canvas: true
   # electron + playwright: the desktop recording lane (web/electron/e2e/) needs
   # their postinstall scripts to run — electron downloads its ~100MB runtime
