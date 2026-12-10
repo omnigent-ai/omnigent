@@ -144,6 +144,42 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     expect(inOtherHome).not.toBe(standalone);
   });
 
+  it("keeps a draft typed in a project's Home and one typed in the space on its own, each in its place", async () => {
+    const home = { id: "project-1", name: "Payments" };
+    const inHomePage = () => page(BOARD, vi.fn(), "panel", home);
+    // The page on screen: a kept one waits in the cache's parking, outside any place.
+    const shown = () => document.querySelector("[data-space-frame-slot] input");
+    const { rerender } = renderWithSpaces(inHomePage());
+    await screen.findByTestId("space-frame");
+    const inHome = await useFrame();
+    fireEvent.change(inHome, { target: { value: "home draft" } });
+
+    rerender(page(null));
+    rerender(page(BOARD));
+    await waitFor(() => expect(shown()).not.toBeNull());
+    expect(shown()).not.toBe(inHome);
+    const standalone = shown() as HTMLInputElement;
+    standalone.focus();
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    fireEvent.change(standalone, { target: { value: "standalone draft" } });
+
+    // Home again, then the space on its own again: each shows the page the viewer left there.
+    rerender(page(null));
+    rerender(inHomePage());
+    await waitFor(() => expect(shown()).toBe(inHome));
+    expect(inHome).toHaveValue("home draft");
+
+    rerender(page(null));
+    rerender(page(BOARD));
+    await waitFor(() => expect(shown()).toBe(standalone));
+    expect(standalone).toHaveValue("standalone draft");
+  });
+
   it("still asks before a newer version replaces a page they used, left and came back to", async () => {
     const onReload = vi.fn();
     const { rerender } = renderWithSpaces(page(BOARD, onReload));

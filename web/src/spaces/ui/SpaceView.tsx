@@ -84,12 +84,12 @@ function PublishedSpace({
   const ticketsProjectId = ticketsProject?.id;
   // A page they used and left is kept running: coming back shows it, still counted as used.
   const [usedContent, setUsedContent] = useState<SpaceContent | undefined>(() =>
-    usedSpaceFrameContent(space),
+    usedSpaceFrameContent(space, ticketsProjectId),
   );
   // Again once this page is in place: a page it replaced in the same step had not let its
   // frame go when this one first rendered.
   useLayoutEffect(() => {
-    setUsedContent((current) => current ?? usedSpaceFrameContent(space));
+    setUsedContent((current) => current ?? usedSpaceFrameContent(space, ticketsProjectId));
     // Only as the page mounts.
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const pageUsed = usedContent !== undefined;
