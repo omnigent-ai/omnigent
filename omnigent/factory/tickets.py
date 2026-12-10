@@ -1062,13 +1062,13 @@ def update_ticket(
         ask_redacted = [entry for entry in found if labels is None and entry["field"] == ask_field]
         changes: dict[str, Any] = {
             name: value
-            for name, value, current in (
+            for name, value, previous_value in (
                 ("title", new_title, ticket.title),
                 ("description", new_description, ticket.description),
                 ("labels", labels, ticket.labels),
                 ("related_ids", related, ticket.related_ids),
             )
-            if value is not None and value != current
+            if value is not None and value != previous_value
         }
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
