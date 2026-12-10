@@ -64,6 +64,7 @@ def _make_hello(
     gateway_inference: dict[str, bool] | None = None,
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
+    workspace_file_mentions: dict[str, bool] | None = None,
 ) -> str:
     """Encode a HostHelloFrame for tests.
 
@@ -85,6 +86,7 @@ def _make_hello(
             gateway_inference=gateway_inference,
             harness_accounts=harness_accounts,
             capabilities=capabilities or [],
+            workspace_file_mentions=workspace_file_mentions,
         )
     )
 
@@ -165,6 +167,7 @@ async def _connect_host(
     gateway_inference: dict[str, bool] | None = None,
     harness_accounts: dict[str, dict[str, object]] | None = None,
     capabilities: list[str] | None = None,
+    workspace_file_mentions: dict[str, bool] | None = None,
 ) -> ApplicationCommunicator:
     """Connect a mock host via WebSocket tunnel.
 
@@ -193,6 +196,7 @@ async def _connect_host(
                 gateway_inference,
                 harness_accounts,
                 capabilities,
+                workspace_file_mentions,
             ),
         },
     )
@@ -603,6 +607,7 @@ async def test_hosts_api_gateway_inference_null_for_older_host(
     assert listing.json()["hosts"][0]["gateway_inference"] is None
     assert single.status_code == 200
     assert single.json()["gateway_inference"] is None
+    assert single.json()["workspace_file_mentions"] is None
 
 
 async def test_gateway_inference_reconverges_after_a_server_restart(
@@ -697,7 +702,8 @@ async def test_list_and_get_host_report_online_from_other_replica(
     """
     app, registry_b, _hs, _cs = host_api_app
     # Replica B owns the WebSocket connection.
-    comm = await _connect_host(app, registry_b)
+    mentions = {"acp:demo": True}
+    comm = await _connect_host(app, registry_b, workspace_file_mentions=mentions)
 
     # Replica A: fresh app, fresh registry, same DB. It never sees
     # the host's WebSocket — only the persisted row.
@@ -723,6 +729,8 @@ async def test_list_and_get_host_report_online_from_other_replica(
     assert list_resp.status_code == 200
     hosts = list_resp.json()["hosts"]
     assert len(hosts) == 1, f"Replica A should see 1 host via the shared DB, got {len(hosts)}."
+    assert hosts[0]["workspace_file_mentions"] is None
+    assert get_resp.json()["workspace_file_mentions"] is None
     assert hosts[0]["status"] == "online", (
         "Replica A reported offline for a host connected to replica B — "
         "the read path is consulting the local registry instead of the DB."
@@ -741,6 +749,9 @@ async def test_list_and_get_host_report_online_from_other_replica(
             AsyncClient(transport=ASGITransport(app=app_a), base_url="http://test") as any_replica,
             AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as host_routed,
         ):
+            assert (await host_routed.get(f"/v1/hosts/{_HOST_ID}")).json()[
+                "workspace_file_mentions"
+            ] == mentions
             for free_gib, level in [(1, "critical"), (30, "normal")]:
                 await comm.send_input(
                     {
