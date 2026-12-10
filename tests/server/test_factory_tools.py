@@ -822,7 +822,12 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
     from tests.server.routes.test_factory_identity_routes import _alice_host
 
     @asynccontextmanager
-    async def create(auth: Any = None, token: str | None = None, accounts: Any = None):
+    async def create(
+        auth: Any = None,
+        token: str | None = None,
+        accounts: Any = None,
+        unconfirmed_runner_status: str | None = None,
+    ):
         client = client_for("factory", auth_provider=auth, account_store=accounts)
         if token:
             client.headers["Authorization"] = f"Bearer {token}"
@@ -906,7 +911,13 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
             return httpx.Response(201 if request.url.path == "/v1/sessions" else 200, json={})
 
         async with (
-            _alice_host(app, db_uri, host_id=_HOST_ID, received_frames=case.host_frames),
+            _alice_host(
+                app,
+                db_uri,
+                host_id=_HOST_ID,
+                received_frames=case.host_frames,
+                unconfirmed_runner_status=unconfirmed_runner_status,
+            ),
             httpx.AsyncClient(
                 transport=httpx.MockTransport(handle), base_url="http://runner"
             ) as runner,
@@ -1181,7 +1192,19 @@ async def test_restart_distinguishes_live_human_waits(restart_case, state: str) 
             assert case.ids() - case.before == {result["session_id"]}
 
 
-@pytest.mark.parametrize("failure", ["stop-rejected", "stop-timeout", "binding-lost", "archive"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "stop-rejected",
+        "stop-timeout",
+        "host-unknown",
+        "host-dead",
+        "host-acknowledged",
+        "runner-rebound",
+        "binding-lost",
+        "archive",
+    ],
+)
 async def test_restart_reports_failure_without_partial_successor(
     restart_case, failure: str
 ) -> None:
@@ -1189,10 +1212,25 @@ async def test_restart_reports_failure_without_partial_successor(
     import sqlalchemy as sa
     from sqlalchemy.exc import OperationalError
 
-    async with restart_case() as case:
-        if failure.startswith("stop"):
+    from omnigent.host.frames import HostRunnerStatusFrame, HostStopRunnerFrame
+    from tests.server.integration._session_continuation import _RUNNER_ID
+
+    host_status = {
+        "host-unknown": "unknown",
+        "host-dead": "dead",
+        "host-acknowledged": "unknown",
+        "runner-rebound": "unknown",
+    }.get(failure)
+    async with restart_case(unconfirmed_runner_status=host_status) as case:
+        if failure in {"host-unknown", "host-dead"}:
+            case.app.state.tunnel_registry.deregister(_RUNNER_ID)
+            case.store.touch_runner_liveness([_RUNNER_ID], 1)
+        if failure.startswith("stop") or failure == "runner-rebound":
 
             async def stop(request, _body):
+                if failure == "runner-rebound":
+                    case.store.replace_runner_id(case.source, "runner_rebound")
+                    return None
                 if failure == "stop-timeout":
                     raise httpx.ReadTimeout("Stop response lost", request=request)
                 return httpx.Response(503, json={"error": "runner could not stop"})
@@ -1226,15 +1264,24 @@ async def test_restart_reports_failure_without_partial_successor(
         active = case.app.state.factory.identities.get_identity(
             case.project, case.role
         ).active_session_id
-        assert not old.archived
-        if failure == "archive":
-            assert not failed and result["old_session_archived"] is False, result
+        if host_status is not None and failure != "runner-rebound":
+            assert [
+                (type(frame), frame.runner_id)
+                for frame in case.host_frames
+                if isinstance(frame, (HostStopRunnerFrame, HostRunnerStatusFrame))
+            ] == [(HostStopRunnerFrame, _RUNNER_ID), (HostRunnerStatusFrame, _RUNNER_ID)]
+        if failure in {"archive", "host-dead", "host-acknowledged"}:
+            assert not failed and result["old_session_archived"] is (failure != "archive"), result
+            assert old.archived is (failure != "archive")
             assert active == result["session_id"] and active != old.id
             assert case.ids() - case.before == {active}
         else:
+            assert not old.archived
             expected = {
                 "stop-rejected": "Runner failed to stop",
                 "stop-timeout": "Could not reach the runner",
+                "host-unknown": "no replacement was created",
+                "runner-rebound": "runner changed while stopping",
                 "binding-lost": "Role continuation is no longer active",
             }
             if failure in expected:
@@ -1242,6 +1289,18 @@ async def test_restart_reports_failure_without_partial_successor(
             assert failed, result
             assert active == old.id and case.ids() == case.before
             assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in old.labels
+            if failure == "runner-rebound":
+                assert not any(
+                    isinstance(frame, HostStopRunnerFrame) for frame in case.host_frames
+                )
+            if failure == "host-unknown":
+                assert case.wire == []
+                ordinary_stop = await case.client.post(
+                    f"/v1/sessions/{old.id}/events",
+                    headers={"X-Forwarded-Email": ALICE},
+                    json={"type": "stop_session", "data": {}},
+                )
+                assert ordinary_stop.status_code == 202, ordinary_stop.text
 
 
 async def test_cancelled_restart_finishes_once(restart_case) -> None:

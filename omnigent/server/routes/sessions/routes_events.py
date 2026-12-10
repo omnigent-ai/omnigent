@@ -1552,6 +1552,7 @@ def register_events_routes(
         manager_alias: bool = False,
         delta_authorization: tuple[str | None, Any] | None = None,
         acting_user_id: str | None = None,
+        require_confirmed_stop: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -2547,7 +2548,17 @@ def register_events_routes(
             if not stop_delivered:
                 # No runner resolved: nothing else lifts the fence (same as interrupt).
                 _interrupt_fenced_sessions.discard(session_id)
+            stop_confirmed = stop_delivered
             stop_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if (
+                require_confirmed_stop
+                and stop_conv is not None
+                and stop_conv.runner_id not in (None, conv.runner_id)
+            ):
+                raise OmnigentError(
+                    "The session's runner changed while stopping; no replacement was created.",
+                    code=ErrorCode.CONFLICT,
+                )
             owns_runner = stop_conv is not None and await _owns_host_runner(
                 stop_conv, conversation_store
             )
@@ -2594,6 +2605,7 @@ def register_events_routes(
                         request.app.state, "host_session_recoverer", None
                     ),
                 )
+                stop_confirmed = stop_delivered or host_stopped
                 if not host_stopped:
                     host_conn = (
                         stop_host_registry.get(stop_conv.host_id)
@@ -2612,6 +2624,12 @@ def register_events_routes(
                             "Couldn't confirm the session's runner stopped. Please try again.",
                             code=ErrorCode.RUNNER_UNAVAILABLE,
                         )
+                    stop_confirmed = stop_delivered or runner_status == "dead"
+            if require_confirmed_stop and conv.runner_id is not None and not stop_confirmed:
+                raise OmnigentError(
+                    "Couldn't confirm the session's runner stopped; no replacement was created.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
             if not stop_delivered:
                 # False-success backstop. The stop reached NO live runner
                 # (``_stop_session_via_runner`` returned False, so there was
@@ -4534,6 +4552,7 @@ def register_events_routes(
                 session_id,
                 SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
                 acting_user_id=user_id,
+                require_confirmed_stop=True,
             )
 
         register_role_session_stop(stop_role_session)
