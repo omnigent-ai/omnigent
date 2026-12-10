@@ -393,6 +393,23 @@ describe("data story template", () => {
     expect(byId("refresh").hidden).toBe(false);
   });
 
+  it("shows none of the ways to pick a story while a built story loads", async () => {
+    const { emit, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    const builderHidden = () => {
+      expect(byId("window-label").hidden).toBe(true);
+      expect(byId("guide").hidden).toBe(true);
+      expect(byId("empty").hidden).toBe(true);
+    };
+    builderHidden();
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("title").textContent).toBe(STORY.title));
+    builderHidden();
+    emit("ideas", []);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    builderHidden();
+  });
+
   it("shows a build's stages, then that it is designing once the story is written", async () => {
     const { load, emit, emitActions, ready } = startStory();
     await waitFor(() => expect(ready()).toBe(true));

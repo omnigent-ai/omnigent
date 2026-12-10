@@ -787,8 +787,9 @@ ${SPACE_KIT_HELPERS}
     var empty = ready && !value && !found && !(build.open || build.undelivered);
     $('empty').hidden = !empty;
     $('content').hidden = !value;
-    // A built story is the whole page; the guide is for choosing and making one.
-    $('guide').hidden = Boolean(value) && !value.example;
+    // A built story is the whole page; the guide is for choosing and making one, so it waits for the
+    // records to say there is no story yet.
+    $('guide').hidden = !ready || (Boolean(value) && !value.example);
     $('guide').open = $('guide').open || empty;
     renderHeader(value, refresh);
     renderFindStatus(found, find, empty, build);
@@ -843,7 +844,7 @@ ${SPACE_KIT_HELPERS}
     // Once a story is built the page is that story: another story is a new space.
     var built = Boolean(story() && !story().example);
     $('find').hidden = !canAct || !found || built;
-    $('window-label').hidden = !canAct || built;
+    $('window-label').hidden = !canAct || built || !(loaded.ideas && loaded.story);
     var line = find.text ? find.text + (find.working && find.since ? ' ' + elapsed(find.since) + ' · usually 1 to 3 minutes' : '') : '';
     $('empty-run').textContent = empty ? line : '';
     $('progress').hidden = !(empty && find.working);
@@ -1154,7 +1155,7 @@ const KIT_BODY = `
       <div class="meta" id="meta" hidden></div>
     </div>
     <div class="toolbar">
-      <label class="window" id="window-label">Look back
+      <label class="window" id="window-label" hidden>Look back
         <select id="window" aria-label="Days of sessions to read">
           <option value="3">3 days</option>
           <option value="7" selected>7 days</option>
@@ -1227,7 +1228,7 @@ const KIT_BODY = `
   </section>
 
   <section>
-    <details id="guide" class="guide">
+    <details id="guide" class="guide" hidden>
       <summary>How this works, and how to make it yours</summary>
       <div class="guide-grid">
         <div>
