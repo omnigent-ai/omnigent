@@ -81,12 +81,28 @@ class FakeChannelHub {
     return channel;
   }
 
+  /** While set, tabs' requests to join wait here, as they do while the leader's tab is busy. */
+  heldWatches: (() => void)[] | null = null;
+
   post(sender: FakeChannel, message: unknown): void {
-    for (const channel of this.channels) {
-      if (channel !== sender && channel.name === sender.name) {
-        channel.onmessage?.({ data: structuredClone(message) });
+    const send = () => {
+      for (const channel of this.channels) {
+        if (channel !== sender && channel.name === sender.name) {
+          channel.onmessage?.({ data: structuredClone(message) });
+        }
       }
+    };
+    if (this.heldWatches !== null && (message as { type?: string }).type === "watch") {
+      this.heldWatches.push(send);
+      return;
     }
+    send();
+  }
+
+  releaseWatches(): void {
+    const held = this.heldWatches ?? [];
+    this.heldWatches = null;
+    for (const send of held) send();
   }
 
   close(channel: FakeChannel): void {
@@ -516,6 +532,41 @@ describe("SharedSessionUpdates", () => {
 
     expect(ids(first.frames.at(-1))).toEqual(["new"]);
     expect(ids(second.frames.at(-1))).toEqual(["new"]);
+  });
+
+  it("delivers an announcement to a tab that has asked to join and not yet been taken in", async () => {
+    // The leader shows the joining tab's row itself, so its socket carries frames about it.
+    const first = openTab(["a", "b"]);
+    await settle();
+    first.transport.setConnected(true);
+    // The tab has asked to join; its request has not reached the leader yet.
+    hub.heldWatches = [];
+    const second = openTab(["b"]);
+    await settle();
+    const watchesBefore = first.transport.watches.length;
+    first.transport.push({ type: "snapshot", items: [row("a"), row("b")] });
+    first.transport.push({ type: "changed", items: [row("a")] });
+    first.transport.push({ type: "changed", items: [row("b")] });
+    first.transport.push({ type: "removed", ids: ["b"] });
+    first.transport.push({ type: "changed", items: [row("new")] });
+    // Not about any row: every tab gets it, as each would on its own socket.
+    first.transport.push({ type: "hosts_changed" });
+
+    // Rows reach a tab only once the leader has taken it in, its own included.
+    expect(second.frames.map((frame) => [frame.type, ...ids(frame)])).toEqual([
+      ["changed", "new"],
+      ["hosts_changed"],
+    ]);
+
+    // It asked once. Asking again on each frame would make the leader restate every tab's rows.
+    expect(hub.heldWatches).toHaveLength(1);
+    hub.releaseWatches();
+    await settle();
+    // Joining makes the leader restate the tab's rows once.
+    expect(first.transport.watches.length).toBe(watchesBefore + 1);
+    expect(second.transport.running).toBe(false);
+    first.transport.push({ type: "changed", items: [row("b")] });
+    expect(ids(second.frames.at(-1))).toEqual(["b"]);
   });
 
   it("mirrors the shared socket's connection state in a tab without one", async () => {
