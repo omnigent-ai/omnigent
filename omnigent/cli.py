@@ -5377,7 +5377,7 @@ def server(
         else:
             from omnigent.connections.github import GithubConnectionStore
 
-            github_store = GithubConnectionStore(db_uri, cipher)
+            github_store = GithubConnectionStore(db_uri, cipher, host=github_config.github.host)
 
     # Databricks Connect (per-user OAuth U2M). Shares the credential store's
     # cipher; inert unless OMNIGENT_DATABRICKS_CLIENT_ID/_SECRET are set.

@@ -202,6 +202,10 @@ Sandbox images and hosts must run a release that supports this setting. The
 server returns the GitHub Enterprise Server token only to a client that names
 that host, so an older image or host gets no GitHub credential at all.
 
+Connections are stored per GitHub host. Changing `OMNIGENT_GITHUB_HOST` on an
+existing deployment makes users connect again, and rolling back to a release
+without this setting hides the connections made on the enterprise host.
+
 > The at-rest encryption of stored tokens is the credential store's concern
 > (`OMNIGENT_CREDENTIAL_*` / KMS), not GitHub's — see
 > [`designs/CREDENTIAL_STORE.md`](../designs/CREDENTIAL_STORE.md).

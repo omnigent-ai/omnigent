@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from omnigent.connections.github import GithubConnectionStore
+import pytest
+
+from omnigent.connections.github import GithubConnectionStore, connection_key
 from omnigent.server.github_app import GitHubTokenSet
 
 
@@ -114,3 +116,41 @@ def test_null_refresh_token(db_uri: str) -> None:
     conn = store.get("alice", with_tokens=True)
     assert conn is not None
     assert conn.refresh_token is None
+
+
+def _enterprise(db_uri: str, host: str = "ghe.example.com") -> GithubConnectionStore:
+    return GithubConnectionStore(db_uri, SecretBox("enc-key"), host=host)
+
+
+def test_enterprise_connection_is_not_visible_through_the_github_com_key(db_uri: str) -> None:
+    # A server without host support, or one configured for github.com, reads "github".
+    _enterprise(db_uri).upsert("alice", github_login="alice", github_user_id=7, tokens=_tokens())
+    assert _store(db_uri).get("alice", with_tokens=True) is None
+    assert _store(db_uri).list_all() == []
+    assert not _store(db_uri).delete("alice")
+    kept = _enterprise(db_uri).get("alice", with_tokens=True)
+    assert kept is not None and kept.access_token == "ghu_a"
+
+
+def test_changing_the_configured_host_cannot_read_the_previous_hosts_credential(
+    db_uri: str,
+) -> None:
+    _store(db_uri).upsert("alice", github_login="alice", github_user_id=7, tokens=_tokens())
+    _enterprise(db_uri).upsert(
+        "alice", github_login="alice-ghe", github_user_id=8, tokens=_tokens("ghu_ghe")
+    )
+    for moved_to in (_enterprise(db_uri, "ghe2.example.com"), _enterprise(db_uri, "GHE.example")):
+        assert moved_to.get("alice", with_tokens=True) is None
+        # A refresh for the new host cannot overwrite the other hosts' tokens.
+        moved_to.update_tokens("alice", _tokens("ghu_new"))
+    public = _store(db_uri).get("alice", with_tokens=True)
+    enterprise = _enterprise(db_uri).get("alice", with_tokens=True)
+    assert public is not None and public.access_token == "ghu_a"
+    assert enterprise is not None and enterprise.access_token == "ghu_ghe"
+
+
+def test_a_host_too_long_to_key_connections_by_is_rejected() -> None:
+    host = "a" * 50 + ".example.com"
+    with pytest.raises(ValueError, match="OMNIGENT_GITHUB_HOST is too long") as error:
+        connection_key(host)
+    assert host not in str(error.value)
