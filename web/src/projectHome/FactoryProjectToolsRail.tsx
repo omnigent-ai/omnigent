@@ -14,13 +14,16 @@ import {
 import { ClockIcon, FolderIcon, MessageCircleIcon, UsersIcon } from "lucide-react";
 import { create } from "zustand";
 import { skipToken, useQuery } from "@tanstack/react-query";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useProjects } from "@/hooks/useConversations";
+import type { Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useNavigate, useParams, useSearchParams } from "@/lib/routing";
 import { AttentionDot } from "./FactoryAttentionBadges";
+import { FactoryAvatar } from "./FactoryAvatar";
 import { isProjectSessionPanelOpen } from "./ProjectLeadButton";
 import {
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
@@ -154,6 +157,11 @@ export function FactoryProjectToolsRail({
   const leadOpen = Boolean(leadSessionId && isProjectSessionPanelOpen(search, leadSessionId));
   const leadAttention = attention.lead;
   const leadLabel = leadAttention ? `Lead chat: ${leadAttention}` : "Lead chat";
+  // Reads the Lead session's harness only from the cache, so the badge never adds a request.
+  const { data: leadSession } = useQuery<Session>({
+    queryKey: ["session", leadSessionId ?? null],
+    queryFn: skipToken,
+  });
   const panelId = useId();
   const tools = FACTORY_PROJECT_TOOLS.filter(
     (tool) => tool.available && !unavailableTools.has(tool.id),
@@ -229,7 +237,21 @@ export function FactoryProjectToolsRail({
                 }
               }}
             >
-              <MessageCircleIcon aria-hidden className="size-4" />
+              {lead?.name ? (
+                <span aria-hidden className="relative inline-flex" data-testid="rail-lead-avatar">
+                  <FactoryAvatar name={lead.name} colorKey={lead.id} className="size-6" />
+                  {leadSession?.harness && (
+                    <span className="absolute -right-1 -bottom-1 grid size-3.5 place-items-center rounded-full border border-border/70 bg-background">
+                      <ComposerAgentIcon
+                        agent={{ name: leadSession.agentName ?? "", harness: leadSession.harness }}
+                        className="size-2.5"
+                      />
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <MessageCircleIcon aria-hidden className="size-4" />
+              )}
               {leadAttention && <AttentionDot corner />}
             </button>
           </TooltipTrigger>
