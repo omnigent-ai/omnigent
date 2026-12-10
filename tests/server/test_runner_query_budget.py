@@ -35,6 +35,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
+from tests.e2e.conftest import mock_llm_server_url as mock_llm_server_url
 from tests.server.helpers import build_agent_bundle
 from tests.server.integration.test_runner_tunnel_route import _connect_route, _send_hello
 
@@ -311,3 +312,80 @@ async def test_idle_runner_query_budget(
             sessions._session_status_cache.pop(conversation.id, None)
             for pending_id in pending_inputs.pending_ids(conversation.id):
                 pending_inputs.resolve(conversation.id, pending_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["10x50-two-saved-10s-60s"])
+async def test_saved_delivery_enabled_load_baseline(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property,
+) -> None:
+    # A real busy pair among 500 sessions exposes the scan cost hidden by short idle rows.
+    from dataclasses import replace
+
+    from omnigent.server import startup_inputs
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    async with _recovery_stack(
+        budget_app,
+        db_uri,
+        tmp_path,
+        mock_llm_server_url,
+        monkeypatch,
+    ) as env:
+        runners = [
+            replace(
+                env,
+                runner_id=f"load-runner-{index}",
+                runner=env.runner if index == 0 else env.make_runner(),
+                communicator=None,
+                pump=None,
+            )
+            for index in range(10)
+        ]
+        for runner in runners:
+            for _ in range(50):
+                runner.session()
+        queued = [
+            env.store.list_conversations_by_runner_id(runner.runner_id, limit=1)[0]
+            for runner in runners[:2]
+        ]
+        for index, conv in enumerate(queued):
+            await env.save(conv, f"baseline-saved-input-{index}")
+        try:
+            with recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql:
+                started = asyncio.get_running_loop().time()
+                for runner in runners:
+                    await runner.connect()
+                await asyncio.sleep(max(0.0, started + 10 - asyncio.get_running_loop().time()))
+                first = sql.copy()
+                steady_started = len(sql)
+                await asyncio.sleep(60)
+                steady = sql[steady_started:]
+            requests = await env.requests()
+            result = {
+                "runners": 10,
+                "sessions_per_runner": 50,
+                "saved_messages": 2,
+                "startup_seconds": 10,
+                "idle_seconds": 60,
+                "startup": _counts(first),
+                "idle": _counts(steady),
+                "llm_requests": len(requests),
+                "receipt_timeout_seconds": startup_inputs._RECEIPT_TIMEOUT_S,
+            }
+            print("SAVED_LOAD_BASELINE " + json.dumps(result), flush=True)
+            record_property("saved_delivery_load", json.dumps(result))
+            if output := os.environ.get("QUERY_BUDGET_MEASUREMENTS"):
+                with Path(output).open("a") as stream:
+                    stream.write(json.dumps(result) + "\n")
+            assert len(requests) == 2, result
+            assert result["startup"]["reads"] > 0, result
+            assert result["idle"]["reads"] > 0, result
+        finally:
+            for runner in runners:
+                await runner.disconnect()
