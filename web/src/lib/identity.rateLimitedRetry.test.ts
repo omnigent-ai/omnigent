@@ -2,6 +2,7 @@
 // once the page's rate-limit window passes, within the shared retry budget.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthenticatedRequestInit } from "./identity";
 
 const fetchMock = vi.fn();
 /** When each request went out, in fake-clock ms. */
@@ -40,7 +41,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-async function send(init: Parameters<typeof import("./identity").authenticatedFetch>[1]) {
+async function send(init: AuthenticatedRequestInit | undefined) {
   const { authenticatedFetch } = await import("./identity");
   const pending = authenticatedFetch("/v1/sessions/s1", init);
   await vi.runAllTimersAsync();
