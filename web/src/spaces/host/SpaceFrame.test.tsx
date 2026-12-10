@@ -983,6 +983,40 @@ describe("SpaceFrame", () => {
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 
+    it("asks again after Don't allow and Reload space, which starts a new page load", async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const { list } = connectWithSessions();
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+
+      const frame = () => document.querySelector("iframe") as HTMLIFrameElement;
+      // Loads until the space's document leaves its page and the frame is stopped.
+      while (frame() !== null) fireEvent.load(frame());
+      fireEvent.click(screen.getByRole("button", { name: "Reload space" }));
+      const frameWindow = frame().contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r2",
+              method: "sessions.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
     it("asks again after a reload that shows a new revision of a space the viewer doesn't own", async () => {
       vi.stubGlobal(
         "fetch",

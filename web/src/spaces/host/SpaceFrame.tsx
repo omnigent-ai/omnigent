@@ -1532,7 +1532,8 @@ export function SpaceFrame({
               able to see what it reads: its code could save ticket details where they can see them,
               or send them out of Omnigent. Whether you allow this or not, space code can also send
               out records and other data it reads. If you allow it, Omnigent remembers that in this
-              browser. For a space you don’t own, it asks again when a new version is published.
+              browser. In a space you own, that also covers new versions published by people who can
+              edit it; in anyone else’s, a new version asks again.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1589,8 +1590,8 @@ export function SpaceFrame({
               there. Its code could save them where other people with access to this space can see
               them, or send them out of Omnigent. Whether you allow this or not, space code can also
               send out records and other data it reads. If you allow it, Omnigent remembers that in
-              this browser. For a space you don’t own, it asks again when a new version is
-              published.
+              this browser. In a space you own, that also covers new versions published by people
+              who can edit it; in anyone else’s, a new version asks again.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
