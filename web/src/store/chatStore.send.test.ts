@@ -2516,6 +2516,36 @@ describe("chatStore — stop", () => {
       await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
     });
 
+    it("resends a rate-limited stop on its own and stops once it lands", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      runningTurn();
+      const seen = answerInterrupts(() =>
+        seen.posts === 1
+          ? new Response(
+              JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }),
+              {
+                status: 429,
+                headers: { "Content-Type": "application/json", "Retry-After": "1" },
+              },
+            )
+          : mockResponse({ queued: false }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(seen.posts).toBe(2);
+      expect(useChatStore.getState()).toMatchObject({
+        stopRequested: false,
+        sessionStatus: "idle",
+      });
+    });
+
     it("doesn't resend a refused interrupt once its turn has ended", async () => {
       vi.useFakeTimers();
       onTestFinished(() => {

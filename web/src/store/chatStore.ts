@@ -4233,58 +4233,76 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     pendingInterrupts.set(sessionId, request);
     const owns = () => pendingInterrupts.get(sessionId) === request;
     settle({ stopRequested: true });
-    interruptSession(sessionId, undefined, { signal: request.signal }).then(
-      () => {
-        if (!owns()) return;
-        pendingInterrupts.delete(sessionId);
-        let stopped = false;
-        settle((s) => {
-          // The turn ended on its own while the interrupt waited.
-          if (!s.stopRequested) return {};
-          stopped = true;
-          const patch: Partial<ChatState> = {
-            pendingUserMessages: [],
-            status: "idle",
-            sessionStatus: "idle",
-            backgroundTaskCount: 0,
-            backgroundTasks: [],
-            backgroundAgents: [],
-            blockedOn: null,
-            stopRequested: false,
-          };
-          if (s.activeResponse?.state === "streaming") {
-            patch.activeResponse = { ...s.activeResponse, state: "cancelled", error: null };
-          }
-          return patch;
+    const taken = () => {
+      if (!owns()) return;
+      pendingInterrupts.delete(sessionId);
+      let stopped = false;
+      settle((s) => {
+        // The turn ended on its own while the interrupt waited.
+        if (!s.stopRequested) return {};
+        stopped = true;
+        const patch: Partial<ChatState> = {
+          pendingUserMessages: [],
+          status: "idle",
+          sessionStatus: "idle",
+          backgroundTaskCount: 0,
+          backgroundTasks: [],
+          backgroundAgents: [],
+          blockedOn: null,
+          stopRequested: false,
+        };
+        if (s.activeResponse?.state === "streaming") {
+          patch.activeResponse = { ...s.activeResponse, state: "cancelled", error: null };
+        }
+        return patch;
+      });
+      if (!stopped) return;
+      // Optimistic: a poll that interleaves before the server's idle edge may
+      // briefly revert the sidebar dot. Self-corrects on the real idle event.
+      patchConversationStatusInCache(sessionId, "idle");
+      // Mirror the session.status handler: a sub-agent's row lives in its parent's
+      // child-sessions list, not the sidebar, so refresh the rail in lockstep.
+      const snapshot = queryClient?.getQueryData<Session>(["session", sessionId]);
+      if (snapshot?.parentSessionId) {
+        queryClient?.invalidateQueries({
+          queryKey: childSessionsQueryKey(snapshot.parentSessionId),
         });
-        if (!stopped) return;
-        // Optimistic: a poll that interleaves before the server's idle edge may
-        // briefly revert the sidebar dot. Self-corrects on the real idle event.
-        patchConversationStatusInCache(sessionId, "idle");
-        // Mirror the session.status handler: a sub-agent's row lives in its parent's
-        // child-sessions list, not the sidebar, so refresh the rail in lockstep.
-        const snapshot = queryClient?.getQueryData<Session>(["session", sessionId]);
-        if (snapshot?.parentSessionId) {
-          queryClient?.invalidateQueries({
-            queryKey: childSessionsQueryKey(snapshot.parentSessionId),
-          });
-        }
-      },
-      (err: unknown) => {
-        // Cancelled when its turn ended, or a later stop owns the turn now.
-        if (!owns()) return;
-        pendingInterrupts.delete(sessionId);
-        // The agent is still working: give the turn back, with Interrupt.
-        settle({ stopRequested: false });
-        if (err instanceof ApiError && err.status === 429) {
-          toast.warning(
-            "Rate limited: the stop didn't reach the agent, so it's still working. Try again shortly.",
-          );
-        } else {
-          toast.error("The stop didn't reach the agent, so it's still working. Try again.");
-        }
-      },
-    );
+      }
+    };
+    const refused = (err: unknown, prior?: RateLimitedRetries) => {
+      // Cancelled when its turn ended, or a later stop owns the turn now.
+      if (!owns()) return;
+      // A rate-limited stop goes again while its turn lasts; the turn ending cancels it.
+      const next =
+        err instanceof ApiError && err.status === 429 ? rateLimitedRetryAt(err, prior) : null;
+      if (next !== null) {
+        const resend = setTimeout(
+          () => {
+            if (owns()) attempt(next);
+          },
+          Math.max(0, next.at - Date.now()),
+        );
+        request.signal.addEventListener("abort", () => clearTimeout(resend), { once: true });
+        return;
+      }
+      pendingInterrupts.delete(sessionId);
+      // The agent is still working: give the turn back, with Interrupt.
+      settle({ stopRequested: false });
+      if (err instanceof ApiError && err.status === 429) {
+        toast.warning(
+          "Rate limited: the stop didn't reach the agent, so it's still working. Try again shortly.",
+        );
+      } else {
+        toast.error("The stop didn't reach the agent, so it's still working. Try again.");
+      }
+    };
+    const attempt = (prior?: RateLimitedRetries) => {
+      interruptSession(sessionId, undefined, { signal: request.signal }).then(
+        taken,
+        (err: unknown) => refused(err, prior),
+      );
+    };
+    attempt();
   },
 
   switchTo: async (conversationId) => {
