@@ -67,7 +67,10 @@ export function useTicketSessionRow(sessionId: string | null) {
     queryFn: () => fetchConversationById(sessionId!, queryClient),
     initialData: () => (sessionId ? findCachedListRow(queryClient, sessionId) : undefined),
     initialDataUpdatedAt: 0,
-    staleTime: SESSION_STATUS_REFRESH_MS,
+    staleTime: () =>
+      reducedPolling && !sessionReadSucceeded(queryClient, sessionId)
+        ? 0
+        : SESSION_STATUS_REFRESH_MS,
     // The server caps its watch-set; an omitted card still needs the HTTP fallback.
     refetchInterval: (sessionQuery) =>
       reducedPolling &&

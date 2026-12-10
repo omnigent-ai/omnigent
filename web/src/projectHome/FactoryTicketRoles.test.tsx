@@ -1,4 +1,4 @@
-// Guards card freshness, late-frame isolation, and denials across cache writes and superseded GETs.
+// Guards card polling policies, authoritative readability, and late-frame isolation.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -16,6 +16,8 @@ import {
 import { FactoryTicketRoles, useSessionReadable } from "./FactoryTicketRoles";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { getCachedServerInfo, resolveServerInfo } from "@/lib/capabilities";
+import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import { conversation } from "@/test/sidebarMockHelpers";
 
 async function pollingPolicy(enabled: boolean) {
   const info = await resolveServerInfo();
@@ -51,10 +53,8 @@ class CardSocket {
   }
 }
 
-function Readable() {
-  return (
-    <output aria-label="Session readable">{String(useSessionReadable("card-session"))}</output>
-  );
+function Readable({ sessionId = "card-session" }: { sessionId?: string | null }) {
+  return <output aria-label="Session readable">{String(useSessionReadable(sessionId))}</output>;
 }
 
 afterEach(() => {
@@ -71,6 +71,7 @@ async function cardSocketJourney(
   initialReadFails: boolean,
   insertAfterUnmount?: "list" | "discovery",
   reducedPolling = true,
+  livePolicy = false,
 ) {
   vi.useFakeTimers();
   vi.stubGlobal("WebSocket", CardSocket);
@@ -78,6 +79,8 @@ async function cardSocketJourney(
   let failRead = initialReadFails;
   let status = "idle";
   const coldOff = !reducedPolling && getCachedServerInfo() === null;
+  if (!reducedPolling) expect(coldOff).toBe(true);
+  let serverPolicy = reducedPolling;
   let finishInfo!: (response: Response) => void;
   const row = () => ({
     id: "card-session",
@@ -95,7 +98,7 @@ async function cardSocketJourney(
         ? new Promise<Response>((resolve) => {
             finishInfo = resolve;
           })
-        : new Response(JSON.stringify({ features: { reduced_ui_polling: reducedPolling } }));
+        : new Response(JSON.stringify({ features: { reduced_ui_polling: serverPolicy } }));
     }
     if (url.pathname === "/v1/sessions/card-session" && failRead) {
       return new Response("{}", { status: 503 });
@@ -181,12 +184,14 @@ async function cardSocketJourney(
     return (
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={["/projects/Demo"]}>
-          <SessionUpdatesProvider>
-            {cards && (
-              <FactoryTicketRoles projectId="demo" ticketId="ticket" labels={[]} ask={null} />
-            )}
-            {readable && <Readable />}
-          </SessionUpdatesProvider>
+          <TooltipProvider>
+            <SessionUpdatesProvider>
+              {cards && (
+                <FactoryTicketRoles projectId="demo" ticketId="ticket" labels={[]} ask={null} />
+              )}
+              {readable && <Readable />}
+            </SessionUpdatesProvider>
+          </TooltipProvider>
         </MemoryRouter>
       </QueryClientProvider>
     );
@@ -294,6 +299,7 @@ async function cardSocketJourney(
   const seedReads = reads();
   if (!reducedPolling) {
     expect(initialReadFails).toBe(false);
+    expect(CardSocket.instances).toHaveLength(1);
     expect(seedReads).toBe(1);
     expect(socket.sent.at(-1)?.session_ids).not.toContain("card-session");
     view.rerender(<App readable />);
@@ -333,6 +339,49 @@ async function cardSocketJourney(
   expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
   expect.soft(reads()).toBe(initialReads);
   expect.soft(socket.sent.at(-1)?.session_ids).toContain("card-session");
+  if (livePolicy) {
+    const socketCount = CardSocket.instances.length;
+    expect(document.visibilityState).not.toBe("hidden");
+    serverPolicy = false;
+    vi.setSystemTime(Date.now() + 600_001);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(300);
+      socket.emit({ type: "snapshot", items: [{ ...row(), id: "sidebar-session" }] });
+    });
+    expect(socket.sent.at(-1)?.session_ids).not.toContain("card-session");
+    expect(client.getQueryData(["factory", "session-readable", "card-session"])).toBe(true);
+    const offReads = reads();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(offReads + 2);
+    serverPolicy = true;
+    vi.setSystemTime(Date.now() + 600_001);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(300);
+      socket.emit({ type: "snapshot", items: [{ ...row(), status: "running" }] });
+    });
+    expect(socket.sent.at(-1)?.session_ids).toContain("card-session");
+    expect(
+      client
+        .getQueryCache()
+        .find({ queryKey: ["factory", "session-readable", "card-session"], exact: true })
+        ?.isActive(),
+    ).toBe(false);
+    const onReads = reads();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(reads()).toBe(onReads);
+    expect(CardSocket.instances).toHaveLength(socketCount);
+    expect(screen.getByLabelText("Session readable")).toHaveTextContent("true");
+    expect(screen.getByTestId("factory-role-status")).toHaveTextContent("Running");
+    view.unmount();
+    client.clear();
+    return;
+  }
   await act(async () => {
     await vi.advanceTimersByTimeAsync(30_000);
   });
@@ -393,6 +442,9 @@ it.each([false, true])(
   "streams cards and preserves the fallback (initial read fails: %s)",
   (initialReadFails) => cardSocketJourney(initialReadFails),
 );
+
+it("switches mounted card and panel polling on, off and on after shared refreshes", () =>
+  cardSocketJourney(false, undefined, true, true));
 
 it.each(["list", "discovery"] as const)(
   "isolates queued card frames after unmount and permits a legitimate %s insert",
@@ -583,6 +635,39 @@ it("ignores a cancelled older success after a newer denial and keeps polling", a
   });
   expect(reads).toBe(beforeFallback + 1);
   expect(screen.getByLabelText("Session readable")).toHaveTextContent("false");
+  view.unmount();
+  client.clear();
+});
+
+// A freshly remembered row has no GET provenance when a previously null id activates.
+it("validates a freshly remembered session immediately when its id activates", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const id = "remembered-session";
+  const row = conversation(id);
+  let reads = 0;
+  vi.stubGlobal("fetch", async (input: string | Request) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    if (url.pathname === `/v1/sessions/${id}`) {
+      reads++;
+      return new Response(JSON.stringify(row));
+    }
+    return new Response("{}");
+  });
+  await pollingPolicy(true);
+  rememberOpenSessionRow(client, row);
+  expect(client.getQueryState(["conversation-backfill", id])?.dataUpdatedAt).toBeGreaterThan(0);
+  function App({ sessionId }: { sessionId: string | null }) {
+    return (
+      <QueryClientProvider client={client}>
+        <Readable sessionId={sessionId} />
+      </QueryClientProvider>
+    );
+  }
+  const view = render(<App sessionId={null} />);
+  expect(reads).toBe(0);
+  view.rerender(<App sessionId={id} />);
+  await waitFor(() => expect(screen.getByLabelText("Session readable")).toHaveTextContent("true"));
+  expect(reads).toBe(1);
   view.unmount();
   client.clear();
 });

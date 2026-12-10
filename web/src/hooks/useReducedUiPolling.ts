@@ -1,22 +1,12 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import {
   getCachedServerInfo,
-  initialServerInfo,
   reducedUiPollingEnabled,
+  subscribeServerInfo,
 } from "@/lib/capabilities";
 
-/** Wait for the existing boot probe before choosing the session polling policy. */
+/** Follow the shared polling policy, waiting for the existing boot probe initially. */
 export function useReducedUiPolling(): boolean | undefined {
-  const [ready, setReady] = useState(() => getCachedServerInfo() !== null);
-  useEffect(() => {
-    if (ready) return;
-    let cancelled = false;
-    void initialServerInfo.then(() => {
-      if (!cancelled) setReady(true);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [ready]);
-  return ready ? reducedUiPollingEnabled() : undefined;
+  const info = useSyncExternalStore(subscribeServerInfo, getCachedServerInfo, () => null);
+  return info === null ? undefined : reducedUiPollingEnabled();
 }

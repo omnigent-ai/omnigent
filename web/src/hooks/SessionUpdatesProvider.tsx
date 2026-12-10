@@ -383,6 +383,8 @@ function removeIdsFromCache(queryClient: QueryClient, ids: string[]): Set<string
  */
 export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   const reducedPolling = useReducedUiPolling();
+  const reducedPollingRef = useRef(reducedPolling);
+  reducedPollingRef.current = reducedPolling;
   const queryClient = useQueryClient();
   const [streamedIds, setStreamedIds] = useState<ReadonlySet<string>>(new Set());
   // Retain card-only exclusions until a local list, route or child list names the id.
@@ -459,7 +461,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       .findAll({ queryKey: ["conversation-backfill"] })) {
       const id = query.queryKey[1];
       if (
-        reducedPolling &&
+        reducedPollingRef.current &&
         query.meta?.sessionUpdates &&
         query.isActive() &&
         typeof id === "string" &&
@@ -486,7 +488,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       }
     }
     sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
-  }, [queryClient, reducedPolling]);
+  }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
   // touching the conversations cache, so the cache subscription below
@@ -494,7 +496,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
   // watch-set (and an already-watched id no-ops via setWatched).
   useEffect(() => {
     pushWatched();
-  }, [pushWatched, activeId, sidebarIds]);
+  }, [pushWatched, activeId, sidebarIds, reducedPolling]);
 
   // Start on identity alone so a slow or failing list cannot delay pushes. The
   // first successful own list latches the modal host; routing refreshes only if
