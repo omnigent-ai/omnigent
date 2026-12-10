@@ -7965,7 +7965,9 @@ class _ConnectSpy:
         return _HandshakeFailingConnect(exc)
 
 
-def _invalid_status(status_code: int, body: bytes = b"") -> InvalidStatus:
+def _invalid_status(
+    status_code: int, body: bytes = b"", *, retry_after: str | None = None
+) -> InvalidStatus:
     """Build a real :class:`InvalidStatus` for a rejected WS upgrade.
 
     Matches what ``websockets`` raises when the server answers the
@@ -7976,10 +7978,12 @@ def _invalid_status(status_code: int, body: bytes = b"") -> InvalidStatus:
     :param body: Optional response body the server sent with the refusal
         (what ``_refuse_upgrade`` emits), so a test can assert it is
         surfaced to the operator.
+    :param retry_after: Optional ``Retry-After`` header value, e.g. ``"7"``.
     :returns: An ``InvalidStatus`` whose ``response.status_code`` is
         *status_code*.
     """
-    return InvalidStatus(Response(status_code, "", Headers(), body))
+    headers = Headers() if retry_after is None else Headers({"Retry-After": retry_after})
+    return InvalidStatus(Response(status_code, "", headers, body))
 
 
 def _patch_connect(monkeypatch: pytest.MonkeyPatch, spy: _ConnectSpy) -> None:
@@ -10001,6 +10005,111 @@ async def test_sustained_recycle_failures_fall_back_to_backoff(
     # The first _RECYCLE_PROMPT_MAX_STREAK attempts are prompt; every attempt
     # after that takes the backoff ladder.
     assert prompt == [0, 1, 2], f"prompt cadence must stop after the streak cap: {prompt}"
+
+
+async def test_rate_limited_upgrades_honor_the_hint_and_keep_backing_off(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 429 waits at least its ``Retry-After``; without one the wait doubles.
+
+    An unrelated failure between limited attempts must not reset the limit's
+    backoff to its fastest rate.
+    """
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    reset = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    spy = _ConnectSpy(
+        [
+            _invalid_status(429, retry_after="0.05"),
+            _invalid_status(429),
+            _invalid_status(429),
+            reset,
+            _invalid_status(429),
+            asyncio.CancelledError(),
+        ]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert len(waits) == 5
+    assert 0.05 <= waits[0] <= 0.05 * 1.2
+    assert 0.01 <= waits[1] <= 0.02
+    assert 0.02 <= waits[2] <= 0.04
+    assert waits[3] == 0.0
+    assert 0.04 <= waits[4] <= 0.08
+
+
+async def test_rate_limit_backoff_is_capped_and_resets_after_a_working_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Hints and the hint-less backoff are capped; a tunnel that carried frames resets it."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_CAP_S", 0.04)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_MAX_HINT_S", 0.05)
+    # No jitter: a hinted wait is the (capped) hint, a hint-less one half its step.
+    monkeypatch.setattr("omnigent.host.connect.random.random", lambda: 0.0)
+    spy = _ConnectSpy(
+        [
+            _invalid_status(429, retry_after="999"),
+            _invalid_status(429),
+            _invalid_status(429),
+            _invalid_status(429),
+            3,
+            _invalid_status(429),
+            asyncio.CancelledError(),
+        ]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert waits == [0.05, 0.01, 0.02, 0.02, 0.0, 0.005]
+
+
+async def test_a_repeated_short_rate_limit_hint_is_a_floor_not_the_whole_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Repeated 429s with a short ``Retry-After`` keep backing off past the hint."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    # No jitter: each wait is the larger of the hint and half the backoff step.
+    monkeypatch.setattr("omnigent.host.connect.random.random", lambda: 0.0)
+    spy = _ConnectSpy([_invalid_status(429, retry_after="0.01")] * 5 + [asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert waits == [0.01, 0.01, 0.02, 0.04, 0.08]
+
+
+async def test_recycles_spread_reconnects_instead_of_one_instant(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Server recycles reconnect at random points of [base, 6 x base], not exactly at base."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    recycle = ConnectionClosedError(Close(1012, "service restart"), None)
+    spy = _ConnectSpy([recycle] * 5 + [asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert len(waits) == 5
+    assert all(0.01 <= wait_s <= 0.06 for wait_s in waits)
+    assert len(set(waits)) > 1
 
 
 @pytest.mark.parametrize("console_error", [None, BrokenPipeError, ValueError, OSError])
