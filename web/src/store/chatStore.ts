@@ -3081,6 +3081,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
       // Remove BEFORE the work starts so a re-entrant trigger can't double-send.
       backgroundFlushInFlight.add(conversationId);
+      // The sidebar saw the turn end and this starts the next: a stop waiting on that turn ends.
+      cancelPendingInterrupt(conversationId);
+      setterFor(conversationId)({ stopRequested: false });
       setActive((st) => ({
         queuedMessages: st.queuedMessages.filter((m) => m.queueId !== head.queueId),
       }));

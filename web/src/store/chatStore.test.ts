@@ -14790,6 +14790,47 @@ describe("chatStore — client-side message queue", () => {
       );
     });
 
+    it("drops a waiting stop once a background flush starts the session's next turn", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      seedSession("conv_other", []);
+      let interrupts = 0;
+      const posted: string[] = [];
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events") && init?.method === "POST") {
+          const body = String(init.body);
+          if (body.includes('"interrupt"')) {
+            interrupts += 1;
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
+                status: 429,
+                headers: { "Content-Type": "application/json", "Retry-After": "1" },
+              }),
+            );
+          }
+          posted.push(
+            (JSON.parse(body) as { data: { content: { text: string }[] } }).data.content[0]!.text,
+          );
+          return Promise.resolve(mockResponse({ queued: true, item_id: "item_next" }));
+        }
+        return defaultFetchHandler(input, init);
+      });
+      useChatStore.getState().enqueueMessage("next");
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(interrupts).toBe(1));
+      await useChatStore.getState().switchTo("conv_other");
+
+      // Its own stream is away: only the sidebar sees the turn end, and the flush starts the next.
+      seedConversationsCache([conv("conv_abc", "idle"), conv("conv_other", "idle")]);
+      useChatStore.getState().flushBackgroundQueues();
+      await vi.waitFor(() => expect(posted).toEqual(["next"]));
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(interrupts).toBe(1);
+    });
+
     it("keeps failed messages with their conversation and pauses background flushing after a switch", async () => {
       seedSession("conv_other", []);
       let failPost: (() => void) | undefined;
