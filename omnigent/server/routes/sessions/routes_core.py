@@ -5469,11 +5469,15 @@ def register_core_routes(
                     )
             if effort_forward is not None and conv is not None:
                 refusal = _unsupported_model_detail(effort_forward)
+                acp_unavailable = effort_forward.status_code >= 500 and (
+                    acp_model_first
+                    or await asyncio.to_thread(_resolve_harness_impl_is_acp, updated, agent_store)
+                )
                 if (
                     refusal
                     and _runner_reply_field(effort_forward.body, "error")
                     == "session_settings_rejected"
-                ):
+                ) or acp_unavailable:
                     await _restore_refused_settings(
                         conversation_store,
                         session_id,
@@ -5484,9 +5488,14 @@ def register_core_routes(
                         began=began,
                         saved=saved,
                     )
-                    raise OmnigentError(refusal, code=ErrorCode.INVALID_INPUT)
+                    raise OmnigentError(
+                        refusal or "The runner did not confirm the effort change.",
+                        code=ErrorCode.RUNNER_UNAVAILABLE
+                        if acp_unavailable
+                        else ErrorCode.INVALID_INPUT,
+                    )
                 actual = _runner_reply_field(effort_forward.body, "acp_active_effort")
-                if effort and isinstance(actual, str) and actual != effort:
+                if effort and not clear_effort and isinstance(actual, str) and actual != effort:
                     await asyncio.to_thread(
                         conversation_store.restore_session_settings_if_matches,
                         session_id,

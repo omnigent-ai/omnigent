@@ -5360,7 +5360,11 @@ describe("NewChatLandingScreen", () => {
     }
   });
 
-  it("keeps the agent label when an acp:<slug> probe returns no models", () => {
+  it("keeps unverified preferences off a cold ACP launch and preserves the agent label", async () => {
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "acp:traex": { model: "unverified-model", effort: "high" } }),
+    );
     mockAgents([
       {
         id: "a_traex",
@@ -5376,7 +5380,7 @@ describe("NewChatLandingScreen", () => {
     useHostModelOptionsMock.mockImplementation(
       (_hostId, harness) =>
         (harness === "acp:traex"
-          ? { data: [], isLoading: false, error: null }
+          ? { data: undefined, isLoading: false, error: null }
           : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
     );
 
@@ -5384,13 +5388,31 @@ describe("NewChatLandingScreen", () => {
 
     const trigger = screen.getByTestId("new-chat-landing-agent-select");
     expect(trigger).toHaveTextContent(/traex/i);
+    expect(trigger).not.toHaveTextContent("unverified-model");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBeUndefined();
+    expect(body.reasoning_effort).toBeUndefined();
+    expect(useHostModelOptionsMock).not.toHaveBeenCalledWith("host_1", "acp:traex", true, {
+      poll: false,
+    });
+    cleanup();
+    useHostModelOptionsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [],
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    renderLanding();
     openAgentModels("a_traex");
     expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "acp:traex", true, {
       poll: false,
     });
     closeMenu();
-    expect(trigger).toHaveTextContent(/traex/i);
-    expect(trigger).not.toHaveTextContent("Models unavailable");
+    const emptyTrigger = screen.getByTestId("new-chat-landing-agent-select");
+    expect(emptyTrigger).toHaveTextContent(/traex/i);
+    expect(emptyTrigger).not.toHaveTextContent("Models unavailable");
   });
 
   it.each(catalogAgents)(

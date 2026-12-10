@@ -1977,3 +1977,33 @@ async def test_patch_acp_model_change_rolls_back_on_runner_400_rejection(
     )
     assert after.model_override == ("new-model" if reject_effort else "good-model")
     assert after.reasoning_effort is None
+
+    if reject_effort:
+        conv_store.update_conversation(conv.id, reasoning_effort="high")
+        with (
+            patch.object(
+                routes_core,
+                "_forward_session_change_to_runner",
+                new=AsyncMock(
+                    side_effect=[
+                        helpers._RunnerForwardResult(status_code=504, body=""),
+                        helpers._RunnerForwardResult(
+                            status_code=200, body=json.dumps({"acp_active_effort": "low"})
+                        ),
+                    ]
+                ),
+            ) as reset,
+            patch.object(orchestration, "_load_agent_spec_for_session", return_value=acp_spec),
+        ):
+            url = f"/v1/sessions/{conv.id}"
+            failed = await client.patch(url, json={"reasoning_effort": "default"})
+            assert failed.status_code == 503
+            after_failure = conv_store.get_conversation(conv.id)
+            assert after_failure is not None and after_failure.reasoning_effort == "high"
+            confirmed = await client.patch(url, json={"reasoning_effort": "default"})
+            assert confirmed.is_success
+            after_reset = conv_store.get_conversation(conv.id)
+            assert after_reset is not None and after_reset.reasoning_effort is None
+            assert [call.args[2] for call in reset.await_args_list] == [
+                {"type": "effort_change", "effort": None}
+            ] * 2

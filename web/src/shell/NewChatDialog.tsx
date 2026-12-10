@@ -4821,16 +4821,15 @@ function NewChatLandingContent({
               : effectiveRowHarness === selectedAcpHarness
                 ? acpModelOptions
                 : [];
-          const hostCatalogUnavailable =
-            !sandboxSelected &&
-            (effectiveRowHarness !== selectedAcpHarness || hostAcpModelOptions === undefined);
-          const model =
-            catalog.find((option) => option.id === saved.model) ??
-            (hostCatalogUnavailable && saved.model ? { id: saved.model } : undefined);
+          const model = catalog.find((option) => option.id === saved.model);
           const label = visibleModelLabel(
             model ? nativeModelLabel(model) : defaultModelLabel(catalog),
           );
-          const effort = normalizeEffortLabel(saved.effort ?? "");
+          const effort = nativeEffortOptions(effectiveRowHarness, catalog, model?.id ?? "", {
+            isAcp: true,
+          })?.some((option) => option.value === saved.effort)
+            ? normalizeEffortLabel(saved.effort)
+            : "";
           return [agent.id, [compactModelTriggerLabel(label), effort].filter(Boolean).join(" ")];
         }
         return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
