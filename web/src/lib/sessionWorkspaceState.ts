@@ -6,6 +6,7 @@
 // Shell tabs restore to whichever terminals still exist — the AppShell prune
 // effect drops keys whose PTY has gone away once the terminal list loads.
 
+import type { ChromeBrowserTab } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
 import type { RightRailTab } from "@/shell/railTabs";
 import { parseTerminalSplitState, type TerminalSplitState } from "./terminalSplitLayout";
 import type { DefaultWorkspaceTab } from "./workspaceTabPreferences";
@@ -49,8 +50,8 @@ export interface SessionWorkspaceState {
   chromeBrowserOpen?: boolean;
   /** The session's Chrome tabs as the host last listed them, each a rail tab. */
   chromeBrowserTabs?: SavedChromeBrowserTab[];
-  /** The Chrome tab the rail shows; null follows the tab the host shows. */
-  selectedChromeBrowserTab?: string | null;
+  /** The Chrome tab the host showed last. */
+  shownChromeBrowserTab?: string | null;
   /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
   closingChromeBrowserTabs?: string[];
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
@@ -70,15 +71,20 @@ export interface SessionWorkspaceState {
 }
 
 /** One of the session's Chrome tabs, as the host listed it. */
-export interface SavedChromeBrowserTab {
-  id: string;
-  title: string;
-  url: string;
-}
+export type SavedChromeBrowserTab = ChromeBrowserTab;
 
 // Bounds what a stored Chrome tab list may hold.
 const MAX_SAVED_CHROME_TABS = 100;
 const MAX_SAVED_CHROME_TAB_TEXT = 8192;
+
+/** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
+function savedChromeTabTitle(title: string): string {
+  const trimmed = title.trim();
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && URL.canParse(trimmed)) {
+    return isPersistableBrowserUrl(trimmed) ? trimmed : "";
+  }
+  return title.slice(0, MAX_SAVED_CHROME_TAB_TEXT);
+}
 
 function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -89,8 +95,9 @@ function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[]
     if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
     tabs.push({
       id,
-      title: typeof title === "string" ? title.slice(0, MAX_SAVED_CHROME_TAB_TEXT) : "",
-      url: typeof url === "string" ? url.slice(0, MAX_SAVED_CHROME_TAB_TEXT) : "",
+      title: typeof title === "string" ? savedChromeTabTitle(title) : "",
+      // Like Browser pages, an address that may carry a credential isn't kept.
+      url: isPersistableBrowserUrl(url) ? url : "",
     });
   }
   return tabs;
@@ -260,11 +267,8 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   }
   const chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(record.chromeBrowserTabs);
   if (chromeBrowserTabs) state.chromeBrowserTabs = chromeBrowserTabs;
-  if (
-    record.selectedChromeBrowserTab === null ||
-    typeof record.selectedChromeBrowserTab === "string"
-  ) {
-    state.selectedChromeBrowserTab = record.selectedChromeBrowserTab;
+  if (record.shownChromeBrowserTab === null || typeof record.shownChromeBrowserTab === "string") {
+    state.shownChromeBrowserTab = record.shownChromeBrowserTab;
   }
   if (Array.isArray(record.closingChromeBrowserTabs)) {
     state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
@@ -350,6 +354,15 @@ export function saveSessionWorkspaceState(
   const existingIdx = store.findIndex((e) => e.id === conversationId);
   const prev = existingIdx >= 0 ? store[existingIdx].state : {};
   const next = { ...prev, ...patch };
+  // What the host reported goes through the same checks a read applies.
+  if (patch.chromeBrowserTabs) {
+    next.chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(patch.chromeBrowserTabs);
+  }
+  if (patch.closingChromeBrowserTabs) {
+    next.closingChromeBrowserTabs = uniqueIds(patch.closingChromeBrowserTabs).slice(
+      -MAX_SAVED_CHROME_TABS,
+    );
+  }
   // Keep only the most-recent open-file tabs (tabs are appended in open order).
   if (next.openFiles && next.openFiles.length > MAX_OPEN_TABS) {
     next.openFiles = next.openFiles.slice(-MAX_OPEN_TABS);

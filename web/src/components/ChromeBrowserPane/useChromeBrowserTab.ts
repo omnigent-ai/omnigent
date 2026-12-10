@@ -1,29 +1,47 @@
 import { useCallback, useRef, useState } from "react";
 import {
+  type ChromeBrowserTabsReport,
+  queueChromeBrowserNewTab,
+  wakeChromeBrowserPane,
+} from "@/lib/chromeBrowserCommands";
+import {
+  isPersistableBrowserUrl,
   readSessionWorkspaceState,
-  type SavedChromeBrowserTab,
   writeSessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
+import type { ChromeBrowserTab } from "./chromeBrowserProtocol";
 
 export const CHROME_BROWSER_LABEL = "Chrome browser";
 
-/** What the pane last learned of the session's tabs, for the rail. */
-export interface ChromeBrowserTabsReport {
-  tabs: SavedChromeBrowserTab[];
-  /** The tab on screen, or the one the rail asked for while the host switches to it. */
-  shownTabId: string | null;
-  /** Whether the host opens and closes tabs; an older one leaves the rail one Chrome browser tab. */
-  tabControls: boolean;
+/** A new tab asked of the host that hasn't opened yet; the rail shows it meanwhile. */
+export interface OpeningChromeTab {
+  key: string;
+  /** A restored tab's last title; empty for a new one. */
+  title: string;
+  /** Shown once it opens, rather than the tab the host shows by then. */
+  show: boolean;
+  /** Taken off the rail before it opened; it closes once it does. */
+  cancelled: boolean;
+  /** A blank tab, which a further request for a blank tab joins. */
+  blank: boolean;
 }
+
+/** How a requested new tab ended. */
+export type ChromeNewTabResult =
+  { ok: true } | { ok: false; reason: "failed" | "unsupported" | "cancelled" };
 
 interface RailState {
   conversationId: string;
   open: boolean;
   /** Undefined until a host that opens and closes tabs lists them. */
-  tabs?: SavedChromeBrowserTab[];
-  /** The tab the rail asked for; null follows the host. */
-  selected: string | null;
+  tabs?: ChromeBrowserTab[];
+  /** The tab the host shows. */
+  shown: string | null;
+  /** The tab the user picked, until the host shows it or can't. */
+  pick: string | null;
+  /** Tabs closed here whose close the host hasn't carried out. */
   closing: string[];
+  opening: OpeningChromeTab[];
 }
 
 function readRailState(conversationId: string): RailState {
@@ -32,8 +50,10 @@ function readRailState(conversationId: string): RailState {
     conversationId,
     open: saved.chromeBrowserOpen === true,
     tabs: saved.chromeBrowserTabs,
-    selected: saved.selectedChromeBrowserTab ?? null,
+    shown: saved.shownChromeBrowserTab ?? null,
+    pick: null,
     closing: saved.closingChromeBrowserTabs ?? [],
+    opening: [],
   };
 }
 
@@ -42,18 +62,20 @@ function readRailState(conversationId: string): RailState {
  * connections, so tabs keep their place and new ones go at the end.
  */
 function inRailOrder(
-  previous: SavedChromeBrowserTab[] | undefined,
-  reported: SavedChromeBrowserTab[],
-): SavedChromeBrowserTab[] {
+  previous: ChromeBrowserTab[] | undefined,
+  reported: ChromeBrowserTab[],
+): ChromeBrowserTab[] {
   const place = new Map((previous ?? []).map((tab, index) => [tab.id, index]));
   const known = reported.filter((tab) => place.has(tab.id));
   known.sort((a, b) => (place.get(a.id) ?? 0) - (place.get(b.id) ?? 0));
   return [...known, ...reported.filter((tab) => !place.has(tab.id))];
 }
 
-function sameTabs(a: SavedChromeBrowserTab[] | undefined, b: SavedChromeBrowserTab[] | undefined) {
+function sameRail(a: RailState, b: RailState): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
+
+let lastOpeningKey = 0;
 
 /**
  * A session's Chrome browser in the workspace rail, remembered per session: whether it is
@@ -70,6 +92,8 @@ export function useChromeBrowserTab(conversationId: string) {
   // Commands in one event, such as Close all tabs, each build on the one before.
   const latestRef = useRef(current);
   if (latestRef.current.conversationId !== conversationId) latestRef.current = current;
+  // Who waits on each requested new tab, by opening key.
+  const waitersRef = useRef(new Map<string, ((result: ChromeNewTabResult) => void)[]>());
 
   const update = useCallback(
     (change: (previous: RailState) => RailState) => {
@@ -78,12 +102,12 @@ export function useChromeBrowserTab(conversationId: string) {
           ? latestRef.current
           : readRailState(conversationId);
       const next = change(previous);
-      if (next === previous) return;
+      if (next === previous || sameRail(next, previous)) return;
       latestRef.current = next;
       writeSessionWorkspaceState(conversationId, {
         chromeBrowserOpen: next.open,
         chromeBrowserTabs: next.tabs,
-        selectedChromeBrowserTab: next.selected,
+        shownChromeBrowserTab: next.shown,
         closingChromeBrowserTabs: next.closing,
       });
       setState(next);
@@ -91,79 +115,248 @@ export function useChromeBrowserTab(conversationId: string) {
     [conversationId],
   );
 
+  const settle = useCallback((results: [string, ChromeNewTabResult][]) => {
+    for (const [key, result] of results) {
+      const waiters = waitersRef.current.get(key) ?? [];
+      waitersRef.current.delete(key);
+      for (const waiter of waiters) waiter(result);
+    }
+  }, []);
+
   const setOpen = useCallback(
     (open: boolean) => update((previous) => ({ ...previous, open })),
     [update],
   );
   const select = useCallback(
-    (id: string | null) => update((previous) => ({ ...previous, selected: id })),
+    (id: string) =>
+      update((previous) => ({
+        ...previous,
+        pick: id,
+        opening: previous.opening.map((tab) => ({ ...tab, show: false })),
+      })),
     [update],
   );
-  /** Take the pane's latest list, which also settles closes the host has carried out. */
-  const applyReport = useCallback(
-    (report: ChromeBrowserTabsReport) =>
-      update((previous) => {
-        if (!report.tabControls) {
-          if (previous.tabs === undefined && previous.closing.length === 0) return previous;
-          return { ...previous, tabs: undefined, selected: null, closing: [] };
-        }
-        const tabs = inRailOrder(previous.tabs, report.tabs);
-        const listed = new Set(tabs.map((tab) => tab.id));
-        const closing = previous.closing.filter((id) => listed.has(id));
-        const selected =
-          report.shownTabId !== null && !closing.includes(report.shownTabId)
-            ? report.shownTabId
-            : previous.selected;
-        if (
-          sameTabs(previous.tabs, tabs) &&
-          selected === previous.selected &&
-          closing.length === previous.closing.length
-        ) {
-          return previous;
-        }
-        return { ...previous, tabs, selected, closing };
-      }),
-    [update],
-  );
+
   /**
-   * Take *id* off the rail until the host reports it gone. The tab after it, else before
-   * it, is selected next, as the host shows; closing the last closes the Chrome browser tab.
+   * Ask the host for a tab, blank or at *url*, shown once it opens. A blank one joins a
+   * blank one still opening, so repeated requests while the host is away open one tab.
+   */
+  const openTab = useCallback(
+    (
+      options: { url?: string; title?: string } = {},
+      onResult?: (result: ChromeNewTabResult) => void,
+    ) => {
+      let key = "";
+      let queued = false;
+      update((previous) => {
+        const joined =
+          options.url === undefined && previous.opening.find((tab) => tab.blank && !tab.cancelled);
+        key = joined ? joined.key : `opening-${++lastOpeningKey}`;
+        queued = !joined;
+        const opening = previous.opening.map((tab) => ({ ...tab, show: tab.key === key }));
+        return {
+          ...previous,
+          open: true,
+          pick: null,
+          opening: joined
+            ? opening
+            : [
+                ...opening,
+                {
+                  key,
+                  title: options.title ?? "",
+                  show: true,
+                  cancelled: false,
+                  blank: options.url === undefined,
+                },
+              ],
+        };
+      });
+      if (onResult) waitersRef.current.set(key, [...(waitersRef.current.get(key) ?? []), onResult]);
+      if (queued) queueChromeBrowserNewTab(conversationId, options.url);
+    },
+    [conversationId, update],
+  );
+
+  /**
+   * Take a tab off the rail until the host reports it gone. The tab before it, else after it,
+   * is shown next, as Browser pages do; closing the last closes the Chrome browser.
    */
   const close = useCallback(
-    (id: string) =>
+    (id: string) => {
       update((previous) => {
         const listed = (previous.tabs ?? []).filter((tab) => !previous.closing.includes(tab.id));
         const index = listed.findIndex((tab) => tab.id === id);
         if (index === -1) return previous;
-        const shownId = listed.find((tab) => tab.id === previous.selected)?.id ?? listed[0].id;
-        const selected =
-          shownId === id
-            ? (listed[index + 1]?.id ?? listed[index - 1]?.id ?? null)
-            : previous.selected;
+        let pick = previous.pick === id ? null : previous.pick;
+        if (highlightedTabId(previous) === id) {
+          pick = (listed[index - 1] ?? listed[index + 1])?.id ?? null;
+        }
+        const stillOpening = previous.opening.some((tab) => !tab.cancelled);
         return {
           ...previous,
-          open: previous.open && listed.length > 1,
-          selected,
+          open: previous.open && (listed.length > 1 || stillOpening),
+          pick,
           closing: [...previous.closing, id],
         };
-      }),
-    [update],
+      });
+      // Recorded first, so a live pane reads the close from the session's state.
+      wakeChromeBrowserPane(conversationId);
+    },
+    [conversationId, update],
+  );
+
+  /** Take a tab still opening off the rail; it closes once the host opens it. */
+  const cancelOpening = useCallback(
+    (key: string) => {
+      update((previous) => {
+        const opening = previous.opening.map((tab) =>
+          tab.key === key ? { ...tab, cancelled: true, show: false } : tab,
+        );
+        const listed = (previous.tabs ?? []).filter((tab) => !previous.closing.includes(tab.id));
+        const stillOpening = opening.some((tab) => !tab.cancelled);
+        return {
+          ...previous,
+          open: previous.open && (listed.length > 0 || stillOpening),
+          opening,
+        };
+      });
+      settle([[key, { ok: false, reason: "cancelled" }]]);
+    },
+    [settle, update],
+  );
+
+  /** The pane dropped the queued new tabs: the host can't take them. */
+  const dropOpening = useCallback(() => {
+    const dropped = latestRef.current.opening.map((tab) => tab.key);
+    update((previous) => ({ ...previous, opening: [] }));
+    settle(dropped.map((key) => [key, { ok: false, reason: "failed" }]));
+  }, [settle, update]);
+
+  /** Take the pane's report of the session's tabs. */
+  const applyReport = useCallback(
+    (report: ChromeBrowserTabsReport) => {
+      const results: [string, ChromeNewTabResult][] = [];
+      const restore: string[] = [];
+      let wake = false;
+      update((previous) => {
+        if (!report.tabControls) {
+          for (const tab of previous.opening)
+            results.push([tab.key, { ok: false, reason: "unsupported" }]);
+          return {
+            ...previous,
+            tabs: undefined,
+            shown: null,
+            pick: null,
+            closing: [],
+            opening: [],
+          };
+        }
+        let { opening, closing, pick } = previous;
+        const listed = new Set(report.tabs.map((tab) => tab.id));
+        // After a Stop or a Chrome restart the host has none of the saved tabs, so reopen them
+        // at their pages, as Browser pages restore, in place of the host's blank tab.
+        const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
+        if (
+          report.firstOfConnection &&
+          saved.length > 0 &&
+          !saved.some((tab) => listed.has(tab.id))
+        ) {
+          const restorable = saved.filter((tab) => isPersistableBrowserUrl(tab.url));
+          if (restorable.length > 0) {
+            opening = [
+              ...opening.map((tab) => ({ ...tab, show: false })),
+              ...restorable.map((tab) => ({
+                key: `opening-${++lastOpeningKey}`,
+                title: tab.title,
+                show: tab.id === previous.shown,
+                cancelled: false,
+                blank: false,
+              })),
+            ];
+            restore.push(...restorable.map((tab) => tab.url));
+            const blanks = report.tabs.filter((tab) => tab.url === "about:blank");
+            closing = [...closing, ...blanks.map((tab) => tab.id)];
+            wake = blanks.length > 0;
+          }
+        }
+        const [oldest, ...later] = opening;
+        if (report.openedTabId !== undefined && oldest !== undefined) {
+          opening = later;
+          if (oldest.cancelled) {
+            closing = [...closing, report.openedTabId];
+            wake = true;
+          } else {
+            if (oldest.show) pick = report.openedTabId;
+            results.push([oldest.key, { ok: true }]);
+          }
+        }
+        if (report.failed?.action === "new_tab" && opening.length > 0) {
+          results.push([opening[0].key, { ok: false, reason: "failed" }]);
+          opening = opening.slice(1);
+        }
+        const failedTab = report.failed?.tabId;
+        // The host kept a tab it couldn't close, so it goes back on the rail.
+        if (report.failed?.action === "close_tab" && failedTab !== undefined) {
+          closing = closing.filter((id) => id !== failedTab);
+        }
+        if (report.failed?.action === "select_tab" && failedTab === pick) pick = null;
+        closing = closing.filter((id) => listed.has(id));
+        // A pick is done once the host shows it, unless new tabs would still take its place.
+        if (
+          pick !== null &&
+          (!listed.has(pick) || (pick === report.shownTabId && opening.length === 0))
+        ) {
+          pick = null;
+        }
+        return {
+          ...previous,
+          tabs: inRailOrder(previous.tabs, report.tabs),
+          shown: report.shownTabId,
+          pick,
+          closing,
+          opening,
+        };
+      });
+      for (const url of restore) queueChromeBrowserNewTab(conversationId, url);
+      if (wake) wakeChromeBrowserPane(conversationId);
+      settle(results);
+    },
+    [conversationId, settle, update],
   );
 
   const tabs = current.tabs?.filter((tab) => !current.closing.includes(tab.id));
+  const opening = current.opening.filter((tab) => !tab.cancelled);
+  const highlighted = highlightedTabId(current);
   return {
     open: current.open,
     setOpen,
     /** The session's Chrome tabs, without those closing; undefined until a host lists them. */
     tabs,
-    /** The Chrome tab the rail shows as selected. */
-    selectedTabId: tabs?.find((tab) => tab.id === current.selected)?.id ?? tabs?.[0]?.id ?? null,
-    /** The tab the rail asked the pane to show; null follows the host. */
-    requestedTabId: current.selected,
-    /** Tabs closed here whose close the host hasn't carried out. */
-    closing: current.closing,
+    /** New tabs the host hasn't opened yet. */
+    opening,
+    /** The Chrome tab the rail shows as selected, or null while a new tab is. */
+    selectedTabId: highlighted,
+    /** The new tab the rail shows as selected, while it opens. */
+    selectedOpeningKey:
+      highlighted === null ? (opening.find((tab) => tab.show)?.key ?? null) : null,
+    /** The tab the user picked, for the pane to switch to; null keeps the host's. */
+    pickedTabId: current.pick,
     select,
-    applyReport,
+    openTab,
     close,
+    cancelOpening,
+    dropOpening,
+    applyReport,
   };
+}
+
+/** The Chrome tab the rail highlights: the user's pick, else a new tab opening, else the host's. */
+function highlightedTabId(state: RailState): string | null {
+  const tabs = (state.tabs ?? []).filter((tab) => !state.closing.includes(tab.id));
+  const listed = (id: string | null) => id !== null && tabs.some((tab) => tab.id === id);
+  if (listed(state.pick)) return state.pick;
+  if (state.opening.some((tab) => tab.show && !tab.cancelled)) return null;
+  if (listed(state.shown)) return state.shown;
+  return tabs[0]?.id ?? null;
 }

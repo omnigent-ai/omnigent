@@ -66,7 +66,7 @@ describe("sessionWorkspaceState", () => {
               { id: "t2", title: 7 },
               "not a tab",
             ],
-            selectedChromeBrowserTab: "t2",
+            shownChromeBrowserTab: "t2",
             closingChromeBrowserTabs: ["t3", 4, "t3"],
           },
         },
@@ -79,9 +79,48 @@ describe("sessionWorkspaceState", () => {
         { id: "t1", title: "Docs", url: "https://example.com/" },
         { id: "t2", title: "", url: "" },
       ],
-      selectedChromeBrowserTab: "t2",
+      shownChromeBrowserTab: "t2",
       closingChromeBrowserTabs: ["t3"],
     });
+  });
+
+  it("keeps no Chrome tab address that may carry a credential, on write as on read", () => {
+    writeSessionWorkspaceState("conv_chrome_write", {
+      chromeBrowserTabs: [
+        { id: "t1", title: "Docs", url: "https://example.com/docs" },
+        { id: "t2", title: "Signed in", url: "https://example.com/callback?access_token=x" },
+        { id: "t3", title: "Session", url: "https://example.com/app;jsessionid=abc" },
+        {
+          id: "t5",
+          title: "https://example.com/callback?code=synthetic",
+          url: "https://example.com/callback?code=synthetic",
+        },
+        { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
+        { id: "t4", title: "about:blank", url: "about:blank" },
+        ...Array.from({ length: 120 }, (_, index) => ({
+          id: `extra-${index}`,
+          title: "",
+          url: "https://example.org/",
+        })),
+      ],
+    });
+
+    const tabs = readSessionWorkspaceState("conv_chrome_write").chromeBrowserTabs ?? [];
+    expect(tabs.slice(0, 6).map((tab) => tab.url)).toEqual([
+      "https://example.com/docs",
+      "",
+      "",
+      "",
+      "https://example.org/plain",
+      "",
+    ]);
+    // Chrome titles an untitled page with its address; such a title is kept only if safe.
+    expect(tabs.slice(3, 5).map((tab) => tab.title)).toEqual(["", "https://example.org/plain"]);
+    expect(tabs).toHaveLength(100);
+    const stored = localStorage.getItem(STORAGE_KEY) ?? "";
+    expect(stored).not.toContain("access_token");
+    expect(stored).not.toContain("jsessionid");
+    expect(stored).not.toContain("code=synthetic");
   });
 
   it("remembers a selected GitHub tab", () => {

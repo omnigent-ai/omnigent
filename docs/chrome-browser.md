@@ -500,7 +500,9 @@ warning. Page addresses are never logged above debug level.
   a blank one.
 - Each Chrome tab is a tab in the workspace rail; the pane shows the one picked
   there. The rail refreshes the list while the Chrome browser is on screen, so
-  tabs opened meanwhile appear the next time it is. When the same Chrome is open in several windows, the last one
+  tabs opened meanwhile appear the next time it is. The rail remembers the tabs'
+  pages on this device, except addresses that may carry a credential: when the
+  host has none of them, as after the session was stopped, they reopen there. When the same Chrome is open in several windows, the last one
   resized sets the page size for all of them.
 - The picture is a stream of JPEG frames relayed through the server, so expect
   more delay than a local browser, growing with the distance to the host.

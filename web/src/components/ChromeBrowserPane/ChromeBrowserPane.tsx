@@ -26,19 +26,19 @@ import {
 } from "@/components/ui/select";
 import { useSessionLabel } from "@/hooks/useSessionLabel";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import {
+  type ChromeBrowserTabsReport,
+  onChromeBrowserRailRequest,
+  takeChromeBrowserNewTabs,
+} from "@/lib/chromeBrowserCommands";
 import { onChromeBrowserLinkQueued, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { readSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { openLinkOutsideChromeBrowser } from "@/lib/openLinkInApp";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { getSessionHost, isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 import { cn } from "@/lib/utils";
-import {
-  type ChromeBrowserTabCommand,
-  onChromeBrowserCommandQueued,
-  takeChromeBrowserCommands,
-} from "./chromeBrowserCommands";
-import type { ChromeBrowserTabsReport } from "./useChromeBrowserTab";
 import {
   ChromeBrowserSetupCard,
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
@@ -235,18 +235,44 @@ export interface ChromeBrowserPaneProps {
   /** Whether the pane is on screen; an inactive pane holds no connection. */
   active?: boolean;
   className?: string;
-  /** The tab the workspace rail selected; null keeps whatever the host shows. */
-  requestedTabId?: string | null;
-  /** Tabs closed from the rail that the host may still have open. */
-  closingTabIds?: readonly string[];
+  /** The tab the user picked in the workspace rail; null keeps whatever the host shows. */
+  pickedTabId?: string | null;
   /**
    * Hears the session's tabs once the host has said whether it opens and closes them. With
    * this set and a host that does, the rail shows the tabs, so the pane drops its tab picker.
+   * The pane then sends the rail's new tabs and the closes recorded in the session's state.
    */
   onTabsChange?: (report: ChromeBrowserTabsReport) => void;
+  /** The rail's queued new tabs were dropped: the host can't open them. */
+  onNewTabsDropped?: () => void;
 }
 
-const NO_CLOSING_TABS: readonly string[] = [];
+/** What one connection has told the host, and heard back, of the rail's requests. */
+interface RailConnection {
+  ready: boolean;
+  tabControls: boolean;
+  /** Whether the rail has heard this connection's first report. */
+  reported: boolean;
+  /** The pick sent to the host. */
+  pickSent: string | null;
+  closesSent: Set<string>;
+  /** Per new tab sent, oldest first: the tabs the session had when it was sent. */
+  newTabsAwaited: Set<string>[];
+  /** Tabs this connection's new tabs opened as. */
+  opened: Set<string>;
+}
+
+function newRailConnection(): RailConnection {
+  return {
+    ready: false,
+    tabControls: false,
+    reported: false,
+    pickSent: null,
+    closesSent: new Set(),
+    newTabsAwaited: [],
+    opened: new Set(),
+  };
+}
 
 function attachUrl(conversationId: string, readOnly: boolean, keyless: boolean): string {
   // Mirrors the terminal's routing: the socket must reach the replica holding the runner tunnel.
@@ -263,9 +289,9 @@ export function ChromeBrowserPane({
   readOnly = false,
   active = true,
   className,
-  requestedTabId = null,
-  closingTabIds = NO_CLOSING_TABS,
+  pickedTabId = null,
   onTabsChange,
+  onNewTabsDropped,
 }: ChromeBrowserPaneProps) {
   const info = useServerInfo();
   const [status, setStatus] = useState<Status>("connecting");
@@ -303,21 +329,15 @@ export function ChromeBrowserPane({
   const socketRef = useRef<WebSocket | null>(null);
   const addressBarRef = useRef<HTMLInputElement | null>(null);
   // Rail state the socket's handlers read without reconnecting when it changes.
-  const requestedTabRef = useRef(requestedTabId);
-  requestedTabRef.current = requestedTabId;
-  const closingTabsRef = useRef(closingTabIds);
-  closingTabsRef.current = closingTabIds;
+  const pickedTabRef = useRef(pickedTabId);
+  pickedTabRef.current = pickedTabId;
   const onTabsChangeRef = useRef(onTabsChange);
   onTabsChangeRef.current = onTabsChange;
+  const onNewTabsDroppedRef = useRef(onNewTabsDropped);
+  onNewTabsDroppedRef.current = onNewTabsDropped;
   const activeRef = useRef(active);
   activeRef.current = active;
-  // Per connection: whether `ready` arrived, the rail's pick sent to the host, the pick the
-  // host has reached or refused, and the closes sent.
-  const readyRef = useRef(false);
-  const tabControlsRef = useRef(false);
-  const selectSentRef = useRef<string | null>(null);
-  const selectSettledRef = useRef<string | null>(null);
-  const closesSentRef = useRef(new Set<string>());
+  const railRef = useRef(newRailConnection());
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const addressEditingRef = useRef(false);
@@ -366,70 +386,62 @@ export function ChromeBrowserPane({
     return true;
   }, []);
 
-  /** Tell the rail the session's tabs, keeping the rail's pick while the host switches to it. */
-  const reportTabs = useCallback(() => {
-    const state = browserRef.current;
-    if (!readyRef.current || state === null) return;
-    const requested = requestedTabRef.current;
-    const switching =
-      requested !== null &&
-      requested !== selectSettledRef.current &&
-      state.tabs.some((tab) => tab.id === requested);
-    onTabsChangeRef.current?.({
-      tabs: state.tabs,
-      shownTabId: switching ? requested : state.tabId,
-      tabControls: tabControlsRef.current,
-    });
+  /** Tell the rail the session's tabs, once the host has said whether it opens and closes them. */
+  const reportTabs = useCallback(
+    (news: Pick<ChromeBrowserTabsReport, "openedTabId" | "failed"> = {}) => {
+      const state = browserRef.current;
+      const rail = railRef.current;
+      if (!rail.ready || state === null) return;
+      const firstOfConnection = !rail.reported;
+      rail.reported = true;
+      onTabsChangeRef.current?.({
+        tabs: state.tabs,
+        shownTabId: state.tabId,
+        tabControls: rail.tabControls,
+        firstOfConnection,
+        ...news,
+      });
+    },
+    [],
+  );
+
+  /** Drop the rail's queued new tabs, which this host or viewer can't open. */
+  const dropNewTabs = useCallback(() => {
+    if (takeChromeBrowserNewTabs(sessionRef.current).length > 0) onNewTabsDroppedRef.current?.();
   }, []);
 
-  const sendRailCommand = useCallback(
-    (command: ChromeBrowserTabCommand) => {
-      if (command.type === "close_tab") {
-        if (closesSentRef.current.has(command.id)) return;
-        closesSentRef.current.add(command.id);
-        send(command);
-        return;
-      }
+  /** Send what the rail asked of the host: its pick, its new tabs, then its closes. */
+  const sendRailCommands = useCallback(() => {
+    const state = browserRef.current;
+    const rail = railRef.current;
+    if (!rail.ready || state === null || !onTabsChangeRef.current) return;
+    if (!liveRef.current || !rail.tabControls) {
+      dropNewTabs();
+      return;
+    }
+    const listed = (id: string) => state.tabs.some((tab) => tab.id === id);
+    const picked = pickedTabRef.current;
+    if (picked !== null && picked !== state.tabId && picked !== rail.pickSent && listed(picked)) {
+      rail.pickSent = picked;
+      send({ type: "select_tab", id: picked });
+    }
+    for (const { url } of takeChromeBrowserNewTabs(sessionRef.current)) {
+      rail.newTabsAwaited.push(new Set(state.tabs.map((tab) => tab.id)));
       userActionsRef.current += 1;
-      send(command.url === undefined ? { type: "new_tab" } : { type: "new_tab", url: command.url });
+      send(url === undefined ? { type: "new_tab" } : { type: "new_tab", url });
       // As in a new browser tab, the address bar takes the first keystrokes.
-      if (command.url === undefined && activeRef.current) {
+      if (url === undefined && activeRef.current) {
         setAddress("");
         addressBarRef.current?.focus();
       }
-    },
-    [send],
-  );
-
-  /** Send what the rail asked of the host: its pick, its closes and its new tabs. */
-  const sendRailCommands = useCallback(() => {
-    const state = browserRef.current;
-    if (!readyRef.current || !liveRef.current || state === null) return;
-    const requested = requestedTabRef.current;
-    if (
-      requested !== null &&
-      requested !== state.tabId &&
-      requested !== selectSentRef.current &&
-      requested !== selectSettledRef.current &&
-      state.tabs.some((tab) => tab.id === requested)
-    ) {
-      selectSentRef.current = requested;
-      send({ type: "select_tab", id: requested });
     }
-    if (!tabControlsRef.current) {
-      // An older host can't open or close tabs; what was asked of it is dropped.
-      takeChromeBrowserCommands(sessionRef.current);
-      return;
-    }
-    for (const id of closingTabsRef.current) {
-      if (closesSentRef.current.has(id)) continue;
-      closesSentRef.current.add(id);
+    const closing = readSessionWorkspaceState(sessionRef.current).closingChromeBrowserTabs ?? [];
+    for (const id of closing) {
+      if (rail.closesSent.has(id) || !listed(id)) continue;
+      rail.closesSent.add(id);
       send({ type: "close_tab", id });
     }
-    for (const command of takeChromeBrowserCommands(sessionRef.current)) {
-      sendRailCommand(command);
-    }
-  }, [send, sendRailCommand]);
+  }, [dropNewTabs, send]);
 
   const sendViewport = useCallback(() => {
     const { width, height } = stageSizeRef.current;
@@ -607,10 +619,7 @@ export function ChromeBrowserPane({
       socketRef.current = socket;
       drawnSequenceRef.current = 0;
       let ready = false;
-      readyRef.current = false;
-      selectSentRef.current = null;
-      selectSettledRef.current = null;
-      closesSentRef.current = new Set();
+      railRef.current = newRailConnection();
       // Keep the host's setup message across the attaches made while setup runs.
       if (!setupSeenRef.current) setProfile({ status: "ready" });
 
@@ -627,8 +636,8 @@ export function ChromeBrowserPane({
           setStatus("live");
           setViewOnly(message.readOnly);
           setTabControls(message.tabControls);
-          readyRef.current = true;
-          tabControlsRef.current = message.tabControls;
+          railRef.current.ready = true;
+          railRef.current.tabControls = message.tabControls;
           // The profile was reset on connect; the runner may have reported it before ready.
           sendViewport();
           liveRef.current = !message.readOnly;
@@ -650,15 +659,21 @@ export function ChromeBrowserPane({
           }
           setBrowser(message.state);
           if (!addressEditingRef.current) setAddress(shownAddress(message.state.url));
-          const requested = requestedTabRef.current;
+          // The rail's oldest new tab has opened once the host shows a tab it didn't have.
+          const rail = railRef.current;
+          const shownId = message.state.tabId;
+          let openedTabId: string | undefined;
           if (
-            requested !== null &&
-            (message.state.tabId === requested ||
-              !message.state.tabs.some((tab) => tab.id === requested))
+            shownId !== null &&
+            rail.newTabsAwaited.length > 0 &&
+            !rail.newTabsAwaited[0].has(shownId) &&
+            !rail.opened.has(shownId)
           ) {
-            selectSettledRef.current = requested;
+            rail.newTabsAwaited.shift();
+            rail.opened.add(shownId);
+            openedTabId = shownId;
           }
-          reportTabs();
+          reportTabs(openedTabId === undefined ? {} : { openedTabId });
           sendRailCommands();
         } else if (message.type === "profile") {
           setProfile(message.profile);
@@ -682,10 +697,16 @@ export function ChromeBrowserPane({
           }
         } else {
           setNotice(message.message);
-          // A refused switch leaves the host where it was; the rail follows it there.
-          if (selectSentRef.current !== null) {
-            selectSettledRef.current = selectSentRef.current;
-            reportTabs();
+          const { failed } = message;
+          if (failed !== undefined) {
+            const rail = railRef.current;
+            if (failed.action === "new_tab") rail.newTabsAwaited.shift();
+            // The rail may ask again: for a close, once the user closes the tab again.
+            if (failed.action === "close_tab" && failed.tabId) rail.closesSent.delete(failed.tabId);
+            if (failed.action === "select_tab" && failed.tabId === rail.pickSent) {
+              rail.pickSent = null;
+            }
+            reportTabs({ failed });
           }
         }
       });
@@ -698,6 +719,7 @@ export function ChromeBrowserPane({
           if (keyless) {
             fallBackFromLink();
             setStatus("unroutable");
+            dropNewTabs();
             return;
           }
           keyless = true;
@@ -730,6 +752,8 @@ export function ChromeBrowserPane({
         }
         if (stopReason !== null) {
           setStatus(stopReason);
+          // This pane won't connect again, so nothing it waits to send will go.
+          dropNewTabs();
           return;
         }
         failedAttempts += 1;
@@ -765,14 +789,17 @@ export function ChromeBrowserPane({
     openLinkHere,
     reportTabs,
     sendRailCommands,
+    dropNewTabs,
   ]);
 
-  // The rail's pick or closes changed, or it queued a command: send them if live.
+  // A new pick is a new request, even of a tab the host refused before.
   useEffect(() => {
+    railRef.current.pickSent = null;
     sendRailCommands();
-  }, [requestedTabId, closingTabIds, sendRailCommands]);
+  }, [pickedTabId, sendRailCommands]);
+  // The rail asked for a new tab or recorded a close: a live pane sends it now.
   useEffect(
-    () => onChromeBrowserCommandQueued(conversationId, sendRailCommands),
+    () => onChromeBrowserRailRequest(conversationId, sendRailCommands),
     [conversationId, sendRailCommands],
   );
 
