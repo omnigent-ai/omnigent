@@ -38,7 +38,12 @@ import {
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
   SETUP_NOT_SUPPORTED_TEXT,
 } from "./ChromeBrowserSetupCard";
-import { ChromeBrowserAddSignInsDialog } from "./ChromeBrowserAddSignInsDialog";
+import { ChromeBrowserAddSignInsDialog, type SignInMethod } from "./ChromeBrowserAddSignInsDialog";
+import {
+  CopyingSignInsCard,
+  CopyRefusedCard,
+  CopySignInsBanner,
+} from "./ChromeBrowserCopyFromChrome";
 import {
   decodeFrame,
   fitPage,
@@ -61,9 +66,12 @@ import {
 } from "./chromeBrowserProtocol";
 import {
   type ChromeBrowserSetupResult,
+  type CopySignInsResult,
   cancelChromeBrowserSetup,
-  chromeBrowserSignInAvailable,
+  chromeBrowserMenuOptions,
+  copySignIns,
   getChromeBrowserSetup,
+  previewCopySignIns,
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
@@ -109,6 +117,12 @@ interface SignInFailure {
   message: string;
   startUrl: string;
 }
+
+/** A copy of cookies started from this pane: running, or how it ended. */
+type CopyState =
+  | { kind: "copying" }
+  | { kind: "copied"; result: CopySignInsResult }
+  | { kind: "refused"; result: CopySignInsResult };
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -243,6 +257,13 @@ export function ChromeBrowserPane({
   const [signInOpen, setSignInOpen] = useState(false);
   // A failed setup started from the Add sign-ins dialog; without a setting the runner shows none.
   const [signInFailure, setSignInFailure] = useState<SignInFailure | null>(null);
+  // Whether the host can copy sign-ins from the owner's everyday Chrome, asked with the above.
+  const [copySignInsAvailable, setCopySignInsAvailable] = useState(false);
+  // The "Add sign-ins…" choice picked when the dialog opens; the first offered when null.
+  const [signInMethod, setSignInMethod] = useState<SignInMethod | null>(null);
+  // What the dialog's copy would use, or why it can't run; null while the host is asked.
+  const [copyPreview, setCopyPreview] = useState<CopySignInsResult | null>(null);
+  const [copyState, setCopyState] = useState<CopyState | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -332,6 +353,10 @@ export function ChromeBrowserPane({
     setSignInAvailable(false);
     setSignInOpen(false);
     setSignInFailure(null);
+    setCopySignInsAvailable(false);
+    setSignInMethod(null);
+    setCopyPreview(null);
+    setCopyState(null);
     setSetupBusy(false);
     setSetupError(null);
     setSetupNotSupported(false);
@@ -623,9 +648,11 @@ export function ChromeBrowserPane({
   useEffect(() => {
     if (!canAskSignIn) return;
     const session = conversationId;
-    void chromeBrowserSignInAvailable(session).then((available) => {
+    void chromeBrowserMenuOptions(session).then((options) => {
       // No answer (offline, timeout) keeps what's known; the next connection asks again.
-      if (sessionRef.current === session && available !== null) setSignInAvailable(available);
+      if (sessionRef.current !== session || options === null) return;
+      setSignInAvailable(options.signIn);
+      setCopySignInsAvailable(options.copySignIns);
     });
   }, [canAskSignIn, conversationId]);
 
@@ -634,8 +661,10 @@ export function ChromeBrowserPane({
     (signInFailure !== null && status === "live" && !viewOnly
       ? { status: "setup_failed", message: signInFailure.message }
       : null);
+  // A copy shows its own card while it runs or after it was refused.
+  const copyCovers = copyState !== null && copyState.kind !== "copied";
   // The card hides the page, so input must not reach it.
-  const interactive = status === "live" && !viewOnly && cardProfile === null;
+  const interactive = status === "live" && !viewOnly && cardProfile === null && !copyCovers;
 
   // Move focus off the hidden page onto the card, unless the user is typing elsewhere.
   const cardStatus = cardProfile?.status ?? null;
@@ -829,6 +858,29 @@ export function ChromeBrowserPane({
     if (await startSetup(startUrl)) setSignInOpen(false);
   };
 
+  const openAddSignIns = (method: SignInMethod | null = null) => {
+    const session = conversationId;
+    setSetupError(null);
+    setSignInMethod(method);
+    setSignInOpen(true);
+    setCopyPreview(null);
+    // Reads only Chrome's Local State on the host; the Keychain waits for the copy itself.
+    if (copySignInsAvailable) {
+      void previewCopySignIns(session).then((preview) => {
+        if (sessionRef.current === session) setCopyPreview(preview);
+      });
+    }
+  };
+
+  const copySignInsHere = async (domains: string[]) => {
+    const session = conversationId;
+    setSignInOpen(false);
+    setCopyState({ kind: "copying" });
+    const result = await copySignIns(session, domains);
+    if (sessionRef.current !== session) return;
+    setCopyState(result.status === "ok" ? { kind: "copied", result } : { kind: "refused", result });
+  };
+
   const cancelSetup = async () => {
     const session = conversationId;
     setSetupBusy(true);
@@ -965,17 +1017,19 @@ export function ChromeBrowserPane({
                 </button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {signInAvailable && status === "live" && (
+                {(signInAvailable || copySignInsAvailable) && status === "live" && (
                   <DropdownMenuItem
-                    onSelect={() => {
-                      setSetupError(null);
-                      setSignInOpen(true);
-                    }}
+                    onSelect={() => openAddSignIns()}
+                    disabled={copyState?.kind === "copying"}
                   >
                     Add sign-ins…
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuItem variant="destructive" onSelect={() => setResetConfirmOpen(true)}>
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => setResetConfirmOpen(true)}
+                  disabled={copyState?.kind === "copying"}
+                >
                   Reset browser…
                 </DropdownMenuItem>
               </DropdownMenuContent>
@@ -991,7 +1045,12 @@ export function ChromeBrowserPane({
         currentUrl={browser?.url ?? ""}
         busy={setupBusy}
         error={setupError}
+        windowAvailable={signInAvailable}
+        copyAvailable={copySignInsAvailable}
+        initialMethod={signInMethod ?? undefined}
+        copyPreview={copyPreview}
         onOpenWindow={(startUrl) => void signIn(startUrl)}
+        onCopy={(domains) => void copySignInsHere(domains)}
       />
       <Dialog
         open={resetConfirmOpen && !viewOnly}
@@ -1038,6 +1097,9 @@ export function ChromeBrowserPane({
           {notice}
         </p>
       )}
+      {copyState?.kind === "copied" && (
+        <CopySignInsBanner result={copyState.result} onDismiss={() => setCopyState(null)} />
+      )}
       <div
         ref={stageRef}
         className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-muted"
@@ -1070,7 +1132,22 @@ export function ChromeBrowserPane({
             <p role="status">{profileMessage}</p>
           </div>
         )}
-        {cardProfile !== null && (
+        {copyState?.kind === "copying" && !viewOnly && <CopyingSignInsCard />}
+        {copyState?.kind === "refused" && !viewOnly && (
+          <CopyRefusedCard
+            result={copyState.result}
+            onDone={() => setCopyState(null)}
+            onUseWindow={
+              signInAvailable
+                ? () => {
+                    setCopyState(null);
+                    openAddSignIns("window");
+                  }
+                : undefined
+            }
+          />
+        )}
+        {cardProfile !== null && !copyCovers && (
           <ChromeBrowserSetupCard
             profile={cardProfile}
             startedHere={startedHere}

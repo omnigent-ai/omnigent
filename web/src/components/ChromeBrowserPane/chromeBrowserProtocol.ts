@@ -328,3 +328,35 @@ export function navigableStartUrl(raw: string): string | null {
   if (!parsed.host) return null;
   return parsed.href.length > MAX_START_URL_CHARS ? null : parsed.href;
 }
+
+// A bare domain: letters, digits and hyphens in dot-separated labels, at least two of them.
+const SITE_PATTERN =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+/**
+ * The site a typed or pasted entry names for copying cookies: a bare lowercase domain. A pasted
+ * address is trimmed to its host; null when the entry isn't a site, such as a wildcard or a
+ * top-level domain alone. The host checks each site again and has the last word.
+ */
+export function signInSite(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_START_URL_CHARS || trimmed.includes("*")) {
+    return null;
+  }
+  let host: string;
+  try {
+    const parsed = new URL(
+      /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`,
+    );
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  } catch {
+    return null;
+  }
+  return host === "localhost" || SITE_PATTERN.test(host) ? host : null;
+}
+
+/** The site of the page at *url*, to suggest copying its sign-ins; null for non-web pages. */
+export function pageSite(url: string): string | null {
+  return /^https?:\/\//i.test(url.trim()) ? signInSite(url) : null;
+}

@@ -29,6 +29,47 @@ export interface ChromeBrowserSetupResult {
   signInAvailable?: boolean;
   /** The started setup ends when its window closes signed in. */
   closeWhenDone?: boolean;
+  /** The host can copy cookies from the owner's everyday Chrome. */
+  copySignInsAvailable?: boolean;
+}
+
+/** What the session's host offers in the Chrome browser menu. */
+export interface ChromeBrowserMenuOptions {
+  signIn: boolean;
+  copySignIns: boolean;
+}
+
+/** The `status` the copy route answers, or `error` when the call itself failed. */
+export type CopySignInsStatus =
+  | "ok"
+  | "refused"
+  | "busy"
+  | "invalid"
+  | "unavailable"
+  | "failed"
+  | "not_supported"
+  | "offline"
+  | "error";
+
+export interface CopySignInsResult {
+  status: CopySignInsStatus;
+  error?: string;
+  /** For `refused`: `unsupported_platform`, `no_source`, `keychain_denied`, `keychain_timeout`… */
+  reason?: string;
+  /** Cookies the host's Chrome holds after the copy. */
+  copied: number;
+  /** The sites copied; for a preview, the sites the host's setting lists. */
+  domains: string[];
+  /** Listed sites with a cookie the host's Chrome now holds. */
+  domainsCopied: string[];
+  /** Listed sites the everyday Chrome had no cookies for. */
+  domainsWithoutCookies: string[];
+  /** Listed sites with a cookie the host's Chrome didn't keep. */
+  domainsRejected: string[];
+  /** Cookies that couldn't be decrypted, so weren't copied. */
+  skipped: number;
+  /** The everyday Chrome profile's name. */
+  sourceProfile?: string;
 }
 
 export const UNREACHABLE = "Couldn't reach the server. Try again.";
@@ -55,12 +96,13 @@ function setupPath(sessionId: string, action: string): string {
   return `/v1/sessions/${encodeURIComponent(sessionId)}/resources/chrome_browser/${action}`;
 }
 
-async function callSetupRoute(
+/** Call a setup route; its JSON fields and HTTP status, or null when it couldn't be reached. */
+async function fetchSetupRoute(
   sessionId: string,
   action: string,
   method: "GET" | "POST",
   payload?: Record<string, unknown>,
-): Promise<ChromeBrowserSetupResult> {
+): Promise<{ fields: Record<string, unknown>; httpStatus: number } | null> {
   let response: Response;
   try {
     response = await authenticatedFetch(
@@ -74,18 +116,30 @@ async function callSetupRoute(
           },
     );
   } catch {
-    return { status: "error", error: UNREACHABLE };
+    return null;
   }
   // The routes answer JSON with a `status` even when refusing; anything else is a server error.
   const body: unknown = await response.json().catch(() => null);
   const fields = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  return { fields, httpStatus: response.status };
+}
+
+async function callSetupRoute(
+  sessionId: string,
+  action: string,
+  method: "GET" | "POST",
+  payload?: Record<string, unknown>,
+): Promise<ChromeBrowserSetupResult> {
+  const reply = await fetchSetupRoute(sessionId, action, method, payload);
+  if (reply === null) return { status: "error", error: UNREACHABLE };
+  const { fields, httpStatus } = reply;
   const result: ChromeBrowserSetupResult = {
     status:
       typeof fields.status === "string" ? (fields.status as ChromeBrowserSetupStatus) : "error",
   };
   // A running setup's `message` is progress, not a refusal, so only `error` is read here.
   if (result.status === "error" || (typeof fields.error === "string" && fields.error)) {
-    result.error = errorText(fields, response.status);
+    result.error = errorText(fields, httpStatus);
   }
   if (typeof fields.started_by_session === "string" && fields.started_by_session) {
     result.startedBySession = fields.started_by_session;
@@ -95,6 +149,54 @@ async function callSetupRoute(
   }
   if (fields.sign_in_available === true) result.signInAvailable = true;
   if (fields.close_when_done === true) result.closeWhenDone = true;
+  if (fields.copy_sign_ins_available === true) result.copySignInsAvailable = true;
+  return result;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
+async function callCopyRoute(
+  sessionId: string,
+  method: "GET" | "POST",
+  payload?: Record<string, unknown>,
+): Promise<CopySignInsResult> {
+  const reply = await fetchSetupRoute(sessionId, "copy_sign_ins", method, payload);
+  if (reply === null) {
+    return {
+      status: "error",
+      error: UNREACHABLE,
+      copied: 0,
+      domains: [],
+      domainsCopied: [],
+      domainsWithoutCookies: [],
+      domainsRejected: [],
+      skipped: 0,
+    };
+  }
+  const { fields, httpStatus } = reply;
+  const result: CopySignInsResult = {
+    status: typeof fields.status === "string" ? (fields.status as CopySignInsStatus) : "error",
+    copied: typeof fields.copied === "number" ? fields.copied : 0,
+    domains: stringList(fields.domains),
+    domainsCopied: stringList(fields.domains_copied),
+    domainsWithoutCookies: stringList(fields.domains_without_cookies),
+    domainsRejected: stringList(fields.domains_rejected),
+    skipped: typeof fields.skipped === "number" ? fields.skipped : 0,
+  };
+  if (result.status === "error" || (typeof fields.error === "string" && fields.error)) {
+    result.error =
+      httpStatus === 504
+        ? "The server stopped waiting, but the host may still be finishing the copy. Check the page in a moment."
+        : errorText(fields, httpStatus);
+  }
+  if (typeof fields.reason === "string" && fields.reason) result.reason = fields.reason;
+  if (typeof fields.source_profile === "string" && fields.source_profile) {
+    result.sourceProfile = fields.source_profile;
+  }
   return result;
 }
 
@@ -132,6 +234,33 @@ export async function chromeBrowserSignInAvailable(sessionId: string): Promise<b
     return false;
   }
   return NO_SIGN_IN_STATUSES.has(result.status) ? false : null;
+}
+
+/**
+ * Which "Add sign-ins…" choices the host offers: a Chrome window, and copying from Chrome; null
+ * when it couldn't be told, as for chromeBrowserSignInAvailable.
+ */
+export async function chromeBrowserMenuOptions(
+  sessionId: string,
+): Promise<ChromeBrowserMenuOptions | null> {
+  const setup = await callSetupRoute(sessionId, "setup", "GET");
+  const answered =
+    setup.status === "running" || setup.status === "idle" || setup.status === "failed";
+  if (!answered && !NO_SIGN_IN_STATUSES.has(setup.status)) return null;
+  return {
+    signIn: setup.signInAvailable === true,
+    copySignIns: setup.copySignInsAvailable === true,
+  };
+}
+
+/** What a copy would use: the everyday Chrome profile and the host's sites, or why it can't run. */
+export function previewCopySignIns(sessionId: string): Promise<CopySignInsResult> {
+  return callCopyRoute(sessionId, "GET");
+}
+
+/** Copy the cookies of *domains* from the owner's everyday Chrome into the running browser. */
+export function copySignIns(sessionId: string, domains: string[]): Promise<CopySignInsResult> {
+  return callCopyRoute(sessionId, "POST", { domains });
 }
 
 /** The host's setup state: `running`, `idle` or `failed`, read from the host. */

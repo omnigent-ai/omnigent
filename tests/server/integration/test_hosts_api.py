@@ -16,6 +16,7 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
@@ -468,21 +469,35 @@ async def test_connect_requests_accounts_only_when_enabled_and_supported(
         assert isinstance(decode_host_frame(output["text"]), HostProbeAccountsFrame)
 
 
+_DOMAINS_ONLY_SETTING = ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])
+
+
 @pytest.mark.parametrize(
     ("capabilities", "has_setting", "expects_settings"),
     [
         ([CAP_CHROME_PROFILE_SETUP], True, True),
         ([], True, False),
         ([CAP_CHROME_PROFILE_SETUP], False, False),
+        ([CAP_CHROME_PROFILE_SETUP, CAP_CHROME_COPY_SIGN_INS], "domains_only", True),
+        # A host that predates copy_sign_in_domains would read it as invalid.
+        ([CAP_CHROME_PROFILE_SETUP], "domains_only", False),
     ],
-    ids=["current-host", "older-host", "no-server-setting"],
+    ids=[
+        "current-host",
+        "older-host",
+        "no-server-setting",
+        "domains-only-copy-host",
+        "domains-only-older-host",
+    ],
 )
 async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
-    db_uri: str, capabilities: list[str], has_setting: bool, expects_settings: bool
+    db_uri: str, capabilities: list[str], has_setting: bool | str, expects_settings: bool
 ) -> None:
     """An older host, or a server without a setting, sends no frame; hosts keep their own."""
     setting = (
-        ChromeBrowserProfileSetup(
+        _DOMAINS_ONLY_SETTING
+        if has_setting == "domains_only"
+        else ChromeBrowserProfileSetup(
             setup_start_url="https://sso.example.com/start",
             needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
         )

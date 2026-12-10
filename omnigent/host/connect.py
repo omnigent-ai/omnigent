@@ -83,6 +83,8 @@ from omnigent.host.frames import (
     SERVER_CAP_DISK_STATUS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeCopySignInsFrame,
+    HostChromeCopySignInsResultFrame,
     HostChromeProfileResetFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelFrame,
@@ -284,6 +286,7 @@ from omnigent.version import VERSION
 if TYPE_CHECKING:
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
+    from omnigent.host.chrome_sign_in_copy import SignInCopier
     from omnigent.host.mcp_tools import HostMcpTools
     from omnigent.host.workspace_binding import WorkspaceSocketBinding
     from omnigent.host.workspace_service import WorkspaceSocket
@@ -1444,6 +1447,7 @@ class HostProcess:
         """
         self._chrome_browser = chrome_browser
         self._chrome_profile_setup: ChromeProfileSetup | None = None
+        self._chrome_sign_in_copier: SignInCopier | None = None
         if chrome_browser is not None:
             from omnigent.host.chrome_profile_setup import ChromeProfileSetup
 
@@ -1451,6 +1455,18 @@ class HostProcess:
                 chrome_browser,
                 setting=self._current_chrome_profile_setup,
                 on_completed=self._report_chrome_profile_setup,
+                copying=lambda: (
+                    self._chrome_sign_in_copier is not None and self._chrome_sign_in_copier.copying
+                ),
+            )
+        if chrome_browser is not None and self._chrome_profile_setup is not None:
+            from omnigent.host.chrome_sign_in_copy import SignInCopier
+
+            setup = self._chrome_profile_setup
+            self._chrome_sign_in_copier = SignInCopier(
+                chrome_browser,
+                setting=self._current_copy_sign_in_domains,
+                busy=lambda: setup.busy,
             )
         self._identity = identity
         self._server_url = server_url.rstrip("/")
@@ -2384,12 +2400,20 @@ class HostProcess:
             inference_config=frame.inference_config,
             session_env=session_env,
         )
-        if self._chrome_profile_setup_json is not None:
+        # Only a setting with a sign-in start page guides the runner; one that just
+        # lists sites to copy never replaces the next one down.
+        server_setting = (
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None
+        )
+        saved_setting = self._saved_chrome_profile_setup
+        if self._chrome_profile_setup_json is not None and (
+            server_setting is None or server_setting.guides_sign_in
+        ):
             env[CHROME_BROWSER_PROFILE_SETUP_ENV] = self._chrome_profile_setup_json
-        elif self._saved_chrome_profile_setup is not None:
-            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = json.dumps(
-                self._saved_chrome_profile_setup.to_json_object()
-            )
+        elif saved_setting is not None and saved_setting.guides_sign_in:
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = json.dumps(saved_setting.to_json_object())
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -3996,13 +4020,37 @@ class HostProcess:
             harness_accounts=accounts,
         )
 
+    def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
+        """The server's profile setup setting, the host's saved one, then its env's."""
+        candidates = [
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None,
+            self._saved_chrome_profile_setup,
+            configured_profile_setup(),
+        ]
+        return [setting for setting in candidates if setting is not None]
+
     def _current_chrome_profile_setup(self) -> ChromeBrowserProfileSetup | None:
-        """The server's profile setup setting, else the host's saved one, else its env's."""
-        if self._chrome_profile_setup_json is not None:
-            return parse_profile_setup(self._chrome_profile_setup_json)
-        if self._saved_chrome_profile_setup is not None:
-            return self._saved_chrome_profile_setup
-        return configured_profile_setup()
+        """The first profile setup setting with a sign-in start page.
+
+        A setting that only lists sites to copy doesn't replace a guided one below it.
+        """
+        return next(
+            (setting for setting in self._chrome_profile_setups() if setting.guides_sign_in),
+            None,
+        )
+
+    def _current_copy_sign_in_domains(self) -> tuple[str, ...]:
+        """The copy sites of the first profile setup setting that lists any."""
+        return next(
+            (
+                tuple(setting.copy_sign_in_domains)
+                for setting in self._chrome_profile_setups()
+                if setting.copy_sign_in_domains
+            ),
+            (),
+        )
 
     async def _handle_chrome_profile_setup_config(
         self, frame: HostChromeProfileSetupConfigFrame
@@ -4129,6 +4177,37 @@ class HostProcess:
         status, error = await setup.reset(frame.session_id)
         return HostChromeProfileResetResultFrame(
             request_id=frame.request_id, status=status, error=error
+        )
+
+    async def _handle_chrome_copy_sign_ins(
+        self, frame: HostChromeCopySignInsFrame
+    ) -> HostChromeCopySignInsResultFrame:
+        """Copy the owner's cookies from their everyday Chrome, or preview the copy."""
+        copier = self._chrome_sign_in_copier
+        if copier is None:
+            return HostChromeCopySignInsResultFrame(
+                request_id=frame.request_id,
+                status="unavailable",
+                error=(
+                    "This host doesn't own its Chrome, so it can't copy cookies into it. Turn "
+                    "host-owned Chrome on with `omnigent host --chrome-browser`."
+                ),
+            )
+        result = await (
+            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+        )
+        return HostChromeCopySignInsResultFrame(
+            request_id=frame.request_id,
+            status=result.status,
+            error=result.error,
+            reason=result.reason,
+            copied=result.copied,
+            domains=list(result.domains),
+            domains_copied=list(result.domains_copied),
+            domains_without_cookies=list(result.domains_without_cookies),
+            domains_rejected=list(result.domains_rejected),
+            skipped=result.skipped,
+            source_profile=result.source_profile,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -6870,6 +6949,10 @@ class HostProcess:
         elif isinstance(frame, HostChromeProfileSetupConfigFrame):
             await self._send_text(
                 ws, self._encode_frame(await self._handle_chrome_profile_setup_config(frame))
+            )
+        elif isinstance(frame, HostChromeCopySignInsFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_copy_sign_ins(frame))
             )
         elif isinstance(
             frame,

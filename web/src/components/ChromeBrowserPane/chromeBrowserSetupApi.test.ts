@@ -2,8 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "@/lib/identity";
 import {
   cancelChromeBrowserSetup,
+  chromeBrowserMenuOptions,
   chromeBrowserSignInAvailable,
+  copySignIns,
   getChromeBrowserSetup,
+  previewCopySignIns,
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
@@ -149,5 +152,72 @@ describe("chromeBrowserSetupApi", () => {
     expect(await chromeBrowserSignInAvailable("conv_1")).toBeNull();
     answer(504, { detail: "host did not report Chrome browser setup within 15s" });
     expect(await chromeBrowserSignInAvailable("conv_1")).toBeNull();
+  });
+
+  it("reads which menu items the host offers", async () => {
+    answer(200, { status: "idle", sign_in_available: true, copy_sign_ins_available: true });
+    expect(await chromeBrowserMenuOptions("conv_1")).toEqual({ signIn: true, copySignIns: true });
+    answer(200, { status: "idle" });
+    expect(await chromeBrowserMenuOptions("conv_1")).toEqual({ signIn: false, copySignIns: false });
+  });
+
+  it("previews and copies sign-ins on the session's host", async () => {
+    answer(200, { status: "ok", domains: ["example.com"], source_profile: "Work", copied: 0 });
+    expect(await previewCopySignIns("conv 1")).toEqual({
+      status: "ok",
+      copied: 0,
+      domains: ["example.com"],
+      domainsCopied: [],
+      domainsWithoutCookies: [],
+      domainsRejected: [],
+      skipped: 0,
+      sourceProfile: "Work",
+    });
+    answer(200, {
+      status: "ok",
+      copied: 4,
+      domains: ["example.com", "absent.test"],
+      domains_without_cookies: ["absent.test"],
+      domains_rejected: ["strict.test"],
+      skipped: 1,
+    });
+    expect(await copySignIns("conv 1", ["example.com", "absent.test"])).toMatchObject({
+      status: "ok",
+      copied: 4,
+      domainsWithoutCookies: ["absent.test"],
+      domainsRejected: ["strict.test"],
+      skipped: 1,
+    });
+
+    expect(vi.mocked(authenticatedFetch).mock.calls).toEqual([
+      ["/v1/sessions/conv%201/resources/chrome_browser/copy_sign_ins", { method: "GET" }],
+      [
+        "/v1/sessions/conv%201/resources/chrome_browser/copy_sign_ins",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ domains: ["example.com", "absent.test"] }),
+        },
+      ],
+    ]);
+  });
+
+  it("reads a refused or failed copy", async () => {
+    answer(502, { status: "failed", error: "Chrome stopped answering.", copied: 1, skipped: 0 });
+    expect(await copySignIns("conv_1", ["example.com"])).toEqual({
+      status: "failed",
+      error: "Chrome stopped answering.",
+      copied: 1,
+      domains: [],
+      domainsCopied: [],
+      domainsWithoutCookies: [],
+      domainsRejected: [],
+      skipped: 0,
+    });
+    answer(409, { status: "refused", reason: "no_source", error: "No Chrome to copy from." });
+    expect(await previewCopySignIns("conv_1")).toMatchObject({
+      status: "refused",
+      reason: "no_source",
+    });
   });
 });

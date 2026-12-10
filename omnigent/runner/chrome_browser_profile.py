@@ -23,7 +23,14 @@ from pathlib import Path
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from omnigent.runner.chrome_browser_state import (
     SETUP_FAILED,
@@ -50,6 +57,75 @@ _MATCH_FIELDS: Final[dict[str, str]] = {
     "needs_setup_match": "needs_setup_patterns",
     "first_setup_match": "first_setup_patterns",
 }
+_MAX_COPY_SIGN_IN_DOMAINS: Final[int] = 50
+_DOMAIN_LABEL: Final[re.Pattern[str]] = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SINGLE_LABEL_DOMAINS: Final[frozenset[str]] = frozenset({"localhost"})
+# Common shared suffixes, under which unrelated sites live. Not the whole public
+# suffix list: a typo here would copy every site under the suffix.
+_SHARED_SUFFIXES: Final[frozenset[str]] = frozenset(
+    {
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "co.nz", "org.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "co.kr", "or.kr",
+        "co.in", "net.in", "org.in", "co.za", "org.za", "co.il", "org.il",
+        "com.br", "net.br", "org.br", "com.cn", "net.cn", "org.cn", "com.mx",
+        "com.sg", "com.hk", "com.tw", "com.tr", "com.ar", "com.co", "com.my",
+        "github.io", "gitlab.io", "herokuapp.com", "appspot.com", "blogspot.com",
+        "azurewebsites.net", "cloudfront.net", "firebaseapp.com", "web.app",
+        "netlify.app", "vercel.app", "pages.dev", "workers.dev", "s3.amazonaws.com",
+    }
+)  # fmt: skip
+
+
+def normalize_sign_in_domain(value: str) -> str:
+    """Return *value* as a lowercase bare domain, like ``example.com``.
+
+    A domain stands for itself and its subdomains when cookies are copied, so
+    it takes no scheme, port, path or wildcard. It must have at least two
+    labels (``localhost`` aside), so copying can't take a whole top-level
+    domain like ``com``, and isn't one of a few common shared suffixes such as
+    ``co.uk`` or ``github.io``. An IPv4 address must be complete, since it matches
+    only itself. Names are encoded as Chrome stores them (UTS #46).
+
+    :raises ValueError: If *value* isn't a bare domain.
+    """
+    domain = value.strip().lower()
+    if not domain:
+        raise ValueError("a domain is empty")
+    if any(mark in domain for mark in ("://", "/", "*", ":", "@", "?", "#")) or any(
+        char.isspace() for char in domain
+    ):
+        raise ValueError(f"{domain!r} isn't a bare domain like example.com")
+    # From httpx, a core dependency; Chrome encodes names the same way (UTS #46).
+    import idna
+
+    try:
+        domain = idna.encode(domain, uts46=True).decode("ascii")
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ValueError(f"{domain!r} isn't a valid domain") from exc
+    labels = domain.split(".")
+    if all(label.isdigit() for label in labels) and (
+        len(labels) != 4 or any(int(label) > 255 for label in labels)
+    ):
+        raise ValueError(f"{domain!r} isn't a complete IPv4 address")
+    if len(domain) > 253 or not all(_DOMAIN_LABEL.fullmatch(label) for label in labels):
+        raise ValueError(f"{domain!r} isn't a valid domain")
+    if len(labels) < 2 and domain not in _SINGLE_LABEL_DOMAINS:
+        raise ValueError(f"{domain!r} is a top-level domain; give a site's domain")
+    if domain in _SHARED_SUFFIXES:
+        raise ValueError(f"{domain!r} is shared by many sites; give a site's own domain")
+    return domain
+
+
+def normalize_sign_in_domains(values: Sequence[str]) -> list[str]:
+    """Normalize each of *values* (:func:`normalize_sign_in_domain`), dropping repeats.
+
+    :raises ValueError: If one isn't a bare domain, or there are too many.
+    """
+    domains = list(dict.fromkeys(normalize_sign_in_domain(value) for value in values))
+    if len(domains) > _MAX_COPY_SIGN_IN_DOMAINS:
+        raise ValueError(f"at most {_MAX_COPY_SIGN_IN_DOMAINS} domains")
+    return domains
 
 
 class ChromeBrowserProfileSetup(BaseModel):
@@ -65,8 +141,9 @@ class ChromeBrowserProfileSetup(BaseModel):
     # Keys a newer version understands are kept, so passing the setting on keeps them.
     model_config = ConfigDict(extra="allow", frozen=True)
 
-    setup_start_url: str = Field(min_length=1)
-    """Opened in the visible setup window to start setup."""
+    setup_start_url: str | None = Field(default=None, min_length=1)
+    """Opened in the visible setup window to start setup. Without it, the setting
+    only lists :attr:`copy_sign_in_domains`, and the tab covers no page."""
     setup_done_pattern: str | None = None
     """A page that loads only for a fully signed-in profile."""
     needs_setup_patterns: list[str] = []
@@ -79,6 +156,14 @@ class ChromeBrowserProfileSetup(BaseModel):
     """How ``needs_setup_patterns`` match."""
     first_setup_match: PatternSyntax = "regex"
     """How ``first_setup_patterns`` match."""
+    copy_sign_in_domains: list[str] = []
+    """Bare domains "Add sign-ins…" > "Copy from my Chrome" starts with; each
+    covers itself, its subdomains and its parents' domain cookies."""
+
+    @field_validator("copy_sign_in_domains")
+    @classmethod
+    def _check_domains(cls, value: list[str]) -> list[str]:
+        return normalize_sign_in_domains(value)
 
     @model_validator(mode="before")
     @classmethod
@@ -102,6 +187,8 @@ class ChromeBrowserProfileSetup(BaseModel):
 
     @model_validator(mode="after")
     def _check_patterns(self) -> ChromeBrowserProfileSetup:
+        if self.setup_start_url is None and not self.copy_sign_in_domains:
+            raise ValueError("setup_start_url is required unless copy_sign_in_domains is set")
         for match_field, patterns_field in _MATCH_FIELDS.items():
             if getattr(self, match_field) != "regex":
                 continue
@@ -148,15 +235,25 @@ class ChromeBrowserProfileSetup(BaseModel):
                 update[patterns_field] = [prefix_regex(prefix) for prefix in value]
         return self.model_copy(update=update) if update else self
 
-    def to_json_object(self) -> dict[str, Any]:
-        """The setting as JSON, leaving out ``*_match`` keys still at their default.
+    @property
+    def guides_sign_in(self) -> bool:
+        """Whether the setting has a start page, so the tab may cover pages and run setup."""
+        return self.setup_start_url is not None
 
-        A peer that predates them then sees exactly the keys it knows.
+    def to_json_object(self) -> dict[str, Any]:
+        """The setting as JSON, leaving out keys still at their default that older peers lack.
+
+        A peer that predates ``*_match`` or ``copy_sign_in_domains`` then sees
+        exactly the keys it knows.
         """
         payload = self.model_dump(mode="json")
         for match_field in _MATCH_FIELDS:
             if payload.get(match_field) == "regex":
                 payload.pop(match_field)
+        if not payload.get("copy_sign_in_domains"):
+            payload.pop("copy_sign_in_domains", None)
+        if payload.get("setup_start_url") is None:
+            payload.pop("setup_start_url", None)
         return payload
 
 
@@ -346,8 +443,8 @@ class ProfileStatus:
 def page_needs_setup(
     url: str, setting: ChromeBrowserProfileSetup | None, *, setup_completed: bool
 ) -> bool:
-    """Whether a page at *url* means the profile needs setup; never without a setting."""
-    if setting is None:
+    """Whether a page at *url* means the profile needs setup; never without a start page."""
+    if setting is None or not setting.guides_sign_in:
         return False
     if _CHROME_MANAGED_PROFILE_NOTICE.fullmatch(url):
         return True
@@ -361,9 +458,10 @@ def profile_status(
 
     A running setup holds Chrome for every session, so it wins over the page. A
     failed setup is reported only while the page still needs setup; otherwise
-    the page itself is usable. Without a setting the status is always ``ready``.
+    the page itself is usable. Without a setting that has a start page, the status
+    is always ``ready``.
     """
-    if setting is None:
+    if setting is None or not setting.guides_sign_in:
         return ProfileStatus("ready")
     if state.setup.state == SETUP_RUNNING:
         return ProfileStatus.setting_up(state.setup)

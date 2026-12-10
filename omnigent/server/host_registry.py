@@ -252,6 +252,7 @@ def _fail_pending_chrome_profile_rpcs(conn: HostConnection) -> None:
         conn.pending_chrome_profile_setup_statuses,
         conn.pending_chrome_profile_resets,
         conn.pending_chrome_profile_setup_configs,
+        conn.pending_chrome_copy_sign_ins,
     ):
         _fail_pending_inventory(pending, conn.host_id)
 
@@ -620,6 +621,9 @@ class HostConnection:
         default_factory=dict,
     )
     pending_chrome_profile_setup_configs: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_copy_sign_ins: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
     inflight_installs: dict[str, asyncio.Task[dict[str, Any]]] = field(

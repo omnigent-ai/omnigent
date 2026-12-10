@@ -433,3 +433,68 @@ def test_the_regex_form_for_older_hosts_matches_what_the_prefix_does(url: str) -
         assert old_reader.needs_setup(url, setup_completed=completed) is prefixed.needs_setup(
             url, setup_completed=completed
         )
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        (" Example.COM ", "example.com"),
+        ("sub.example.com", "sub.example.com"),
+        ("localhost", "localhost"),
+        ("bücher.example", "xn--bcher-kva.example"),
+        # As Chrome stores it (UTS #46), not IDNA 2003's "fass.de".
+        ("faß.de", "xn--fa-hia.de"),
+        ("10.0.0.1", "10.0.0.1"),
+    ],
+)
+def test_copy_sign_in_domains_are_bare_lowercase_domains(given: str, expected: str) -> None:
+    setting = ChromeBrowserProfileSetup(copy_sign_in_domains=[given, expected])
+
+    assert setting.copy_sign_in_domains == [expected]
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "https://example.com",
+        "example.com/path",
+        "*.example.com",
+        "example.com:443",
+        "user@example.com",
+        "com",
+        "",
+        "-bad.example.com",
+        "exa mple.com",
+        ".example.com",
+        # A fragment of an address would match other addresses that end with it.
+        "1.1",
+        "300.0.0.1",
+        # Shared by unrelated sites, so copying it would take all of them.
+        "co.uk",
+        "github.io",
+    ],
+)
+def test_copy_sign_in_domains_refuse_anything_but_a_bare_domain(domain: str) -> None:
+    with pytest.raises(ValidationError, match="copy_sign_in_domains"):
+        ChromeBrowserProfileSetup(copy_sign_in_domains=[domain])
+
+
+def test_a_setting_with_only_copy_domains_covers_no_page() -> None:
+    setting = ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])
+
+    assert not setting.guides_sign_in
+    payload = setting.to_json_object()
+    assert payload["copy_sign_in_domains"] == ["example.com"]
+    assert "setup_start_url" not in payload
+    assert profile_status(
+        "chrome://managed-user-profile-notice", setting, ChromeBrowserState()
+    ) == ProfileStatus("ready")
+    assert parse_profile_setup(json.dumps({"copy_sign_in_domains": ["example.com"]})) == setting
+    with pytest.raises(ValidationError, match="setup_start_url"):
+        ChromeBrowserProfileSetup()
+
+
+def test_copy_domains_stay_out_of_the_json_until_set() -> None:
+    assert "copy_sign_in_domains" not in _SETTING.to_json_object()
+    with_domains = _SETTING.model_copy(update={"copy_sign_in_domains": ["example.com"]})
+    assert with_domains.to_json_object()["copy_sign_in_domains"] == ["example.com"]

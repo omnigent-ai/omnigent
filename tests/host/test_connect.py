@@ -51,6 +51,7 @@ from omnigent.host.frames import (
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeCopySignInsFrame,
     HostChromeProfileResetFrame,
     HostChromeProfileSetupConfigFrame,
     HostChromeProfileSetupFrame,
@@ -1320,6 +1321,84 @@ class _RecordingProfileSetup:
 
     def sign_in_available(self) -> bool:
         return True
+
+
+class _RecordingCopier:
+    """Stands in for the host's SignInCopier, which needs Chrome and the Keychain."""
+
+    def __init__(self) -> None:
+        self.copies: list[tuple[str, list[str] | None]] = []
+
+    async def copy(self, session_id: str, domains: list[str] | None = None) -> Any:
+        from omnigent.host.chrome_sign_in_copy import SignInCopyResult
+
+        self.copies.append((session_id, domains))
+        return SignInCopyResult(
+            "ok",
+            copied=2,
+            domains=("example.com", "absent.test", "strict.example"),
+            domains_without_cookies=("absent.test",),
+            domains_rejected=("strict.example",),
+            skipped=1,
+            source_profile="Work",
+        )
+
+    async def preview(self) -> Any:
+        from omnigent.host.chrome_sign_in_copy import SignInCopyResult
+
+        return SignInCopyResult("refused", reason="keychain_denied", error="Denied.")
+
+
+async def test_chrome_copy_sign_ins_frames_reach_the_hosts_copier() -> None:
+    host = _make_host_process()
+    no_chrome = await host._handle_chrome_copy_sign_ins(
+        HostChromeCopySignInsFrame(request_id="r0", session_id="conv_1")
+    )
+    setup = _RecordingCopier()
+    host._chrome_sign_in_copier = setup  # type: ignore[assignment]
+
+    copied = await host._handle_chrome_copy_sign_ins(
+        HostChromeCopySignInsFrame(request_id="r1", session_id="conv_1", domains=["example.com"])
+    )
+    preview = await host._handle_chrome_copy_sign_ins(
+        HostChromeCopySignInsFrame(request_id="r2", session_id="conv_1", preview=True)
+    )
+
+    assert no_chrome.status == "unavailable" and "--chrome-browser" in (no_chrome.error or "")
+    assert setup.copies == [("conv_1", ["example.com"])]
+    assert (copied.request_id, copied.status, copied.copied) == ("r1", "ok", 2)
+    assert (copied.domains_without_cookies, copied.domains_rejected) == (
+        ["absent.test"],
+        ["strict.example"],
+    )
+    assert (copied.skipped, copied.source_profile) == (1, "Work")
+    assert (preview.request_id, preview.status, preview.reason) == (
+        "r2",
+        "refused",
+        "keychain_denied",
+    )
+
+
+def test_a_setting_that_only_lists_sites_keeps_the_hosts_guided_setup() -> None:
+    from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
+
+    host = _make_host_process()
+    try:
+        host._saved_chrome_profile_setup = ChromeBrowserProfileSetup(
+            setup_start_url="https://sso.example.com/start",
+            copy_sign_in_domains=["saved.example"],
+        )
+        host._chrome_profile_setup_json = json.dumps({"copy_sign_in_domains": ["example.com"]})
+
+        guided = host._current_chrome_profile_setup()
+        assert guided is not None and guided.setup_start_url == "https://sso.example.com/start"
+        # The server's sites win for copying, as its setting would for setup.
+        assert host._current_copy_sign_in_domains() == ("example.com",)
+
+        host._chrome_profile_setup_json = None
+        assert host._current_copy_sign_in_domains() == ("saved.example",)
+    finally:
+        _cleanup_host(host)
 
 
 async def test_chrome_profile_setup_frames_carry_the_start_page_and_sign_in_availability() -> None:

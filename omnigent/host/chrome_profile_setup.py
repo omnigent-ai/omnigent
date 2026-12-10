@@ -351,6 +351,7 @@ class ChromeProfileSetup:
         last_tab_grace_s: float = _LAST_TAB_GRACE_S,
         relaunch_timeout_s: float = _RELAUNCH_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
+        copying: Callable[[], bool] = lambda: False,
     ) -> None:
         """
         :param chrome: The host's Chrome, which setup holds while it runs.
@@ -363,6 +364,8 @@ class ChromeProfileSetup:
         :param last_tab_grace_s: How long a closed last tab waits for a new profile's tab.
         :param relaunch_timeout_s: How long to wait for headless Chrome after setup.
         :param clock: Monotonic clock for the rate limit and the idle timer.
+        :param copying: Whether cookies are being copied into Chrome now; setup and
+            a reset wait for that, as a copy waits for them.
         """
         self._chrome = chrome
         self._setting = setting
@@ -374,6 +377,7 @@ class ChromeProfileSetup:
         self._last_tab_grace_s = last_tab_grace_s
         self._relaunch_timeout_s = relaunch_timeout_s
         self._clock = clock
+        self._copying = copying
         self._starts: collections.deque[float] = collections.deque()
         self._task: asyncio.Task[None] | None = None
         self._setup_id: str | None = None
@@ -443,7 +447,7 @@ class ChromeProfileSetup:
                 if setting is None
                 else setting.model_copy(update={"setup_start_url": start_url})
             )
-        if setting is None:
+        if setting is None or setting.setup_start_url is None:
             return SetupStartResult(
                 START_UNAVAILABLE, error="Browser setup isn't configured for this host."
             )
@@ -486,6 +490,11 @@ class ChromeProfileSetup:
             await asyncio.shield(task)
         return True
 
+    @property
+    def busy(self) -> bool:
+        """Whether a setup or a reset holds the host's Chrome now."""
+        return self.running_setup_id is not None or self._resetting
+
     def status(self) -> tuple[str | None, ChromeBrowserState]:
         """The running setup's id, if any, and the host's state file."""
         return self.running_setup_id, read_state(self._chrome.state_file)
@@ -498,6 +507,8 @@ class ChromeProfileSetup:
         """
         if self.running_setup_id is not None or self._resetting:
             return RESET_BUSY, "Browser setup is running; finish or cancel it first."
+        if self._copying():
+            return RESET_BUSY, "Cookies are being copied into the browser; wait for that first."
         if self._chrome.mode is not ChromeBrowserMode.RUNNING:
             return RESET_UNAVAILABLE, "The host's Chrome isn't running."
         self._resetting = True
@@ -560,6 +571,8 @@ class ChromeProfileSetup:
     def _unavailable_reason(self) -> str | None:
         if self._resetting:
             return "The browser is being reset."
+        if self._copying():
+            return "Cookies are being copied into the browser; wait for that first."
         if (no_window := self._no_window_reason()) is not None:
             return no_window
         if self._chrome.mode is not ChromeBrowserMode.RUNNING:
