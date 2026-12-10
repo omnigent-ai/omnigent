@@ -207,7 +207,9 @@ def register_agent_routes(
                 runner_router=runner_router or get_server_runner_router(),
             )
             terminals_override = normalized or None
-        result = _to_agent_object(
+        # On a cache miss the spec load reads the bundle from the artifact store.
+        result = await asyncio.to_thread(
+            _to_agent_object,
             agent,
             agent_cache,
             terminals_override=terminals_override,
@@ -554,7 +556,8 @@ def register_agent_routes(
 
         # Idempotency: same bundle content = no-op
         if new_loc == agent.bundle_location:
-            return _to_agent_object(
+            return await asyncio.to_thread(
+                _to_agent_object,
                 agent,
                 agent_cache,
                 mcp_servers_editable=True,
@@ -587,7 +590,8 @@ def register_agent_routes(
                 agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
             )
 
-        return _to_agent_object(
+        return await asyncio.to_thread(
+            _to_agent_object,
             updated,
             agent_cache,
             mcp_servers_editable=True,

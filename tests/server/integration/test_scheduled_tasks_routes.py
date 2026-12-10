@@ -568,7 +568,8 @@ async def test_cancelled_create_settles_before_releasing_its_id(
         auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
     )
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        # This only guards against a hang: the save runs on a worker after the route's awaits.
+        assert await asyncio.to_thread(entered.wait, budget(2))
         pending.cancel()
         await asyncio.wait([pending], timeout=0.1)
         assert not pending.done()
@@ -640,7 +641,8 @@ async def test_create_after_its_save_keeps_a_newer_edited_schedule_armed(
         auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
     )
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        # This only guards against a hang: the save runs on a worker after the route's awaits.
+        assert await asyncio.to_thread(entered.wait, budget(2))
         task_id = saved_ids[0]
         # The create has committed and is parked; a schedule edit runs while it
         # stays parked, and can only register once the create has finished.
@@ -701,7 +703,8 @@ async def test_a_cancelled_create_after_its_commit_still_arms_the_task(
         auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
     )
     try:
-        assert await asyncio.to_thread(entered.wait, 2)
+        # This only guards against a hang: the save runs on a worker after the route's awaits.
+        assert await asyncio.to_thread(entered.wait, budget(2))
         task_id = saved_ids[0]
         # The row is committed; the caller's cancellation lands on the parked
         # create without changing what the route owes the committed task.

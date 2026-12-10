@@ -836,19 +836,29 @@ jobs:
           clarification first; suggest splitting only when outcomes are independent.
           Report the scope assessment in the required Summary subsection.
 
-          **Test assessment:** Apply all three checks to added, modified, and removed
-          tests, and inspect relevant existing tests before asking for more. The
-          checkout contains review code; use the saved diff for PR changes. Distinguish
+          **Test assessment:** Inspect relevant existing tests before asking for more.
+          Apply these checks to tests the PR adds or materially changes; for existing tests it only touches, point out violations without asking the author to rewrite them.
+          The checkout contains review code; use the saved diff for PR changes. Distinguish
           verified coverage from unavailable context, and do not claim tests passed
           unless execution evidence is provided. Pass these checks to every reviewer.
 
           - **Necessity and consolidation:** Identify the distinct behavior or failure
-            each test protects. Flag redundant scenarios, assertions that merely
+            each test protects. A test earns its place if a careful reviewer reading
+            only the diff could plausibly miss its bug, or if it is obviously useful;
+            ask for a one-line reason. Judge this from the diff and flag tests whose
+            bug is obvious. Flag redundant scenarios, assertions that merely
             mirror implementation details, and excessive fixtures or setup. Suggest
             extending an existing test or parameterizing cases when it preserves
             distinct assertions and useful failure diagnostics. Name the tests to
             combine or remove and the coverage that remains; do not demand fewer
             tests merely because the diff is large or the suite already has many.
+          - **Real outcomes:** Read the setup each test uses, including inherited suite
+            setup. Flag mocks of the project's own functions, classes, hooks, components
+            or stores, and assertions that only check a call or call count instead of
+            an outcome. Fakes are fine at real outside boundaries: LLM or model
+            providers, Slack, GitHub, other third-party services, and the network.
+          - **Header:** Flag new test files without a one-line module docstring or top
+            comment saying what they guard.
           - **Coverage:** Map changed behavior to meaningful assertions. Check the
             relevant happy path, regression trigger, and material failure paths or
             boundaries, including coverage lost through test deletion or weakened
@@ -856,21 +866,19 @@ jobs:
             executing code or asserting mocked results alone is insufficient. Credit
             existing coverage even when no test file changes. Request only concrete
             missing scenarios tied to this diff, not speculative exhaustive cases.
-          - **Test layer:** Prefer the smallest reliable test that catches the failure:
-            unit tests for isolated logic and component behavior (including Vitest),
-            integration tests for component contracts, and E2E tests for full user
-            flows or browser/runtime wiring that lower layers cannot establish.
+          - **Test layer:** Prefer route-level journeys through real stores, a few UI
+            smoke journeys per area, and grids for security, flags-off behavior,
+            retries, limits, database dialects, migrations, and query and time budgets.
             Do not require both unit and E2E tests for the same assertion by default.
-            Explain what an E2E test uniquely verifies before recommending one; move
-            redundant E2E cases to a lower layer only if the relevant boundary remains
-            covered. UI behavior changes do not automatically require a new or
-            modified browser test: existing coverage or focused unit/component
-            tests may suffice. Do not request a waiver label for missing E2E edits.
+            Explain what an E2E test uniquely verifies before recommending one.
+            Existing coverage may suffice; do not request a waiver label for missing E2E edits.
 
-          Keep consolidation and test-layer suggestions non-blocking. For a coverage
-          gap, name the unprotected behavior and smallest suitable test; missing tests
-          alone are not proof of a correctness bug. Apply the blocking criteria above
-          when a demonstrated bug or explicit contract violation is also present.
+          Keep findings under this test rule non-blocking unless a test hides a real
+          bug, such as skipping the path it claims to check. Do not request tests that
+          fail this rule; treat someone else's request for such a test as non-blocking.
+          For a coverage gap, name the unprotected behavior and a suitable test that
+          meets this rule; missing tests alone are not proof of a correctness bug.
+          Apply the blocking criteria above to demonstrated bugs or contract violations.
 
           **Lockfile pins** — review the "Changed lockfile pins" section above and flag
           as a **blocking security issue** any of:

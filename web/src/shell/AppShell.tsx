@@ -243,6 +243,7 @@ import { requestSpaceRailTab, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { spaceRailKey } from "@/spaces/host/spaceSession";
 import { SpaceNewSessionPanel } from "@/spaces/ui/SpaceRailTabs";
 import { SpaceOpeningScreen } from "@/spaces/ui/SpaceOpeningScreen";
+import { SpaceFrameCacheHost } from "@/spaces/host/CachedSpaceFrame";
 import { useSessionSpaces } from "@/spaces/ui/spaceQueries";
 import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSession";
 
@@ -812,13 +813,13 @@ function AppShellImpl() {
     setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams, setSidebarOpen]);
   // Live open fraction (0→1) while the iOS edge-swipe drags the sidebar; null
-  // when not dragging. Drives the mobile overlay's finger-tracking transform.
+  // when not dragging. Drives the mobile sidebar's finger-tracking motion.
   const [sidebarDragProgress, setSidebarDragProgress] = useState<number | null>(null);
   // The iOS shell repurposes the left-edge swipe (normally back-navigation) to
   // drive the sidebar as an interactive drawer, streaming it over the native
-  // bridge. begin/move track the finger (mobile overlay only — the desktop
-  // width-based sidebar can't be partially slid, so it just settles); open/close
-  // are the settle decision on release. No-op outside the iOS shell.
+  // bridge. begin/move track the finger in both overlay and side-by-side mobile
+  // layouts; open/close are the settle decision on release. No-op outside the
+  // iOS shell.
   useEffect(
     () =>
       onNativeSidebarDrag((phase, progress) => {
@@ -3609,6 +3610,8 @@ function AppShellImpl() {
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page while a space opened from a link in this tab comes up beside its session. */}
       <SpaceOpeningScreen />
+      {/* Runs the frames of spaces the viewer left, so coming back to one shows it at once. */}
+      <SpaceFrameCacheHost />
       {/* Covers the page until the user chooses to stay in the browser. */}
       {handedOverConversation && <DesktopAppHandoffPage conversationId={handedOverConversation} />}
       {/* One for the whole window, so a grid of sidebars runs each request once. */}
