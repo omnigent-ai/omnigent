@@ -140,7 +140,7 @@ class BoardScan:
                 return
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
-            attempts = deferred = 0
+            attempts = deferred = untriageable = 0
             resume_after = after
             for _ in range(5):
                 if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
@@ -175,12 +175,20 @@ class BoardScan:
                     )
                     triage = self._triage_candidate(ticket, initial.id if initial else None)
                     genuine = (
-                        self._triage_created(ticket, events)
+                        self._triage_created(events)
                         if triage
                         else next((event for event in events if not system_event(event)), None)
                     )
                     if genuine is None:
-                        if not triage and len(events) == 20:
+                        if (
+                            triage
+                            and len(events) == 20
+                            and not any(
+                                event.kind == "created" and event.position == 0 for event in events
+                            )
+                        ):
+                            untriageable += 1
+                        elif not triage and len(events) == 20:
                             deferred += 1
                             _logger.warning(
                                 "Board stall scan deferred ticket number %s: system event window",
@@ -245,13 +253,14 @@ class BoardScan:
             if attempts >= 10:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
-            if after is not None or deferred:
+            if after is not None or deferred or untriageable:
                 _logger.warning(
                     "Board stall scan project %s deferred work: "
-                    "more tickets=%s, system windows=%d",
+                    "more tickets=%s, system windows=%d, untriageable tickets=%d",
                     project_id,
                     after is not None,
                     deferred,
+                    untriageable,
                 )
 
     @staticmethod
@@ -261,18 +270,11 @@ class BoardScan:
         )
 
     @staticmethod
-    def _triage_created(
-        ticket: Ticket, events: list[PendingNotification]
-    ) -> PendingNotification | None:
+    def _triage_created(events: list[PendingNotification]) -> PendingNotification | None:
         created = next(
             (event for event in events if event.kind == "created" and event.position == 0), None
         )
         if created is None:
-            if len(events) == 20:
-                _logger.info(
-                    "Board triage check deferred ticket number %s: creation outside event window",
-                    ticket.number,
-                )
             return None
         if created.actor.agent_id is not None or created.actor.session_id is not None:
             return None

@@ -663,4 +663,5 @@ async def test_untriaged_exclusions_remain_quiet(scan_board, reason, caplog):
     await board.worker._board_scan.maybe_scan(leased=False)
     assert _reminders(board, project, ticket) == []
     if reason in ("long-human-history", "old-agent-history"):
-        assert "creation outside event window" in caplog.text
+        assert "untriageable tickets=1" in caplog.text
+        assert "ticket number" not in caplog.text
