@@ -68,6 +68,7 @@ interface PendingSpace {
 interface SeenStrip {
   conversationId: string;
   selectedTabId: TabId | null;
+  selectedSpaceKey: string | null;
   tabIds: ReadonlySet<TabId>;
 }
 
@@ -137,6 +138,18 @@ export function useWorkspaceSpaceTabs({
       clearSpaceRailRequest();
   }, [conversationId]);
 
+  // Leaving full screen toggles the window, so a second leave before it re-renders would enter
+  // it again: the spaces code and a closed space tab can both leave in one change.
+  const leavingRef = useRef(false);
+  useEffect(() => {
+    leavingRef.current = false;
+  }, [maximized]);
+  const leaveFullScreen = useCallback(() => {
+    if (leavingRef.current) return;
+    leavingRef.current = true;
+    onToggleMaximized();
+  }, [onToggleMaximized]);
+
   const spaceRail = useSpaceRailTabState(conversationId, {
     readOnly,
     showing: selectedSpaceKey !== null,
@@ -147,7 +160,8 @@ export function useWorkspaceSpaceTabs({
     maximized: canFullScreen && maximized,
     onMaximizedChange: (next, options) => {
       if (!canFullScreen || next === maximized) return;
-      if (next && options?.keepSidebar && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
+      if (!next) leaveFullScreen();
+      else if (options?.keepSidebar && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
       else onToggleMaximized();
     },
     routed,
@@ -304,16 +318,26 @@ export function useWorkspaceSpaceTabs({
   // selecting the first space tab to arrive or the next one after a removal, don't. Otherwise a
   // waiting space's tab selects once it opens.
   const seenStripRef = useRef<SeenStrip | null>(null);
+  const fullScreenOnRef = useRef(false);
+  fullScreenOnRef.current = canFullScreen && maximized;
   useEffect(() => {
     const seen = seenStripRef.current;
     seenStripRef.current = {
       conversationId,
       selectedTabId,
+      selectedSpaceKey,
       tabIds: new Set(tabs.map((tab) => tab.id)),
     };
     if (pendingRef.current !== null && pendingRef.current.conversationId !== conversationId)
       pendingRef.current = null;
     if (seen === null || seen.conversationId !== conversationId) return;
+    // A selected space's tab that closes gives the screen back, unless another space takes its
+    // place, as when the spaces code sees the space go.
+    const closedSpace =
+      seen.selectedSpaceKey !== null &&
+      seen.selectedTabId !== selectedTabId &&
+      !tabs.some((tab) => tab.id === seen.selectedTabId);
+    if (closedSpace && selectedSpaceKey === null && fullScreenOnRef.current) leaveFullScreen();
     // This hook's own selection may land a render after it asked for it.
     const requested = requestedTabRef.current;
     if (selectedTabId === requested) requestedTabRef.current = null;
@@ -330,7 +354,16 @@ export function useWorkspaceSpaceTabs({
     const waiting = pendingRef.current;
     const target = waiting && tabs.find((tab) => spaceKeyOfTab(tab) === waiting.key);
     if (target) selectForSpaces(target.id);
-  }, [tabs, selectedTab, selectedTabId, conversationId, endPending, selectForSpaces]);
+  }, [
+    tabs,
+    selectedTab,
+    selectedTabId,
+    selectedSpaceKey,
+    conversationId,
+    endPending,
+    selectForSpaces,
+    leaveFullScreen,
+  ]);
 
   const fullScreen = canFullScreen && maximized && selectedSpaceKey !== null;
   const renderSpace = spaceRail.render;

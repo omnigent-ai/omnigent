@@ -3,7 +3,7 @@
 // hides its space from the session.
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,7 @@ import {
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { PINNED_WORKSPACE_TABS_STORAGE_KEY } from "@/lib/workspaceTabPreferences";
+import { registeredPaletteCommands } from "@/test/paletteCommands";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 import {
   createSpace,
@@ -164,6 +165,42 @@ function renderPanel(overrides: Partial<WorkspaceTabsPanelProps> = {}) {
     rerender: (next: Partial<WorkspaceTabsPanelProps>) =>
       view.rerender(<WorkspaceTabsPanel {...props} {...next} />),
   };
+}
+
+/** The panel with a window that really fills and gives back the screen, starting full screen. */
+function FullScreenPanel(props: WorkspaceTabsPanelProps) {
+  const [maximized, setMaximized] = useState(true);
+  return (
+    <>
+      <output aria-label="full screen">{String(maximized)}</output>
+      <WorkspaceTabsPanel
+        {...props}
+        maximized={maximized}
+        sidebarOpen={!maximized}
+        onOpenSidebar={vi.fn()}
+        onToggleMaximized={() => setMaximized((current) => !current)}
+      />
+    </>
+  );
+}
+
+function renderFullScreen() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  renderWithSpaces(<FullScreenPanel {...panelProps()} />, { queryClient, path: `/c/${SESSION}` });
+  return { queryClient };
+}
+
+const fullScreenShown = () => screen.getByLabelText("full screen");
+
+/** Runs ⌘K's Close workspace tab, which the shortcut runs too. */
+function closeSelectedTab() {
+  const command = registeredPaletteCommands().find(
+    (each) => each.id === `workspace:${SESSION}:tab-action:close-tab`,
+  );
+  expect(command).toBeDefined();
+  act(() => command!.run());
 }
 
 /** Lets the strip and the spaces code finish what they're doing. */
@@ -458,6 +495,40 @@ describe("space tabs in the tabs sidebar", () => {
       expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=board`),
     );
     expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board");
+  });
+
+  it("gives the screen back when the only full-screen space's tab closes", async () => {
+    renderFullScreen();
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
+    await waitFor(() => expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board"));
+    closeSelectedTab();
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    await waitFor(() => expect(fullScreenShown()).toHaveTextContent("false"));
+  });
+
+  it("gives the screen back when the session stops showing its only full-screen space", async () => {
+    const { queryClient } = renderFullScreen();
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
+    await waitFor(() => expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board"));
+    shown = [];
+    await act(() => queryClient.invalidateQueries());
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    await waitFor(() => expect(fullScreenShown()).toHaveTextContent("false"));
+  });
+
+  it("keeps full screen when another space's tab takes a closed one's place", async () => {
+    shown = [BOARD, REPORT];
+    renderFullScreen();
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(2));
+    const { store } = workspaceTabsSession(SESSION);
+    const report = store
+      .tabs()
+      .find((each) => "place" in each && spaceKeyOfTab(each) === "space:report")!;
+    act(() => store.select(report.id));
+    await waitFor(() => expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("report"));
+    closeSelectedTab();
+    await waitFor(() => expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board"));
+    expect(fullScreenShown()).toHaveTextContent("true");
   });
 
   it("hides a space from the session when its tab closes", async () => {
