@@ -21,8 +21,9 @@ class OtlpTraceCollector:
 
     Point ``OTEL_EXPORTER_OTLP_ENDPOINT`` of the process under test at
     :attr:`endpoint` with ``OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf``. Each
-    recorded span is a dict with ``service``, ``name``, ``trace_id`` (hex) and
-    ``attributes`` (span attribute values as strings).
+    recorded span is a dict with ``service``, ``name``, ``trace_id`` (hex),
+    ``attributes`` (span attribute values as strings), ``start_unix_nano`` and
+    ``duration_ms``.
     """
 
     def __init__(self) -> None:
@@ -133,6 +134,9 @@ class OtlpTraceCollector:
                             "name": span.name,
                             "trace_id": span.trace_id.hex(),
                             "attributes": attributes,
+                            "start_unix_nano": span.start_time_unix_nano,
+                            "duration_ms": (span.end_time_unix_nano - span.start_time_unix_nano)
+                            / 1e6,
                         }
                     )
         with self._lock:
