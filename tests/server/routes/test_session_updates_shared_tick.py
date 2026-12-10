@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
+import sqlite3
 import threading
 import time
 from typing import Any
 
 import cachetools
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -644,6 +646,94 @@ def test_one_users_sockets_share_each_ticks_read(
         conversation_store.update_conversation(ids[1], title="renamed")
         assert _next_changed(a, ids[1])["title"] == "renamed"
         assert _next_changed(b, ids[1])["title"] == "renamed"
+    assert _hubs_for(ALICE) == []
+
+
+def test_a_union_past_one_sockets_cap_is_read_in_chunks(app: FastAPI, stores, monkeypatch) -> None:
+    """No tick statement binds more watched ids than one socket may watch.
+
+    A union within that cap is still read once. Past it, the union is read one
+    socket's worth at a time, so a bind-parameter limit that each socket's own
+    read fits under never fails the shared tick.
+    """
+    cap = 4
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_MAX_WATCHED", cap)
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 3600)
+    ids = [_seed(stores, title=f"s{n}") for n in range(2 * cap)]
+    ticks = {"n": 0}
+    read_done = threading.Event()
+    bound: list[frozenset[str]] = []
+
+    async def manual_tick(hub: object, interval: float, last: float | None) -> float:
+        while ticks["n"] <= (last or 0):
+            await asyncio.sleep(0.005)
+        return float(ticks["n"])
+
+    shared_tick = session_updates_hub.SessionUpdatesHub.tick
+
+    async def signalled(hub: Any, tick: float, read: Any) -> Any:
+        async def read_then_signal(watched: list[str]) -> Any:
+            try:
+                return await read(watched)
+            finally:
+                read_done.set()
+
+        return await shared_tick(hub, tick, read_then_signal)
+
+    def bind_limit(*args: Any) -> None:
+        parameters, executemany = args[3], args[5]
+        rows = parameters if executemany else [parameters]
+        values = [v for row in rows for v in (row.values() if isinstance(row, dict) else row)]
+        # Session ids are bound as raw bytes.
+        hexed = [bytes(v).hex() if isinstance(v, bytes | memoryview) else v for v in values]
+        ids_bound = frozenset(v for v in hexed if isinstance(v, str) and v in ids)
+        if len(ids_bound) > cap:
+            raise sqlite3.OperationalError("too many SQL variables")
+        bound.append(ids_bound)
+
+    def one_tick() -> list[frozenset[str]]:
+        bound.clear()
+        read_done.clear()
+        ticks["n"] += 1
+        assert read_done.wait(10)
+        return list(bound)
+
+    monkeypatch.setattr(session_updates_hub.SessionUpdatesHub, "wait_for_tick", manual_tick)
+    monkeypatch.setattr(session_updates_hub.SessionUpdatesHub, "tick", signalled)
+    sa.event.listen(sa.Engine, "before_cursor_execute", bind_limit)
+    try:
+        with (
+            TestClient(app) as client,
+            client.websocket_connect(
+                "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+            ) as a,
+            client.websocket_connect(
+                "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+            ) as b,
+        ):
+            _watch(a, ids[:2])
+            _watch(b, ids[2:cap])
+            one_tick()
+            within = one_tick()
+            # Within the cap, one read of the whole union, as without chunks.
+            assert {ids_bound for ids_bound in within if ids_bound} == {frozenset(ids[:cap])}
+            _watch(a, ids[:cap])
+            _watch(b, ids[cap:])
+            one_tick()
+            past = one_tick()
+            # Past it, the same read once per chunk and nothing else.
+            assert {ids_bound for ids_bound in past if ids_bound} == {
+                frozenset(ids[:cap]),
+                frozenset(ids[cap:]),
+            }
+            assert len(past) == 2 * len(within)
+            stores[0].update_conversation(ids[0], title="first renamed")
+            stores[0].update_conversation(ids[-1], title="last renamed")
+            ticks["n"] += 1
+            assert _next_changed(a, ids[0])["title"] == "first renamed"
+            assert _next_changed(b, ids[-1])["title"] == "last renamed"
+    finally:
+        sa.event.remove(sa.Engine, "before_cursor_execute", bind_limit)
     assert _hubs_for(ALICE) == []
 
 

@@ -4220,46 +4220,52 @@ def register_core_routes(
         :returns: ``{session_id: payload or None}`` for every watched id;
             ``None`` marks an id that isn't a session the user can read.
         """
+        from omnigent.server.routes import sessions as _sf
+
         dumps: TickDumps = dict.fromkeys(watched)
-        rows = (
-            await _read_watched_rows(watched, user_id, connection, list_read=True)
-            if watched
-            else None
-        )
-        if rows is None:
-            hub.rows.clear()
-            return dumps
-        conv_ids = [conv.id for conv in rows.conversations]
-        liveness = rows.liveness or {}
-        pending = pending_elicitations.counts_and_revisions_for(conv_ids)
-        moved: list[tuple[Conversation, tuple[Any, ...]]] = []
-        for conv in rows.conversations:
-            inputs = _watched_row_inputs(conv, rows, user_id, liveness.get(conv.id), pending)
-            last = hub.rows.get(conv.id)
-            if last is not None and last[0] == inputs:
-                dumps[conv.id] = last[1]
-            else:
-                moved.append((conv, inputs))
-        if moved:
-            items = _build_watched_items(
-                dataclasses.replace(rows, conversations=[conv for conv, _ in moved]), user_id
+        # At most one socket's worth of ids per read, so no statement binds more
+        # ids than a socket's own read does.
+        size = _sf._SESSION_UPDATES_MAX_WATCHED
+        for start in range(0, len(watched), size):
+            rows = await _read_watched_rows(
+                watched[start : start + size], user_id, connection, list_read=True
             )
-            # State another thread moved while the rows were built is caught on
-            # the next tick: those rows keep no inputs, so they are built again.
-            pending_now = pending_elicitations.counts_and_revisions_for([c.id for c, _ in moved])
-            settled = [
-                inputs
-                == _watched_row_inputs(conv, rows, user_id, liveness.get(conv.id), pending_now)
-                for conv, inputs in moved
-            ]
-            await _apply_liveness_to_items(
-                items, (lambda _ids: liveness) if liveness_lookup is not None else None
-            )
-            for (conv, inputs), is_settled, dump in zip(
-                moved, settled, _watched_item_dumps(items), strict=True
-            ):
-                hub.rows[conv.id] = (inputs if is_settled else None, dump)
-                dumps[conv.id] = dump
+            if rows is None:
+                continue
+            conv_ids = [conv.id for conv in rows.conversations]
+            liveness = rows.liveness or {}
+            pending = pending_elicitations.counts_and_revisions_for(conv_ids)
+            moved: list[tuple[Conversation, tuple[Any, ...]]] = []
+            for conv in rows.conversations:
+                inputs = _watched_row_inputs(conv, rows, user_id, liveness.get(conv.id), pending)
+                last = hub.rows.get(conv.id)
+                if last is not None and last[0] == inputs:
+                    dumps[conv.id] = last[1]
+                else:
+                    moved.append((conv, inputs))
+            if moved:
+                items = _build_watched_items(
+                    dataclasses.replace(rows, conversations=[conv for conv, _ in moved]), user_id
+                )
+                # State another thread moved while the rows were built is caught on
+                # the next tick: those rows keep no inputs, so they are built again.
+                pending_now = pending_elicitations.counts_and_revisions_for(
+                    [c.id for c, _ in moved]
+                )
+                settled = [
+                    inputs
+                    == _watched_row_inputs(conv, rows, user_id, liveness.get(conv.id), pending_now)
+                    for conv, inputs in moved
+                ]
+                await _apply_liveness_to_items(
+                    items,
+                    (lambda _ids, live=liveness: live) if liveness_lookup is not None else None,
+                )
+                for (conv, inputs), is_settled, dump in zip(
+                    moved, settled, _watched_item_dumps(items), strict=True
+                ):
+                    hub.rows[conv.id] = (inputs if is_settled else None, dump)
+                    dumps[conv.id] = dump
         for cid in [cid for cid in hub.rows if dumps.get(cid) is None]:
             del hub.rows[cid]
         return dumps
