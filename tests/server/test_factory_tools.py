@@ -535,14 +535,20 @@ async def test_the_live_router_cannot_refresh_revoked_request_authority(
 
 @pytest.mark.parametrize(
     "source_kind",
-    ["non-router", "former-router", "replaced-during-start", "replaced-during-wake"],
+    [
+        "non-router",
+        "former-router",
+        "replaced-during-start",
+        "replaced-during-wake",
+        "reconfigured-during-wake",
+    ],
 )
 async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
     client_for: Any,  # noqa: F811
     db_uri: str,
     source_kind: str,
 ) -> None:
-    """Reject stale router grants, including replacement after the start snapshot."""
+    """Reject stale router bindings and configuration after the start snapshot."""
     import sqlalchemy as sa
 
     from omnigent.db.query_context import current_query_name
@@ -567,7 +573,7 @@ async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
         conversations.set_labels(current_id, {PROJECT_IDENTITY_LABEL_KEY: lead_identity.id})
         if source_kind == "former-router":
             identities.set_active_session(project_id, lead_identity.id, current_id)
-        if source_kind == "replaced-during-wake":
+        if source_kind.endswith("-during-wake"):
             target = await _start(client, project_id, identity_id)
             assert target.status_code == 200, target.text
             expected_target = target.json()["session_id"]
@@ -588,13 +594,18 @@ async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
     def replace_after_snapshot(_session):
         nonlocal replaced
         if (
-            source_kind.startswith("replaced-during-")
+            "-during-" in source_kind
             and not replaced
             and (current_query_name() or "").endswith(".prepare_project_identity_session")
         ):
             replaced = True
-            assert router_identity_id is not None
-            identities.set_active_session(project_id, router_identity_id, current_id)
+            if source_kind == "reconfigured-during-wake":
+                SqlAlchemyFactorySettingsStore(db_uri).update(
+                    project_id, actor_user_id=ALICE, changes={ROUTER_SETTING: identity_id}
+                )
+            else:
+                assert router_identity_id is not None
+                identities.set_active_session(project_id, router_identity_id, current_id)
 
     sa.event.listen(sa.orm.Session, "after_commit", replace_after_snapshot)
     try:
@@ -602,6 +613,8 @@ async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
     finally:
         sa.event.remove(sa.orm.Session, "after_commit", replace_after_snapshot)
 
+    if "-during-" in source_kind:
+        assert replaced
     assert failed and "Only the project owner" in output, output
     assert identities.get_identity(project_id, identity_id).active_session_id == expected_target
     assert {

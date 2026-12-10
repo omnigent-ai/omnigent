@@ -190,15 +190,22 @@ async def start_identity_session(
     caller: FactoryCaller,
     identity_id: str,
 ) -> dict[str, Any]:
-    def is_live_router() -> bool:
-        router_id = router_identity(factory, caller.project)
+    def is_live_router(*, refresh_project: bool = False) -> bool:
+        project = (
+            factory.project(caller.project.id, refresh_gate=False)
+            if refresh_project
+            else caller.project
+        )
+        if project is None:
+            return False
+        router_id = router_identity(factory, project)
         router = (
-            factory.identities.get_identity(caller.project.id, router_id)
+            factory.identities.get_identity(project.id, router_id)
             if router_id is not None
             else None
         )
         live = (
-            factory.live_identity_session(caller.project, router, read_only=True)
+            factory.live_identity_session(project, router, read_only=True)
             if router is not None
             else None
         )
@@ -243,7 +250,7 @@ async def start_identity_session(
             started_by=caller.user_id if manager_start or router_start else None,
             starter_authority=starter_authority,
             router_start=router_start,
-            router_check=is_live_router if router_start else None,
+            router_check=(lambda: is_live_router(refresh_project=True)) if router_start else None,
         )
 
 
