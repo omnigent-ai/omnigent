@@ -81,8 +81,9 @@ Home shows a recovery notice with **Choose another space** and **Remove Home spa
 Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
 its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about
 5 seconds, and refuses those calls when the Space is opened outside Home. Before a space's first ticket
-read in a page load, the viewer is asked: Allow and Don't allow last for the page load, and Not now
-(closing the prompt) refuses that call and asks again on the next one. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
+read, the viewer is asked: Allow is remembered in this browser for that space and project, across new
+versions of a space the viewer owns and for the current version of anyone else's (Space details lists **Ask again** to forget it), Don't allow lasts for the
+page load, and Not now (closing the prompt) refuses that call and asks again on the next one. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
 
 ## Driving it with the repro environment
 
