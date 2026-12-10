@@ -36,10 +36,11 @@ may count the server's threads:
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest --ui-skip-build -s \\
         tests/e2e_ui/chat/test_planned_stream_recycle_server_cpu.py
 
-Correctness always runs: items published around a recycle appear exactly once; a
-dropped connection, and a stream that stops delivering before its replacement can
-prove continuity, are both backfilled; and a recycle while the page is rate
-limited keeps the old stream and opens no new one until the window passes.
+Correctness always runs: each round opens exactly one stream per conversation;
+items published around a recycle appear exactly once; a dropped connection, and a
+stream that stops delivering before its replacement can prove continuity, are both
+backfilled; and a recycle refused with 429 opens no new stream until the window
+passes while the old stream keeps delivering.
 """
 
 from __future__ import annotations
@@ -111,8 +112,12 @@ ROUNDS = 8
 CONTROL_REQUESTS = 40
 
 # Median over rounds of the server instructions one recycle round retires, over the
-# run's median instructions per bare `GET /health`.
-INSTRUCTION_RATIO_BUDGET = 4.5
+# run's median instructions per bare `GET /health`. Pre-registered from 10
+# calibration runs on separate server starts (5 per side, the rig and a fresh git-archive pair)
+# before any proof run: main's run medians 284.9-291.2, this change's 190.8-201.0. The budget
+# is their geometric midpoint, 19% from each side's worst run. Re-calibrate (fresh separate-start
+# runs, then re-prove) after any rebase onto a main that changes idle server work.
+INSTRUCTION_RATIO_BUDGET = 239
 
 
 # ── A proxy that can drop or freeze one stream's connection ────────────────
