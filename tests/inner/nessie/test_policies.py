@@ -195,6 +195,8 @@ _DENY_GAP_COMMANDS = [
     "echo hi & rm -rf /etc",  # background separator
     "(rm -rf /etc)",  # subshell
     "bash -c 'rm -rf /etc'",  # interpreter wrapper
+    "bash -n +n -c 'rm -rf /etc'",  # +n turns no-execute back off
+    "sh -o noexec +o noexec -c 'rm -rf /etc'",
     "sh -c 'cd repo && rm -rf /etc'",  # statement chain inside the wrapper
     "bash -c \"sh -c 'rm -rf /etc'\"",  # nested wrappers
     "env rm -rf /etc",  # env wrapper
@@ -280,6 +282,10 @@ def test_blast_radius_recoverable_variants_ask_not_deny(command: str) -> None:
         "rm -f stale.log",  # force without recursion
         "rm -- -rf",  # `--` ends flags: deletes a file literally named "-rf" (not recursive)
         "git status",
+        "bash -n -c 'rm -rf /etc'",  # -n parses without executing
+        "bash -n -c 'git push --force origin main'",
+        "bash -nc 'rm -rf /etc'",
+        "sh -o noexec -c 'rm -rf /etc'",
     ],
 )
 def test_blast_radius_safe_commands_allow(command: str) -> None:

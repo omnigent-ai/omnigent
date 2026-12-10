@@ -17,6 +17,7 @@ from typing import Any, TypeAlias
 
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
+    SHELL_INTERPRETERS,
     SHELL_TOOLS,
     UnsupportedShellSyntax,
     is_unresolved_invocation,
@@ -172,6 +173,35 @@ def _quote_blind_statements(command: str) -> list[list[str]]:
     return statements
 
 
+def _is_syntax_only_interpreter(tokens: list[str]) -> bool:
+    """
+    Whether a shell-interpreter invocation only parses its ``-c`` string.
+
+    ``bash -n -c '...'`` (also ``-nc``, ``-cn``, ``-o noexec``) reads the
+    command without running it, so its body must not be classified as executed.
+    Options apply in order, so ``+n`` / ``+o noexec`` switch it back off.
+
+    :param tokens: Resolved invocation tokens, e.g. ``["bash", "-n", "-c", "x"]``.
+    :returns: True when ``-c`` is given and no-execute is on after the options.
+    """
+    if tokens[0].rsplit("/", 1)[-1] not in SHELL_INTERPRETERS:
+        return False
+    noexec = False
+    has_c = False
+    i = 1
+    while i < len(tokens) and re.fullmatch(r"[-+][A-Za-z]+", tokens[i]):
+        tok = tokens[i]
+        if tok[1:] == "o":
+            if i + 1 < len(tokens) and tokens[i + 1] == "noexec":
+                noexec = tok[0] == "-"
+            i += 1  # -o / +o consume the option name
+        elif "n" in tok:
+            noexec = tok[0] == "-"
+        has_c = has_c or (tok[0] == "-" and "c" in tok[1:])
+        i += 1
+    return has_c and noexec
+
+
 def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
     """
     Best-effort split of a shell command line into per-statement token lists.
@@ -210,6 +240,9 @@ def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
         if not resolved or is_unresolved_invocation(resolved):
             resolved = argv
         if not resolved:
+            continue
+        if _is_syntax_only_interpreter(resolved):
+            statements.append([resolved[0].rsplit("/", 1)[-1], *resolved[1:]])
             continue
         inner = unwrap_shell_command(resolved)
         if inner is not None:
