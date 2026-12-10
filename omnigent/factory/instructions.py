@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import html
+import logging
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
@@ -36,6 +37,8 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.factory.runtime import FactoryRuntime
+
+_logger = logging.getLogger(__name__)
 
 #: Factory's own notice, always first in a session's Factory text. It's fixed, not
 #: project text, so no setting changes it and it isn't defused.
@@ -238,7 +241,13 @@ class FactoryInstructionsProvider:
         spaces_on = project_shared = False
         if identity is not None and identity.is_lead and self._spaces_on():
             spaces_on = True
-            project_shared = self._runtime.project_has_other_editors(project)
+            try:
+                project_shared = self._runtime.project_has_other_editors(project)
+            except Exception:
+                # Only the optional Home space section depends on this read: leave it out and
+                # keep the rest of the Lead's guidance.
+                _logger.warning("Factory Home space check failed; leaving it out", exc_info=True)
+                project_shared = True
         # Sessions with Factory tools also receive guidance when they have no role.
         from omnigent.factory.identities import router_identity
 
