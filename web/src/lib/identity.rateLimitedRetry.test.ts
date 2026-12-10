@@ -80,7 +80,7 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toEqual([0, 45_000]);
   });
 
-  it("waits again when another 429 lengthens the page's window meanwhile", async () => {
+  it("waits once more when another 429 lengthens the page's window meanwhile", async () => {
     answers(refused, ok);
     const { authenticatedFetch } = await import("./identity");
     const { noteRateLimited } = await import("./throttleWindow");
@@ -92,6 +92,25 @@ describe("authenticatedFetch rate-limited writes", () => {
 
     expect((await pending).status).toBe(200);
     // Not at the 1.125 s first planned: only once the lengthened window (plus jitter) passed.
+    expect(sentAt).toHaveLength(2);
+    expect(sentAt[1]).toBeGreaterThanOrEqual(5_500);
+    expect(sentAt[1]).toBeLessThan(6_100);
+  });
+
+  it("retries after that one extra wait, though the window grows again", async () => {
+    answers(refused, ok);
+    const { authenticatedFetch } = await import("./identity");
+    const { noteRateLimited } = await import("./throttleWindow");
+    const pending = authenticatedFetch("/v1/sessions/s1", { method: "PATCH", body: "{}" });
+    await vi.advanceTimersByTimeAsync(500);
+    noteRateLimited(5_000);
+    // Lengthened again during the extra wait, to 23 s: other panels' 429s would keep doing this.
+    await vi.advanceTimersByTimeAsync(2_500);
+    noteRateLimited(20_000);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(200);
+    // Sent at the end of the one extra wait, not held to 23 s.
     expect(sentAt).toHaveLength(2);
     expect(sentAt[1]).toBeGreaterThanOrEqual(5_500);
     expect(sentAt[1]).toBeLessThan(6_100);

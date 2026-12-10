@@ -735,26 +735,37 @@ async function sendRetryingRateLimits(
 }
 
 /**
- * Wait until the page's rate-limit window passes. Another response's 429 can
- * lengthen it meanwhile, so the window is read again after each wait.
+ * Wait out the page's rate-limit window. If another response's 429 lengthened
+ * it meanwhile, wait that out too, but only once, like the session-updates
+ * socket's redial: other panels' 429s keep lengthening it, and waiting on each
+ * one could spend the whole budget without ever retrying.
  *
  * @param since - When the budget started: the first refusal.
  * @param signal - Stops the wait, rejecting with its reason.
- * @returns `false` when the wait would end past the budget, which a timer that
+ * @returns `false` when a wait would end past the budget, which a timer that
  *   fired late (a hidden tab, a sleeping laptop) can't stretch either.
  */
 async function waitOutRateLimitWindow(
   since: number,
   signal: AbortSignal | null | undefined,
 ): Promise<boolean> {
-  for (let waitMs = rateLimitWaitMs(); waitMs > 0; waitMs = rateLimitWaitMs()) {
-    // A wait that ends past the budget gives up now rather than after it.
-    if (Date.now() + waitMs - since > RATE_LIMITED_WAIT_MAX_MS) return false;
-    // eslint-disable-next-line no-await-in-loop -- each wait is the window's remainder
-    await waitUnlessAborted(waitMs, signal);
-    signal?.throwIfAborted();
-  }
+  if (!(await waitWithinBudget(rateLimitWaitMs(), since, signal))) return false;
+  const deferMs = rateLimitWaitMs();
+  if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signal))) return false;
   return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
+}
+
+/** Wait `waitMs`, unless that would end past the budget that started at `since`. */
+async function waitWithinBudget(
+  waitMs: number,
+  since: number,
+  signal: AbortSignal | null | undefined,
+): Promise<boolean> {
+  // A wait that ends past the budget gives up now rather than after it.
+  if (Date.now() + waitMs - since > RATE_LIMITED_WAIT_MAX_MS) return false;
+  await waitUnlessAborted(waitMs, signal);
+  signal?.throwIfAborted();
+  return true;
 }
 
 /** Resolve after `ms`, or as soon as `signal` aborts. */
