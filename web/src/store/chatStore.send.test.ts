@@ -2628,6 +2628,74 @@ describe("chatStore — stop", () => {
       expect(useChatStore.getState().stopRequested).toBe(true);
     });
 
+    /** Refuse the session's interrupts with a 429 and accept its messages, counting both. */
+    function refuseInterrupts(): { interrupts: number; messages: number } {
+      const seen = { interrupts: 0, messages: 0 };
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events")) {
+          if (String(init?.body ?? "").includes('"interrupt"')) {
+            seen.interrupts += 1;
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }),
+                {
+                  status: 429,
+                  headers: { "Content-Type": "application/json", "Retry-After": "1" },
+                },
+              ),
+            );
+          }
+          seen.messages += 1;
+          return Promise.resolve(mockResponse({ queued: false }));
+        }
+        return defaultFetchHandler(input, init);
+      });
+      return seen;
+    }
+
+    it("drops a refused stop once the user starts the next turn from waiting", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      runningTurn();
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      await useChatStore.getState().send("next task", "agent_xyz");
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      // A resend now could only stop the turn the user just started.
+      expect(seen.messages).toBe(1);
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
+    it("drops a refused stop once a later turn is running", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      runningTurn();
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_2",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
     it("leaves a newer stop alone when an older interrupt fails late", async () => {
       const failed = vi.spyOn(toast, "error");
       onTestFinished(() => failed.mockRestore());

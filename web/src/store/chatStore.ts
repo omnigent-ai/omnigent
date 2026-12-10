@@ -1722,8 +1722,11 @@ class QueueHeldError extends Error {}
 /** Thrown inside `send` when an automatic resend's rate-limit time budget ran out first. */
 class RateLimitBudgetSpentError extends Error {}
 
-/** Each session's Interrupt still waiting for the server to take it. */
-const pendingInterrupts = new Map<string, AbortController>();
+/** Each session's Interrupt still waiting for the server to take it, with the turn it stops. */
+const pendingInterrupts = new Map<
+  string,
+  { request: AbortController; responseId: string | null }
+>();
 
 /** Whether a status ends the turn; a turn parked on `waiting` can still resume. */
 function endsTurn(status: SessionStatus): boolean {
@@ -1732,10 +1735,21 @@ function endsTurn(status: SessionStatus): boolean {
 
 /** Drop a session's waiting Interrupt, including a rate-limit resend not yet sent. */
 function cancelPendingInterrupt(conversationId: string): void {
-  const request = pendingInterrupts.get(conversationId);
-  if (request === undefined) return;
+  const pending = pendingInterrupts.get(conversationId);
+  if (pending === undefined) return;
   pendingInterrupts.delete(conversationId);
-  request.abort();
+  pending.request.abort();
+}
+
+/** Whether a turn now running is a later one than the turn a waiting stop was for. */
+function supersedesPendingStop(conversationId: string, responseId: string | null | undefined) {
+  const pending = pendingInterrupts.get(conversationId);
+  return (
+    pending !== undefined &&
+    pending.responseId !== null &&
+    Boolean(responseId) &&
+    responseId !== pending.responseId
+  );
 }
 
 /**
@@ -3314,6 +3328,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ? get().status === "streaming"
           : setterForState(pinnedId)?.status === "streaming";
     if (!alreadyStreaming && !opensSideChat) {
+      // A new turn from an idle or waiting session supersedes a stop waiting on the last one.
+      const startsTurn = targetState?.sessionStatus !== "running";
+      const stopTarget = pinnedId ?? get().conversationId;
+      if (startsTurn && stopTarget !== null) cancelPendingInterrupt(stopTarget);
       // Latch on the SAME entry as `status`, in one patch, so they can't
       // diverge — a new chat buffers both on root and `adoptPreSessionState`
       // moves them onto the entry together.
@@ -3322,6 +3340,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         activeResponse: null,
         sendLatchedAt: Date.now(),
         sendLatchSeenRunning: null,
+        ...(startsTurn ? { stopRequested: false } : {}),
       });
     }
 
@@ -4230,8 +4249,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       get().conversationId === sessionId ? setActive(patch) : setterFor(sessionId)(patch);
     // The interrupt isn't tied to a turn: a resend after this one ends could stop the next.
     const request = new AbortController();
-    pendingInterrupts.set(sessionId, request);
-    const owns = () => pendingInterrupts.get(sessionId) === request;
+    pendingInterrupts.set(sessionId, {
+      request,
+      responseId: state.activeResponse?.responseId ?? null,
+    });
+    const owns = () => pendingInterrupts.get(sessionId)?.request === request;
     settle({ stopRequested: true });
     const taken = () => {
       if (!owns()) return;
@@ -10560,6 +10582,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Captured BEFORE the patch below adopts event.responseId, so a
       // running/waiting status carrying an unseen id marks a new turn.
       const prevResponseId = useChatStore.getState().activeResponse?.responseId;
+      // A stop waiting on this session's turn ends with it, or once a later turn runs.
+      const stopEnds =
+        endsTurn(event.status) ||
+        (event.status === "running" &&
+          supersedesPendingStop(event.conversationId, event.responseId));
       // The status patch is conversation-scoped; the cache/query side effects
       // further down are deliberately NOT (they are keyed by explicit id, so a
       // sub-agent's status still refreshes its parent's rail).
@@ -10581,7 +10608,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         };
         if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
         // A turn that ended on its own leaves no stop to wait for.
-        if (endsTurn(event.status)) patch.stopRequested = false;
+        if (stopEnds) patch.stopRequested = false;
         // The background-shell tally is STICKY. Only the Stop-hook-derived
         // status carries an authoritative count (the forwarder relabels its
         // `idle` to `waiting` and attaches `background_task_count`); the
@@ -10780,7 +10807,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return patch;
       });
       // The turn ended: a stop still waiting for it would only reach the next one.
-      if (endsTurn(event.status) && event.conversationId === sourceConversationId) {
+      if (stopEnds && event.conversationId === sourceConversationId) {
         cancelPendingInterrupt(event.conversationId);
       }
       // Refetch the snapshot at turn START too: the runner persists
