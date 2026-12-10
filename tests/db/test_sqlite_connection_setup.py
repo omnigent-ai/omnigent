@@ -21,9 +21,10 @@ from typing import Any
 
 import pytest
 from alembic import command
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
 from omnigent.db.utils import (
     _create_engine,
@@ -119,6 +120,29 @@ def test_a_failed_migration_does_not_return_its_connection_with_foreign_keys_off
         assert readings == [EXPECTED] * count
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("poolclass", [StaticPool, SingletonThreadPool])
+def test_migrations_keep_a_single_connection_database_with_foreign_keys_on(
+    tmp_path: Path, poolclass: type
+) -> None:
+    """An in-memory database lives in its one connection: migrations keep it, FKs on."""
+    reference_uri = f"sqlite:///{tmp_path / 'reference.db'}"
+    reference = create_engine(reference_uri)
+    memory = create_engine(
+        "sqlite://", poolclass=poolclass, connect_args={"check_same_thread": False}
+    )
+    try:
+        _run_migrations(reference, reference_uri)
+        _run_migrations(memory, "sqlite://")
+        tables = set(inspect(memory).get_table_names())
+        assert tables == set(inspect(reference).get_table_names())
+        assert "alembic_version" in tables
+        with memory.connect() as connection:
+            assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+    finally:
+        memory.dispose()
+        reference.dispose()
 
 
 def test_managed_sessions_see_the_setup_on_fresh_and_reused_connections(

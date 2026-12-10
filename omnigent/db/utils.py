@@ -617,12 +617,21 @@ def _discard_sqlite_connection_on_exit(connection: Connection) -> Iterator[None]
     as does a migration that fails between the two. Invalidating closes the DBAPI
     connection; the next checkout opens a fresh one through the engine's
     ``connect`` setup.
+
+    A pool with one shared connection (StaticPool, SingletonThreadPool, which
+    in-memory databases use) keeps it instead, because closing it would drop
+    the database: foreign keys are switched back on outside any transaction.
     """
     try:
         yield
     finally:
         if connection.dialect.name == "sqlite":
-            connection.invalidate()
+            if isinstance(connection.engine.pool, (StaticPool, SingletonThreadPool)):
+                if connection.in_transaction():
+                    connection.rollback()
+                connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+            else:
+                connection.invalidate()
 
 
 def _run_migrations(engine: Engine, db_uri: str) -> None:
