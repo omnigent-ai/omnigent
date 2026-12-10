@@ -43,10 +43,14 @@ A plain re-import is refused with 409, so a caller can't append without destroyi
 
 ### 4.1 Record where an import ends
 
-Positions count items in the loader's **untrimmed** list, taken before any trimming: Claude's
-default cut to its last compaction, and the import caps every loader applies
-(`_items_within_import_cap`). A trimmed import and a full one of the same transcript therefore
-have the same end, and crossing a cap doesn't look like a rewrite.
+Positions count items in the loader's **untrimmed** list, taken before any of today's trims:
+- Claude's cut of a transcript over 2 MB to its last compaction (`_items_from_last_compaction`);
+- the import caps on Codex threads (`_codex_items_within_import_cap`), which #16853 also applies
+  to Claude's `--full-history` as `_items_within_import_cap`;
+- the CLI's resend from the last compaction after a body is refused as too large.
+
+A trimmed import and a full one of the same transcript therefore have the same end, and crossing
+a cap doesn't look like a rewrite.
 
 `_persist_import` already labels an import with `omnigent.import.source` and
 `omnigent.import.external_session_id`. It also writes:
@@ -75,6 +79,12 @@ reserved keys, so the sessions API can't set or edit them. Otherwise a client co
 `last_item_id` and get past the `diverged` check. Only these three keys are reserved:
 `omnigent session import` already seeds `omnigent.import.source` at creation, and that keeps
 working.
+
+The reservation only holds once every replica has it. During a rollout an older replica still
+accepts a PATCH of these labels from anyone who can edit the session. A moved cursor only misleads
+updates of that one session, and most moves show up as `stale`, `diverged` or a digest mismatch.
+If that window matters, columns that older code can't write would close it, at the cost of a
+separate schema PR deployed first (open question 1).
 
 The digest makes "append-only" checkable. A loader that switches to another branch, finds history
 inherited from a parent session, or reads a rewritten transcript changes the prefix, so the digest
@@ -116,7 +126,8 @@ Any failure rolls back the items and the labels together. `_serialize_source_imp
 duplicate work within one process, but correctness doesn't depend on it.
 
 The append answers a missing or inaccessible import with its own error code, `import_not_found`,
-without saying which, as access checks do today. Any other 404 means the request reached a server
+without saying which. It maps every denial to it: no access, too little access (a 403 from today's
+access checks), and a session-scope refusal. Any other 404 means the request reached a server
 without the route, for example an older replica in a mixed fleet. That covers both the framework's
 bare 404 and the generic `not_found` body a server with the bundled UI gives an unknown API route
 (`_is_web_ui_api_fallback_path`), so the CLI can't tell them apart by body.
@@ -130,12 +141,15 @@ it:
 - `{session_id, source_end, source_digest, diverged}` otherwise, with `source_end` and
   `source_digest` null for an import that has no labels.
 
-It reads the three cursor labels and the latest item id in one database transaction, selecting
-only those keys and the item with the highest position (an indexed lookup, limit one). A concurrent
-append therefore can't make it report a divergence that isn't there.
+One SQL statement reads the three cursor labels and the latest item id, selecting only those keys
+and the item with the highest position (an indexed lookup, limit one). Two statements in one
+transaction aren't enough: at READ COMMITTED, which the server uses on CockroachDB, each can see a
+different commit. A concurrent append therefore can't make it report a divergence that isn't
+there.
 
-An import the caller can't access reads the same as no import, so nothing is disclosed. The
-normal import that follows then fails with today's access error. The route never answers 404
+An import the caller can't access reads the same as no import, so the state read discloses
+nothing. The normal import that follows still fails with today's access error, which does tell
+too little access from none. The route never answers 404
 itself, so a 404 only means an older server. This is a separate read so that `POST /v1/imports`
 keeps its current 409 contract.
 
@@ -240,7 +254,8 @@ This is worth doing only where such caps are common, so it can ship separately.
   - a create with the new fields stores its items and labels together, and echoes `source_end`;
   - the sessions API refuses the three cursor labels, and still accepts the
     `omnigent.import.source` seed (`tests/host/test_cli_session_import.py`);
-  - the session scope and owner checks, on the append and the state read;
+  - the session scope and owner checks, on the append and the state read; on the append, no
+    access, too little access and a scope refusal all answer `import_not_found`;
   - the state read for an import the caller can't access answers like no import;
   - an empty append is refused;
   - a session that only ran natively can't be appended to;
