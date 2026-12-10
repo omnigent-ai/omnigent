@@ -259,8 +259,12 @@ def test_reviewer_handover_journey(
     approve(sessions[1], "e" * 40)
 
 
+@pytest.mark.parametrize("operation", ["create", "update"])
 def test_reviewer_approval_locks_its_active_session_binding(
-    board: tuple[FactoryRuntime, str], db_uri: str, monkeypatch: pytest.MonkeyPatch
+    board: tuple[FactoryRuntime, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
 ) -> None:
     """A reviewer rollover serializes with approval instead of racing its binding check."""
     from concurrent.futures import ThreadPoolExecutor
@@ -290,13 +294,13 @@ def test_reviewer_approval_locks_its_active_session_binding(
 
     monkeypatch.setattr(factory.identities, "get_identity", hold_locked_binding)
 
-    def approve() -> None:
-        tickets.update_ticket(
-            factory,
-            _caller(board, MANAGER, previous),
-            ticket,
-            add_labels=[{"key": "approved", "value": "a" * 40}],
-        )
+    def approve(sha: str = "a" * 40) -> None:
+        caller = _caller(board, MANAGER, previous)
+        labels = [{"key": "approved", "value": sha}]
+        if operation == "create":
+            tickets.create_ticket(factory, caller, title="Reviewed", labels=labels)
+        else:
+            tickets.update_ticket(factory, caller, ticket, add_labels=labels)
 
     def rollover() -> bool:
         rollover_started.set()
@@ -318,12 +322,43 @@ def test_reviewer_approval_locks_its_active_session_binding(
         assert moved.result(timeout=5)
 
     with pytest.raises(OmnigentError, match="Only the project owner"):
-        tickets.update_ticket(
+        approve("b" * 40)
+
+
+@pytest.mark.parametrize("change", ["downgrade", "revoke", "rollover"])
+def test_initial_reviewer_approval_rechecks_authority_before_creation(
+    board: tuple[FactoryRuntime, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """A label checked before insertion cannot retain stale Manager or Reviewer authority."""
+    factory, project = board
+    owner = _caller(board, OWNER)
+    reviewer = identities.create_identity(factory, owner, name="Reviewer")["id"]
+    identities.set_reviewer(factory, owner, reviewer)
+    previous = _working_as(db_uri, project, reviewer)
+    caller = _caller(board, MANAGER, previous)
+    create = factory.tickets.create_ticket
+
+    def change_before_write(*args, **kwargs):
+        if change == "downgrade":
+            factory.access_provider.grant(owner.project, MANAGER, LEVEL_EDIT, actor=OWNER)
+        elif change == "revoke":
+            factory.access_provider.revoke(owner.project, MANAGER, actor=OWNER)
+        else:
+            _working_as(db_uri, project, reviewer)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(factory.tickets, "create_ticket", change_before_write)
+    with pytest.raises(OmnigentError):
+        tickets.create_ticket(
             factory,
-            _caller(board, MANAGER, previous),
-            ticket,
-            add_labels=[{"key": "approved", "value": "b" * 40}],
+            caller,
+            title="Reviewed",
+            labels=[{"key": "approved", "value": "a" * 40}],
         )
+    assert not factory.tickets.list_tickets(project).items
 
 
 def test_reviewer_approval_retains_the_manager_authors_level_cap(

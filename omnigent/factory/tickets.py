@@ -720,6 +720,25 @@ def _reads(
     )
 
 
+def _approval_context(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    project: Project,
+    session: Session,
+    labels: Sequence[Mapping[str, Any]],
+    removed: Collection[str] = (),
+) -> tuple[FactoryCaller, _Reads]:
+    """Recheck approval authority under the project's lock, retaining the turn cap."""
+    if not factory.project_active(project):
+        raise _ticket_not_found()
+    level = factory.project_level(project, caller.user_id, session=session) or 0
+    if caller.level_cap is not None:
+        level = min(level, caller.level_cap)
+    current = replace(caller, project=project, level=level)
+    require_level(current, LEVEL_EDIT)
+    return current, _reads(factory, current, labels, removed, session=session)
+
+
 @dataclass(frozen=True)
 class _Settled:
     """The labels a write leaves, the ask it raises, and what answered an open ask.
@@ -889,6 +908,18 @@ def create_ticket(
         explicit=True,
         original_labels=validated_labels,
     )
+    current = caller
+
+    def check_project(session: Session, project: Project) -> None:
+        nonlocal current
+        current, reads = _approval_context(factory, caller, project, session, stored)
+        given_sign_offs(
+            current,
+            (),
+            stored,
+            from_reviewer=reads.from_reviewer,
+            from_router=reads.from_router,
+        )
 
     def choose(project: Project | None) -> tuple[str, dict[str, Any]]:
         stages = _stages(project)
@@ -903,6 +934,9 @@ def create_ticket(
             title=title,
             description=description,
             choose_stage=choose,
+            check_project=check_project
+            if APPROVED_LABEL in {label["key"] for label in stored}
+            else None,
             actor=caller.actor,
             labels=stored,
             related_ids=related,
@@ -918,7 +952,7 @@ def create_ticket(
         session_id=caller.source_session_id,
         subject_id=ticket.id,
     )
-    return _with_ask(factory, caller, ticket)
+    return _with_ask(factory, current, ticket)
 
 
 def update_ticket(
@@ -989,15 +1023,9 @@ def update_ticket(
 
     def check_project(session: Session, project: Project) -> None:
         nonlocal current, current_reads
-        if not factory.project_active(project):
-            raise _ticket_not_found()
-        level = factory.project_level(project, caller.user_id, session=session)
-        current_level = level or 0
-        if caller.level_cap is not None:
-            current_level = min(current_level, caller.level_cap)
-        current = replace(caller, project=project, level=current_level)
-        require_level(current, LEVEL_EDIT)
-        current_reads = _reads(factory, current, added, removed, session=session)
+        current, current_reads = _approval_context(
+            factory, caller, project, session, added, removed
+        )
 
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
     ask_field = next(
