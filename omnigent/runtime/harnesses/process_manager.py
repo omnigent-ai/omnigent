@@ -536,6 +536,11 @@ def _model_env_key(harness: str) -> str:
 
 
 _LIVE_MODEL_CONFIG_HARNESSES = frozenset({"qwen"})
+# Builtin ACP rows that switch models over ACP keep their process on a pick and
+# restart only when their startup config, including the default model, changes.
+_LIVE_MODEL_ACP_ROWS = frozenset(
+    name for name, row in ACP_CLI_HARNESSES.items() if row.forwards_model
+)
 
 
 def _acp_startup_config(env: dict[str, str] | None) -> dict[str, str]:
@@ -952,7 +957,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_policy_change"
             elif (
                 entry is not None
-                and harness == "acp"
+                and (harness == "acp" or harness in _LIVE_MODEL_ACP_ROWS)
                 and env is not None
                 and entry.acp_config != _acp_startup_config(env)
             ):
@@ -963,6 +968,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_agent_switch"
             elif entry is not None and not (
                 harness in _LIVE_MODEL_CONFIG_HARNESSES
+                or harness in _LIVE_MODEL_ACP_ROWS
                 or (harness == "acp" and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
             ):
                 # Most harnesses bake the model into the subprocess env. A
@@ -1467,7 +1473,11 @@ class HarnessProcessManager:
                 # triggers a respawn in ``get_client`` — the model is a fixed
                 # process env var, not re-read per turn.
                 model=(env or {}).get(_model_env_key(harness)),
-                acp_config=_acp_startup_config(env) if harness == "acp" else None,
+                acp_config=(
+                    _acp_startup_config(env)
+                    if harness == "acp" or harness in _LIVE_MODEL_ACP_ROWS
+                    else None
+                ),
                 os_env_config=effective_env.get(_os_env_key(harness)),
             )
         except BaseException:
