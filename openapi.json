@@ -8833,6 +8833,11 @@
             "title": "Scheduled Task Clone",
             "type": "boolean"
           },
+          "scheduled_task_codex_reviewer_modes": {
+            "default": true,
+            "title": "Scheduled Task Codex Reviewer Modes",
+            "type": "boolean"
+          },
           "scheduled_task_default_timezone": {
             "default": true,
             "title": "Scheduled Task Default Timezone",

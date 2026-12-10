@@ -429,6 +429,9 @@ class ServerInfoResponse(BaseModel):
     session_message_max_chars: int = SESSION_MESSAGE_MAX_CHARS
     # Scheduled permissions use the selected native harness's vocabulary.
     scheduled_task_harness_settings: bool = True
+    # Scheduled Codex permissions accept ``ask-for-approval`` / ``approve-for-me``;
+    # older servers reject them.
+    scheduled_task_codex_reviewer_modes: bool = True
     # Session creates accept ``permission_mode``; older servers ignore it.
     session_create_permission_modes: bool = True
     # Session creates accept ``workflow_id``; older servers ignore it.
