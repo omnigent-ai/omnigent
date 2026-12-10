@@ -153,6 +153,8 @@ export interface ToolResult {
   type: "tool_result";
   callId: string;
   output: string;
+  /** The harness reported the call failed or was refused, whatever `output` says. */
+  isError?: boolean;
   itemId: string;
   responseId: string;
 }

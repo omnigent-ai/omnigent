@@ -11,6 +11,7 @@ import { BlockStream } from "./blockStream";
 import type { ConversationItem } from "./conversationItems";
 import type { StreamEvent } from "./events";
 import { itemsToBlocks } from "./itemsToBlocks";
+import { parseEvent } from "./sse";
 import {
   type RoutingDecisionWire,
   routingDecisionBlock,
@@ -2240,6 +2241,44 @@ describe("buildBubbles — cross-bubble tool_result pairing", () => {
     // no output) and the card showed "No output was recorded".
     expect(tool.output).toBe("spawn results");
     expect(tool.state).toBe("output-available");
+  });
+
+  it("keeps a harness's is_error flag on the tool item, from history and live", () => {
+    const history: ConversationItem[] = [
+      {
+        id: "fc_c1",
+        response_id: "resp_T1",
+        type: "function_call",
+        status: "completed",
+        name: "Read",
+        arguments: JSON.stringify({ file_path: "secret.md" }),
+        call_id: "c1",
+      },
+    ];
+    const output = { type: "function_call_output", call_id: "c1", output: "Ask the owner." };
+    const persisted = buildBubbles(
+      itemsToBlocks([
+        ...history,
+        { ...output, id: "fco_c1", response_id: "resp_T1", status: "completed", is_error: true },
+      ]),
+      null,
+    );
+    expect(toolOf(persisted[0]!)).toMatchObject({ output: "Ask the owner.", outputIsError: true });
+
+    const live = (item: Record<string, unknown>) =>
+      parseEvent("response.output_item.done", { item: { ...item, id: "fco_c1" } });
+    const flagged = live({ ...output, is_error: true });
+    const unflagged = live(output);
+    for (const [event, expected] of [
+      [flagged, true],
+      [unflagged, undefined],
+    ] as const) {
+      const liveBlocks = new BlockStream().reduceSync([
+        { ...(event as Extract<StreamEvent, { type: "tool_result" }>), responseId: "resp_T1" },
+      ]);
+      const tool = toolOf(buildBubbles([...itemsToBlocks(history), ...liveBlocks], null)[0]!);
+      expect(tool.outputIsError).toBe(expected);
+    }
   });
 
   it("a result-only group folds into its card instead of painting an empty bubble", () => {

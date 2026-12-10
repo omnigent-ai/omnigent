@@ -130,10 +130,10 @@ const TOOL_USE_ERROR_RE = /^<tool_use_error>([\s\S]*?)(?:<\/tool_use_error>)?\s*
 // "[error] <message>". Case-sensitive: "[ERROR] ..." also starts build logs.
 const BRACKETED_ERROR_RE = /^\[error\](?:\s+([\s\S]*))?$/;
 const UNNAMED_ERROR = "The tool reported an error.";
-// Text a harness writes in place of a tool's output when a permission check or the user
-// refused the call: Claude Code's own, and claude-sdk's `PermissionResultDeny` defaults.
+// Refusals a harness writes in place of a tool's output beyond `isToolPermissionDenial`:
+// Claude Code's user rejections, and claude-sdk's `PermissionResultDeny` defaults.
 const PERMISSION_DENIAL_RE =
-  /^(?:Permission for this tool use was denied\.|Permission to use [^\n]*?\bdenied\b[^\n]*|Claude requested permissions to use [^\n]*?, but you haven't granted it yet\.|The user doesn't want to (?:proceed with this tool use|take this action right now)\.|(?:Denied via Omnigent elicitation|Denied by Omnigent TOOL_CALL policy|Approval required by Omnigent TOOL_CALL policy)$|Unexpected Omnigent TOOL_CALL policy verdict: [^\n]*)/;
+  /^(?:Permission to use [^\n]*?\bdenied\b[^\n]*|The user doesn't want to (?:proceed with this tool use|take this action right now)\.|(?:Denied via Omnigent elicitation|Denied by Omnigent TOOL_CALL policy|Approval required by Omnigent TOOL_CALL policy)$|Unexpected Omnigent TOOL_CALL policy verdict: [^\n]*)/;
 
 /** Native Claude permission results do not carry an `Error:` prefix. */
 export function isToolPermissionDenial(message: string): boolean {
@@ -190,6 +190,7 @@ export function harnessErrorMessage(
 ): string | null {
   if (parsed.kind !== "text") return null;
   const text = stripAnsi(parsed.text).trim();
+  if (isToolPermissionDenial(text)) return text;
   const denial = text.match(PERMISSION_DENIAL_RE);
   if (denial !== null) return denial[0];
   const match =

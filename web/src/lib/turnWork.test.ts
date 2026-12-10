@@ -7,7 +7,11 @@ function tool(
   name: string,
   args: Record<string, unknown>,
   output: string | null,
-  { state = "output-available", duration }: { state?: ToolState; duration?: number } = {},
+  {
+    state = "output-available",
+    duration,
+    outputIsError,
+  }: { state?: ToolState; duration?: number; outputIsError?: boolean } = {},
 ): Extract<RenderItem, { kind: "tool" }> {
   return {
     kind: "tool",
@@ -22,11 +26,16 @@ function tool(
       output,
     },
     output,
+    ...(outputIsError === undefined ? {} : { outputIsError }),
     state,
     startedAt: null,
     duration,
   };
 }
+
+const CLASSIFIER_DENIAL =
+  "Permission for this action was denied by the Claude Code auto mode classifier. Reason: Needs approval.";
+const HOOK_DENIAL = "Permission for this action has been denied. Reason: Approval is required.";
 
 const answer: RenderItem = {
   kind: "text",
@@ -448,6 +457,8 @@ describe("collectTurnWork", () => {
     const work = collectTurnWork([
       tool("cols", "run_query", { query: "SELECT id, name FROM users" }, "[]"),
       tool("prose", "run_query", { query: "Select revenue, churn from EMEA, by region" }, "ok"),
+      // One bare column reads like a request ("Select revenue from EMEA"), so it is left out.
+      tool("one", "execute_query", { query: "SELECT id FROM users" }, "[]"),
     ]);
     expect(work.queries.map((query) => query.text)).toEqual(["SELECT id, name FROM users"]);
   });
@@ -550,6 +561,13 @@ describe("collectTurnWork", () => {
       tool("refused", "Bash", { command: "ls" }, "Permission for this tool use was denied."),
       // claude-sdk records its permission gate's refusal as the call's output.
       tool("sdk", "Bash", { command: "rm -r build" }, "Denied via Omnigent elicitation"),
+      // Claude Code's auto-mode classifier and permission hooks deny with a reason.
+      tool("classifier", "Bash", { command: "rm -r build" }, CLASSIFIER_DENIAL),
+      tool("hook", "Bash", { command: "rm -r build" }, HOOK_DENIAL),
+      // A policy's own wording is only known to be a refusal by the recorded `is_error` flag.
+      tool("policy", "Bash", { command: "rm -r build" }, "Ask the data owner first.", {
+        outputIsError: true,
+      }),
     ]);
     expect(work.queries).toMatchObject([
       { status: "failed", error: "Command exited with code 1", resultSize: null },
@@ -563,6 +581,9 @@ describe("collectTurnWork", () => {
       { status: "completed", error: null, resultSize: "1 line" },
       { status: "failed", error: "Permission for this tool use was denied.", resultSize: null },
       { status: "failed", error: "Denied via Omnigent elicitation", resultSize: null },
+      { status: "failed", error: CLASSIFIER_DENIAL, resultSize: null },
+      { status: "failed", error: HOOK_DENIAL, resultSize: null },
+      { status: "failed", error: "Ask the data owner first.", resultSize: null },
     ]);
   });
 
@@ -681,6 +702,17 @@ describe("collectTurnWork", () => {
       // OpenCode reports any failed tool as `[error] ...`.
       tool("ocread", "read", { filePath: "/ws/missing.md" }, "[error] File not found"),
       tool("ocpy", "run_python", { code: "open('missing.csv')" }, "[error] FileNotFoundError"),
+      tool("classified", "Read", { file_path: "a.md" }, CLASSIFIER_DENIAL),
+      tool("hooked", "Read", { file_path: "b.md" }, HOOK_DENIAL),
+      tool("policy", "Read", { file_path: "c.md" }, "Ask the data owner first.", {
+        outputIsError: true,
+      }),
+      tool(
+        "ctas",
+        "create_table",
+        { sql: "SELECT * FROM source_table", table: "dest_table" },
+        "{}",
+      ),
     ]);
     expect(work.sources).toEqual([]);
     expect(work.queries.map((query) => [query.text.slice(0, 12), query.status])).toEqual([
@@ -688,8 +720,9 @@ describe("collectTurnWork", () => {
       ["SELECT * FRO", "failed"],
       ["WITH x AS (S", "completed"],
       ["open('missin", "failed"],
+      ["SELECT * FRO", "completed"],
     ]);
-    expect(work.queries.at(-1)!.error).toBe("FileNotFoundError");
+    expect(work.queries[3]!.error).toBe("FileNotFoundError");
   });
 
   it("reports a statement API's own failure and pending state", () => {

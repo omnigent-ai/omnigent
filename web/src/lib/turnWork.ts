@@ -3,6 +3,7 @@
 // read from the turn's own tool calls. Only what a call's name, arguments and
 // recorded output state is listed; nothing is inferred from query text.
 
+import { stripAnsi } from "@/lib/ansi";
 import type { RenderItem } from "@/lib/renderItems";
 import { parseShellToolOutput } from "@/lib/shellToolOutput";
 import {
@@ -192,19 +193,21 @@ function toolQuery(item: ToolCallItem, key: string, call: QueryCall): TurnQuery 
         // command it ran that prints exactly that is read as failed. Claude's `Bash` never is.
         bracketed: stripOmnigentPrefix(item.execution.name) === "bash",
       }) ??
-      sysOsShellRefusal(recorded.text, call.outputFormat);
+      sysOsShellRefusal(recorded.text, call.outputFormat) ??
+      flaggedFailure(item, recorded.text);
     if (parsed.timedOut) failure = "Timed out";
     else if (parsed.exitCode !== null && parsed.exitCode !== 0) failure = `Exit ${parsed.exitCode}`;
     const status = callStatus(item.state, failure);
     return { ...base, ...status, resultSize: sizeUnlessFailed(status, lineCount(parsed.text)) };
   }
 
-  const { parsed, failure } = readResult(item.output);
-  const statement = call.language === "sql" ? statementState(parsed) : null;
+  const { text, parsed, failure } = readResult(item.output);
+  const flagged = flaggedFailure(item, text);
+  const statement = call.language === "sql" && flagged === null ? statementState(parsed) : null;
   const status =
     statement !== null && item.state === "output-available"
       ? statement
-      : callStatus(item.state, failure);
+      : callStatus(item.state, flagged ?? failure);
   const size = call.language === "sql" ? sqlResultSize(parsed) : lineCount(parsed.text);
   return { ...base, ...status, resultSize: sizeUnlessFailed(status, size) };
 }
@@ -219,12 +222,18 @@ function sysOsShellRefusal(text: string, format: QueryCall["outputFormat"]): str
   return typeof error === "string" && error.length > 0 ? error : null;
 }
 
+/** The output as a failure when the harness flagged the call failed or refused (`is_error`). */
+function flaggedFailure(item: ToolCallItem, text: string): string | null {
+  if (item.outputIsError !== true) return null;
+  return stripAnsi(text).trim() || "The tool reported an error.";
+}
+
 function sizeUnlessFailed(status: { status: TurnCallStatus }, size: string): string | null {
   return status.status === "completed" ? size : null;
 }
 
 function completedWithoutFailure(item: ToolCallItem): boolean {
-  if (item.state !== "output-available") return false;
+  if (item.state !== "output-available" || item.outputIsError === true) return false;
   if (item.output === null) return true;
   const { name, arguments: args } = item.execution;
   // A native read's output is the file's text; `sys_os_read` returns a JSON result record.
@@ -617,25 +626,32 @@ const READ_ACTIONS = new Set([
   "view",
 ]);
 
-/**
- * Whether a call's name says it reads what its arguments name, and no write
- * word or non-read action (`sys_session_link_pr` with `action: "remove"`) says otherwise.
- */
-function readsItsTargets(name: string, args: Record<string, unknown>): boolean {
-  const words = identifierWords(splitToolName(name).tool);
-  if (words.some((word) => WRITE_TOOL_WORDS.has(word))) return false;
-  const actions = ACTION_KEYS.map((key) => ownValue(args, key)).filter(
+function actionValues(args: Record<string, unknown>): unknown[] {
+  return ACTION_KEYS.map((key) => ownValue(args, key)).filter(
     (action) => action !== undefined && action !== null,
   );
-  const readActions = actions.every(
+}
+
+/**
+ * Whether a write word in a call's name or a non-read action
+ * (`sys_session_link_pr` with `action: "remove"`) makes its named targets what it writes.
+ */
+function writesItsTargets(name: string, args: Record<string, unknown>): boolean {
+  const words = identifierWords(splitToolName(name).tool);
+  if (words.some((word) => WRITE_TOOL_WORDS.has(word))) return true;
+  return !actionValues(args).every(
     (action) => typeof action === "string" && READ_ACTIONS.has(action.trim().toLowerCase()),
   );
-  if (!readActions) return false;
+}
+
+/** Whether a call's name says it reads what its arguments name, and nothing says it writes. */
+function readsItsTargets(name: string, args: Record<string, unknown>): boolean {
+  if (writesItsTargets(name, args)) return false;
   // OpenCode's `webfetch` is one word; `http_request` with `method: "GET"` reads too.
   return (
     WEB_FETCH_TOOLS.has(stripOmnigentPrefix(name)) ||
-    words.some((word) => READ_TOOL_WORDS.has(word)) ||
-    actions.length > 0
+    identifierWords(splitToolName(name).tool).some((word) => READ_TOOL_WORDS.has(word)) ||
+    actionValues(args).length > 0
   );
 }
 
@@ -654,7 +670,11 @@ function sourceRefs(
     if (path !== undefined) out.push({ kind: "file", value: path });
   }
   const reads = query === null && readsItsTargets(name, args);
-  const readsTable = query === null ? reads : query.language === "sql" && isReadOnlySql(query.text);
+  // A read-only SQL body still leaves `create_table`'s `table` a write target.
+  const readsTable =
+    query === null
+      ? reads
+      : query.language === "sql" && isReadOnlySql(query.text) && !writesItsTargets(name, args);
   const table = readsTable ? argumentTable(args) : null;
   if (table !== null) out.push({ kind: "table", value: table });
   if (reads) {

@@ -199,6 +199,16 @@ describe("harnessErrorMessage", () => {
       "Permission to use Bash with command ls has been denied.",
     ],
     [
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason: X.",
+      false,
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason: X.",
+    ],
+    [
+      "Permission for this action has been denied. Reason: Approval is required.",
+      false,
+      "Permission for this action has been denied. Reason: Approval is required.",
+    ],
+    [
       "Claude requested permissions to use Bash, but you haven't granted it yet.",
       false,
       "Claude requested permissions to use Bash, but you haven't granted it yet.",

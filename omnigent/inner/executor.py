@@ -255,6 +255,9 @@ class ToolCallComplete(ExecutorEvent):
         :attr:`ToolCallRequest.metadata` — primarily the
         provider-native ``call_id`` so downstream consumers can
         pair this completion with its originating request.
+    :param is_error: The harness itself flagged the result as failed (e.g. Claude's
+        ``tool_result.is_error`` on a refused call), unlike ``status``, which may be
+        inferred from the result's content.
     """
 
     name: str
@@ -263,6 +266,7 @@ class ToolCallComplete(ExecutorEvent):
     error: str | None = None
     duration_ms: float = 0.0
     metadata: ToolCallMetadata = field(default_factory=dict)
+    is_error: bool = False
 
 
 @dataclass
