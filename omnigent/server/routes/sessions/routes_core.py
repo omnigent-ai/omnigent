@@ -324,12 +324,7 @@ from omnigent.server.session_orchestration import (
     require_orchestration_source,
 )
 from omnigent.server.session_provenance import with_execution_source
-from omnigent.server.session_updates_hub import (
-    SessionUpdatesHub,
-    TickDumps,
-    join_hub,
-    wait_for_tick,
-)
+from omnigent.server.session_updates_hub import SessionUpdatesHub, TickDumps, join_hub
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -4332,7 +4327,6 @@ def register_core_routes(
         # An agent's socket sees its own scope, so it reads on its own.
         hub: SessionUpdatesHub | None = None
         last_send_monotonic = time.monotonic()
-        connected_at = last_send_monotonic
         # When this socket's latest snapshot finished reading; a shared tick read
         # that began before then is older than the rows the snapshot sent.
         snapshot_read_at = 0.0
@@ -4527,13 +4521,17 @@ def register_core_routes(
 
         async def _ticker() -> None:
             """Emit deltas / heartbeats on a fixed interval."""
+            tick: float | None = None
             while True:
                 from omnigent.server.routes import sessions as _sf
 
-                tick = await wait_for_tick(
-                    _sf._SESSION_UPDATES_RESCAN_INTERVAL_S,
-                    hub.origin if hub is not None else connected_at,
-                )
+                interval = _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+                if hub is None:
+                    await asyncio.sleep(interval)
+                    tick = time.monotonic()
+                else:
+                    # One interval after this user's last shared read ended.
+                    tick = await hub.wait_for_tick(interval, tick)
                 async with emit_lock:
                     try:
                         await _emit_deltas(tick)

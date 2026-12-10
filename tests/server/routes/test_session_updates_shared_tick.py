@@ -11,6 +11,7 @@ and the shared state lives only as long as its sockets.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import threading
 import time
@@ -547,13 +548,13 @@ def test_a_shared_tick_never_rolls_back_a_newer_snapshot(
     other = _seed(stores, title="other")
     ticks = {"n": 0}
 
-    async def manual_tick(interval: float, origin: float) -> float:
+    async def manual_tick(hub: object, interval: float, last: float | None) -> float:
         seen = ticks["n"]
         while ticks["n"] == seen:
             await asyncio.sleep(0.005)
         return float(ticks["n"])
 
-    monkeypatch.setattr(routes_core, "wait_for_tick", manual_tick)
+    monkeypatch.setattr(session_updates_hub.SessionUpdatesHub, "wait_for_tick", manual_tick)
     snapshot_entered, release_snapshot = threading.Event(), threading.Event()
     tick_entered, release_tick = threading.Event(), threading.Event()
     armed = {"snapshot": False, "tick": False}
@@ -717,6 +718,64 @@ def test_agent_connections_keep_their_own_scope_when_it_turns_on(
         assert _next_changed(person, hidden)["title"] == "still listed"
 
 
+@pytest.mark.parametrize("agent", [False, True], ids=["shared", "agent"])
+def test_a_slow_read_pushes_the_next_tick_back(
+    app: FastAPI, stores, monkeypatch, agent: bool
+) -> None:
+    """A tick is due one interval after the previous read ends, so slow reads never bunch up.
+
+    A fixed schedule would start the next read almost as soon as a slow one
+    ends, and add database load just when the database is slowest.
+    """
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+    interval, read_s = 0.2, 0.3
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", interval)
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 3600)
+    monkeypatch.setattr(routes_core, "agent_scope_enabled", lambda connection: False)
+    permission_store = stores[2]
+    session_id = _seed(stores, title="slow reads")
+    starts: list[float] = []
+    original = permission_store.list_for_sessions
+
+    def slow_grants(ids: list[str], **kwargs: Any) -> Any:
+        starts.append(time.monotonic())
+        time.sleep(read_s)
+        return original(ids, **kwargs)
+
+    headers = {"X-Forwarded-Email": ALICE}
+    if agent:
+        headers[ORCHESTRATION_SOURCE_HEADER] = "agent"
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as ws:
+        _watch(ws, [session_id])
+        monkeypatch.setattr(permission_store, "list_for_sessions", slow_grants)
+        _frames(ws, 2.5)
+    gaps = [later - earlier for earlier, later in itertools.pairwise(starts)]
+    assert len(gaps) >= 2, starts
+    assert min(gaps) >= read_s + interval - 0.03, gaps
+
+
+def test_a_socket_watching_nothing_still_sleeps_between_ticks(app: FastAPI, monkeypatch) -> None:
+    """With nothing watched no read moves the schedule, so the socket waits one interval itself."""
+    interval = 0.1
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", interval)
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 3600)
+    monkeypatch.setattr(routes_core, "agent_scope_enabled", lambda connection: False)
+    ticks: list[float] = []
+    wait_for_tick = session_updates_hub.SessionUpdatesHub.wait_for_tick
+
+    async def counted(hub: session_updates_hub.SessionUpdatesHub, *args: Any) -> float:
+        tick = await wait_for_tick(hub, *args)
+        ticks.append(tick)
+        return tick
+
+    monkeypatch.setattr(session_updates_hub.SessionUpdatesHub, "wait_for_tick", counted)
+    headers = {"X-Forwarded-Email": ALICE}
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=headers) as ws:
+        _frames(ws, 1.0)
+    assert 3 <= len(ticks) <= 1.0 / interval + 2, len(ticks)
+
+
 # ── the hub itself ────────────────────────────────────────────────────────
 
 
@@ -747,21 +806,6 @@ async def test_hub_leaves_the_registry_with_its_last_member() -> None:
     assert _hubs_for("solo") == [hub]
     leave_b()
     assert _hubs_for("solo") == []
-
-
-async def test_ticks_are_phased_from_each_hubs_start() -> None:
-    """One user's sockets share a phase; different users' ticks stay spread out."""
-    first = session_updates_hub.SessionUpdatesHub()
-    await asyncio.sleep(0.03)
-    second = session_updates_hub.SessionUpdatesHub()
-    interval = 0.1
-    ticks = [
-        await session_updates_hub.wait_for_tick(interval, first.origin),
-        await session_updates_hub.wait_for_tick(interval, second.origin),
-    ]
-    for tick, hub in zip(ticks, (first, second), strict=True):
-        assert round((tick - hub.origin) / interval, 6).is_integer()
-    assert abs(((ticks[1] - ticks[0]) % interval) - 0.03) < 0.02
 
 
 async def test_members_share_one_read_in_the_callers_task() -> None:

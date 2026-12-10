@@ -10,7 +10,8 @@ the union of their watch-sets once, and the others use that result.
 The hub owns no task. The read runs in the task of whichever member socket
 reached the tick first, inside that socket's own request context, so no work
 outlives the socket that started it. If that socket goes away mid-read, a
-waiting member runs the read itself for the same tick.
+waiting member runs the read itself for the same tick. The next tick is due one
+interval after a read ends, as for a lone socket, so a slow read pushes it back.
 
 The hub also keeps, per watched row, what the row was last built from and the
 resulting payload, so a tick rebuilds only rows whose inputs moved.
@@ -19,7 +20,6 @@ resulting payload, so a tick rebuilds only rows whose inputs moved.
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -41,20 +41,37 @@ class SessionUpdatesHub:
     :ivar rows: Per watched session id, the inputs its payload was last
         built from and that payload, e.g. ``{"conv_abc": (inputs, {...})}``.
         Pruned to the watched rows on every tick.
-    :ivar origin: When the hub was created; its ticks fall on this plus whole
-        intervals, so different users' ticks stay spread out.
     """
 
     def __init__(self) -> None:
-        self.origin = time.monotonic()
         self._members: dict[object, Callable[[], list[str]]] = {}
         self._tick: float | None = None
         self._result: asyncio.Future[tuple[float, TickDumps]] | None = None
+        self._interval = 0.0
+        self._due: float | None = None
         self.rows: dict[str, tuple[Any, dict[str, Any]]] = {}
 
     def watched(self) -> list[str]:
         """The union of the members' watch-sets, in first-watched order."""
         return list(dict.fromkeys(cid for watched in self._members.values() for cid in watched()))
+
+    async def wait_for_tick(self, interval: float, last: float | None) -> float:
+        """
+        Sleep until this hub's next tick, one interval after its last read ended.
+
+        :param interval: Seconds from the end of one read to the next tick, e.g. ``4.0``.
+        :param last: The tick this member last woke for, or ``None`` on its first.
+            The next one is at least one interval later, even when no read
+            moved the schedule because nothing was watched.
+        :returns: The tick's scheduled monotonic time, the same for every
+            member waking for the same read.
+        """
+        self._interval = interval
+        if self._due is None:
+            self._due = time.monotonic() + interval
+        due = self._due if last is None else max(self._due, last + interval)
+        await asyncio.sleep(max(0.0, due - time.monotonic()))
+        return due
 
     async def tick(
         self, tick: float, read: Callable[[list[str]], Awaitable[TickDumps]]
@@ -74,7 +91,8 @@ class SessionUpdatesHub:
         """
         while True:
             result = self._result
-            if self._tick == tick and result is not None:
+            # A read for this tick or a later one serves this tick too.
+            if result is not None and self._tick is not None and self._tick >= tick:
                 if not result.done():
                     # Our own cancellation still propagates out of wait().
                     await asyncio.wait({result})
@@ -90,10 +108,12 @@ class SessionUpdatesHub:
                 result.cancel()
                 raise
             except BaseException as error:
+                self._due = time.monotonic() + self._interval
                 result.set_exception(error)
                 # Members waiting on it re-raise it; don't warn when none are.
                 result.exception()
                 raise
+            self._due = time.monotonic() + self._interval
             result.set_result((started, dumps))
             return started, dumps
 
@@ -131,18 +151,3 @@ def join_hub(
             _hubs.pop(scoped, None)
 
     return hub, leave
-
-
-async def wait_for_tick(interval: float, origin: float) -> float:
-    """
-    Sleep until the next tick that falls on *origin* plus whole intervals.
-
-    :param interval: Seconds between ticks, e.g. ``4.0``.
-    :param origin: Monotonic time the ticks are phased from, e.g. a hub's
-        :attr:`SessionUpdatesHub.origin`, shared by every socket waking with it.
-    :returns: The tick's scheduled monotonic time.
-    """
-    now = time.monotonic()
-    tick = origin + (math.floor((now - origin) / interval) + 1) * interval
-    await asyncio.sleep(tick - now)
-    return tick
