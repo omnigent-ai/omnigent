@@ -1569,3 +1569,136 @@ async def test_a_rate_limited_backlog_drains_at_a_steady_pace(
     assert drain_pauses == ([interval] * 4 if rate_limited else [])
     assert posted == [f"a-{index}:0:message" for index in range(8)]
     assert pauses == drain_pauses
+
+
+def _source_ids(indexes: range) -> list[str]:
+    return [f"a-{index}:0:message" for index in indexes]
+
+
+async def _drain_with_batches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    array_status: list[int],
+) -> tuple[list[list[str]], list[float], forwarder._SessionEventBatchCapability]:
+    """Limit one poll, lift the limit, and poll until a six-item backlog has drained.
+
+    Returns the source ids each accepted request carried, the drain pauses taken, and the
+    batch capability. ``array_status`` answers event arrays in turn, then 202 for the rest.
+    """
+    pauses: list[float] = []
+
+    async def _record_pause(seconds: float) -> None:
+        pauses.append(seconds)
+
+    monkeypatch.setattr(forwarder, "_drain_pause", _record_pause)
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript = tmp_path / "sid.jsonl"
+    transcript.write_text(_assistant_lines(range(6)), encoding="utf-8")
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, 0),
+    )
+    limited = True
+    statuses = iter(array_status)
+    accepted: list[list[str]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if limited:
+            return httpx.Response(429, json={"error": {"code": "rate_limited"}})
+        if isinstance(body, list):
+            status = next(statuses, 202)
+            if status != 202:
+                return httpx.Response(status, json={"error": {"code": "rejected"}})
+            accepted.append([event["data"]["source_id"] for event in body])
+            return httpx.Response(
+                202, json=[{"queued": False, "item_id": f"item-{i}"} for i in range(len(body))]
+            )
+        accepted.append([body["data"]["source_id"]])
+        return httpx.Response(202, json={})
+
+    tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
+    capability = forwarder._SessionEventBatchCapability()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handle_request), base_url="http://test"
+    ) as client:
+        for poll in range(5):
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_drain",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=tracker,
+                dedupe=forwarder._ForwardDedupeState(),
+                batch_capability=capability,
+            )
+            limited = False
+            if poll and not tracker.draining:
+                break
+        assert state.byte_offset == transcript.stat().st_size
+        # New output once the backlog has drained posts one item at a time again.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(_assistant_lines(range(6, 7)))
+        await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_drain",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            state=state,
+            retry_tracker=tracker,
+            dedupe=forwarder._ForwardDedupeState(),
+            batch_capability=capability,
+        )
+    return accepted, pauses, capability
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_backlog_goes_up_in_one_array(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a 429, the refused item retries alone and the rest of the backlog goes in one POST."""
+    accepted, pauses, capability = await _drain_with_batches(
+        tmp_path, monkeypatch, array_status=[]
+    )
+
+    assert accepted == [_source_ids(range(1)), _source_ids(range(1, 6)), _source_ids(range(6, 7))]
+    assert pauses == [forwarder._DRAIN_ITEM_INTERVAL_S]
+    assert capability.supported is True
+
+
+@pytest.mark.asyncio
+async def test_an_old_server_gets_the_backlog_one_paced_item_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server that rejects event arrays (422) drains the backlog per item, paced."""
+    accepted, pauses, capability = await _drain_with_batches(
+        tmp_path, monkeypatch, array_status=[422]
+    )
+
+    assert accepted == [[source_id] for source_id in _source_ids(range(7))]
+    assert capability.supported is False
+    # One pause before the rejected array, then one between each later backlog item.
+    assert pauses == [forwarder._DRAIN_ITEM_INTERVAL_S] * 5
+
+
+@pytest.mark.asyncio
+async def test_a_failed_array_retries_its_first_item_alone_then_batches_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient failure on an array sends its first item alone next, then the rest batched."""
+    accepted, _pauses, capability = await _drain_with_batches(
+        tmp_path, monkeypatch, array_status=[503]
+    )
+
+    assert accepted == [
+        _source_ids(range(1)),
+        _source_ids(range(1, 2)),
+        _source_ids(range(2, 6)),
+        _source_ids(range(6, 7)),
+    ]
+    assert capability.supported is True
