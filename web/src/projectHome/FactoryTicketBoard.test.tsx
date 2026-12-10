@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import {
   factoryKeys,
@@ -461,7 +461,13 @@ function captureSessionFrames() {
   };
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.stubGlobal(
+    "fetch",
+    async () => new Response(JSON.stringify({ features: { reduced_ui_polling: true } })),
+  );
+  const info = await resolveServerInfo();
+  info.features = { ...info.features, reduced_ui_polling: true };
   identity.known = true;
   identity.owner = null;
   for (const listener of identity.listeners) listener();
@@ -4674,6 +4680,59 @@ describe("Factory board cursor and draft handling", () => {
     expect(draft).toHaveValue("Next unsent comment");
   });
 
+  it("keeps the description's attachments usable while only the title saves", async () => {
+    let current = ticket();
+    let release = () => {};
+    const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (method, path, body) => {
+        if (path !== ticketPath) return undefined;
+        if (method === "PATCH") {
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          current = { ...current, ...(body as object) };
+        }
+        return [200, current];
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const description = within(panel).getByRole("textbox", { name: "Description" });
+    const form = description.closest("form")!;
+    const attachControls = () => [
+      within(form).getByRole("button", { name: "Attach media" }),
+      within(form).getByLabelText("Attach images or videos"),
+    ];
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
+    const title = within(panel).getByRole("textbox", { name: "Title" });
+    fireEvent.change(title, { target: { value: "Renamed while describing" } });
+    fireEvent.keyDown(title, { key: "Enter" });
+    await waitFor(() =>
+      expect(recorded.filter((request) => request.method === "PATCH")).toHaveLength(1),
+    );
+    for (const control of attachControls()) expect(control).toBeEnabled();
+    await act(async () => release());
+    expect(
+      await within(panel).findByRole("heading", { name: "Renamed while describing" }),
+    ).toBeInTheDocument();
+
+    // A description save in flight still locks them.
+    fireEvent.change(description, { target: { value: "A new description" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(recorded.filter((request) => request.method === "PATCH")).toHaveLength(2),
+    );
+    for (const control of attachControls()) expect(control).toBeDisabled();
+    await act(async () => release());
+    await waitFor(() =>
+      expect(within(panel).queryByRole("textbox", { name: "Description" })).toBeNull(),
+    );
+  });
+
   it("edits the title only from its pencil; leaving the field saves, Escape and ✕ cancel", async () => {
     let current = ticket();
     const recorded = serve({
@@ -8552,7 +8611,9 @@ describe("Pinned final result", () => {
       expect(within(panel).getByText(/Choose a release window/)).toBeInTheDocument();
       if (change === "author-context") {
         await waitFor(() =>
-          expect(client.getQueryData(["factory", "session-readable", "author-session"])).toBe(true),
+          expect(client.getQueryData(["conversation-backfill", "author-session"])).toMatchObject({
+            id: "author-session",
+          }),
         );
         fireEvent.click(await within(pin).findByRole("button", { name: "Implementation" }));
         await waitFor(() =>
@@ -8565,13 +8626,11 @@ describe("Pinned final result", () => {
         authorStatus = 404;
         await act(async () => {
           await client.invalidateQueries({
-            queryKey: ["factory", "session-readable", "author-session"],
+            queryKey: ["conversation-backfill", "author-session"],
           });
         });
         await waitFor(() =>
-          expect(client.getQueryData(["factory", "session-readable", "author-session"])).toBe(
-            false,
-          ),
+          expect(client.getQueryData(["conversation-backfill", "author-session"])).toBe(null),
         );
         fireEvent.click(await within(returned).findByRole("button", { name: "Implementation" }));
         await waitFor(() =>

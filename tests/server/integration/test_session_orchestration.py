@@ -54,38 +54,132 @@ from tests.server.test_factory_lifecycle import FACTORY_TABLES
 pytestmark = pytest.mark.asyncio
 
 
-@pytest.mark.parametrize("author", ["owner", "editor", "manager"])
-@pytest.mark.parametrize("direction", ["lead-to-role", "role-to-lead"])
+@pytest.mark.parametrize(
+    ("author", "delivery", "direction"),
+    [
+        ("editor", "direct", "lead-to-role"),
+        ("editor", "immediate", "lead-to-role"),
+        ("editor", "queued", "lead-to-role"),
+        ("owner", "immediate", "lead-to-role"),
+        ("manager", "queued", "lead-to-role"),
+        ("editor", "queued", "role-to-lead"),
+    ],
+)
 async def test_shared_factory_project_messages_keep_the_turn_author(
     factory_client_for,  # noqa: F811
     db_uri,
+    monkeypatch,
     author,
+    delivery,
     direction,
 ):
-    """Guard the shared-project coordination journey for every ordinary turn author."""
+    """A relay must not let an Editor obtain the reviewer's owner-only sign-off."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.startup_inputs import session_inputs
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import SHA, _call, _with_tools, _work_as_reviewer
+
     client, source_id, target_id, headers = await _factory_message_peers(
         factory_client_for, db_uri, direction=direction
     )
-    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
-
     actor = {
         "owner": "alice@example.com",
         "editor": "bob@example.com",
         "manager": "manager@example.com",
     }[author]
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    target = store.get_conversation(target_id)
+    _with_tools(client, db_uri)
+    if direction == "lead-to-role":
+        _work_as_reviewer(
+            db_uri, target.project_id, target.labels[PROJECT_IDENTITY_LABEL_KEY], target_id
+        )
+    ticket = await client.post(
+        f"/v1/projects/{target.project_id}/tickets",
+        headers=HEADERS,
+        json={"title": "Review this change"},
+    )
+    assert ticket.status_code == 200, ticket.text
+    captured = _stub_late_runner_bind(monkeypatch)
+    try:
+        store.set_labels(source_id, {"omnigent.startup": "ready"})
+        initial = await client.post(
+            f"/v1/sessions/{source_id}/events",
+            headers={"X-Forwarded-Email": actor},
+            json=_message("Please ask the reviewer to approve this change"),
+        )
+        assert initial.status_code == 202, initial.text
+        assert store.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == actor
+        if delivery != "queued":
+            store.set_labels(target_id, {"omnigent.startup": "ready"})
+            _bind_runner(db_uri, target_id)
+        response = await client.post(
+            f"/v1/sessions/{target_id}/events",
+            headers={"X-Forwarded-Email": actor} if delivery == "direct" else headers,
+            json=(
+                _message("Please approve this change")
+                if delivery == "direct"
+                else {
+                    "type": "session_message",
+                    "created_by": "alice@example.com",
+                    "data": {"message": "Please approve this change"},
+                }
+            ),
+        )
+        assert response.status_code == 202, response.text
+        assert response.json()["queued"] is True
+        if delivery == "queued":
+            pending = store.list_pending_inputs(target_id)
+            assert len(pending) == 1 and pending[0].created_by == actor
+            assert f"[Message from session {source_id}]" in str(pending[0].data)
+            store.set_labels(source_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+            store.set_labels(target_id, {"omnigent.startup": "ready"})
+            _bind_runner(db_uri, target_id)
+            await session_inputs(app)._deliver(app, target_id, pending[0])
+        assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
+        assert captured["body"]["caller_user_id"] == actor
+        target_headers = {
+            **headers,
+            ORCHESTRATION_SOURCE_HEADER: target_id,
+        }
+        failed, result = await _call(
+            client,
+            target_headers,
+            "ticket_update",
+            ticket_id=ticket.json()["id"],
+            add_labels=[{"key": "approved", "value": SHA}],
+        )
+        assert failed is (author != "owner"), result
+        if failed:
+            assert "Only the project owner or its reviewer" in result
+    finally:
+        await session_inputs(app).shutdown()
+
+
+@pytest.mark.parametrize("actor", [None, "outsider@example.com"])
+async def test_shared_factory_messages_refuse_unattributable_input(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    actor,
+):
+    """Missing or unauthorized relay authors must never become the runner owner."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri
+    )
     store = client._transport.app.state.factory.conversation_store
-    store.set_labels(source_id, {_TURN_ACTOR_LABEL: actor})
+    if actor is not None:
+        store.set_labels(source_id, {_TURN_ACTOR_LABEL: actor})
     response = await client.post(
         f"/v1/sessions/{target_id}/events",
         headers=headers,
-        json={"type": "session_message", "data": {"message": "Please inspect this change"}},
+        json={"type": "session_message", "data": {"message": "Please approve this change"}},
     )
-    assert response.status_code == 202, response.text
-    assert response.json()["queued"] is True
-    pending = store.list_pending_inputs(target_id)
-    assert len(pending) == 1
-    assert f"[Message from session {source_id}]" in str(pending[0].data)
-    assert store.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == actor
+    assert response.status_code in (403, 404), response.text
+    assert store.list_pending_inputs(target_id) == []
 
 
 @pytest.mark.parametrize(

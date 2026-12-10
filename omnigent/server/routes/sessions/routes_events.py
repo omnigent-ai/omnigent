@@ -1693,6 +1693,7 @@ def register_events_routes(
             )
         start_fire_stage("input_validation", session_id=session_id)
         peer_message = body.type == "session_message"
+        factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
         forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
@@ -1726,6 +1727,15 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
+            factory_message_actor = getattr(request.state, "factory_message_actor", None)
+            if factory_message_actor is not None:
+                await _require_access_and_level(
+                    factory_message_actor,
+                    session_id,
+                    LEVEL_EDIT,
+                    permission_store,
+                    conversation_store,
+                )
             from omnigent.server.session_orchestration import (
                 orchestration_message,
             )
@@ -1797,7 +1807,7 @@ def register_events_routes(
             # Marked only after authorization, so an unauthorized caller
             # cannot flip a session to "running" even transiently.
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
-        created_by = _attribution_user(user_id)
+        created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
         if body_created_by is not None:
             if not _has_runner_created_by_authority(request, conv):
@@ -2079,7 +2089,7 @@ def register_events_routes(
             saved = await startup.enqueue(
                 session_id,
                 body,
-                user_id=user_id,
+                user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
                 factory_level_cap=forwarding_cap,
@@ -4440,7 +4450,7 @@ def register_events_routes(
             saved = await startup.enqueue(
                 session_id,
                 body,
-                user_id=user_id,
+                user_id=factory_message_actor if factory_message_actor is not None else user_id,
                 headers=request.headers,
                 first=False,
                 factory_level_cap=forwarding_cap,
