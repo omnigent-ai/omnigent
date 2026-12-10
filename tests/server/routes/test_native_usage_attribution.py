@@ -1475,6 +1475,49 @@ async def test_racing_flushes_on_a_childless_root_settle_on_its_stored_total(
 
 
 @pytest.mark.asyncio
+async def test_a_first_sub_agent_added_during_a_roots_roll_up_reaches_its_badge(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root's first sub-agent, created as the root's roll-up publishes, reaches the root's badge.
+
+    The root's roll-up counted the root alone. The sub-agent's first report then
+    rolls the root up again, so the root's badge ends on both sessions' spend.
+    """
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+    children: list[str] = []
+    from omnigent.server.routes import sessions as sessions_facade
+
+    recorder = sessions_facade.session_stream
+    publish = recorder.publish
+
+    def add_child_on_root_publish(session_id: str, event: dict) -> None:
+        if session_id == root and not children:
+            children.append(
+                store.create_conversation(kind="sub_agent", parent_conversation_id=root).id
+            )
+        publish(session_id, event)
+
+    monkeypatch.setattr(recorder, "publish", add_child_on_root_publish)
+
+    await _flush(store, root, {"cumulative_cost_usd": 4.5})
+    assert children and _latest_costs(usage_events)[root] == 4.5
+    await _flush(store, children[0], {"cumulative_cost_usd": 2.0})
+    clock.now = 30.0  # the child's roll-up, deferred behind the root's, runs
+    await poll_until_async(
+        lambda: _latest_costs(usage_events).get(root) == 6.5, timeout_s=budget(10)
+    )
+    assert _latest_costs(usage_events)[children[0]] == 2.0
+    assert load_session_usage(root, store)["total_cost_usd"] == 6.5
+
+
+@pytest.mark.asyncio
 async def test_flush_telemetry_reports_the_callers_installation_id(db_uri: str) -> None:
     """The usage event names the posting machine from its request header only.
 
