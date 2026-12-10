@@ -411,6 +411,30 @@ poll does not act as the owner. A failed check sends the prompt. Other continued
 tasks, legacy timers and a scheduler with a custom `on_fire` hook (it has no busy
 check) follow the saved schedule, and so does Run now. Of these, only an
 automation whose [overlap mode](#overlap-mode) is `skip` skips an occurrence.
+
+With the `trigger_mcp_check` feature on, a due trigger poll first asks its manager
+session's runner for one coarse search of the source. The built-in GitHub and Jira
+adapters (`trigger_check_adapters.py`) search the trigger's scope and a time window
+and ignore its conditions; a deployment can register its own adapter with
+`register_trigger_check_adapter`. The poll is skipped only when the search result is
+complete and every item in it was already reported by a poll sent before this check
+began. New items, an incomplete result, an item without a key, no adapter for the source,
+no live runner (the check never wakes one), a missing tool, an error, or no answer within
+20 seconds sends the poll as usual. A skip logs `scheduled_run_skipped_trigger_check` and
+records no run. Two labels on the manager session hold the state. `omnigent.trigger_check.since`
+is the time of the last "nothing new" answer. `omnigent.trigger_check.seen` is the time of the
+last check that sent a poll, then the first 10 hex characters of the SHA-256 of each item key
+that check reported, at most 20 so the value stays within 256 characters. Reported keys count
+as handled only when `last_run_at` is no earlier than that check time, so a deferred or
+skipped poll never hides an item. The search window starts at the later of the since time and the seen check time, the latter
+only when a poll was recorded after that check, less a 2-minute overlap. `last_run_at` is not
+a window anchor, because a run stamps it when the run ends, which can be long after its search;
+an item created during the run is therefore in the next window and not in `seen`. Without either
+time the window starts an hour back. A poll is sent once an hour has passed since `last_run_at`,
+whatever the check says. One gap is accepted: a failed send still stamps `last_run_at`, so the
+items it reported count as handled until the hourly safety net sends a poll. A scope with more
+than 20 new items in one window is polled every time, since the check holds one page of keys.
+With the feature off, or with no adapter, polls are unchanged.
 If the replica stops before recording, recovery finds no session on the run and
 records `failed`; it never resends. A first run of such a task records its
 session on the task once the session exists and its owner is granted, so a run

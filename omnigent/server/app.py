@@ -2719,6 +2719,10 @@ def create_app(
                 build_on_missed,
                 build_run_now,
                 build_session_busy,
+                build_trigger_check,
+            )
+            from omnigent.server.scheduled.trigger_check_adapters import (
+                register_builtin_trigger_check_adapters,
             )
 
             fire_deps = FireDeps(
@@ -2761,6 +2765,7 @@ def create_app(
                     fire_deps, fire_identity=dispatch_hooks.fire_identity
                 )
 
+                register_builtin_trigger_check_adapters()
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
@@ -2774,6 +2779,13 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    # Like busy checks, the check assumes the built-in executor's delivery.
+                    trigger_check=(
+                        build_trigger_check(fire_deps) if dispatch_hooks.on_fire is None else None
+                    ),
+                    trigger_check_enabled=lambda: resolved_feature_flags.enabled(
+                        Feature.TRIGGER_MCP_CHECK
+                    ),
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
