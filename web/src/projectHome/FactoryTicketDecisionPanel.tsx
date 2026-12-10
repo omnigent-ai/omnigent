@@ -24,8 +24,13 @@ import {
 import { personLabel } from "./factoryTicketLabels";
 
 const QUESTION_REASON = "question";
-/** The server keeps at most this many characters of a question (`ASK_QUESTION_MAX_CHARS`). */
+/** The server keeps at most this many code points of a question (`ASK_QUESTION_MAX_CHARS`). */
 const STORED_QUESTION_LIMIT = 500;
+
+/** Characters as the server counts them: Unicode code points, not UTF-16 units. */
+function codePointLength(text: string): number {
+  return Array.from(text).length;
+}
 
 /**
  * The question as the server stored it, then, behind Show more, the whole comment that
@@ -47,7 +52,8 @@ function FoldedQuestion({
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
   const more = whole !== null ? whole !== stored : cut;
-  const shown = expanded && whole !== null ? whole : more && !expanded ? `${stored}…` : stored;
+  const shown =
+    expanded && whole !== null ? whole : more && !expanded && stored ? `${stored}…` : stored;
   return (
     <div className="flex flex-col items-start gap-1">
       {/* Remounts on each toggle, so the longer text doesn't linger after Show less. */}
@@ -151,7 +157,7 @@ export function FactoryTicketDecision({
   const audience = askAudience(ask, viewerId);
   const question = (ask.question ?? "").trim();
   // Measured on the server's copy as stored, before trimming or removing choice lines.
-  const cut = (ask.question ?? "").length >= STORED_QUESTION_LIMIT;
+  const cut = codePointLength(ask.question ?? "") >= STORED_QUESTION_LIMIT;
   const isQuestion = ask.reason === QUESTION_REASON;
   const title = askAttentionText(ask, viewerId);
   const position = typeof ask.position === "number" ? ask.position : null;
@@ -198,7 +204,7 @@ export function FactoryTicketDecision({
           askText,
           recommendation?.line ?? null,
           options.length > 0 && sameOptions(decisionOptions(askText), options),
-        ) || null;
+        );
   return (
     <section
       aria-label={title}
@@ -219,20 +225,21 @@ export function FactoryTicketDecision({
           </>
         )}
       </p>
-      {stem ? (
-        <FoldedQuestion
-          stored={stem}
-          whole={wholeStem}
-          cut={cut}
-          render={(text) => (
+      {/* Removing the choices can leave no question text, but a cut question still expands. */}
+      <FoldedQuestion
+        stored={stem}
+        whole={wholeStem}
+        cut={cut}
+        render={(text) =>
+          text ? (
             <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
               {text}
             </TicketMarkdown>
-          )}
-        />
-      ) : (
-        <p className="text-sm font-medium">This ticket needs your response.</p>
-      )}
+          ) : (
+            <p className="text-sm font-medium">This ticket needs your response.</p>
+          )
+        }
+      />
       {recommendation && (
         <p className="text-sm text-muted-foreground" data-testid="factory-ticket-recommendation">
           Recommended: {recommendation.text}

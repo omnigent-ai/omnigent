@@ -140,33 +140,45 @@ const renderAsk = (ask: TicketAsk, askText: string | null = null) =>
     </MemoryRouter>,
   );
 
-// Cut detection reads the server's stored copy, so trimming or removing choice lines can't hide it.
+// Cut detection reads the server's stored copy, counted in code points as the server counts,
+// so trimming, removing choice lines or UTF-16 pairs can't change whether it folds.
 it.each([
-  [500, true],
-  [499, false],
+  ["500 characters ending in a space", "Pick a window. ".repeat(40).slice(0, 500), true],
+  ["499 characters", "Pick a window. ".repeat(40).slice(0, 499), false],
+  ["259 code points but 509 UTF-16 units", "Approve? " + "😀".repeat(250), false],
+])("offers the rest of a stored question of %s only when it hit the cap", (_case, stored, more) => {
+  renderAsk({ ...question, question: stored });
+  const detail = screen.getByRole("region", { name: "Question for you" });
+  const showMore = within(detail).queryByRole("button", { name: "Show more" });
+  expect(showMore !== null).toBe(more);
+  expect(detail.textContent?.includes("…")).toBe(more);
+  if (!showMore) return;
+  fireEvent.click(showMore);
+  expect(detail).toHaveTextContent("The rest of this question hasn’t loaded here.");
+});
+
+// Buttons built from a cut final choice must not hide that choice's full line in the expanded
+// ask, even when removing the choices leaves no question text.
+const emptyStemAsk = `Reply with A or B.\nA. Compact\nB. ${"Spacious ".repeat(60)}Tail retained only in the full comment.`;
+it.each([
+  [
+    "with question text",
+    "Which layout?\nA. Compact\nB. Spacious, with room for two panes side by side",
+    40,
+    "B. Spacious, with room for two panes side by side",
+  ],
+  ["with only choices", emptyStemAsk, 500, "Tail retained only in the full comment."],
 ])(
-  "offers the rest of a stored question of %i characters only when it hit the cap",
-  (length, more) => {
-    const stored = "Pick a window. ".repeat(40).slice(0, length);
-    renderAsk({ ...question, question: stored });
+  "keeps a choice that continues past the stored cut readable when expanded, %s",
+  (_case, whole, cut, tail) => {
+    const stored = Array.from(whole).slice(0, cut).join("");
+    renderAsk({ ...question, question: stored }, whole);
     const detail = screen.getByRole("region", { name: "Question for you" });
-    const showMore = within(detail).queryByRole("button", { name: "Show more" });
-    expect(showMore !== null).toBe(more);
-    if (!showMore) return;
-    fireEvent.click(showMore);
-    expect(detail).toHaveTextContent("The rest of this question hasn’t loaded here.");
+    expect(detail).not.toHaveTextContent(tail);
+    fireEvent.click(within(detail).getByRole("button", { name: "Show more" }));
+    expect(detail).toHaveTextContent(tail);
   },
 );
-
-// Buttons built from a cut final choice must not hide that choice's full line in the expanded ask.
-it("keeps a choice that continues past the stored cut readable when expanded", () => {
-  const whole = "Which layout?\nA. Compact\nB. Spacious, with room for two panes side by side";
-  renderAsk({ ...question, question: whole.slice(0, 40) }, whole);
-  const detail = screen.getByRole("region", { name: "Question for you" });
-  expect(detail).not.toHaveTextContent("two panes side by side");
-  fireEvent.click(within(detail).getByRole("button", { name: "Show more" }));
-  expect(detail).toHaveTextContent("B. Spacious, with room for two panes side by side");
-});
 
 it("does not identify an unknown viewer or an ask's author as its responder", () => {
   expect(askAttentionText(question, null)).toBe("Question · Waiting on Viewer");

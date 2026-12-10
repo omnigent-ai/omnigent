@@ -1435,7 +1435,13 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   const card = await screen.findByRole("region", { name: "Question for you" });
   await screen.findByText("Noted");
   expect(card).not.toHaveTextContent("Reply by Friday.");
-  fireEvent.click(within(card).getByRole("button", { name: "Show more" }));
+  const fold = within(card).getByRole("button", { name: "Show more" });
+  expect(fold).toHaveAttribute("aria-expanded", "false");
+  expect(document.getElementById(fold.getAttribute("aria-controls")!)).toHaveTextContent(
+    "Which release window",
+  );
+  fireEvent.click(fold);
+  expect(fold).toHaveAttribute("aria-expanded", "true");
   expect(card).toHaveTextContent("The rest of this question hasn’t loaded here.");
   fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
   const entry = (position: string) =>
@@ -1451,6 +1457,7 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   expect(scroll.mock.contexts.at(-1)).toBe(entry("1"));
   scroll.mockRestore();
   fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
+  expect(fold).toHaveAttribute("aria-expanded", "false");
   expect(card).not.toHaveTextContent("Reply by Friday.");
 });
 
