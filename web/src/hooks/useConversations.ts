@@ -267,6 +267,27 @@ function limitConcurrency(limit: number): <T>(task: () => Promise<T>) => Promise
 // Callers never read usage from these PATCH responses, so skip the spawn-tree usage roll-up.
 const SKIP_USAGE_QUERY = "?include_usage=false";
 
+// Each session's archive and unarchive writes, chained in the order they were asked for.
+const sessionArchiveWrites = new Map<string, Promise<void>>();
+
+/**
+ * Run `write` after every earlier archive or unarchive write for the same session, even one
+ * still waiting in a queue, so an Undo can't overtake the archive it reverses.
+ */
+function inSessionArchiveOrder<T>(sessionId: string, write: () => Promise<T>): Promise<T> {
+  const previous = sessionArchiveWrites.get(sessionId) ?? Promise.resolve();
+  const result = previous.then(write);
+  const settled = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  sessionArchiveWrites.set(sessionId, settled);
+  void settled.then(() => {
+    if (sessionArchiveWrites.get(sessionId) === settled) sessionArchiveWrites.delete(sessionId);
+  });
+  return result;
+}
+
 export class BulkConversationMutationError extends Error {
   readonly failed: string[];
   readonly succeeded: string[];
@@ -1776,7 +1797,9 @@ export function useBulkArchiveConversations() {
       const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const results = await Promise.allSettled(
         ids.map((id) =>
-          limit(() => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
+          inSessionArchiveOrder(id, () =>
+            limit(() => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
+          ),
         ),
       );
       const failed: string[] = [];
@@ -1898,7 +1921,7 @@ export async function undoArchiveConversations(
   try {
     const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
     const results = await Promise.allSettled(
-      ids.map((id) => limit(() => archiveConversation(id, false))),
+      ids.map((id) => inSessionArchiveOrder(id, () => limit(() => archiveConversation(id, false)))),
     );
     const failed: string[] = [];
     for (let i = 0; i < results.length; i++) {

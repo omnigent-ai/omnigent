@@ -3246,6 +3246,49 @@ describe("useBulkArchiveConversations", () => {
     return { queryClient, invalidateSpy, rendered };
   }
 
+  it("never lets an Undo overtake an archive still waiting for a slot", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const writes: [string, boolean][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split("?")[0] ?? "";
+      if (init?.method !== "PATCH") return Promise.resolve(mockResponse({}));
+      const { archived } = JSON.parse(init.body as string) as { archived: boolean };
+      writes.push([id, archived]);
+      const respond = () => mockResponse(conversation({ id, archived, updated_at: 1 }));
+      if (!archived) return Promise.resolve(respond());
+      return new Promise((resolve) => {
+        held.push(() => resolve(respond()));
+      });
+    });
+
+    const { queryClient, rendered } = renderBulkArchiveHook();
+    rendered.result.current.mutate({ ids, archived: true });
+    await waitFor(() => expect(held).toHaveLength(8));
+    // Undo while eight archives await their responses and the ninth still waits for a slot.
+    const undo = undoArchiveConversations(
+      queryClient,
+      ids.map((id) => conversation({ id, archived: true })),
+    );
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held archive in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await undo;
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    for (const id of ids) {
+      expect(writes.filter(([written]) => written === id)).toEqual([
+        [id, true],
+        [id, false],
+      ]);
+    }
+  });
+
   it("keeps at most 8 archive PATCHes in flight and skips their usage totals", async () => {
     let inFlight = 0;
     let peak = 0;
