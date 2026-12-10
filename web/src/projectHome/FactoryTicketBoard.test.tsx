@@ -5789,14 +5789,17 @@ describe("Factory project tools", () => {
 
   /** Chooses the Reviewer in the Team dialog *dialog*, then closes it. */
   async function chooseReviewer(dialog: HTMLElement, written: () => string[] | undefined) {
-    fireEvent.change(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
-      target: { value: "reviewer" },
+    fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
+      button: 0,
+      pointerType: "mouse",
     });
+    fireEvent.click(await screen.findByRole("option", { name: "Reviewer" }));
     await waitFor(() => expect(written()).toEqual(["reviewer"]));
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
   }
 
+  // Choosing through the standard menu must clear the board’s missing-reviewer warning.
   it("marks Team while review has no reviewer, points to choosing one, and clears once chosen", async () => {
     const reviewers = serveReviewers([]);
     serve({

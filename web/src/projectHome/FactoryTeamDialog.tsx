@@ -5,6 +5,8 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
+import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
+import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -1289,6 +1291,63 @@ function ManagerIdentityActions({
   );
 }
 
+// Radix reserves the empty string; the HTTP boundary still receives the original empty value.
+const PROJECT_DEFAULT_ROLE = "project-default-role";
+
+function TeamRoleSelect({
+  label,
+  value,
+  emptyLabel,
+  identities,
+  disabled,
+  onValueChange,
+  reviewerPicker,
+}: {
+  label: string;
+  value: string;
+  emptyLabel: string;
+  identities: ProjectIdentity[];
+  disabled: boolean;
+  onValueChange: (value: string) => void;
+  reviewerPicker?: boolean;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span>{label}</span>
+      <Select
+        value={value || PROJECT_DEFAULT_ROLE}
+        disabled={disabled}
+        onValueChange={(next) => onValueChange(next === PROJECT_DEFAULT_ROLE ? "" : next)}
+      >
+        <SelectTrigger asChild hideIcon>
+          <ComposerHarnessTrigger
+            label={label}
+            model={identities.find((identity) => identity.id === value)?.name ?? emptyLabel}
+            className="w-full justify-between border border-input px-2.5 py-2"
+            data-reviewer-picker={reviewerPicker ? "" : undefined}
+          />
+        </SelectTrigger>
+        <SelectContent
+          position="popper"
+          align="end"
+          className="max-w-[min(var(--radix-select-content-available-width),calc(100vw-2rem))]"
+        >
+          <SelectItem value={PROJECT_DEFAULT_ROLE}>{emptyLabel}</SelectItem>
+          {identities.map((identity) => (
+            <SelectItem
+              key={identity.id}
+              value={identity.id}
+              className="break-words whitespace-normal"
+            >
+              {identity.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
 function RoutingChoices({
   projectId,
   identities,
@@ -1332,25 +1391,16 @@ function RoutingChoices({
   const available = identities.filter((identity) => !identity.retired);
   return (
     <div className="flex flex-col gap-2 text-sm">
-      <label className="flex flex-col gap-1">
-        Receives routed events
-        <select
-          aria-label="Receives routed events"
-          className="rounded-md border bg-background p-2"
-          value={identities.find((identity) => identity.router)?.id ?? ""}
-          disabled={!access.canManage || routerBusy}
-          onChange={(event) => {
-            if (queryClient.isMutating(routerFilter) === 0) router.mutate(event.target.value);
-          }}
-        >
-          <option value="">Use project default routing</option>
-          {available.map((identity) => (
-            <option key={identity.id} value={identity.id}>
-              {identity.name}
-            </option>
-          ))}
-        </select>
-      </label>
+      <TeamRoleSelect
+        label="Receives routed events"
+        value={identities.find((identity) => identity.router)?.id ?? ""}
+        emptyLabel="Use project default routing"
+        identities={available}
+        disabled={!access.canManage || routerBusy}
+        onValueChange={(value) => {
+          if (queryClient.isMutating(routerFilter) === 0) router.mutate(value);
+        }}
+      />
       {reviewerSupported && reviewerIdentityIds !== undefined ? (
         <ReviewerChoices
           projectId={projectId}
@@ -1363,27 +1413,17 @@ function RoutingChoices({
         reviewerSupported && (
           <div className="flex flex-col gap-2">
             {reviewerIdentityId === null && <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />}
-            <label className="flex flex-col gap-1">
-              Reviews changes
-              <select
-                aria-label="Reviews changes"
-                data-reviewer-picker
-                className="rounded-md border bg-background p-2"
-                value={reviewerIdentityId ?? ""}
-                disabled={!access.canManage || reviewerBusy}
-                onChange={(event) => {
-                  if (queryClient.isMutating(reviewerFilter) === 0)
-                    reviewer.mutate(event.target.value);
-                }}
-              >
-                <option value="">Project owner</option>
-                {available.map((identity) => (
-                  <option key={identity.id} value={identity.id}>
-                    {identity.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <TeamRoleSelect
+              label="Reviews changes"
+              value={reviewerIdentityId ?? ""}
+              emptyLabel="Project owner"
+              identities={available}
+              disabled={!access.canManage || reviewerBusy}
+              reviewerPicker
+              onValueChange={(value) => {
+                if (queryClient.isMutating(reviewerFilter) === 0) reviewer.mutate(value);
+              }}
+            />
             {!access.canManage && <p role="status">{REVIEWER_EDIT_ACCESS_MESSAGE}</p>}
             {access.canManage && reviewerBusy && <p role="status">Saving reviewer…</p>}
           </div>
@@ -1479,28 +1519,24 @@ function ReviewerChoices({
           })}
         </ol>
       )}
-      <label className="flex flex-col gap-1">
-        Add reviewer
-        <select
-          aria-label="Add reviewer"
-          data-reviewer-picker
-          className="rounded-md border bg-background p-2"
-          value=""
-          disabled={identityIds.length >= FACTORY_REVIEWERS_MAX || available.length === 0}
-          onChange={(event) => {
-            if (available.some((identity) => identity.id === event.target.value)) {
-              choose([...identityIds, event.target.value]);
-            }
-          }}
-        >
-          <option value="">Choose a role…</option>
-          {available.map((identity) => (
-            <option key={identity.id} value={identity.id}>
-              {identity.name}
-            </option>
-          ))}
-        </select>
-      </label>
+      <TeamRoleSelect
+        label="Add reviewer"
+        value=""
+        emptyLabel="Choose a role…"
+        identities={available}
+        disabled={
+          !canManage ||
+          busy ||
+          identityIds.length >= FACTORY_REVIEWERS_MAX ||
+          available.length === 0
+        }
+        reviewerPicker
+        onValueChange={(value) => {
+          if (available.some((identity) => identity.id === value)) {
+            choose([...identityIds, value]);
+          }
+        }}
+      />
       {unavailableReason && <p role="status">{unavailableReason}</p>}
       <InlineError error={reviewer.error} />
     </fieldset>
