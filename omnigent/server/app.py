@@ -2340,7 +2340,9 @@ def create_app(
     )
 
     from omnigent.server.server_config import (
+        automation_trigger_check_max_skip_seconds,
         automation_trigger_poll_minutes,
+        automation_trigger_server_poll_seconds,
         load_branding_snapshot,
         load_picker_curation,
         load_server_config,
@@ -2353,6 +2355,12 @@ def create_app(
     picker_curation = load_picker_curation(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
+    from omnigent.server.scheduled.trigger_check import TriggerPollSettings
+
+    trigger_poll_defaults = TriggerPollSettings(
+        poll_seconds=automation_trigger_server_poll_seconds(resolved_server_config),
+        check_max_skip_seconds=automation_trigger_check_max_skip_seconds(resolved_server_config),
+    )
     read_only_hosts = read_only_code_hosts(resolved_server_config)
     resolved_feature_flags = feature_flags or resolve_feature_flags()
     if harness_install is None:
@@ -2721,6 +2729,7 @@ def create_app(
                 build_session_busy,
                 build_trigger_check,
             )
+            from omnigent.server.scheduled.trigger_check import TriggerPollResolver
             from omnigent.server.scheduled.trigger_check_adapters import (
                 register_builtin_trigger_check_adapters,
             )
@@ -2767,8 +2776,13 @@ def create_app(
 
                 register_builtin_trigger_check_adapters()
 
-                def trigger_check_enabled() -> bool:
-                    return resolved_feature_flags.enabled(Feature.TRIGGER_MCP_CHECK)
+                trigger_poll = TriggerPollResolver(
+                    feature_enabled=lambda: resolved_feature_flags.enabled(
+                        Feature.TRIGGER_MCP_CHECK
+                    ),
+                    defaults=trigger_poll_defaults,
+                    hook=dispatch_hooks.trigger_poll_settings,
+                )
 
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
@@ -2785,11 +2799,11 @@ def create_app(
                     session_busy=build_session_busy(fire_deps),
                     # Like busy checks, the check assumes the built-in executor's delivery.
                     trigger_check=(
-                        build_trigger_check(fire_deps, trigger_check_enabled)
+                        build_trigger_check(fire_deps, trigger_poll)
                         if dispatch_hooks.on_fire is None
                         else None
                     ),
-                    trigger_check_enabled=trigger_check_enabled,
+                    trigger_poll=trigger_poll,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,

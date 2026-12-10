@@ -390,8 +390,8 @@ It records `succeeded` once the prompt is delivered, without waiting for the tur
 Trigger automations are the exception. A trigger automation is such a task whose
 prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear, PagerDuty or
 Google Calendar trigger template, the same check the web form uses. The database scheduler
-checks a trigger again two minutes after each poll (`TRIGGER_POLL_SECONDS`)
-instead of on its saved schedule, though never past the schedule's next
+checks a trigger again after each poll's interval (`TRIGGER_POLL_SECONDS`, two minutes by
+default; see [Trigger polling settings](#trigger-polling-settings)) instead of on its saved schedule, though never past the schedule's next
 occurrence: a schedule that ends (`COUNT` or `UNTIL`) still ends the trigger,
 and its last occurrence is sent even while the session is busy. It also
 configures the store so that a trigger
@@ -446,8 +446,8 @@ one is discarded when the trigger is edited. Two labels on the manager session h
 The search window starts at the later of the since time and a valid seen time, less a 2-minute
 overlap. A seen time is valid only when a poll was recorded after it, so a deferred or busy-skipped
 poll never hides an item. `last_run_at` is not a window anchor, since a run stamps it when it ends.
-Without a valid time the window starts an hour back. A poll is sent once an hour has passed since
-`last_run_at`, whatever the check says. A failed send still stamps `last_run_at`, so the items it
+Without a valid time the window starts an hour back. A poll is sent once the safety-net window
+(one hour by default) has passed since `last_run_at`, whatever the check says. A failed send still stamps `last_run_at`, so the items it
 reported count as handled until that hourly safety net sends a poll. This gap is accepted.
 
 Each check that ends without a definite answer logs `scheduled_trigger_check_inconclusive` with a
@@ -771,6 +771,7 @@ it leaves out use the defaults:
 | `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll and before Run now starts a run here. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
+| `trigger_poll_settings(task)` | A trigger's poll interval, whether its trigger check is enabled, and its safety-net window. Read on every due trigger poll and each schedule computation. See [Trigger polling settings](#trigger-polling-settings). | The server configuration, then the feature flag |
 
 Replace `on_fire` and `on_expired` together or not at all. `fire_identity` only
 works with the built-in executor; a replacement executor acts as the owner itself.
@@ -779,6 +780,28 @@ Give each app its own scheduled-task store object. `create_app()` sets that
 object's scheduling mode, so a shared object lets one app overwrite another's
 mode. Separate objects can share a database, as long as every replica uses the
 same mode.
+
+### Trigger polling settings
+
+A trigger's poll interval, its trigger check, and the check's safety-net window come from
+three sources, in order: the deployment's `trigger_poll_settings(task)` hook, the server
+configuration, and built-in defaults. The check's enablement falls back to the
+`trigger_mcp_check` feature flag. The server configuration keys are
+`automation_trigger_server_poll_seconds` (default 120, clamped to 30 through 3600) and
+`automation_trigger_check_max_skip_seconds` (default 3600, clamped to 300 through 86400, and
+never below the poll interval). Both must be integers; any other value fails at startup. The hook
+returns a `TriggerPollSettings`, whose fields are each optional: `None` leaves a field to the next
+source. Its values are clamped the same way.
+
+The hook runs on every due trigger poll and on each schedule computation, so it must be cheap:
+serve it from a cached snapshot. It must not raise. A raising hook, or one that returns anything
+other than `TriggerPollSettings`, is treated as unset for that call and logged once per poll
+pass. Turning a trigger's check off through the hook stops its pending check at the next poll,
+and before its next runner call or label write.
+
+A changed poll interval affects triggers whether or not their check is enabled. It does not change
+the busy-check timings. The safety-net window is read when each due poll is decided, so a change
+applies to the next poll.
 
 ### Host ownership
 

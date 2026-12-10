@@ -185,6 +185,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_SINCE_LABEL,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     PlannedCall,
+    TriggerPollResolver,
     decide_check,
     format_seen,
     format_since,
@@ -812,19 +813,19 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
     return busy_until
 
 
-def _always_enabled() -> bool:
-    return True
-
-
 def build_trigger_check(
-    deps: FireDeps, enabled: Callable[[], bool] = _always_enabled
+    deps: FireDeps, resolver: TriggerPollResolver | None = None
 ) -> TriggerCheck:
     """Build the check that tells the scheduler a trigger's poll can be skipped.
 
-    ``enabled`` is re-read during each check, so turning the feature off stops it before
-    its next runner call or label write. Any failure, timeout or unknown answer means "not
-    unchanged", so the poll is sent as it would be without the check.
+    ``resolver`` supplies each trigger's enablement and safety-net window, and is consulted
+    again during each check, so disabling a trigger stops its check before its next runner
+    call or label write. Any failure, timeout or unknown answer means "not unchanged", so
+    the poll is sent as it would be without the check.
     """
+    settings = (
+        resolver if resolver is not None else TriggerPollResolver(feature_enabled=lambda: True)
+    )
 
     async def trigger_check(task: ScheduledTask, now: int) -> bool:
         try:
@@ -832,7 +833,7 @@ def build_trigger_check(
             # act in the task's workspace, whichever workspace the scheduler runs in.
             with workspace_scope(task.workspace_id):
                 return await asyncio.wait_for(
-                    _run_trigger_check(deps, task, now, enabled), TRIGGER_CHECK_TIMEOUT_SECONDS
+                    _run_trigger_check(deps, task, now, settings), TRIGGER_CHECK_TIMEOUT_SECONDS
                 )
         except TimeoutError:
             return _inconclusive(task, "timeout")
@@ -911,8 +912,13 @@ async def _runner_call(runner_client: Any, session_id: str, planned: PlannedCall
     return None if called is None else called.get("output")
 
 
+def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:
+    """Whether checks are still enabled for ``task``, read at each use."""
+    return resolver.resolve(task, now).check_enabled
+
+
 async def _run_trigger_check(
-    deps: FireDeps, task: ScheduledTask, now: int, enabled: Callable[[], bool]
+    deps: FireDeps, task: ScheduledTask, now: int, resolver: TriggerPollResolver
 ) -> bool:
     """Whether a trigger automation's source has nothing new since its last check.
 
@@ -923,9 +929,10 @@ async def _run_trigger_check(
     """
     from omnigent.server.routes.sessions import _get_runner_client
 
-    if not enabled():
+    if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
-    if not trigger_check_wanted(task, now):
+    settings = resolver.resolve(task, now)
+    if not trigger_check_wanted(task, now, settings.check_max_skip_seconds):
         return False
     config = parse_trigger_config(task.prompt)
     adapter = trigger_check_adapter(config.get("source")) if config is not None else None
@@ -962,7 +969,7 @@ async def _run_trigger_check(
     planned = adapter.plan(config, tools, since, datetime.fromtimestamp(now, tz=UTC))
     if planned is None:
         return _inconclusive(task, "adapter_declined")
-    if not enabled():
+    if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     output = await _runner_call(runner_client, conversation.id, planned)
     if output is None:
@@ -972,7 +979,7 @@ async def _run_trigger_check(
         return _inconclusive(task, "result_unknown")
     handled = seen_keys(labels.get(TRIGGER_CHECK_SEEN_LABEL), task.last_run_at, fingerprint)
     if decide_check(result, handled) == "nothing_new":
-        if not enabled():
+        if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         await asyncio.to_thread(
             deps.conversation_store.set_labels,
@@ -980,7 +987,7 @@ async def _run_trigger_check(
             {TRIGGER_CHECK_SINCE_LABEL: format_since(now, fingerprint)},
         )
         return True
-    if not enabled():
+    if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     # The poll is sent with these items, so the next check must not report them again.
     await asyncio.to_thread(

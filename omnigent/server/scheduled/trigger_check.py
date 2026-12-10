@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -35,7 +36,13 @@ TRIGGER_CHECK_OVERLAP = timedelta(seconds=120)
 # The window with no valid check time, matching the lookback the trigger prompt names.
 TRIGGER_CHECK_LOOKBACK = timedelta(hours=1)
 # A poll is sent when the last recorded poll is at least this old, so a quiet source never stalls.
+# These are the defaults; a deployment can change them, within the bounds below.
 TRIGGER_CHECK_MAX_SKIP_SECONDS = 60 * 60
+TRIGGER_POLL_DEFAULT_SECONDS = 120
+TRIGGER_POLL_MIN_SECONDS = 30
+TRIGGER_POLL_MAX_SECONDS = 3600
+TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS = 300
+TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
 # Bounds the whole check: its runner calls and the adapter.
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
 # Checks that may run at once in one server process. A poll beyond that is sent without a check.
@@ -253,18 +260,20 @@ def query_since(
     return max(starts) - TRIGGER_CHECK_OVERLAP
 
 
-def trigger_check_wanted(task: ScheduledTask, now: int) -> bool:
+def trigger_check_wanted(
+    task: ScheduledTask, now: int, max_skip_seconds: int = TRIGGER_CHECK_MAX_SKIP_SECONDS
+) -> bool:
     """Whether a due poll of ``task`` may be checked, without any I/O.
 
     The source needs a registered adapter, the task needs a session, and a poll must
-    have been recorded within the safety-net window.
+    have been recorded within the safety-net window, ``max_skip_seconds`` long.
     """
     config = parse_trigger_config(task.prompt)
     if config is None or trigger_check_adapter(config.get("source")) is None:
         return False
     if task.session_id is None or task.last_run_at is None:
         return False
-    return now - task.last_run_at < TRIGGER_CHECK_MAX_SKIP_SECONDS
+    return now - task.last_run_at < max_skip_seconds
 
 
 def item_key_hash(key: str) -> str:
@@ -333,3 +342,124 @@ def decide_check(
     if result.complete and not unseen:
         return "nothing_new"
     return "new"
+
+
+def clamp_poll_seconds(value: int) -> int:
+    """A trigger poll interval within the allowed bounds."""
+    return min(max(value, TRIGGER_POLL_MIN_SECONDS), TRIGGER_POLL_MAX_SECONDS)
+
+
+def clamp_check_max_skip_seconds(value: int) -> int:
+    """A safety-net window within its bounds."""
+    return min(max(value, TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS), TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS)
+
+
+@dataclass(frozen=True)
+class TriggerPollSettings:
+    """Polling overrides for one trigger. ``None`` leaves a field to the next source.
+
+    The sources, in order, are the deployment's hook, the server configuration, and then the
+    built-in defaults. ``check_enabled`` falls back to the server feature flag.
+    """
+
+    poll_seconds: int | None = None
+    check_enabled: bool | None = None
+    check_max_skip_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedTriggerPoll:
+    """The clamped polling settings in force for one trigger at one time."""
+
+    poll_seconds: int
+    check_enabled: bool
+    check_max_skip_seconds: int
+
+
+# A deployment's per-trigger settings. Called on every due trigger poll and on each
+# schedule computation, so it must be cheap and must not raise.
+TriggerPollHook = Callable[["ScheduledTask"], TriggerPollSettings]
+
+_trigger_poll_logger = logging.getLogger(__name__)
+
+
+def _first(*values: int | bool | None) -> int | bool | None:
+    return next((value for value in values if value is not None), None)
+
+
+def _as_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _as_bool(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+class TriggerPollResolver:
+    """Resolves each trigger's polling in force: hook, then server defaults, then the feature flag.
+
+    A hook that raises or returns something other than :class:`TriggerPollSettings` is
+    treated as unset for that call, and logged once per poll pass.
+    """
+
+    def __init__(
+        self,
+        *,
+        feature_enabled: Callable[[], bool],
+        defaults: TriggerPollSettings | None = None,
+        hook: TriggerPollHook | None = None,
+    ) -> None:
+        self._feature_enabled = feature_enabled
+        self._defaults = defaults if defaults is not None else TriggerPollSettings()
+        self._hook = hook
+        self._failure_logged_at: int | None = None
+
+    def default_poll_seconds(self) -> int:
+        """The poll interval a trigger gets without a hook value, after clamping."""
+        configured = _as_int(self._defaults.poll_seconds)
+        return clamp_poll_seconds(
+            configured if configured is not None else TRIGGER_POLL_DEFAULT_SECONDS
+        )
+
+    def resolve(self, task: ScheduledTask, now: int) -> ResolvedTriggerPoll:
+        """The polling in force for ``task`` at ``now``; cheap, with no I/O."""
+        supplied = self._supplied(task, now)
+        poll = _as_int(supplied.poll_seconds)
+        if poll is None:
+            poll = _as_int(self._defaults.poll_seconds)
+        poll_seconds = clamp_poll_seconds(
+            poll if poll is not None else TRIGGER_POLL_DEFAULT_SECONDS
+        )
+        enabled = _as_bool(supplied.check_enabled)
+        if enabled is None:
+            enabled = _as_bool(self._defaults.check_enabled)
+        check_enabled = enabled if enabled is not None else self._feature_enabled()
+        max_skip = _as_int(supplied.check_max_skip_seconds)
+        if max_skip is None:
+            max_skip = _as_int(self._defaults.check_max_skip_seconds)
+        max_skip_seconds = clamp_check_max_skip_seconds(
+            max_skip if max_skip is not None else TRIGGER_CHECK_MAX_SKIP_SECONDS
+        )
+        # A safety net shorter than the poll interval would never be reached as a skip.
+        return ResolvedTriggerPoll(
+            poll_seconds=poll_seconds,
+            check_enabled=check_enabled,
+            check_max_skip_seconds=max(max_skip_seconds, poll_seconds),
+        )
+
+    def _supplied(self, task: ScheduledTask, now: int) -> TriggerPollSettings:
+        if self._hook is None:
+            return TriggerPollSettings()
+        try:
+            supplied = self._hook(task)
+        except Exception:  # noqa: BLE001
+            supplied = None
+        if isinstance(supplied, TriggerPollSettings):
+            return supplied
+        if self._failure_logged_at != now:
+            self._failure_logged_at = now
+            _trigger_poll_logger.warning(
+                "The trigger poll settings hook failed or returned no settings; "
+                "using the defaults for this poll pass"
+            )
+        return TriggerPollSettings()

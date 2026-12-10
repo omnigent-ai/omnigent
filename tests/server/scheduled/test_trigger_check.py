@@ -26,8 +26,12 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_OVERLAP,
     TRIGGER_CHECK_SEEN_LABEL,
     TRIGGER_CHECK_SINCE_LABEL,
+    TRIGGER_POLL_DEFAULT_SECONDS,
     CheckResult,
     PlannedCall,
+    ResolvedTriggerPoll,
+    TriggerPollResolver,
+    TriggerPollSettings,
     decide_check,
     find_tool_name,
     format_seen,
@@ -216,8 +220,16 @@ async def _check(store, conversations, task, adapter_answer=False, *, now=NOW):
     return await build_trigger_check(_deps(conversations))(task, now)
 
 
+def _resolver(enabled=True, hook=None, defaults=None) -> TriggerPollResolver:
+    """A resolver whose feature flag is ``enabled`` (a bool, or a callable read at each use)."""
+    flag = enabled if callable(enabled) else (lambda: enabled)
+    return TriggerPollResolver(feature_enabled=flag, defaults=defaults, hook=hook)
+
+
 async def _check_stored(store, conversations, task_id: str, at: int, enabled=None) -> bool:
-    check = build_trigger_check(_deps(conversations), enabled or (lambda: True))
+    check = build_trigger_check(
+        _deps(conversations), _resolver(enabled if enabled is not None else True)
+    )
     return await check(store.get(task_id), at)
 
 
@@ -507,9 +519,8 @@ async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:
 # Scheduler side
 
 
-def _scheduler(store, *, trigger_check, enabled=True, busy_until=None):
+def _scheduler(store, *, trigger_check, enabled=True, busy_until=None, hook=None, defaults=None):
     clock = {"now": 0}
-    enabled_check = enabled if callable(enabled) else (lambda: enabled)
     scheduler = PersistentTaskScheduler(
         store,
         AsyncMock(),
@@ -517,7 +528,7 @@ def _scheduler(store, *, trigger_check, enabled=True, busy_until=None):
         now=lambda: clock["now"],
         busy_until=busy_until if busy_until is not None else AsyncMock(return_value=None),
         trigger_check=trigger_check,
-        trigger_check_enabled=enabled_check,
+        trigger_poll=_resolver(enabled, hook, defaults),
     )
     return scheduler, clock
 
@@ -1107,3 +1118,240 @@ async def test_a_check_for_another_manager_session_is_never_read_as_this_ones(
     assert calls == [SESSION_ID, other_session]
     assert store.get(task.id).next_run_at == task.next_run_at
     await scheduler.stop()
+
+
+# Trigger polling settings: defaults, the deployment hook, server defaults, clamps, and
+# enablement decided per trigger.
+
+_ANY_TASK = SimpleNamespace(id="any-task")
+
+
+def test_defaults_without_a_hook_or_configuration_keep_todays_behaviour() -> None:
+    resolved = _resolver(True).resolve(_ANY_TASK, NOW)
+
+    assert resolved == ResolvedTriggerPoll(
+        TRIGGER_POLL_DEFAULT_SECONDS, True, TRIGGER_CHECK_MAX_SKIP_SECONDS
+    )
+    assert (resolved.poll_seconds, resolved.check_max_skip_seconds) == (120, 3600)
+
+
+def test_server_defaults_apply_when_the_hook_is_silent() -> None:
+    defaults = TriggerPollSettings(poll_seconds=300, check_max_skip_seconds=900)
+
+    resolved = _resolver(False, defaults=defaults).resolve(_ANY_TASK, NOW)
+
+    assert resolved == ResolvedTriggerPoll(300, False, 900)
+
+
+def test_a_hook_value_overrides_the_server_default() -> None:
+    def hook(task):
+        return TriggerPollSettings(poll_seconds=60, check_enabled=True)
+
+    defaults = TriggerPollSettings(poll_seconds=300, check_enabled=False)
+
+    resolved = _resolver(True, hook=hook, defaults=defaults).resolve(_ANY_TASK, NOW)
+
+    assert resolved == ResolvedTriggerPoll(60, True, 3600)
+
+
+@pytest.mark.parametrize(
+    ("supplied", "expected"),
+    [
+        pytest.param(TriggerPollSettings(poll_seconds=5), (30, True, 3600), id="poll-raised"),
+        pytest.param(
+            TriggerPollSettings(poll_seconds=99999), (3600, True, 3600), id="poll-capped"
+        ),
+        pytest.param(
+            TriggerPollSettings(check_max_skip_seconds=10), (120, True, 300), id="skip-raised"
+        ),
+        pytest.param(
+            TriggerPollSettings(check_max_skip_seconds=10**6),
+            (120, True, 86400),
+            id="skip-capped",
+        ),
+        pytest.param(
+            TriggerPollSettings(poll_seconds=600, check_max_skip_seconds=300),
+            (600, True, 600),
+            id="skip-never-below-poll",
+        ),
+        pytest.param(
+            TriggerPollSettings(poll_seconds="60"), (120, True, 3600), id="wrong-type-is-unset"
+        ),
+    ],
+)
+def test_the_bounds_hold_whatever_the_source(supplied, expected) -> None:
+    resolved = _resolver(True, hook=lambda _task: supplied).resolve(_ANY_TASK, NOW)
+
+    assert (resolved.poll_seconds, resolved.check_enabled, resolved.check_max_skip_seconds) == (
+        expected
+    )
+
+
+def test_a_raising_or_invalid_hook_uses_the_defaults_and_logs_once_per_pass(caplog) -> None:
+    def broken(task):
+        raise RuntimeError("settings unavailable")
+
+    resolver = _resolver(True, hook=broken, defaults=TriggerPollSettings(poll_seconds=300))
+    caplog.set_level(logging.WARNING)
+
+    assert resolver.resolve(_ANY_TASK, NOW).poll_seconds == 300
+    assert resolver.resolve(_ANY_TASK, NOW).poll_seconds == 300
+    assert _settings_warnings(caplog) == 1
+    assert resolver.resolve(_ANY_TASK, NOW + 60).poll_seconds == 300
+    assert _settings_warnings(caplog) == 2
+
+
+def _settings_warnings(caplog) -> int:
+    return sum("settings hook" in record.getMessage() for record in caplog.records)
+
+
+async def test_enablement_is_decided_per_trigger_within_one_pass(store) -> None:
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    on = _task(store, seed="enabled-trigger", last_run_at=None)
+    off = _task(store, seed="disabled-trigger", last_run_at=None)
+    store.update(on.id, last_run_at=NOW - 600)
+    store.update(off.id, last_run_at=NOW - 600)
+    on, off = store.get(on.id), store.get(off.id)
+
+    def hook(task):
+        return TriggerPollSettings(check_enabled=task.id == on.id)
+
+    check = AsyncMock(return_value=True)
+    scheduler, clock = _scheduler(store, trigger_check=check, hook=hook)
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    clock["now"] = max(on.next_run_at, off.next_run_at)
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+
+    # Only the enabled trigger has its check; the disabled one is polled at once.
+    check.assert_awaited_once()
+    assert check.await_args.args[0].id == on.id
+    fire.assert_awaited_once()
+    assert fire.await_args.args[0].id == off.id
+    await scheduler.stop()
+
+
+async def test_the_hook_sets_when_the_safety_net_fires(store) -> None:
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    task = _task(store, last_run_at=None)
+    store.update(task.id, last_run_at=task.next_run_at - 400)
+    task = store.get(task.id)
+    check = AsyncMock(return_value=True)
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=check,
+        hook=lambda _task: TriggerPollSettings(check_max_skip_seconds=300),
+    )
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    # 400 seconds since the last recorded poll is past a 300-second window: no check, a poll.
+    check.assert_not_awaited()
+    fire.assert_awaited_once()
+
+
+async def test_the_hook_sets_the_poll_interval_after_a_normal_poll(store) -> None:
+    task = _task(store, last_run_at=None)
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=AsyncMock(),
+        enabled=False,
+        hook=lambda _task: TriggerPollSettings(poll_seconds=300),
+    )
+    scheduler._on_fire = AsyncMock()
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    assert store.get(task.id).next_run_at == task.next_run_at + 300
+
+
+async def test_the_hook_sets_the_poll_interval_after_a_skipped_check(store) -> None:
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    task = _trigger_task(store)
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=AsyncMock(return_value=True),
+        hook=lambda _task: TriggerPollSettings(poll_seconds=300),
+    )
+    scheduler._on_fire = AsyncMock()
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    assert store.get(task.id).next_run_at == task.next_run_at + 300
+
+
+async def test_a_raising_hook_keeps_the_default_poll_interval(store) -> None:
+    task = _task(store, last_run_at=None)
+
+    def broken(_task):
+        raise RuntimeError("settings unavailable")
+
+    scheduler, clock = _scheduler(store, trigger_check=AsyncMock(), enabled=False, hook=broken)
+    scheduler._on_fire = AsyncMock()
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    assert store.get(task.id).next_run_at == task.next_run_at + 120
+
+
+async def test_disabling_a_trigger_through_the_hook_cancels_its_pending_check(store) -> None:
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    gate = asyncio.Event()
+    enabled = {"on": True}
+    task = _trigger_task(store)
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=_held_check(gate),
+        hook=lambda _task: TriggerPollSettings(check_enabled=enabled["on"]),
+    )
+    scheduler._on_fire = AsyncMock()
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    [pending] = [run.check for run in scheduler._trigger_checks.values()]
+    enabled["on"] = False
+    await scheduler.poll_once()
+
+    assert pending.cancelled()
+    assert not scheduler._trigger_checks
+    await scheduler.stop()
+
+
+async def test_disabling_a_trigger_through_the_hook_stops_its_check_before_its_runner_call(
+    store, monkeypatch
+) -> None:
+    gate, entered = asyncio.Event(), asyncio.Event()
+    runner = _HeldListRunner(gate, entered)
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    enabled = {"on": True}
+    conversations = _Conversations()
+    resolver = _resolver(True, hook=lambda _task: TriggerPollSettings(check_enabled=enabled["on"]))
+    task_id = _task(store).id
+
+    pending = asyncio.create_task(
+        build_trigger_check(_deps(conversations), resolver)(store.get(task_id), NOW)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    enabled["on"] = False
+    gate.set()
+
+    assert await pending is False
+    assert not any(call["method"] == "tools/call" for call in runner.calls)
+    assert conversations.writes == []
