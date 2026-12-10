@@ -2020,17 +2020,20 @@ export function useBulkDeleteConversations() {
       deleteBranchIds?: ReadonlySet<string>;
     }) => {
       const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
-      // Each session's stop and delete share one slot, so the delete still follows its stop.
+      // Each session's stop and delete share one slot, so the delete still follows its stop,
+      // and wait behind any of that session's archive or filing writes still queued.
       const results = await Promise.allSettled(
         ids.map((id) =>
-          limit(async () => {
-            try {
-              await stopSession(id);
-            } catch {
-              // Best-effort stop
-            }
-            await deleteConversation(id, deleteBranchIds?.has(id) ?? false);
-          }),
+          inSessionWriteOrder(id, () =>
+            limit(async () => {
+              try {
+                await stopSession(id);
+              } catch {
+                // Best-effort stop
+              }
+              await deleteConversation(id, deleteBranchIds?.has(id) ?? false);
+            }),
+          ),
         ),
       );
       const succeeded: string[] = [];
@@ -2070,7 +2073,7 @@ export function useBulkDeleteConversations() {
 }
 
 /**
- * Stop multiple live sessions, a few at a time.
+ * Stop multiple live sessions in parallel.
  *
  * Each session is stopped independently — individual failures don't
  * block the rest. Returns arrays of succeeded/failed IDs.
@@ -2079,8 +2082,7 @@ export function useBulkStopSessions() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (ids: string[]) => {
-      const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
-      const results = await Promise.allSettled(ids.map((id) => limit(() => stopSession(id))));
+      const results = await Promise.allSettled(ids.map((id) => stopSession(id)));
       const succeeded: string[] = [];
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {

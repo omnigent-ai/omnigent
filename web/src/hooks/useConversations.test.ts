@@ -3731,28 +3731,6 @@ describe("useBulkStopSessions", () => {
     expect(error.total).toBe(ids.length);
   });
 
-  it("keeps at most 8 stops in flight", async () => {
-    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
-    let inFlight = 0;
-    let peak = 0;
-    fetchMock.mockImplementation(async () => {
-      inFlight++;
-      peak = Math.max(peak, inFlight);
-      await new Promise((resolve) => {
-        setTimeout(resolve, 1);
-      });
-      inFlight--;
-      return mockResponse({ queued: false });
-    });
-
-    const { rendered } = renderBulkStopHook();
-    rendered.result.current.mutate(ids);
-    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
-
-    expect(fetchMock).toHaveBeenCalledTimes(ids.length);
-    expect(peak).toBe(8);
-  });
-
   it("POSTs stop_session for each id and invalidates the list", async () => {
     fetchMock
       .mockResolvedValueOnce(mockResponse({ queued: false }))
