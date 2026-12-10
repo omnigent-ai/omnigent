@@ -3771,6 +3771,44 @@ describe("useBulkStopSessions", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["conversations"] });
   });
 
+  it("lets a message sent after a bulk stop land after that session's stop", async () => {
+    const { sendUserMessage } = await import("@/lib/sessionsApi");
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const posts: [string, string][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split(/[/?]/)[0] ?? "";
+      const { type } = JSON.parse((init?.body as string) ?? "{}") as { type?: string };
+      posts.push([id, type ?? ""]);
+      if (type !== "stop_session") return Promise.resolve(mockResponse({ queued: true }));
+      return new Promise((resolve) => {
+        held.push(() => resolve(mockResponse({ queued: false })));
+      });
+    });
+
+    const { rendered } = renderBulkStopHook();
+    rendered.result.current.mutate(ids);
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    // The user sends to the last session while the bulk stop is still working through the list.
+    const sent = sendUserMessage("conv_8", "keep going");
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held stop in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await sent;
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    // Sent last, so it lands last: the stop doesn't cut off the turn the user just started.
+    expect(posts.filter(([id]) => id === "conv_8").map(([, type]) => type)).toEqual([
+      "stop_session",
+      "message",
+    ]);
+  });
+
   it("throws with failed ids when some stops fail", async () => {
     fetchMock
       .mockResolvedValueOnce(mockResponse({ queued: false }))
