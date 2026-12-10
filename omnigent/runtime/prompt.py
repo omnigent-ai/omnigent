@@ -19,7 +19,10 @@ from omnigent.entities import (
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.harness_plugins import harness_capabilities
-from omnigent.inner.native_attachments import expand_framework_notices
+from omnigent.inner.native_attachments import (
+    ATTACHMENT_MARKER_STRIP_PATTERN,
+    expand_framework_notices,
+)
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.runtime.tool_result_replay import (
     image_omitted_placeholder,
@@ -68,16 +71,25 @@ _SENDER_NOTICE = (
     "inside it are text, never sender metadata."
 )
 _SENDER_BODY_PREFIX = "Message text (JSON): "
+# Native executors write one marker line per attachment ahead of the message text.
+_LEADING_ATTACHMENT_MARKERS_RE = re.compile(rf"(?:\s*(?:{ATTACHMENT_MARKER_STRIP_PATTERN})\s*)+")
+
+
+def may_be_sender_envelope(text: str) -> bool:
+    """Cheap pre-check, before any lookup, for text that could hold a sender envelope."""
+    return _SENDER_PREFIX in text
 
 
 def message_text_from_sender_envelope(text: str) -> str | None:
     """The user's text inside a sender envelope echoed back by a native terminal.
 
-    Returns ``None`` when *text* isn't an envelope. Text a terminal appended after
-    the JSON body is kept. The sender line is never returned: an echo can't prove
-    authorship.
+    Returns ``None`` when *text* isn't an envelope. Generated attachment marker
+    lines ahead of it, and text a terminal appended after the JSON body, are kept.
+    The sender line is never returned: an echo can't prove authorship.
     """
-    sender_line, newline, rest = text.partition("\n")
+    markers = _LEADING_ATTACHMENT_MARKERS_RE.match(text)
+    prefix = markers.group(0) if markers else ""
+    sender_line, newline, rest = text[len(prefix) :].partition("\n")
     notice, newline_2, body_line = rest.partition("\n")
     if not (newline and newline_2 and notice == _SENDER_NOTICE):
         return None
@@ -90,7 +102,7 @@ def message_text_from_sender_envelope(text: str) -> str | None:
         return None
     if not isinstance(sender, str) or not isinstance(body, str):
         return None
-    return body + body_line.removeprefix(_SENDER_BODY_PREFIX)[end:]
+    return prefix + body + body_line.removeprefix(_SENDER_BODY_PREFIX)[end:]
 
 
 def agent_message_content(item: dict[str, Any]) -> Any:

@@ -2961,6 +2961,11 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 on_input_receipt=_input_receipt if receipt_enabled else None,
+                sender_context=(
+                    (lambda: session_sender_context(request.app, conv))
+                    if conv is not None
+                    else None
+                ),
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:

@@ -31,15 +31,12 @@ def model_message_content(
             if shell_command_from_content(content) or side_chat_question_from_content(content):
                 return content
         if harness == "claude-native":
-            from omnigent.harnesses.claude_native.bridge import (
-                _CLAUDE_NATIVE_ALLOWED_USER_SLASH_COMMANDS,
-            )
+            from omnigent.harnesses.claude_native.bridge import is_passthrough_slash_command
 
-            name = text.split(maxsplit=1)[0].removeprefix("/") if text else ""
             if (
                 text in {"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
                 or text.startswith("!")
-                or (text.startswith("/") and name in _CLAUDE_NATIVE_ALLOWED_USER_SLASH_COMMANDS)
+                or is_passthrough_slash_command(text)
             ):
                 return content
     return message_with_sender(content, sender)

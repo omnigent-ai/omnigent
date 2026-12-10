@@ -137,7 +137,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
-from omnigent.runtime.prompt import message_text_from_sender_envelope
+from omnigent.runtime.prompt import may_be_sender_envelope, message_text_from_sender_envelope
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -3550,6 +3550,7 @@ async def _persist_external_conversation_item(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    sender_context: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3576,6 +3577,7 @@ async def _persist_external_conversation_item(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            sender_context=sender_context,
         )
     )
     try:
@@ -3615,6 +3617,7 @@ async def _persist_external_conversation_item_serialized(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    sender_context: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3632,6 +3635,7 @@ async def _persist_external_conversation_item_serialized(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            sender_context=sender_context,
         )
 
 
@@ -3645,6 +3649,7 @@ async def _persist_external_conversation_item_unlocked(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    sender_context: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3668,6 +3673,9 @@ async def _persist_external_conversation_item_unlocked(
         directly in the native terminal (no pending-input entry exists
         for those). ``None`` in single-user / unauthenticated mode —
         no label is stamped in that case.
+    :param sender_context: Resolves whether this session's messages are sent with a
+        sender envelope. Read only for an envelope-shaped echo no queued entry
+        accounts for; ``None`` never decodes one.
     :returns: Store-assigned conversation item id.
     """
     item = _new_external_conversation_item(session_id, body)
@@ -3764,8 +3772,16 @@ async def _persist_external_conversation_item_unlocked(
                 # of them can be declared undelivered later.
                 pending_inputs.mark_uncertain(session_id)
         # A terminal echo of the model-only sender envelope stores the user's text,
-        # never the envelope; its sender line is not evidence of authorship.
-        echoed_text = message_text_from_sender_envelope(text)
+        # never the envelope; its sender line is not evidence of authorship. Decode
+        # only what this server sent as an envelope, so typed envelope text survives.
+        sent_envelope = (
+            drained.delivered_content is not None
+            if drained is not None
+            else sender_context is not None
+            and may_be_sender_envelope(text)
+            and await sender_context()
+        )
+        echoed_text = message_text_from_sender_envelope(text) if sent_envelope else None
         if echoed_text is not None:
             item = item.model_copy(
                 update={
@@ -8114,6 +8130,7 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
+    original_content: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8154,6 +8171,10 @@ async def _forward_native_terminal_message(
     )
     if factory_capped_input:
         event["factory_capped_input"] = True
+    if original_content is not None:
+        # What the person typed, for the runner to return if delivery fails, so a
+        # settled message never stores the model-only sender envelope.
+        event["original_content"] = original_content
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -10148,6 +10169,9 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
+                original_content=body.data.get("content")
+                if delivered_content is not None
+                else None,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
