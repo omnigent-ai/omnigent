@@ -9,12 +9,13 @@ space's page is static, so no LLM or host runs.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.spaces.space_setup import STORY, session, space_with_session, story
 
@@ -104,10 +105,11 @@ def _open_from_list_timed(
                 marks["content_on_screen"] = now_ms()
                 break
             page.wait_for_timeout(10)
-        # The link may be sent, and answer, after the space shows; wait for it so its timing
-        # is known.
+        # The link may answer after the space shows; wait for it so its timing is known.
         link_deadline = time.perf_counter() + _LINK_ANSWER_MS / 1000
-        while marks["link_answered"] is None and time.perf_counter() <= link_deadline:
+        while marks["link_started"] is not None and marks["link_answered"] is None:
+            if time.perf_counter() > link_deadline:
+                break
             page.wait_for_timeout(10)
     finally:
         page.remove_listener("request", on_request)
@@ -181,23 +183,42 @@ def test_opening_from_spaces_after_another_view_does_not_wait_on_the_link(
         f"{first.navigated_ms} ms"
     )
 
-    # Another view, then back to the space from the list: its content is already cached.
+    # Another view, then back to the space from the list. Its content is already cached, and
+    # the first open left its session known, still showing the space. The server's answer to
+    # "which session is the space's" is held, to see what the page does without it.
     _go_to_session(page, f"/c/{session_b}")
-    again = _open_from_list_timed(page, space_id, session_a, open_from_list)
-    assert again.navigated_path == f"/c/{session_a}", f"opened {again.navigated_path}"
-    assert again.content_on_screen_ms is not None
+    lookup_path = f"/v1/spaces/{space_id}/session"
+    link_path = f"/v1/spaces/{space_id}/sessions/{session_a}"
+    held: list[Route] = []
+    sent: list[str] = []
+
+    def is_lookup(url: str) -> bool:
+        return _path(url) == lookup_path
+
+    def hold(route: Route) -> None:
+        held.append(route)
+
+    page.route(is_lookup, hold)
+    page.on("request", lambda request: sent.append(f"{request.method} {_path(request.url)}"))
+    with page.expect_request(lambda request: is_lookup(request.url), timeout=_UI_MS):
+        open_from_list()
+
+    # The page is on the session with the space on screen while the lookup is unanswered, and
+    # nothing was linked or loaded again for it.
+    expect(page).to_have_url(re.compile(rf"/c/{session_a}(\?|$)"), timeout=_UI_MS)
     expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
-    assert again.link_started_ms is not None, "the link to the session was never sent"
-    assert again.link_answered_ms is not None, "the link to the session never answered"
-    # The first open left the space's session known, and it still shows the space: the page
-    # goes there at once, and only then asks the server and sends the link.
-    assert again.navigated_ms is not None
-    assert again.navigated_ms < again.link_started_ms, (
-        f"the session opened at {again.navigated_ms} ms, after the link was sent at "
-        f"{again.link_started_ms} ms"
-    )
-    assert again.link_status == 200, f"the link answered with {again.link_status}"
-    assert again.content_requests == 0, "the cached content was requested again"
+    assert len(held) == 1, f"the session lookup was asked {len(held)} times"
+    assert f"PUT {link_path}" not in sent, "the link was sent before the lookup answered"
+    assert f"GET /v1/spaces/{space_id}/content" not in sent, "the cached content was requested"
+
+    # Answered, and still the space's session: the usual link follows.
+    with page.expect_response(
+        lambda response: response.request.method == "PUT" and _path(response.url) == link_path,
+        timeout=_UI_MS,
+    ) as link:
+        held[0].continue_()
+    assert link.value.status == 200, f"the link answered with {link.value.status}"
+    page.unroute(is_lookup)
     cdp.send(
         "Network.emulateNetworkConditions",
         {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1},

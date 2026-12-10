@@ -379,6 +379,55 @@ describe("space session", () => {
     expect(navigate).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ["sent while the open's own link is unanswered", "during"],
+    ["still unanswered when the open begins", "before"],
+  ] as const)(
+    "does not remember the session of an open that crossed another session's link, %s",
+    async (_label, when) => {
+      const answers: Record<string, () => void> = {};
+      const held = (sessionId: string) =>
+        rest.put(
+          `${API}/app-1/sessions/${sessionId}`,
+          (_req, res, ctx) =>
+            new Promise<MockResult>((resolve) => {
+              answers[sessionId] = () => resolve(res(ctx.json({ items: [] })));
+            }),
+        );
+      server.use(
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: "s_1", version: "v" })),
+        ),
+        held("s_1"),
+        held("s_2"),
+      );
+      // Another session takes the space's actions, as one the viewer starts from the space does.
+      const adopt = () => adoptStartedSpaceSession("app-1", "s_2");
+      let adopted: Promise<unknown>;
+      let opened: Promise<void>;
+      if (when === "before") {
+        adopted = adopt();
+        await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_2`);
+        opened = openSpaceFullScreen(EDITOR, navigate);
+        await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_1`);
+      } else {
+        opened = openSpaceFullScreen(EDITOR, navigate);
+        await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_1`);
+        adopted = adopt();
+        await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_2`);
+      }
+
+      answers.s_2();
+      await adopted;
+      answers.s_1();
+      await opened;
+
+      // Which link the server applied last is not known here: the next open asks.
+      expect(knownSpaceSession("app-1")).toBeNull();
+      expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+    },
+  );
+
   it("forgets the session it knew, without moving the viewer again, when its link fails", async () => {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
