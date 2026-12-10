@@ -7,6 +7,7 @@ whatever the user's configuration, cut into files and pages by the server's limi
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -460,3 +461,129 @@ async def test_a_call_past_its_deadline_stops(
         await _page(root, ReadComparisonPatchRequest(base=base, head=head))
 
     assert refused.value.code == Code.DEADLINE_EXCEEDED
+
+
+@pytest.mark.parametrize("direction", ["file-becomes-folder", "folder-becomes-file"])
+async def test_a_file_whose_path_a_folder_takes_is_read_alone_and_across_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str
+) -> None:
+    """A pathspec for `x` also matches `x/y`, so Git writes both when only `x` is asked."""
+    root = _repository(tmp_path / "repo")
+    (root / "w.txt").write_text("w\n")
+    if direction == "file-becomes-folder":
+        (root / "x").write_text("a file first\n")
+    else:
+        (root / "x").mkdir()
+        (root / "x" / "y").write_text("in a folder first\n")
+    base = _commit_all(root, "base")
+    if direction == "file-becomes-folder":
+        (root / "x").unlink()
+        (root / "x").mkdir()
+        (root / "x" / "y").write_text("now in a folder\n")
+    else:
+        shutil.rmtree(root / "x")
+        (root / "x").write_text("now a file\n")
+    (root / "w.txt").write_text("w changed\n")
+    head = _commit_all(root, "head")
+    whole, _ = await _all_pages(root, base=base, head=head)
+    assert [file.path for file in whole] == ["w.txt", "x", "x/y"]
+
+    alone, _ = await _page(root, ReadComparisonPatchRequest(base=base, head=head, paths=["x"]))
+    # One path a batch, so `x` and `x/y` are asked of Git apart.
+    monkeypatch.setattr(comparison_patch, "ARGUMENT_BUDGET_BYTES", 6)
+    batched, _ = await _all_pages(root, base=base, head=head)
+
+    assert [file.path for file in alone] == ["x"]
+    assert alone[0].patch == next(file for file in whole if file.path == "x").patch
+    assert [file.path for file in batched] == ["w.txt", "x", "x/y"]
+    assert _joined(batched) == _joined(whole) == _reference_patch(root, base, head)
+
+
+async def test_the_page_output_limit_ends_a_page_before_a_file_under_its_own_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Output past the page's read limit, mostly oversized files, leaves the file it reached
+    for the next page instead of reporting it too large; the limit spans the page's batches."""
+    root = _repository(tmp_path / "repo")
+    base = _git(root, "rev-parse", "HEAD").strip()
+    for index in range(6):
+        (root / f"big{index}.txt").write_text("x" * 3000 + "\n")  # over the scaled file limit
+        (root / f"small{index}.txt").write_text(f"small {index}\n")
+    head = _commit_all(root, "files")
+    whole, _ = await _all_pages(root, base=base, head=head)
+    monkeypatch.setattr(comparison_patch, "FILE_PATCH_BYTES", 1000)
+    monkeypatch.setattr(comparison_patch, "_PAGE_OUTPUT_BYTES", 5000)
+    monkeypatch.setattr(comparison_patch, "ARGUMENT_BUDGET_BYTES", 12)  # one path a batch
+
+    paged, pages = await _all_pages(root, base=base, head=head)
+
+    assert len(pages) > 1  # the read limit counts every batch of the page
+    assert [file.path for file in paged] == [file.path for file in whole]
+    for file, reference in zip(paged, whole, strict=True):
+        if file.path.startswith("small"):
+            assert not file.too_large and file.patch == reference.patch
+        else:
+            assert file.too_large and file.patch == b""
+
+
+def test_the_file_under_way_when_the_output_limit_passes_waits_for_the_next_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(comparison_patch, "FILE_PATCH_BYTES", 100)
+    monkeypatch.setattr(comparison_patch, "_PAGE_OUTPUT_BYTES", 300)
+    expected = ["big.txt", "small.txt"]
+    splitter = comparison_patch._Splitter(expected, frozenset(), 1024, 0)
+    big = comparison_patch.expected_header("big.txt") + b"+" + b"x" * 250 + b"\n"
+    small = comparison_patch.expected_header("small.txt") + b"+small\n"
+
+    with pytest.raises(comparison_patch._PageFull):
+        splitter.feed(big + small)
+
+    # The large file is over its own limit; the small one comes on the next page, whole.
+    assert [(file.path, file.too_large) for file in splitter.files] == [("big.txt", True)]
+    alone = comparison_patch._Splitter(expected[1:], frozenset(), 1024, 0)
+    alone.feed(small)
+    alone.finish()
+    assert [(file.path, file.patch) for file in alone.files] == [("small.txt", small)]
+
+
+def test_files_from_the_pages_earlier_batches_count_toward_its_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(comparison_patch, "_PAGE_OUTPUT_BYTES", 300)
+    small = comparison_patch.expected_header("small.txt") + b"+small\n"
+    # The page's earlier batches held a file and read most of its output.
+    splitter = comparison_patch._Splitter(
+        ["small.txt"], frozenset(), 1024, 0, received=290, earlier_files=1
+    )
+
+    with pytest.raises(comparison_patch._PageFull):
+        splitter.feed(small)
+
+    assert splitter.files == []  # it waits for the next page, not reported too large
+    # And past the page's byte budget, a file isn't taken as the page's first.
+    over = comparison_patch._Splitter(["small.txt"], frozenset(), 10, 5, earlier_files=1)
+    with pytest.raises(comparison_patch._PageFull):
+        over.feed(small)
+        over.finish()
+
+
+async def test_a_later_batch_crossing_the_output_limit_leaves_its_file_for_the_next_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "repo")
+    base = _git(root, "rev-parse", "HEAD").strip()
+    (root / "big.txt").write_text("x" * 3000 + "\n")
+    (root / "small.txt").write_text("small\n")
+    head = _commit_all(root, "files")
+    whole, _ = await _all_pages(root, base=base, head=head)
+    big, small = (file.patch for file in whole)
+    monkeypatch.setattr(comparison_patch, "FILE_PATCH_BYTES", 1000)
+    # Crossed partway through the second batch's file, the small one.
+    monkeypatch.setattr(comparison_patch, "_PAGE_OUTPUT_BYTES", len(big) + len(small) // 2)
+    monkeypatch.setattr(comparison_patch, "ARGUMENT_BUDGET_BYTES", 12)
+
+    paged, pages = await _all_pages(root, base=base, head=head)
+
+    assert [[file.path for file in page] for page in pages] == [["big.txt"], ["small.txt"]]
+    assert paged[0].too_large and paged[1].patch == small

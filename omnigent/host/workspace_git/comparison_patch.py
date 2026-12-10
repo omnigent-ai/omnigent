@@ -97,13 +97,21 @@ def expected_header(path: str) -> bytes:
 class _Splitter:
     """Splits one Git call's patch into files, checking each header against ``expected``.
 
-    Completed files go to ``files``; the page stops once they reach ``page_bytes``.
+    Completed files go to ``files``; the page stops once they reach ``page_bytes``, or once
+    the page's Git output passes ``_PAGE_OUTPUT_BYTES``. ``received`` carries that count
+    over the page's batches.
     """
 
     expected: Sequence[str]
     type_changed: frozenset[str]
     page_bytes: int
     page_used: int
+    received: int = 0
+    # Files the page holds from its earlier batches; a page always holds at least one.
+    earlier_files: int = 0
+    # Listed files a pathspec of this batch also matches, as `x` matches `x/y`: their
+    # blocks are dropped here, and their own batch sends them.
+    descendants: frozenset[str] = frozenset()
     files: list[FilePatch] = field(default_factory=list)
     _next: int = 0
     _path: str | None = None
@@ -113,10 +121,10 @@ class _Splitter:
     _too_large: bool = False
     _carry: bytes = b""
     _line_start: bool = True
-    _received: int = 0
+    _dropping: bool = False
 
     def feed(self, chunk: bytes) -> None:
-        self._received += len(chunk)
+        self.received += len(chunk)
         data = self._carry + chunk
         self._carry = b""
         position = 0
@@ -135,21 +143,23 @@ class _Splitter:
                 self._header(data[position : end + 1])
                 position = end + 1
                 continue
-            if self._path is None:
+            if self._path is None and not self._dropping:
                 raise _Mismatch  # output before the first header
             end = data.find(b"\n", position)
             stop = len(data) if end < 0 else end + 1
             self._append(data[position:stop], ended=end >= 0)
             self._line_start = end >= 0
             position = stop
-        if self._received > _PAGE_OUTPUT_BYTES:
-            self._end_file(force=True)
+        if self.received > _PAGE_OUTPUT_BYTES:
+            # The file under way goes to the next page, unless it's the page's only one.
+            if not self.files and not self.earlier_files:
+                self._end_file(force=True)
             raise _PageFull
 
     def finish(self) -> None:
         """Git exited: the last file ends, and files it wrote nothing for are empty."""
         if self._carry:
-            if self._path is None:
+            if self._path is None and not self._dropping:
                 raise _Mismatch
             self._append(self._carry, ended=False)
             self._carry = b""
@@ -169,6 +179,10 @@ class _Splitter:
             self._append(line, ended=True)
             return
         self._end_file()
+        self._dropping = False
+        if any(line == expected_header(path) for path in self.descendants):
+            self._dropping = True  # another batch's file, matched by a folder's old name
+            return
         # Files Git wrote nothing for, e.g. a whitespace change with -w, come back empty.
         while self._next < len(self.expected) and line != expected_header(
             self.expected[self._next]
@@ -183,7 +197,7 @@ class _Splitter:
         self._append(line, ended=True)
 
     def _append(self, data: bytes, *, ended: bool) -> None:
-        if self._too_large:
+        if self._too_large or self._dropping:
             return
         self._block += data
         self._lines += ended
@@ -201,7 +215,7 @@ class _Splitter:
         self._emit(patch)
 
     def _emit(self, patch: FilePatch) -> None:
-        if self.files or self.page_used:
+        if self.files or self.earlier_files:
             if self.page_used + len(patch.patch) > self.page_bytes:
                 raise _PageFull
         self.page_used += len(patch.patch)
@@ -240,6 +254,19 @@ async def _require_commits(repository: GitRepository, deadline: Deadline, *names
     )
     if output.split(b"\n")[: len(names)] != [b"commit"] * len(names):
         raise ConnectError(Code.NOT_FOUND, "This clone doesn't have both commits")
+
+
+def _descendants(listed: Sequence[str], batch: Sequence[str]) -> frozenset[str]:
+    """Listed files outside ``batch`` beneath one of its paths, which Git matches too."""
+    asked = set(batch)
+    found = set()
+    for path in listed:
+        if path in asked:
+            continue
+        parts = path.split("/")
+        if any("/".join(parts[:depth]) in asked for depth in range(1, len(parts))):
+            found.add(path)
+    return frozenset(found)
 
 
 def _selected(listed: Sequence[str], request: ReadComparisonPatchRequest) -> list[str]:
@@ -294,9 +321,17 @@ async def read_comparison_patch(
         selected = _selected(listed, request)
         if any(len(path.encode()) + 1 > ARGUMENT_BUDGET_BYTES for path in selected):
             raise ConnectError(Code.INVALID_ARGUMENT, "A path is too long to compare")
-        page_used = 0
+        page_used = received = 0
         for batch in argument_batches(selected, ARGUMENT_BUDGET_BYTES):
-            splitter = _Splitter(batch, type_changed, page_bytes, page_used)
+            splitter = _Splitter(
+                batch,
+                type_changed,
+                page_bytes,
+                page_used,
+                received,
+                len(files),
+                _descendants(listed, batch),
+            )
             full = False
             try:
                 output = await repository.run_unchecked(
@@ -321,7 +356,7 @@ async def read_comparison_patch(
                 except _PageFull:
                     full = True
             files += splitter.files
-            page_used = splitter.page_used
+            page_used, received = splitter.page_used, splitter.received
             if full:
                 if not files:
                     raise ConnectError(Code.UNAVAILABLE, "Git's patch was too large to page")
