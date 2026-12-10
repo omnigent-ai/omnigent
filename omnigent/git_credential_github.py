@@ -220,16 +220,15 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     if not token:
         return
     data = _fetch(server_url, host_id, token)
-    github_host = _payload_host(data)
     if data is not None and not data.get("connected"):
         # Confirmed not linked: actively clear any broker helper a prior
         # (inconclusive) clone probe installed. Just returning would leave that
         # helper — and the chain reset it wrote — in place, stranding in-session
         # git behind a broker that now declines. Unsetting restores the ambient
         # shared-``$GIT_TOKEN`` helper.
-        _git_config("--unset-all", _helper_key(github_host))
+        _git_config("--unset-all", _helper_key(_payload_host(data)))
         return
-    _install_broker_helper(server_url, host_id, token, github_host)
+    _install_broker_helper(server_url, host_id, token, _payload_host(data))
     owner = str((data or {}).get("owner") or "")
     if data and data.get("connected") and "@" in owner:
         _git_config("user.email", owner)
