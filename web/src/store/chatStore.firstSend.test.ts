@@ -1383,7 +1383,7 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(new Set(ids).size).toBe(1);
     });
 
-    it("resends an idle session's refused first send without waiting for a status reconcile", async () => {
+    it("resends a refused send held behind a turn only a snapshot reported", async () => {
       vi.useFakeTimers();
       onTestFinished(() => {
         vi.useRealTimers();
@@ -1391,16 +1391,10 @@ describe("chatStore — send (first-send ordering)", () => {
       const random = vi.spyOn(Math, "random").mockReturnValue(0);
       onTestFinished(() => random.mockRestore());
       idleSession();
+      // A finished turn the page opened on still reads "running"; the server is idle.
+      useChatStore.setState({ sessionStatus: "running" });
       const posts = answerPosts([
-        () => {
-          // A stray "running" edge lands while the refused POST is open.
-          handleSessionEvent({
-            type: "session_status",
-            conversationId: "conv_existing",
-            status: "running",
-          });
-          return rateLimited();
-        },
+        rateLimited,
         () => mockResponse({ queued: true, item_id: "item_1" }),
       ]);
 
@@ -1411,6 +1405,40 @@ describe("chatStore — send (first-send ordering)", () => {
       useChatStore.getState().maybeFlushQueuedHead();
       await vi.waitFor(() => expect(posts).toHaveLength(2));
       expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
+    it("keeps a refused send behind a turn its stream reported until that turn ends", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_existing",
+        status: "running",
+      });
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_1" }),
+      ]);
+
+      await useChatStore.getState().send("hi", "agent_xyz");
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+      expect(posts).toHaveLength(1);
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_existing",
+        status: "idle",
+      });
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
     });
 
     it("keeps a send that was waiting its turn behind the refused one", async () => {

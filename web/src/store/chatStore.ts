@@ -939,6 +939,8 @@ export interface ConversationState {
    * no explanation. `null` whenever the session is not parked.
    */
   blockedOn: string | null;
+  /** Whether this session's own stream last reported a running turn (a snapshot never sets it). */
+  streamShowsRunning: boolean;
   /**
    * Whether the active session is a native-terminal wrapper
    * (claude-native / codex-native), derived from the `omnigent.wrapper`
@@ -2632,6 +2634,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   backgroundTasks: [],
   backgroundAgents: [],
   blockedOn: null,
+  streamShowsRunning: false,
   isNativeTerminalSession: false,
   nativeVendorOwnsModel: false,
   boundAgentId: null,
@@ -3246,8 +3249,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // the bubble pending until the agent actually reads it.
     const sentMidTurn =
       targetState?.isNativeTerminalSession === true && targetState.sessionStatus === "running";
-    // What a rate-limit requeue puts back: the refused send changed nothing on the server.
-    const sessionStatusBeforeSend = targetState?.sessionStatus ?? "idle";
     const alreadyStreaming =
       opts?.reusePendingTempId != null
         ? false
@@ -3970,20 +3971,22 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // caller owns the error UX (it surfaces the failure elsewhere).
           failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
         }
-        // A message a rate limit put back in the queue changed nothing on the server, so
-        // its session reads as before this send; a stray status edge meanwhile is undone.
+        // A message a rate limit put back in the queue changed nothing on the server. It waits
+        // only behind a turn this session's stream reported, not a "running" replayed at open.
         const requeued = rateLimitedHere || waitsBehindHold || budgetSpent;
-        failSet({
+        failSet((s) => ({
           status: "idle",
           ...(requeued
-            ? { sessionStatus: sessionStatusBeforeSend }
+            ? s.sessionStatus === "running" && !s.streamShowsRunning
+              ? { sessionStatus: "idle" as const }
+              : {}
             : {
                 sessionStatus: "idle" as const,
                 backgroundTaskCount: 0,
                 backgroundTasks: [],
                 backgroundAgents: [],
               }),
-        });
+        }));
       } else {
         // Sent alongside an already-streaming turn (or a stranded latch): the
         // bubble is rolled back above, so without a block the message vanishes
@@ -10430,6 +10433,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // current reason (the runner re-attaches it to its own pane edges),
           // so an absent one means "no longer parked".
           blockedOn: event.blockedOn ?? null,
+          streamShowsRunning: event.status === "running",
         };
         if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
         // The background-shell tally is STICKY. Only the Stop-hook-derived
