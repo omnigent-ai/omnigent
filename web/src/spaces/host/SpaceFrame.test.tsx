@@ -19,6 +19,7 @@ import {
   selectionPopupPosition,
   watchSpaceTheme,
 } from "./SpaceFrame";
+import { forgetSpaceConsentEverywhere, rememberSpaceConsent } from "./spaceConsentStore";
 import type { Space, SpaceContent } from "../api/spaceApi";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
@@ -55,7 +56,6 @@ import * as sessionsApi from "@/lib/sessionsApi";
 import { ApiError } from "@/lib/apiError";
 import * as projectsApi from "@/lib/projectsApi";
 import type * as spaceTickets from "./spaceTickets";
-import { rememberSpaceConsent } from "./spaceConsentStore";
 
 // The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
 const ticketRead = vi.hoisted(() =>
@@ -990,10 +990,52 @@ describe("SpaceFrame", () => {
         );
       });
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      // The reloaded page gets its answer, not only a fetch on its behalf.
+      await waitFor(() =>
+        expect(
+          port.postMessage.mock.calls
+            .map(([message]) => message as { kind: string; id: string; ok?: boolean })
+            .find((message) => message.kind === "response" && message.id === "r2"),
+        ).toMatchObject({ ok: true }),
+      );
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 
-    it("asks again after a reload that shows a revision another viewer published", async () => {
+    it("asks again after Don't allow and Reload space, which starts a new page load", async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const { list } = connectWithSessions();
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+
+      const frame = () => document.querySelector("iframe") as HTMLIFrameElement;
+      // Loads until the space's document leaves its page and the frame is stopped.
+      while (frame() !== null) fireEvent.load(frame());
+      fireEvent.click(screen.getByRole("button", { name: "Reload space" }));
+      const frameWindow = frame().contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r2",
+              method: "sessions.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("asks again after a reload that shows a new revision of a space the viewer doesn't own", async () => {
       vi.stubGlobal(
         "fetch",
         vi.fn(
@@ -1010,14 +1052,13 @@ describe("SpaceFrame", () => {
       await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
       first.view.unmount();
 
-      const second = connectWithSessions({
-        content: { revision_id: "rev-2", published_by_viewer: false },
-      });
+      // APP belongs to someone else, so its new revision may be someone else's code.
+      const second = connectWithSessions({ content: { revision_id: "rev-2" } });
       second.list("r2");
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
     });
 
-    it("does not ask again for a new revision the viewer published, once allowed", async () => {
+    it("does not ask again for a new revision of the viewer's own space, once allowed", async () => {
       vi.stubGlobal(
         "fetch",
         vi.fn(
@@ -1028,15 +1069,14 @@ describe("SpaceFrame", () => {
             }),
         ),
       );
-      const first = connectWithSessions();
+      const owned = { ...APP, owner_id: APP.viewer_id };
+      const first = connectWithSessions({ app: owned });
       first.list("r1");
       fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
       await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
       first.view.unmount();
 
-      const second = connectWithSessions({
-        content: { revision_id: "rev-2", published_by_viewer: true },
-      });
+      const second = connectWithSessions({ app: owned, content: { revision_id: "rev-2" } });
       second.list("r2");
       await waitFor(() => expect(second.responseFor("r2")).toMatchObject({ ok: true }));
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
@@ -2459,8 +2499,9 @@ describe("ticket read consent", () => {
     expect(await screen.findByText(PROMPT)).toBeVisible();
     otherProject.view.unmount();
 
+    // The same username under another account registration is another viewer.
     const otherViewer = connectTickets({
-      app: { ...MANAGER_APP, viewer_id: "other@example.com" },
+      app: { ...MANAGER_APP, viewer_principal_id: "43" },
     });
     otherViewer.list("t3");
     expect(await screen.findByText(PROMPT)).toBeVisible();
@@ -2468,16 +2509,43 @@ describe("ticket read consent", () => {
     expect(ticketRead).toHaveBeenCalledTimes(1);
   });
 
-  it("asks again after a reload that shows a revision another viewer published", async () => {
+  it("asks again on the next page load after Ask again forgets the Allow", async () => {
     const first = connectTickets();
     first.list("t1");
     fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
     await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
     first.view.unmount();
 
-    const second = connectTickets({
-      content: { revision_id: "rev-2", published_by_viewer: false },
-    });
+    forgetSpaceConsentEverywhere("tickets", MANAGER_APP.viewer_principal_id!, MANAGER_APP.id);
+    const second = connectTickets();
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Nothing is read before the viewer answers again.
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks on every page load when the server does not say who the viewer's account is", async () => {
+    const olderServerApp = { ...MANAGER_APP, viewer_principal_id: undefined };
+    const first = connectTickets({ app: olderServerApp });
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets({ app: olderServerApp });
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again after a reload that shows a new revision of a space the viewer doesn't own", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets({ content: { revision_id: "rev-2" } });
     second.list("t2");
     expect(await screen.findByText(PROMPT)).toBeVisible();
     expect(ticketRead).toHaveBeenCalledTimes(1);
@@ -2739,11 +2807,11 @@ describe("ticket read consent", () => {
     });
     rememberSpaceConsent({
       kind: "tickets",
-      viewerId: MANAGER_APP.viewer_id,
+      viewerId: MANAGER_APP.viewer_principal_id!,
       spaceId: MANAGER_APP.id,
       projectId: "project-remembered",
       revisionId: CONTENT.revision_id,
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const { list, responseFor } = connectTickets({ project: null });
 

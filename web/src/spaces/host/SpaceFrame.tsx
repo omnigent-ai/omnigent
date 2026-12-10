@@ -791,14 +791,17 @@ export function SpaceFrame({
     (kind: SpaceConsentKind, projectId?: string): SpaceConsentScope | null => {
       if (preview) return null;
       const latest = latestRef.current;
+      // The username alone would carry an Allow to an account that later takes the same name.
+      const viewerId = latest.app.viewer_principal_id;
+      if (viewerId === undefined) return null;
       if (kind === "tickets" && projectId === undefined) return null;
       return {
         kind,
-        viewerId: latest.app.viewer_id,
+        viewerId,
         spaceId: latest.app.id,
         ...(kind === "tickets" ? { projectId } : {}),
         revisionId: latest.content.revision_id,
-        publishedByViewer: latest.content.published_by_viewer === true,
+        ownsSpace: latest.app.owner_id === latest.app.viewer_id,
       };
     },
     [preview],
@@ -1607,8 +1610,9 @@ export function SpaceFrame({
               and whether it needs your input or is yours. The people this space is shared with may
               be able to see what it reads: its code could save ticket details where they can see
               them, or send them out of Omnigent. Whether you allow this or not, space code can also
-              send out records and other data it reads. If you allow it, Omnigent won’t ask again in
-              this browser until someone else publishes a new version of this space.
+              send out records and other data it reads. If you allow it, Omnigent remembers that in
+              this browser. In a space you own, that also covers new versions published by people
+              who can edit it; in anyone else’s, a new version asks again.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1664,8 +1668,9 @@ export function SpaceFrame({
               sessions your Inbox lists as waiting for your answer, including any shared with you
               there. Its code could save them where other people with access to this space can see
               them, or send them out of Omnigent. Whether you allow this or not, space code can also
-              send out records and other data it reads. If you allow it, Omnigent won’t ask again in
-              this browser until someone else publishes a new version of this space.
+              send out records and other data it reads. If you allow it, Omnigent remembers that in
+              this browser. In a space you own, that also covers new versions published by people
+              who can edit it; in anyone else’s, a new version asks again.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

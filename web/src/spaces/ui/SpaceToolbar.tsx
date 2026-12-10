@@ -242,21 +242,30 @@ const REMEMBERED_CONSENT_KINDS: Record<string, SpaceConsentKind> = {
 
 /** Ask again: drops the browser's remembered Allow; the running page keeps its own. */
 function AskAgainButton({ kind, space }: { kind: SpaceConsentKind; space: Space }) {
-  const [remembered, setRemembered] = useState(() =>
-    hasRememberedSpaceConsent(kind, space.viewer_id, space.id),
+  // Allows are kept per account registration, which an older server does not send.
+  const viewerId = space.viewer_principal_id;
+  const [remembered, setRemembered] = useState(
+    () => viewerId !== undefined && hasRememberedSpaceConsent(kind, viewerId, space.id),
   );
-  if (!remembered) return null;
+  const [forgetFailed, setForgetFailed] = useState(false);
+  if (forgetFailed) {
+    return (
+      <span role="alert" className="ml-1 text-destructive">
+        This browser wouldn’t forget it. Omnigent will ask again in this tab only.
+      </span>
+    );
+  }
+  if (!remembered || viewerId === undefined) return null;
   return (
     <Button
       variant="ghost"
       size="xs"
       className="ml-1"
-      title="Ask again the next time this space opens"
+      title="Ask again the next time this space reloads"
       componentId="spaces.details.consent_forget"
       onClick={() => {
-        forgetSpaceConsentEverywhere(kind, space.viewer_id, space.id);
-        // Stays when the browser refused the write, since the Allow is then still stored.
-        setRemembered(hasRememberedSpaceConsent(kind, space.viewer_id, space.id));
+        setForgetFailed(!forgetSpaceConsentEverywhere(kind, viewerId, space.id));
+        setRemembered(false);
       }}
     >
       Ask again

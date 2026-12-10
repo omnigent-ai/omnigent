@@ -5,15 +5,15 @@ export type SpaceConsentKind = "sessions" | "tickets";
 
 export interface SpaceConsentScope {
   kind: SpaceConsentKind;
-  /** Space.viewer_id */
+  /** Space.viewer_principal_id: the viewer with their account registration, not the username. */
   viewerId: string;
   spaceId: string;
   /** Tickets only: the project whose Home shows the space. */
   projectId?: string;
   /** The revision on screen. */
   revisionId: string;
-  /** content.published_by_viewer === true */
-  publishedByViewer: boolean;
+  /** Whether the viewer owns the space: only then does an Allow carry over to new revisions. */
+  ownsSpace: boolean;
 }
 
 interface RememberedEntry {
@@ -68,48 +68,64 @@ function withoutKeys(map: RememberedMap, keys: string[]): RememberedMap {
   return Object.fromEntries(Object.entries(map).filter(([key]) => !dropped.has(key)));
 }
 
-function writeMap(map: RememberedMap): void {
+/** Whether the map was stored. A failed write leaves the previous value in place. */
+function writeMap(map: RememberedMap): boolean {
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+    return true;
   } catch {
-    // Storage is full or blocked: the viewer is asked again next time.
+    return false;
   }
+}
+
+// Allows this tab was told to forget but could not remove from storage: never used here again.
+const revokedInThisTab = new Set<string>();
+
+function revocationKey(kind: SpaceConsentKind, viewerId: string, spaceId: string): string {
+  return JSON.stringify([kind, viewerId, spaceId]);
 }
 
 /** Whether the viewer's Allow for this scope is stored and still covers its revision. */
 export function isSpaceConsentRemembered(scope: SpaceConsentScope): boolean {
+  if (revokedInThisTab.has(revocationKey(scope.kind, scope.viewerId, scope.spaceId))) return false;
   const entry = readMap()?.[scopeKey(scope)];
   if (entry === undefined) return false;
-  // A revision someone else published asks again; the viewer's own carries over.
-  return entry.revisionId === scope.revisionId || scope.publishedByViewer === true;
+  // In a space they own, the viewer's Allow covers its new revisions too; elsewhere a new
+  // revision, which someone else may have published, asks again.
+  return entry.revisionId === scope.revisionId || scope.ownsSpace;
 }
 
 /** Stores the viewer's Allow for this scope and revision, keeping the newest entries. */
 export function rememberSpaceConsent(scope: SpaceConsentScope): void {
+  const revocation = revocationKey(scope.kind, scope.viewerId, scope.spaceId);
   // A stored value that can't be read is replaced, so one bad write doesn't stop remembering.
-  const map = readMap() ?? {};
+  let map = readMap() ?? {};
+  // Allows this tab revoked but storage kept stay forgotten: only this scope is allowed again.
+  if (revokedInThisTab.has(revocation)) {
+    map = withoutKeys(map, keysIn(map, scope.kind, scope.viewerId, scope.spaceId));
+  }
   map[scopeKey(scope)] = { revisionId: scope.revisionId, at: Date.now() };
   const kept = Object.entries(map)
     .sort(([, left], [, right]) => right.at - left.at)
     .slice(0, MAX_ENTRIES);
-  writeMap(Object.fromEntries(kept));
-}
-
-/** Removes the stored Allow for one scope. */
-export function forgetSpaceConsent(
-  scope: Omit<SpaceConsentScope, "revisionId" | "publishedByViewer">,
-): void {
-  const map = readMap();
-  if (map === null) return;
-  const key = scopeKey({ ...scope, revisionId: "", publishedByViewer: false });
-  if (!(key in map)) return;
-  writeMap(withoutKeys(map, [key]));
+  // Until the cleaned map is stored, the stale Allows are still there, so the tab keeps ignoring
+  // them; the page that asked keeps its own answer for its page load.
+  if (writeMap(Object.fromEntries(kept))) revokedInThisTab.delete(revocation);
 }
 
 /** The stored keys of a kind, viewer and space, whatever project they name. */
 function matchingKeys(kind: SpaceConsentKind, viewerId: string, spaceId: string): string[] {
   const map = readMap();
-  if (map === null) return [];
+  return map === null ? [] : keysIn(map, kind, viewerId, spaceId);
+}
+
+/** The keys in *map* of a kind, viewer and space, whatever project they name. */
+function keysIn(
+  map: RememberedMap,
+  kind: SpaceConsentKind,
+  viewerId: string,
+  spaceId: string,
+): string[] {
   return Object.keys(map).filter((key) => {
     try {
       const parts: unknown = JSON.parse(key);
@@ -128,18 +144,30 @@ export function hasRememberedSpaceConsent(
   viewerId: string,
   spaceId: string,
 ): boolean {
+  if (revokedInThisTab.has(revocationKey(kind, viewerId, spaceId))) return false;
   return matchingKeys(kind, viewerId, spaceId).length > 0;
 }
 
-/** Removes the stored Allow for the viewer's space in every project. */
+/**
+ * Removes the stored Allow for the viewer's space in every project. When storage refuses the
+ * write it drops every remembered Allow instead, and failing that stops using them in this tab.
+ * Returns false when the Allow may still be stored for other tabs and later page loads.
+ */
 export function forgetSpaceConsentEverywhere(
   kind: SpaceConsentKind,
   viewerId: string,
   spaceId: string,
-): void {
+): boolean {
   const map = readMap();
-  if (map === null) return;
   const keys = matchingKeys(kind, viewerId, spaceId);
-  if (keys.length === 0) return;
-  writeMap(withoutKeys(map, keys));
+  if (map !== null && keys.length === 0) return true;
+  if (map !== null && writeMap(withoutKeys(map, keys))) return true;
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+    if (window.localStorage.getItem(STORAGE_KEY) === null) return true;
+  } catch {
+    // Fall through: this tab, at least, asks again.
+  }
+  revokedInThisTab.add(revocationKey(kind, viewerId, spaceId));
+  return false;
 }

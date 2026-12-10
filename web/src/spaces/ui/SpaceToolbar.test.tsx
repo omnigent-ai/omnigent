@@ -5,7 +5,11 @@ import { toast } from "sonner";
 
 import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
-import { hasRememberedSpaceConsent, rememberSpaceConsent } from "@/spaces/host/spaceConsentStore";
+import {
+  hasRememberedSpaceConsent,
+  isSpaceConsentRemembered,
+  rememberSpaceConsent,
+} from "@/spaces/host/spaceConsentStore";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -220,6 +224,9 @@ describe("Share and the ⋯ menu", () => {
 });
 
 describe("Ask again in Space details", () => {
+  // Allows are kept per account registration, which the space's principal ID carries.
+  const VIEWED = { ...BOARD, viewer_principal_id: "principal-1" };
+  const VIEWER = VIEWED.viewer_principal_id;
   const READS_CONTENT = {
     revision_id: "rev-1",
     html: "<main></main>",
@@ -233,7 +240,7 @@ describe("Ask again in Space details", () => {
   async function openDetails() {
     renderWithSpaces(
       <SpaceActions
-        space={BOARD}
+        space={VIEWED}
         content={READS_CONTENT}
         onDeleted={vi.fn()}
         shareInMenu={false}
@@ -250,11 +257,11 @@ describe("Ask again in Space details", () => {
   it("offers Ask again only for a remembered Allow, and forgets it for every project on click", async () => {
     rememberSpaceConsent({
       kind: "tickets",
-      viewerId: BOARD.viewer_id,
+      viewerId: VIEWER,
       spaceId: BOARD.id,
       projectId: "project-1",
       revisionId: "rev-1",
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const capabilities = await openDetails();
 
@@ -265,48 +272,69 @@ describe("Ask again in Space details", () => {
 
     fireEvent.click(within(tickets as HTMLElement).getByRole("button", { name: "Ask again" }));
     expect(within(tickets as HTMLElement).queryByRole("button", { name: "Ask again" })).toBeNull();
-    expect(hasRememberedSpaceConsent("tickets", BOARD.viewer_id, BOARD.id)).toBe(false);
+    expect(hasRememberedSpaceConsent("tickets", VIEWER, BOARD.id)).toBe(false);
   });
 
-  it("keeps Ask again when the browser refuses to forget the Allow", async () => {
+  it("says so when the browser refuses to forget the Allow, which this tab then stops using", async () => {
     rememberSpaceConsent({
       kind: "sessions",
-      viewerId: BOARD.viewer_id,
+      viewerId: VIEWER,
       spaceId: BOARD.id,
       revisionId: "rev-1",
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const capabilities = await openDetails();
-    const blocked = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("blocked");
-    });
+    const blocked = [
+      vi.spyOn(Storage.prototype, "setItem"),
+      vi.spyOn(Storage.prototype, "removeItem"),
+    ].map((method) =>
+      method.mockImplementation(() => {
+        throw new Error("blocked");
+      }),
+    );
 
     const sessions = within(capabilities).getByText("Read your sessions").closest("li");
     fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
-    blocked.mockRestore();
+    for (const method of blocked) method.mockRestore();
 
+    expect(within(sessions as HTMLElement).getByRole("alert")).toHaveTextContent(
+      "will ask again in this tab only",
+    );
+    // A space opened again in this tab does not use the Allow the browser kept.
     expect(
-      within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }),
-    ).toBeVisible();
-    expect(hasRememberedSpaceConsent("sessions", BOARD.viewer_id, BOARD.id)).toBe(true);
+      isSpaceConsentRemembered({
+        kind: "sessions",
+        viewerId: VIEWER,
+        spaceId: BOARD.id,
+        revisionId: "rev-1",
+        ownsSpace: false,
+      }),
+    ).toBe(false);
   });
 
   it("forgets a remembered sessions Allow", async () => {
     rememberSpaceConsent({
       kind: "sessions",
-      viewerId: BOARD.viewer_id,
+      viewerId: VIEWER,
       spaceId: BOARD.id,
       revisionId: "rev-1",
-      publishedByViewer: false,
+      ownsSpace: false,
     });
     const capabilities = await openDetails();
 
     const sessions = within(capabilities).getByText("Read your sessions").closest("li");
     fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
-    expect(hasRememberedSpaceConsent("sessions", BOARD.viewer_id, BOARD.id)).toBe(false);
+    expect(hasRememberedSpaceConsent("sessions", VIEWER, BOARD.id)).toBe(false);
   });
 
-  it("offers nothing when no Allow is remembered", async () => {
+  it("offers nothing when no Allow is remembered, or only one under the same username", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: "an-earlier-registration",
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      ownsSpace: false,
+    });
     const capabilities = await openDetails();
     expect(within(capabilities).queryByRole("button", { name: "Ask again" })).toBeNull();
   });

@@ -72,8 +72,6 @@ export interface SpaceContent {
   collection_scopes?: Record<string, "viewer">;
   /** The automation the space suggests, which its menu's Create automation starts from. */
   automation?: SpaceAutomation;
-  /** Whether the viewer published this revision themselves. Older servers omit it. */
-  published_by_viewer?: boolean;
 }
 
 /** An automation a revision suggests: its prompt doesn't name the space; Omnigent adds that. */

@@ -84,8 +84,8 @@ its `tickets.read` capability; the host reads them as the viewer, shares identic
 `tickets.read` can also read another project by its ID (`client.tickets.forProject`), once the viewer allows
 that project: each named project is asked about separately, a page load asks about at most five, and a
 project the viewer cannot see is refused as a declined prompt is. Before a space's first ticket
-read of a project, the viewer is asked: Allow is remembered in this browser for that space and project until someone
-else publishes a new version of the space (Space details lists **Ask again** to forget it), Don't allow lasts for the
+read of a project, the viewer is asked: Allow is remembered in this browser for that space and project, across new
+versions of a space the viewer owns and for the current version of anyone else's (Space details lists **Ask again** to forget it), Don't allow lasts for the
 page load, and Not now (closing the prompt) refuses that call and asks again on the next one. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
 
 ## Driving it with the repro environment

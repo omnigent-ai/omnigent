@@ -414,7 +414,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   reason shown.
 - **Sessions.** `client.sessions` needs the `sessions.read` capability: `canList` is false without it, and calls
   then fail with `UNSUPPORTED`. The first call asks the viewer to allow it; Allow is remembered in the viewer's browser
-  for this space until someone else publishes a new version of it, so the question usually comes once. Don't allow lasts
+  for this space, across new versions when the viewer owns it and for this version only when they don't, so the
+  question usually comes once. Don't allow lasts
   for the page load, and Not now fails only that call. `onPendingInputChange` reports a failed
   start through its `onError`; nothing retries it, so call it again to retry. Its listener's second argument,
   `change.answeredSessionIds`, names the sessions the viewer answered since the last report; a session that only
@@ -436,8 +437,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   owner identity. Pass `nextCursor` as `cursor` to continue. Identical reads share a result for about 5 seconds, so
   poll at a few seconds or more.
   The viewer is asked before the first ticket call; the call
-  waits for the answer. Allow is remembered in the viewer's browser for this space and project until someone else
-  publishes a new version of the space, so the question usually comes once. Don't allow lasts for the page load: every
+  waits for the answer. Allow is remembered in the viewer's browser for this space and project, across new versions
+  when the viewer owns the space and for this version only when they don't, so the question usually comes once. Don't allow lasts for the page load: every
   later ticket call fails with `PERMISSION_DENIED` and nothing is read. Closing the prompt with Not now fails only that
   call, and the next call asks again. While the project's Home tab is not on screen, a ticket call fails with `UNAVAILABLE` and reads nothing, with
   no prompt: it is retryable, so call again once the Home tab is shown. Treat `PERMISSION_DENIED` as the viewer's
