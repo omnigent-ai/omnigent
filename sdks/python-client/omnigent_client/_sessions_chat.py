@@ -235,9 +235,9 @@ _RESPONSE_START_EVENT_TYPES = (
 # short fallback instead of hanging forever before posting the user's
 # message.
 _STREAM_READY_TIMEOUT_S: float = 1.0
-# How long a message waits for its stream to open before it is posted anyway. A client
-# that waits out a rate-limited stream open can take up to its retry budget.
-_STREAM_OPEN_TIMEOUT_S: float = 60.0
+# How long a message waits for its stream to open before it is posted anyway. It outlasts
+# a client's rate-limit retry budget (60 s in the CLI), so that budget ends the wait first.
+_STREAM_OPEN_TIMEOUT_S: float = 90.0
 
 
 @dataclass
