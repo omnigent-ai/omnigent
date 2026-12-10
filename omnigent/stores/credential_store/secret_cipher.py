@@ -87,7 +87,9 @@ class SecretCipher(Protocol):
         ...
 
 
-def build_kms_secret_cipher() -> KmsSecretCipher | None:
+def build_kms_secret_cipher(
+    envelope_writes_enabled: Callable[[], bool] | None = None,
+) -> KmsSecretCipher | None:
     """Build the AWS KMS cipher from ``OMNIGENT_CREDENTIAL_KMS_KEY_ID``, or ``None``.
 
     ``None`` when the key is unset — the KMS backend is simply not configured.
@@ -95,10 +97,14 @@ def build_kms_secret_cipher() -> KmsSecretCipher | None:
     call until the first encrypt/decrypt).
     """
     key_id = os.environ.get(CREDENTIAL_KMS_KEY_ENV_VAR, "").strip()
-    return KmsSecretCipher(key_id) if key_id else None
+    if not key_id:
+        return None
+    return KmsSecretCipher(key_id, envelope_writes_enabled=envelope_writes_enabled)
 
 
-def build_secret_cipher() -> SecretCipher | None:
+def build_secret_cipher(
+    *, kms_envelope_writes_enabled: Callable[[], bool] | None = None
+) -> SecretCipher | None:
     """Construct the credential store's cipher from deployment config, or ``None``.
 
     The backend is configurable per server. Set ``OMNIGENT_CREDENTIAL_CIPHER`` to
@@ -110,13 +116,16 @@ def build_secret_cipher() -> SecretCipher | None:
     error (no silent precedence), and configuring none disables the store
     (``None`` — the caller decides how to surface that). Adding a backend is a new
     registry entry, not a new branch. See ``designs/CREDENTIAL_STORE.md``.
+
+    :param kms_envelope_writes_enabled: Gate the KMS cipher calls before each
+        envelope write; omitted means off. Reads are never gated.
     """
     # hvac / boto3 stay optional: each builder only reads env and constructs, so
     # importing and calling them here pulls no SDK and makes no network call.
     from omnigent.stores.credential_store.vault_cipher import build_vault_secret_cipher
 
     builders: dict[str, Callable[[], SecretCipher | None]] = {
-        "kms": build_kms_secret_cipher,
+        "kms": lambda: build_kms_secret_cipher(kms_envelope_writes_enabled),
         "vault": build_vault_secret_cipher,
     }
 
@@ -180,18 +189,29 @@ class KmsSecretCipher:
     the KMS-encrypted data key is stored alongside it as
     ``kms-envelope-v1:<b64 data key>:<b64 nonce>:<b64 ciphertext>``. Decrypt
     recognises both formats, so existing rows keep working, and deployments that
-    never store a large secret never need ``kms:GenerateDataKey``. The KMS
+    never store a large secret never need ``kms:GenerateDataKey``. Envelope
+    writes happen only while ``envelope_writes_enabled`` returns true (it is
+    called on each oversized write); otherwise a large secret is refused, as it
+    was before envelopes existed. Envelope reads are never gated. The KMS
     client is created lazily so importing this module never requires boto3 or
     AWS credentials — only constructing the cipher (which only happens when a
     key is configured) does.
 
     :param key_id: KMS key id, ARN, or ``alias/…``.
     :param client: Optional pre-built boto3 KMS client (tests inject a fake).
+    :param envelope_writes_enabled: Live gate for envelope writes; omitted means off.
     """
 
-    def __init__(self, key_id: str, *, client: Any | None = None) -> None:
+    def __init__(
+        self,
+        key_id: str,
+        *,
+        client: Any | None = None,
+        envelope_writes_enabled: Callable[[], bool] | None = None,
+    ) -> None:
         self._key_id = key_id
         self._client = client
+        self._envelope_writes_enabled = envelope_writes_enabled
 
     @property
     def _kms(self) -> Any:
@@ -210,6 +230,13 @@ class KmsSecretCipher:
     def encrypt(self, plaintext: str, *, context: SecretContext) -> str:
         encoded = plaintext.encode("utf-8")
         if len(encoded) > _KMS_DIRECT_ENCRYPT_LIMIT:
+            # Off until every reader understands envelopes; refuse before any KMS call.
+            if self._envelope_writes_enabled is None or not self._envelope_writes_enabled():
+                raise SecretTooLargeError(
+                    "Credential exceeds the KMS limit of 4096 serialized bytes. "
+                    "Ask your administrator to enable KMS envelope encryption or "
+                    "configure Vault Transit for larger credentials."
+                )
             return self._encrypt_envelope(encoded, context=context)
         response = self._kms.encrypt(
             KeyId=self._key_id,
@@ -290,6 +317,8 @@ class KmsSecretCipher:
             data_key_blob, nonce, sealed = (
                 base64.b64decode(f.encode("ascii"), validate=True) for f in fields
             )
+            if not data_key_blob:
+                raise ValueError("empty data key")
             if len(nonce) != _ENVELOPE_NONCE_BYTES:
                 raise ValueError("unexpected nonce length")
         except ValueError:

@@ -314,9 +314,10 @@ try:
     databricks_config = DatabricksConfig.from_env()
     databricks_store = None
     if databricks_config is not None:
+        from omnigent.server.feature_flags import kms_envelope_writes_enabled
         from omnigent.stores.credential_store import build_secret_cipher
 
-        dbx_cipher = build_secret_cipher()
+        dbx_cipher = build_secret_cipher(kms_envelope_writes_enabled=kms_envelope_writes_enabled)
         if dbx_cipher is None:
             logger.error(
                 "Databricks account connection is configured but disabled: set the "

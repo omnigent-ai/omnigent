@@ -25,6 +25,7 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.entities import ProviderConnection
+from omnigent.server.feature_flags import kms_envelope_writes_enabled
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, build_secret_cipher
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
@@ -401,7 +402,7 @@ def build_mcp_registry_from_env(db_uri: str) -> McpRegistry | None:
     config = McpRegistryConfig.from_env()
     if config is None:
         return None
-    cipher = build_secret_cipher()
+    cipher = build_secret_cipher(kms_envelope_writes_enabled=kms_envelope_writes_enabled)
     return McpRegistry(config, CredentialStore(db_uri, cipher) if cipher else None)
 
 
