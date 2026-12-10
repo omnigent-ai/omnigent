@@ -8,17 +8,24 @@ This boots a real ``omnigent server`` on SQLite, seeds one session through the p
 events API with items shaped like a tool-heavy native transcript (a user turn, a
 reasoning summary, one to six tool calls with their outputs and an assistant reply per
 turn, plus the occasional slash command, terminal command, routing decision, error and
-compaction), then fetches the oldest 1000 items repeatedly. Server CPU per page is the
-``utime + stime`` of every server thread (and any child process) from ``/proc``, net of
-the server's idle CPU over the same wall time.
+compaction), then fetches the oldest 1000 items repeatedly.
+
+The measurement interleaves batches of those pages with batches of ``GET /v1/info``, a
+request that never touches the store. Per batch it counts the instructions every server
+thread retires, enabled exactly around the batch (:mod:`tests._helpers.instruction_count`),
+and the server's ``/proc`` CPU time (:mod:`tests._helpers.cpu_budget`). The budget is the
+median over batches of instructions per page divided by instructions per ``/v1/info``:
+the control cancels what every request shares and per-machine differences, and
+instructions barely move with load on a shared host, unlike CPU time. CPU time per page,
+latency and throughput are printed alongside.
 
 Correctness always runs: pages must be byte-identical to the page computed in the test
 process from the server's own database rows through the entity path (``parse_item_data``
 -> ``ConversationItem`` -> ``to_api_dict``), rendered as the route's JSON response. The
-CPU run checks every page it measures the same way.
+budget run checks every page it measures the same way.
 
-The CPU budget is a constant, identical on every branch. CPU time depends on the
-machine, so the budget assertion runs only with ``OMNIGENT_CPU_BUDGETS=1``:
+The budget is a constant, identical on every branch, and runs only with
+``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's threads:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest \
         tests/e2e/test_items_page_server_cpu_e2e.py -q -s
@@ -54,6 +61,7 @@ from tests._helpers.cpu_budget import (
     requires_cpu_budgets,
     server_pid,
 )
+from tests._helpers.instruction_count import count_process, instruction_counting_unavailable
 from tests._helpers.live_server import isolated_local_server
 
 pytestmark = pytest.mark.skipif(
@@ -64,13 +72,17 @@ pytestmark = pytest.mark.skipif(
 SEEDED_ITEMS = 1200
 PAGE_ITEMS = 1000
 PAGE_QUERY = {"limit": PAGE_ITEMS, "order": "asc"}
+CONTROL_PATH = "/v1/info"
 WARMUP_PAGES = 5
-BATCHES = 7
-PAGES_PER_BATCH = 10
+WARMUP_CONTROLS = 30
+BATCHES = 8
+PAGES_PER_BATCH = 20
+CONTROLS_PER_BATCH = 40
 IDLE_WINDOW_S = 2.0
 
-# Median across batches of the server CPU one page costs, in milliseconds.
-CPU_BUDGET_MS_PER_PAGE = 60.0
+# Median across batches of server instructions per page over instructions per
+# ``GET /v1/info``, both measured in the same interleaved batches.
+INSTRUCTION_RATIO_BUDGET = 128.0
 
 _WORDS = [
     "alpha",
@@ -344,89 +356,157 @@ def test_items_page_matches_entity_path_bytes(seeded_server: SeededServer) -> No
 
 @dataclass
 class Batch:
-    """Raw server CPU and latency of ``PAGES_PER_BATCH`` sequential page requests."""
+    """One batch of identical requests, measured on the server.
 
+    :param instructions: Instructions every server thread retired, or ``None`` when
+        counting is unavailable.
+    :param cpu_s: Server ``/proc`` CPU seconds, not net of idle.
+    :param wall_s: Wall seconds the batch took.
+    :param latencies_ms: Each request's latency.
+    :param requests: How many requests the batch sent.
+    """
+
+    instructions: int | None
     cpu_s: float
-    loop_cpu_s: float
     wall_s: float
     latencies_ms: list[float]
+    requests: int
 
 
 @dataclass
 class Measured:
-    """The opted-in measurement: batches, idle rates before and after, and page bytes."""
+    """The opted-in measurement: interleaved page and control batches."""
 
-    batches: list[Batch]
+    pages: list[Batch]
+    controls: list[Batch]
     idle_rates: list[float]
     mismatched_pages: int
+    control_bodies: set[bytes]
+    unavailable: str | None
 
-    def cpu_ms_per_page(self, batch: Batch) -> float:
-        """Batch CPU net of the smaller idle estimate, which never understates the work."""
-        return (batch.cpu_s - min(self.idle_rates) * batch.wall_s) * 1000 / PAGES_PER_BATCH
+    def cpu_ms(self, batch: Batch) -> float:
+        """Batch CPU per request net of the smaller idle estimate."""
+        return (batch.cpu_s - min(self.idle_rates) * batch.wall_s) * 1000 / batch.requests
+
+    def ratios(self) -> list[float]:
+        """Per batch pair: instructions per page over instructions per control request."""
+        return [
+            (page.instructions / page.requests) / (control.instructions / control.requests)
+            for page, control in zip(self.pages, self.controls, strict=True)
+            if page.instructions and control.instructions
+        ]
 
 
-def _measure_batch(server: SeededServer) -> tuple[Batch, list[bytes]]:
+def _measure_batch(
+    server: SeededServer, path: str, params: dict[str, Any], requests: int, count: bool
+) -> tuple[Batch, list[bytes]]:
     bodies: list[bytes] = []
     latencies: list[float] = []
 
-    def fetch_pages() -> None:
-        for _ in range(PAGES_PER_BATCH):
+    def send() -> None:
+        for _ in range(requests):
             started = time.monotonic()
-            response = server.client.get(server.path, params=PAGE_QUERY)
+            response = server.client.get(path, params=params)
             latencies.append((time.monotonic() - started) * 1000)
             response.raise_for_status()
             bodies.append(response.content)
 
-    window, _ = measure_cpu(server.pid, fetch_pages)
-    return Batch(window.cpu_s, window.main_thread_cpu_s, window.wall_s, latencies), bodies
+    instructions: int | None = None
+    if count:
+        window, (counts, _) = measure_cpu(server.pid, lambda: count_process(server.pid, send))
+        instructions = counts.instructions
+    else:
+        window, _ = measure_cpu(server.pid, send)
+    return Batch(instructions, window.cpu_s, window.wall_s, latencies, requests), bodies
+
+
+def _summary(name: str, measured: Measured, batches: list[Batch]) -> str:
+    latencies = sorted(latency for batch in batches for latency in batch.latencies_ms)
+    counted = ""
+    if batches[0].instructions is not None:
+        per = [batch.instructions / batch.requests / 1e6 for batch in batches]  # type: ignore[operator]
+        counted = f" Minstr/req={statistics.median(per):.3f} [{min(per):.3f}..{max(per):.3f}]"
+    return (
+        f"[items-page-cpu] {name}:{counted}"
+        f" cpu={statistics.median(measured.cpu_ms(batch) for batch in batches):.2f} ms/req"
+        f" p50={statistics.median(latencies):.1f} ms"
+        f" p95={latencies[int(0.95 * (len(latencies) - 1))]:.1f} ms"
+        f" req/s={statistics.median(batch.requests / batch.wall_s for batch in batches):.1f}"
+    )
 
 
 @pytest.fixture(scope="module")
 def measured(seeded_server: SeededServer) -> Measured:
     for _ in range(WARMUP_PAGES):
         seeded_server.client.get(seeded_server.path, params=PAGE_QUERY).raise_for_status()
+    for _ in range(WARMUP_CONTROLS):
+        seeded_server.client.get(CONTROL_PATH).raise_for_status()
+    unavailable = instruction_counting_unavailable(seeded_server.pid)
     idle_rates = [idle_cpu_rate(seeded_server.pid, IDLE_WINDOW_S)]
-    batches: list[Batch] = []
+    pages: list[Batch] = []
+    controls: list[Batch] = []
     mismatched = 0
-    for _ in range(BATCHES):
-        batch, bodies = _measure_batch(seeded_server)
-        batches.append(batch)
-        mismatched += sum(body != seeded_server.expected_body for body in bodies)
+    control_bodies: set[bytes] = set()
+    for index in range(BATCHES):
+        # Alternate the order so neither request always follows the other.
+        for kind in ("page", "control") if index % 2 == 0 else ("control", "page"):
+            if kind == "page":
+                batch, bodies = _measure_batch(
+                    seeded_server,
+                    seeded_server.path,
+                    PAGE_QUERY,
+                    PAGES_PER_BATCH,
+                    unavailable is None,
+                )
+                pages.append(batch)
+                mismatched += sum(body != seeded_server.expected_body for body in bodies)
+            else:
+                batch, bodies = _measure_batch(
+                    seeded_server, CONTROL_PATH, {}, CONTROLS_PER_BATCH, unavailable is None
+                )
+                controls.append(batch)
+                control_bodies.update(bodies)
     idle_rates.append(idle_cpu_rate(seeded_server.pid, IDLE_WINDOW_S))
-    result = Measured(batches=batches, idle_rates=idle_rates, mismatched_pages=mismatched)
-    loadavg = os.getloadavg()
-    for index, batch in enumerate(batches, 1):
+    result = Measured(pages, controls, idle_rates, mismatched, control_bodies, unavailable)
+    ratios = result.ratios()
+    for index, (page, control) in enumerate(zip(pages, controls, strict=True)):
+        ratio = f" ratio={ratios[index]:.2f}" if ratios else ""
         print(
-            f"[items-page-cpu] batch {index}: cpu={result.cpu_ms_per_page(batch):.1f} ms/page"
-            f" (raw {batch.cpu_s * 1000 / PAGES_PER_BATCH:.1f},"
-            f" loop {batch.loop_cpu_s * 1000 / PAGES_PER_BATCH:.1f})"
-            f" p50={statistics.median(batch.latencies_ms):.1f} ms"
-            f" pages/s={PAGES_PER_BATCH / batch.wall_s:.1f}"
+            f"[items-page-cpu] batch {index + 1}:{ratio}"
+            f" page Minstr={(page.instructions or 0) / page.requests / 1e6:.2f}"
+            f" cpu={result.cpu_ms(page):.1f} ms (raw {page.cpu_s * 1000 / page.requests:.1f});"
+            f" info Minstr={(control.instructions or 0) / control.requests / 1e6:.3f}"
+            f" cpu={result.cpu_ms(control):.2f} ms"
         )
-    all_latencies = sorted(latency for batch in batches for latency in batch.latencies_ms)
+    print(_summary("GET items limit=1000", result, pages))
+    print(_summary(f"GET {CONTROL_PATH}", result, controls))
+    loadavg = os.getloadavg()
+    spread = (
+        f" ratio median={statistics.median(ratios):.2f} mean={statistics.mean(ratios):.2f}"
+        f" sd={statistics.stdev(ratios):.2f} [{min(ratios):.2f}..{max(ratios):.2f}]"
+        if len(ratios) > 1
+        else ""
+    )
     print(
-        f"[items-page-cpu] median"
-        f" cpu={statistics.median(result.cpu_ms_per_page(b) for b in batches):.1f}"
-        f" ms/page budget={CPU_BUDGET_MS_PER_PAGE} p50={statistics.median(all_latencies):.1f} ms"
-        f" p95={all_latencies[int(0.95 * (len(all_latencies) - 1))]:.1f} ms"
-        f" idle={min(idle_rates):.4f} cores (before/after"
-        f" {idle_rates[0]:.4f}/{idle_rates[1]:.4f}) bytes={len(seeded_server.expected_body)}"
+        f"[items-page-cpu] budget={INSTRUCTION_RATIO_BUDGET}{spread}"
+        f" idle={min(idle_rates):.4f} cores (before/after {idle_rates[0]:.4f}/{idle_rates[1]:.4f})"
+        f" counting={unavailable or 'perf_event_open'} bytes={len(seeded_server.expected_body)}"
         f" loadavg={loadavg[0]:.1f}/{loadavg[1]:.1f}/{loadavg[2]:.1f}"
     )
     return result
 
 
 @requires_cpu_budgets
-def test_items_page_server_cpu_within_budget(measured: Measured) -> None:
-    """Serving the page stays under the server-CPU budget, over byte-identical pages."""
+def test_items_page_server_instructions_within_budget(measured: Measured) -> None:
+    """A page stays under its instruction budget relative to /v1/info, over identical pages."""
+    if measured.unavailable is not None:
+        pytest.skip(f"cannot count server instructions: {measured.unavailable}")
     assert measured.mismatched_pages == 0, "measured pages differ from the entity path's page"
-    idle = min(measured.idle_rates)
-    # A batch the idle correction dominates measured background noise, not the page.
-    unstable = [b for b in measured.batches if b.cpu_s <= 0 or idle * b.wall_s > 0.05 * b.cpu_s]
-    assert not unstable, f"{len(unstable)} batches are dominated by idle CPU ({idle:.4f} cores)"
-    per_batch = [round(measured.cpu_ms_per_page(batch), 1) for batch in measured.batches]
-    cpu = statistics.median(per_batch)
-    assert cpu <= CPU_BUDGET_MS_PER_PAGE, (
-        f"median server CPU {cpu:.1f} ms per {PAGE_ITEMS}-item page > budget "
-        f"{CPU_BUDGET_MS_PER_PAGE} ms; per batch: {per_batch}; idle {idle:.4f} cores"
+    assert len(measured.control_bodies) == 1, "GET /v1/info answered differently across batches"
+    ratios = measured.ratios()
+    ratio = statistics.median(ratios)
+    assert ratio <= INSTRUCTION_RATIO_BUDGET, (
+        f"median server instructions per {PAGE_ITEMS}-item page / per {CONTROL_PATH}"
+        f" = {ratio:.2f} > budget {INSTRUCTION_RATIO_BUDGET}; per batch:"
+        f" {[round(r, 2) for r in ratios]}"
     )
