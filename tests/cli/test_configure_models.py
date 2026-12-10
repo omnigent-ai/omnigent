@@ -2435,11 +2435,12 @@ def _stub_genie_sign_in(
 
     :param menu_choices: Answers for the Genie menu, in order.
     :param profiles: What ``list_cli_profile_hosts`` returns; ``None`` when unreadable.
-    :returns: The recorded ``statuses`` shown on the menu and the ``genie_runs``.
+    :returns: The recorded ``statuses`` shown on the menu, the ``genie_runs`` and the
+        keyword arguments of each profile ``listings`` call.
     """
     from omnigent.onboarding import setup
 
-    recorded: dict[str, list] = {"statuses": [], "genie_runs": []}
+    recorded: dict[str, list] = {"statuses": [], "genie_runs": [], "listings": []}
     choices = iter(menu_choices)
     signed_in = {"value": False}
 
@@ -2458,7 +2459,12 @@ def _stub_genie_sign_in(
     monkeypatch.setattr(
         "omnigent.onboarding.harness_install.genie_onboarded", lambda: signed_in["value"]
     )
-    monkeypatch.setattr(setup, "list_cli_profile_hosts", lambda **_kwargs: profiles)
+
+    def _list_hosts(**kwargs: object) -> dict[str, str] | None:
+        recorded["listings"].append(kwargs)
+        return profiles
+
+    monkeypatch.setattr(setup, "list_cli_profile_hosts", _list_hosts)
     return recorded
 
 
@@ -2488,6 +2494,7 @@ def test_genie_sign_in_creates_a_profile_when_none_has_a_host(
 
     cli_config._manage_genie_harness()
 
+    assert recorded["listings"] == [{"skip_validate": True}]  # listed as Genie lists
     assert len(prompts) == 1
     assert logins == [("https://workspace.example.com", "Genie Code CLI sign-in")]
     assert recorded["genie_runs"] == ["genie"]

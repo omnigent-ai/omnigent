@@ -616,8 +616,8 @@ def login_databricks_workspace(
         name=profile,
         host=workspace_url,
         purpose=purpose,
-        # The user is adding this workspace specifically for model serving, so
-        # it's a gateway workspace.
+        # Both callers, a Databricks provider and Genie's sign-in, use this
+        # workspace for models through Unity Gateway.
         is_model_gateway=True,
     )
     if not _login_profile(cli, spec, console):
