@@ -274,6 +274,7 @@ function renderSidebar(
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let sidebarOpen = open;
+  let currentInfo = info;
   // Build a FRESH element tree per render: re-rendering the identical element
   // reference lets React bail out without re-invoking the sidebar, which
   // would swallow a `mockConversations` swap applied mid-test.
@@ -303,13 +304,20 @@ function renderSidebar(
     );
     // No explicit info → CapabilitiesContext default ("loading"), matching
     // every pre-existing test (sharing treated as on).
-    return info ? <CapabilitiesProvider info={info}>{tree}</CapabilitiesProvider> : tree;
+    return currentInfo ? (
+      <CapabilitiesProvider info={currentInfo}>{tree}</CapabilitiesProvider>
+    ) : (
+      tree
+    );
   };
   const view = render(makeUi());
   // Re-render so a test can apply a new `mockConversations` list mid-flight
   // (e.g. simulating a reorder pushed between user clicks).
   return Object.assign(view, {
-    rerenderSidebar: () => view.rerender(makeUi()),
+    rerenderSidebar: (nextInfo = currentInfo) => {
+      currentInfo = nextInfo;
+      view.rerender(makeUi());
+    },
     setSidebarOpen: (next: boolean) => {
       sidebarOpen = next;
       view.rerender(makeUi());
@@ -1536,7 +1544,25 @@ describe("pinned row project flyout", () => {
 });
 
 describe("two-step move menu", () => {
-  it.each([false, true])("offers searchable Projects and Nests (mobile=%s)", async (mobile) => {
+  it.each([false, true])(
+    "does not offer project filing for a Factory role (mobile=%s)",
+    (mobile) => {
+      mocks.isMobile = mobile;
+      mockConversations([{ ...CONV, labels: { "omnigent.project_identity_id": "reviewer-role" } }]);
+      renderSidebar(
+        undefined,
+        serverInfo({ factory_available: true, sibling_sessions: true, session_nest_moves: true }),
+      );
+      fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+      expect(screen.queryByTestId("move-to-project")).not.toBeInTheDocument();
+      expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
+    },
+  );
+  it.each([
+    { mobile: false, factoryRole: false },
+    { mobile: true, factoryRole: false },
+    { mobile: true, factoryRole: true },
+  ])("offers searchable Projects and Nests (%j)", async ({ mobile, factoryRole }) => {
     mocks.isMobile = mobile;
     mocks.projects = ["Sprint 42"];
     const destination = {
@@ -1551,7 +1577,11 @@ describe("two-step move menu", () => {
       },
     };
     mockConversations([
-      { ...CONV, family: { id: "current", representative_id: CONV.id, pinned: false } },
+      {
+        ...CONV,
+        family: { id: "current", representative_id: CONV.id, pinned: false },
+        labels: factoryRole ? { "omnigent.project_identity_id": "reviewer-role" } : {},
+      },
       destination,
     ]);
     const view = renderSidebar(
@@ -1578,11 +1608,26 @@ describe("two-step move menu", () => {
     expect(await screen.findByPlaceholderText("Search or create project")).toBeInTheDocument();
     if (mobile) fireEvent.click(screen.getByTestId("project-picker-back"));
     await open(screen.getByRole("menuitem", { name: "Nests" }));
-    const search = await screen.findByPlaceholderText("Search nests");
+    let search = await screen.findByPlaceholderText("Search nests");
     fireEvent.change(search, { target: { value: "missing" } });
     expect(screen.queryByRole("menuitem", { name: "Destination nest" })).toBeNull();
     fireEvent.change(search, { target: { value: "Destination" } });
     expect(screen.getByRole("menuitem", { name: "Destination nest" })).toBeInTheDocument();
+    if (factoryRole) {
+      view.rerenderSidebar(
+        serverInfo({ factory_available: true, sibling_sessions: true, session_nest_moves: true }),
+      );
+      expect(mocks.moveToNest.mutate).not.toHaveBeenCalled();
+      expect(screen.queryByPlaceholderText("Search nests")).not.toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "Destination nest" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "Remove from nest" })).not.toBeInTheDocument();
+      expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
+      view.rerenderSidebar(
+        serverInfo({ factory_available: false, sibling_sessions: true, session_nest_moves: true }),
+      );
+      search = await screen.findByPlaceholderText("Search nests");
+      expect(screen.getByRole("menuitem", { name: "Destination nest" })).toBeInTheDocument();
+    }
     const remote = {
       ...destination,
       id: "remote",

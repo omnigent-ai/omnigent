@@ -3299,8 +3299,17 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeProfileSetupFrame(
             request_id="r1", setup_id="s1", session_id="conv_abc123"
         ),
+        lambda frames: frames.HostChromeProfileSetupFrame(
+            request_id="r1",
+            setup_id="s1",
+            session_id="conv_abc123",
+            start_url="https://sso.example.com/",
+        ),
         lambda frames: frames.HostChromeProfileSetupResultFrame(
             request_id="r1", status="already_running", setup_id="s0"
+        ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="started", setup_id="s1", close_when_done=True
         ),
         lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1", setup_id="s1"),
         lambda frames: frames.HostChromeProfileSetupCancelResultFrame(
@@ -3319,8 +3328,52 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
             message="Browser setup was cancelled.",
             setup_completed_at="2026-01-01T00:00:00+00:00",
         ),
+        lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
+            request_id="r1", status="ok", state="idle", sign_in_available=True
+        ),
         lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
         lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
+        lambda frames: frames.HostChromeProfileSetupConfigFrame(request_id="r1"),
+        lambda frames: frames.HostChromeProfileSetupConfigFrame(
+            request_id="r1",
+            save=True,
+            profile_setup={
+                "setup_start_url": "https://sso.example.com/",
+                "needs_setup_match": "prefix",
+            },
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1", status="invalid", error="setup_start_url: Field required"
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1",
+            status="ok",
+            profile_setup={"setup_start_url": "https://a.example.com/"},
+        ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1", status="ok", environment={"setup_start_url": "https://h.example.com/"}
+        ),
+        lambda frames: frames.HostChromeCopySignInsFrame(request_id="r1", session_id="conv_1"),
+        lambda frames: frames.HostChromeCopySignInsFrame(
+            request_id="r1", session_id="conv_1", preview=True, domains=["example.com"]
+        ),
+        lambda frames: frames.HostChromeCopySignInsResultFrame(
+            request_id="r1",
+            status="ok",
+            copied=3,
+            domains=["example.com", "absent.test", "strict.example"],
+            domains_copied=["example.com", "strict.example"],
+            domains_without_cookies=["absent.test"],
+            domains_rejected=["strict.example"],
+            skipped=2,
+            source_profile="Work",
+        ),
+        lambda frames: frames.HostChromeCopySignInsResultFrame(
+            request_id="r1", status="failed", error="Chrome stopped answering.", copied=0
+        ),
+        lambda frames: frames.HostChromeCopySignInsResultFrame(
+            request_id="r1", status="refused", reason="keychain_denied", error="Denied."
+        ),
     ],
 )
 def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:
@@ -3330,3 +3383,27 @@ def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., obj
 
     assert frames.CAP_CHROME_PROFILE_SETUP_FLOW in frames.HOST_CAPABILITIES
     assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]
+
+
+def test_a_setup_frame_without_a_start_page_is_encoded_as_before() -> None:
+    from omnigent.host import frames
+
+    encoded = json.loads(
+        frames.encode_host_frame(
+            frames.HostChromeProfileSetupFrame(request_id="r1", setup_id="s1", session_id="c1")
+        )
+    )
+
+    assert frames.CAP_CHROME_MANUAL_SIGN_IN in frames.HOST_CAPABILITIES
+    assert "start_url" not in encoded
+
+
+def test_only_macos_hosts_offer_copying_from_chrome() -> None:
+    import sys
+
+    from omnigent.host import frames
+
+    # The copy reads Chrome's key from the macOS Keychain; elsewhere it would only refuse.
+    assert (frames.CAP_CHROME_COPY_SIGN_INS in frames.HOST_CAPABILITIES) == (
+        sys.platform == "darwin"
+    )

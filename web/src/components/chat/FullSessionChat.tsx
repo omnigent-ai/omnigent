@@ -1,6 +1,10 @@
 import { SideChatPane } from "@/components/chat/SideChatPane";
+import { SessionSharedContext } from "@/components/chat/chatBubbleParts";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { useSession } from "@/hooks/useSession";
+import { useSessionShared } from "@/hooks/useSessionShared";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 
 /** An existing session's full history and its own composer, read-only when it can't take turns. */
@@ -16,10 +20,15 @@ export function FullSessionChat({
   transcriptTopInset?: string;
 }) {
   const { session } = useSession(sessionId);
+  const factoryEnabled = isFeatureEnabled(useServerInfo(), "factory");
+  const isSessionShared = useSessionShared(
+    factoryEnabled ? sessionId : null,
+    factoryEnabled ? session?.projectId : null,
+  );
   const canEdit = useCanEdit(sessionId);
   const readOnlyReason = readOnlyReasonForSessionLabels(session, null);
   return (
-    <>
+    <SessionSharedContext.Provider value={factoryEnabled && isSessionShared}>
       <div className="min-h-0 flex-1">
         <SideChatPane
           childId={sessionId}
@@ -32,6 +41,6 @@ export function FullSessionChat({
       {readOnlyReason && (
         <p className="px-4 py-2 text-sm text-muted-foreground">{readOnlyReason}</p>
       )}
-    </>
+    </SessionSharedContext.Provider>
   );
 }

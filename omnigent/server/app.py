@@ -2173,8 +2173,16 @@ def create_app(
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
-        reports ``automations_enabled`` false. Scheduling of existing tasks is not
-        affected.
+        reports ``automations_enabled`` false. The gate changes no task's state, but
+        while it is off for a task's owner, the built-in executors record a run that
+        gets as far as the check as ``skipped`` (``automations_disabled``). A
+        one-time task's claim still completes it, and the skipped occurrence is not
+        replayed. The database scheduler calls a callable as the owner, inside
+        ``fire_identity`` when one is given; the legacy scheduler calls it in the
+        owner's account and host scope, with at most a copy of the request that set
+        up the run. It must work there too. Timers, proactive tasks and Factory
+        managers are not checked, and a custom ``on_fire`` must check the gate
+        itself.
     :param user_inbox: Whether agents can post items to this request's caller's
         Inbox. A static bool or a zero-arg callable resolved per request;
         ``None`` follows the ``user_inbox`` release feature (on by default).
@@ -5119,6 +5127,9 @@ def create_app(
                 host_store=host_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
+                deployment_profile_setup=(
+                    chrome_browser_profile_setup or configured_profile_setup()
+                ),
             ),
             prefix="/v1",
             tags=["chrome-browser"],

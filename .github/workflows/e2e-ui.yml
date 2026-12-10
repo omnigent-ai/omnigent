@@ -36,7 +36,7 @@ on:
   workflow_dispatch:
     inputs:
       parallelism:
-        description: "Number of pytest workers per shard (-n flag). Empty uses the E2E_UI_PARALLELISM repository variable, else 1 (serial)."
+        description: "Number of pytest workers per shard (-n flag). Empty uses the E2E_UI_PARALLELISM repository variable, else 2. Fork PRs can't read repository variables, so the fallback matches the variable."
         required: false
         default: ""
 
@@ -160,7 +160,7 @@ jobs:
           retention-days: 1
 
   browser-contract-shard:
-    name: Browser Contract UI (shard ${{ matrix.shard_id }}/2)
+    name: Browser Contract UI (shard ${{ matrix.shard_id }}/3)
     # It deliberately omits the server, runner, harness CLIs, bubblewrap, tmux,
     # and sidecar. The tests are CPU-bound rendering, so they split across
     # runners rather than xdist workers sharing one runner's CPUs.
@@ -171,7 +171,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_id: [0, 1]
+        shard_id: [0, 1, 2]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -228,7 +228,7 @@ jobs:
           SHARD_ID: ${{ matrix.shard_id }}
         run: |
           targets=(tests/browser_ui)
-          extra_args=(--shard-id="$SHARD_ID" --num-shards=2)
+          extra_args=(--shard-id="$SHARD_ID" --num-shards=3)
           if [[ "$UI_SCOPE" == "dependency" ]]; then
             # Both required smoke files stay on one shard so the check sees them.
             if [[ "$SHARD_ID" != 0 ]]; then
@@ -414,9 +414,9 @@ jobs:
           SHARD_ID: ${{ matrix.shard_id }}
           NUM_SHARDS: ${{ matrix.num_shards }}
           UI_SCOPE: ${{ needs.setup.outputs.ui }}
-          # Dispatch input, else the E2E_UI_PARALLELISM repository variable (unset on
-          # fork PRs), else serial.
-          PARALLELISM_INPUT: ${{ inputs.parallelism || vars.E2E_UI_PARALLELISM || '1' }}
+          # Dispatch input, else the E2E_UI_PARALLELISM repository variable, else 2.
+          # Fork PRs can't read repository variables, so the fallback matches it.
+          PARALLELISM_INPUT: ${{ inputs.parallelism || vars.E2E_UI_PARALLELISM || '2' }}
           OMNIGENT_E2E_ANTIGRAVITY: mock
           # Prebuilt sidecar from build-sidecar; the codex goal-mode fixture
           # uses this instead of running cargo build. Absolute path: the

@@ -2,8 +2,8 @@
 
 Release feature defaults can be overridden by comma-separated names in
 ``OMNIGENT_FEATURES``; prefix a name with ``-`` to disable it. Values are
-resolved once when an application, route factory or runner resource registry
-is built, giving each one an immutable snapshot.
+returned as immutable snapshots. Application and registry instances may retain
+one, while launch-time gates resolve a fresh snapshot for each launch.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ class Feature(StrEnum):
     IMPORT_REVIEW = "import_review"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
+    CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
     WORKSPACE_CONTENT_SEARCH = "workspace_content_search"
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
@@ -383,6 +384,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.20.0",
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.CLAUDE_EMPTY_STDIN_SHELL,
+        description=(
+            "Run Claude's Bash commands through a packaged wrapper with empty stdin, "
+            "so a command that reads input ends at once"
+        ),
+        owner="runner",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.WORKSPACE_CONTENT_SEARCH,

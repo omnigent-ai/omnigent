@@ -517,6 +517,7 @@ from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
+    from omnigent.factory.runtime import FactoryRuntime
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 
 
@@ -8707,6 +8708,16 @@ def _runner_reject_detail(response: httpx.Response) -> str:
     return f"{code}: {detail}" if code else detail
 
 
+async def _record_turn_actor(
+    conversation_store: ConversationStore, session_id: str, created_by: str | None
+) -> None:
+    """Record the trusted author before forwarding; system inputs leave it alone."""
+    if created_by is not None:
+        await asyncio.to_thread(
+            conversation_store.set_labels, session_id, {_TURN_ACTOR_LABEL: created_by}
+        )
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -8888,12 +8899,7 @@ async def _forward_event_to_runner(
     # (before the runner queues the message), not at runner-turn-start time.
     # For the common case (sequential users or single-user sessions) this is
     # correct; strictly concurrent shared-session use is an accepted gap.
-    if created_by is not None:
-        await asyncio.to_thread(
-            conversation_store.set_labels,
-            session_id,
-            {_TURN_ACTOR_LABEL: created_by},
-        )
+    await _record_turn_actor(conversation_store, session_id, created_by)
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -9675,6 +9681,7 @@ async def _dispatch_session_event_to_runner_impl(
     agent_revision: str | None = None,
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
+    factory: FactoryRuntime | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10036,6 +10043,16 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
+            # Native delivery bypasses the ordinary forwarder's actor recording.
+            # Recheck Factory live before adding its per-input label write.
+            if (
+                created_by is not None
+                and factory is not None
+                and conv.project_id is not None
+                and factory.may_be_enabled()
+                and await asyncio.to_thread(factory.session_events_open, conv.project_id)
+            ):
+                await _record_turn_actor(conversation_store, session_id, created_by)
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             accepted_attempt = await _forward_native_terminal_message(
@@ -14885,6 +14902,7 @@ async def _create_session_from_existing_agent(
                         agent_revision=mcp_selection_revision(
                             agent.bundle_location, target.labels
                         ),
+                        factory=factory,
                     )
                 )
                 if pending_background_title is not None:

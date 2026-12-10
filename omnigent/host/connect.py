@@ -37,6 +37,8 @@ import click
 import httpx
 import psutil
 import websockets.asyncio.client
+import yaml
+from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed, InvalidStatus, InvalidURI
 
 from omnigent._platform import (
@@ -81,11 +83,15 @@ from omnigent.host.frames import (
     SERVER_CAP_DISK_STATUS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeCopySignInsFrame,
+    HostChromeCopySignInsResultFrame,
     HostChromeProfileResetFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupCancelResultFrame,
     HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupConfigFrame,
+    HostChromeProfileSetupConfigResultFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
@@ -226,6 +232,7 @@ from omnigent.runner.chrome_browser_profile import (
     ChromeBrowserProfileSetup,
     configured_profile_setup,
     parse_profile_setup,
+    profile_setup_error,
 )
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
@@ -271,14 +278,17 @@ from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
 from omnigent.util.tunnel_limits import (
+    TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    tunnel_auth_retry_delay_s,
 )
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
+    from omnigent.host.chrome_sign_in_copy import SignInCopier
     from omnigent.host.mcp_tools import HostMcpTools
     from omnigent.host.workspace_binding import WorkspaceSocketBinding
     from omnigent.host.workspace_service import WorkspaceSocket
@@ -622,16 +632,16 @@ _OPEN_TIMEOUT_CAP_S = 30.0
 # outage and shouldn't hammer the endpoint twice a second.
 _RECYCLE_PROMPT_MAX_STREAK = 10
 # Fresh hosts get a short auth-retry window for Databricks OAuth refreshes.
-# Established hosts retry auth failures indefinitely to preserve sessions.
+# Established hosts retry auth failures indefinitely, on the slower auth backoff, to
+# preserve sessions.
 _MAX_CONSECUTIVE_AUTH_ERRORS = 3
 # Loopback refusals before exit (~5 min: prompt window, then backoff cap);
 # nothing listens on the port, so the local server is gone.
 _LOOPBACK_REFUSED_FATAL_ATTEMPTS = 160
 
-# Consecutive post-connect 401/403 (or 404) rejections (~90 s at the backoff
-# cap) before the retry loop escalates its operator message from a transient
-# hint to a "this may not self-heal" prompt. Operator-facing only — the host
-# keeps retrying and never exits.
+# Consecutive post-connect 404 rejections (~90 s at the backoff cap) before the
+# retry loop escalates its operator message from a transient hint to a "this may
+# not self-heal" prompt. Operator-facing only — the host keeps retrying.
 _AUTH_REJECT_ESCALATE_ATTEMPTS = 30
 
 # Consecutive accepted-then-silent connections (upgrade completed, then the
@@ -884,6 +894,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # The refused-tunnel backoff base, so the host's runners follow the same schedule.
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
         # Opaque request-routing headers (dev/test): a JSON header map folded by
         # cli_auth.databricks_request_headers into every client→server connection
         # so a request pins to a specific server instance/replica. Must reach the
@@ -1439,6 +1451,7 @@ class HostProcess:
         """
         self._chrome_browser = chrome_browser
         self._chrome_profile_setup: ChromeProfileSetup | None = None
+        self._chrome_sign_in_copier: SignInCopier | None = None
         if chrome_browser is not None:
             from omnigent.host.chrome_profile_setup import ChromeProfileSetup
 
@@ -1446,6 +1459,18 @@ class HostProcess:
                 chrome_browser,
                 setting=self._current_chrome_profile_setup,
                 on_completed=self._report_chrome_profile_setup,
+                copying=lambda: (
+                    self._chrome_sign_in_copier is not None and self._chrome_sign_in_copier.copying
+                ),
+            )
+        if chrome_browser is not None and self._chrome_profile_setup is not None:
+            from omnigent.host.chrome_sign_in_copy import SignInCopier
+
+            setup = self._chrome_profile_setup
+            self._chrome_sign_in_copier = SignInCopier(
+                chrome_browser,
+                setting=self._current_copy_sign_in_domains,
+                busy=lambda: setup.busy,
             )
         self._identity = identity
         self._server_url = server_url.rstrip("/")
@@ -1466,8 +1491,14 @@ class HostProcess:
         self._runners: dict[str, _RunnerHandle] = {}
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
-        # it replaces the host's own environment value for new runners.
+        # it replaces the host's own values for new runners.
         self._chrome_profile_setup_json: str | None = None
+        # The host's own setting, saved from Settings; it beats the host's environment.
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import saved_profile_setup
+
+        self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
+        self._chrome_profile_setup_save_lock = asyncio.Lock()
         from omnigent.onboarding.provider_config import load_config
 
         host_config = load_config().get("host", {})
@@ -1530,7 +1561,8 @@ class HostProcess:
         self._active_harness_logins: dict[str, _ActiveHarnessLogin] = {}
         # Consecutive login-page redirects; reset by a successful upgrade.
         self._login_redirect_streak = 0
-        # Reset by a successful upgrade or non-auth error; bounds fresh-host refresh retries.
+        # 401/403 refusals: bounds a fresh host's refresh retries (any other error starts
+        # it over) and paces a connected host's backoff (only a successful upgrade does).
         self._auth_retry_streak = 0
         # Consecutive connection-refused connect failures; reset by an accepted
         # upgrade or any non-refused error. Fatal past a bounded streak only
@@ -1847,6 +1879,23 @@ class HostProcess:
 
         return display_server_url(self._server_url)
 
+    def _print_sign_in_required(self, status: int, wait_s: float) -> None:
+        """Say that the server keeps refusing this connected host's tunnel, and when it retries.
+
+        :param status: The refusal's HTTP status, e.g. ``401``.
+        :param wait_s: Seconds until the next attempt, e.g. ``42.0``.
+        :returns: None.
+        """
+        notice = (
+            f"Sign-in required: the server has refused the host tunnel "
+            f"{self._auth_retry_streak} times in a row (HTTP {status}). Run "
+            f"`{cli_invocation()} login {self._login_hint_url()}`, or reconnect your VPN "
+            f"if this network is blocked. Retrying in {wait_s:.0f}s, backing off to about "
+            "every 5 minutes; the host reconnects on its own once the server accepts it."
+        )
+        _logger.warning("%s", notice)
+        _print_host_status(f"⚠ {notice}", stderr=True)
+
     def _credentials_fix_hint(self) -> str:
         """Build the remedy for a credential failure.
 
@@ -1983,36 +2032,17 @@ class HostProcess:
                 self._auth_retry_streak < _MAX_CONSECUTIVE_AUTH_ERRORS
             )
             if should_retry:
-                # A sustained streak (vs. a brief VPN blip) means the credential
-                # is very likely permanently rejected: escalate the operator
-                # signal and name re-auth, but keep retrying so a real outage
-                # self-heals.
-                if (
-                    self._auth_retry_streak >= _AUTH_REJECT_ESCALATE_ATTEMPTS
-                    and self._auth_retry_streak % _AUTH_REJECT_ESCALATE_ATTEMPTS == 0
-                ):
-                    escalated = (
-                        f"{cause} The server has rejected it "
-                        f"{self._auth_retry_streak} times in a row — this is no "
-                        "longer a transient network blip. If it persists, the "
-                        "stored credential is likely no longer valid: run "
-                        f"`{cli_invocation()} login {self._login_hint_url()}` and restart the "
-                        "host. Still retrying."
+                _logger.warning("%s Retrying — check your VPN/network.", cause)
+                if self._auth_retry_streak == 1:
+                    # The warning above lands only in the CLI log file;
+                    # print once per outage so a foreground `omnigent host`
+                    # isn't silent.
+                    _print_host_status(
+                        f"⚠ {cause} Retrying — this usually means the VPN or "
+                        "network dropped. It will reconnect automatically "
+                        "once connectivity returns.",
+                        stderr=True,
                     )
-                    _logger.warning("%s", escalated)
-                    _print_host_status(f"⚠ {escalated}", stderr=True)
-                else:
-                    _logger.warning("%s Retrying — check your VPN/network.", cause)
-                    if self._auth_retry_streak == 1:
-                        # The warning above lands only in the CLI log file;
-                        # print once per outage so a foreground `omnigent host`
-                        # isn't silent.
-                        _print_host_status(
-                            f"⚠ {cause} Retrying — this usually means the VPN or "
-                            "network dropped. It will reconnect automatically "
-                            "once connectivity returns.",
-                            stderr=True,
-                        )
                 return None
         if status == 401:
             return HostConnectError(
@@ -2373,8 +2403,20 @@ class HostProcess:
             inference_config=frame.inference_config,
             session_env=session_env,
         )
-        if self._chrome_profile_setup_json is not None:
+        # Only a setting with a sign-in start page guides the runner; one that just
+        # lists sites to copy never replaces the next one down.
+        server_setting = (
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None
+        )
+        saved_setting = self._saved_chrome_profile_setup
+        if self._chrome_profile_setup_json is not None and (
+            server_setting is None or server_setting.guides_sign_in
+        ):
             env[CHROME_BROWSER_PROFILE_SETUP_ENV] = self._chrome_profile_setup_json
+        elif saved_setting is not None and saved_setting.guides_sign_in:
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = json.dumps(saved_setting.to_json_object())
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -3981,11 +4023,78 @@ class HostProcess:
             harness_accounts=accounts,
         )
 
+    def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
+        """The server's profile setup setting, the host's saved one, then its env's."""
+        candidates = [
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None,
+            self._saved_chrome_profile_setup,
+            configured_profile_setup(),
+        ]
+        return [setting for setting in candidates if setting is not None]
+
     def _current_chrome_profile_setup(self) -> ChromeBrowserProfileSetup | None:
-        """The server's profile setup setting, else the host's own environment's."""
-        if self._chrome_profile_setup_json is not None:
-            return parse_profile_setup(self._chrome_profile_setup_json)
-        return configured_profile_setup()
+        """The first profile setup setting with a sign-in start page.
+
+        A setting that only lists sites to copy doesn't replace a guided one below it.
+        """
+        return next(
+            (setting for setting in self._chrome_profile_setups() if setting.guides_sign_in),
+            None,
+        )
+
+    def _current_copy_sign_in_domains(self) -> tuple[str, ...]:
+        """The copy sites of the first profile setup setting that lists any."""
+        return next(
+            (
+                tuple(setting.copy_sign_in_domains)
+                for setting in self._chrome_profile_setups()
+                if setting.copy_sign_in_domains
+            ),
+            (),
+        )
+
+    async def _handle_chrome_profile_setup_config(
+        self, frame: HostChromeProfileSetupConfigFrame
+    ) -> HostChromeProfileSetupConfigResultFrame:
+        """Read or save the host's own profile setup setting, for runners started afterwards."""
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import save_profile_setup
+
+        if frame.save:
+            try:
+                setting = (
+                    None
+                    if frame.profile_setup is None
+                    else ChromeBrowserProfileSetup.model_validate(frame.profile_setup)
+                )
+            except ValidationError as exc:
+                return HostChromeProfileSetupConfigResultFrame(
+                    request_id=frame.request_id,
+                    status="invalid",
+                    error=profile_setup_error(exc),
+                )
+            # One save at a time, so the file and the value runners get always agree.
+            async with self._chrome_profile_setup_save_lock:
+                try:
+                    await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser profile setup setting")
+                    return HostChromeProfileSetupConfigResultFrame(
+                        request_id=frame.request_id,
+                        status="failed",
+                        error="The host couldn't read or save its config.yaml.",
+                    )
+                self._saved_chrome_profile_setup = setting
+        saved = self._saved_chrome_profile_setup
+        environment = configured_profile_setup()
+        return HostChromeProfileSetupConfigResultFrame(
+            request_id=frame.request_id,
+            status="ok",
+            profile_setup=saved.to_json_object() if saved is not None else None,
+            environment=environment.to_json_object() if environment is not None else None,
+        )
 
     async def _report_chrome_profile_setup(self, outcome: SetupOutcome) -> None:
         """Tell the connected server how a Chrome browser setup ended."""
@@ -4028,12 +4137,15 @@ class HostProcess:
                 return HostChromeProfileSetupResultFrame(
                     request_id=frame.request_id, status="unavailable", error=unavailable
                 )
-            started = await setup.start(frame.setup_id, frame.session_id)
+            started = await setup.start(
+                frame.setup_id, frame.session_id, start_url=frame.start_url
+            )
             return HostChromeProfileSetupResultFrame(
                 request_id=frame.request_id,
                 status=started.status,
                 setup_id=started.setup_id,
                 error=started.error,
+                close_when_done=started.close_when_done,
             )
         if isinstance(frame, HostChromeProfileSetupStatusFrame):
             if setup is None:
@@ -4049,6 +4161,7 @@ class HostProcess:
                 started_by_session=state.setup.started_by_session,
                 message=state.setup.message,
                 setup_completed_at=state.setup_completed_at,
+                sign_in_available=await asyncio.to_thread(setup.sign_in_available),
             )
         if isinstance(frame, HostChromeProfileSetupCancelFrame):
             if setup is None or not await setup.cancel(frame.setup_id):
@@ -4067,6 +4180,37 @@ class HostProcess:
         status, error = await setup.reset(frame.session_id)
         return HostChromeProfileResetResultFrame(
             request_id=frame.request_id, status=status, error=error
+        )
+
+    async def _handle_chrome_copy_sign_ins(
+        self, frame: HostChromeCopySignInsFrame
+    ) -> HostChromeCopySignInsResultFrame:
+        """Copy the owner's cookies from their everyday Chrome, or preview the copy."""
+        copier = self._chrome_sign_in_copier
+        if copier is None:
+            return HostChromeCopySignInsResultFrame(
+                request_id=frame.request_id,
+                status="unavailable",
+                error=(
+                    "This host doesn't own its Chrome, so it can't copy cookies into it. Turn "
+                    "host-owned Chrome on with `omnigent host --chrome-browser`."
+                ),
+            )
+        result = await (
+            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+        )
+        return HostChromeCopySignInsResultFrame(
+            request_id=frame.request_id,
+            status=result.status,
+            error=result.error,
+            reason=result.reason,
+            copied=result.copied,
+            domains=list(result.domains),
+            domains_copied=list(result.domains_copied),
+            domains_without_cookies=list(result.domains_without_cookies),
+            domains_rejected=list(result.domains_rejected),
+            skipped=result.skipped,
+            source_profile=result.source_profile,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -5603,10 +5747,10 @@ class HostProcess:
                         # riding out a messy restart isn't killed by
                         # redirects accumulated across unrelated errors.
                         self._login_redirect_streak = 0
-                    if not (
+                    if not self._ever_connected and not (
                         isinstance(exc, InvalidStatus) and exc.response.status_code in (401, 403)
                     ):
-                        # Keep the refresh window limited to consecutive auth rejections.
+                        # Keep a fresh host's refresh window to consecutive auth rejections.
                         self._auth_retry_streak = 0
                     if not (isinstance(exc, InvalidStatus) and exc.response.status_code == 404):
                         # The 404 streak counts CONSECUTIVE restart-window
@@ -5745,6 +5889,17 @@ class HostProcess:
                         )
                     else:
                         wait_s = backoff * (1 + random.random() * _RECONNECT_JITTER)
+                    if (
+                        self._ever_connected
+                        and isinstance(exc, InvalidStatus)
+                        and exc.response.status_code in (401, 403)
+                    ):
+                        # Retry the first refusal promptly, then back off for as long as the
+                        # refusals last. A fresh host keeps its quick failure after a few.
+                        auth_wait_s = tunnel_auth_retry_delay_s(self._auth_retry_streak)
+                        if auth_wait_s is not None:
+                            wait_s = auth_wait_s
+                            self._print_sign_in_required(exc.response.status_code, wait_s)
                     log_level = logging.WARNING
                     if not recycle and self._refused_since is not None:
                         refused_window_s = (
@@ -6330,7 +6485,13 @@ class HostProcess:
             encoded_hello = self._encode_frame(hello)
         except Exception as exc:
             raise HostConnectError(f"Could not encode host.hello: {exc}") from exc
-        await self._send_text(ws, encoded_hello)
+        try:
+            await self._send_text(ws, encoded_hello)
+        except ConnectionClosed:
+            # A server refusing this host can close before reading the hello; its reason
+            # is still queued, and the receive loop below would never run to read it.
+            await self._raise_queued_connection_error(ws)
+            raise
         self._first_dial_settled.set()
         self._start_capability_discovery()
         # A completed failed boot probe gets another best-effort chance only
@@ -6545,6 +6706,16 @@ class HostProcess:
             return
         if isinstance(frame, HostConnectionErrorFrame):
             self._raise_connection_error(frame)
+
+    async def _raise_queued_connection_error(
+        self, ws: websockets.asyncio.client.ClientConnection
+    ) -> None:
+        """Raise for a connection-error frame the server sent before closing *ws*, if any."""
+        with contextlib.suppress(ConnectionClosed):
+            while True:
+                raw = await ws.recv()
+                if isinstance(raw, str):
+                    self._raise_connection_error_from_raw(raw)
 
     async def _serve_workspace_call(
         self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCallFrame
@@ -6805,6 +6976,14 @@ class HostProcess:
             )
         elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
             self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
+        elif isinstance(frame, HostChromeProfileSetupConfigFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_profile_setup_config(frame))
+            )
+        elif isinstance(frame, HostChromeCopySignInsFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_copy_sign_ins(frame))
+            )
         elif isinstance(
             frame,
             HostChromeProfileSetupFrame

@@ -143,3 +143,25 @@ def test_retry_wait_seconds_without_a_response_uses_the_backoff(
     monkeypatch.setattr(http_retry.random, "random", lambda: 0.5)
 
     assert http_retry.retry_wait_seconds(None, backoff=2.0) == pytest.approx(1.5)
+
+
+def test_rate_limit_gate_backs_off_across_requests_until_a_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each 429 doubles one shared backoff up to its cap; only a success restarts it."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    gate = http_retry.RateLimitGate(base_s=1.0, max_s=8.0)
+    limited = httpx.Response(429)
+
+    assert [gate.record_rate_limit(limited) for _ in range(5)] == [1.0, 2.0, 4.0, 8.0, 8.0]
+    assert gate.remaining_s() == pytest.approx(8.0)
+    now[0] += 8.0
+    assert gate.remaining_s() == 0.0
+    # Still rate limited: the next 429 keeps the capped step rather than starting over.
+    assert gate.record_rate_limit(limited) == 8.0
+    gate.reset()
+    # After a success the backoff starts over, but a hint is still a floor.
+    hinted = httpx.Response(429, headers={"Retry-After": "3"})
+    assert gate.record_rate_limit(hinted) == pytest.approx(3.6)

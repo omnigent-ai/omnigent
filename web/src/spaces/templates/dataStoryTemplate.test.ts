@@ -118,6 +118,7 @@ function startStory({
   canWrite = true,
   allowErrors = false,
   failRequests = false,
+  noInitialActions = false,
 }: {
   html?: string;
   preview?: boolean;
@@ -127,6 +128,7 @@ function startStory({
   allowErrors?: boolean;
   /** Every action request fails, as when the space session can't be reached. */
   failRequests?: boolean;
+  noInitialActions?: boolean;
 } = {}) {
   const { listeners, writes, pages, failing, collection } = recordingCollections();
   let actionListener: Listener | null = null;
@@ -159,6 +161,7 @@ function startStory({
       },
       watch: (listener: Listener) => {
         actionListener = listener;
+        if (!noInitialActions) listener({ status: "live", items: [] });
         return { dispose: () => undefined, refresh: () => undefined };
       },
     },
@@ -166,7 +169,7 @@ function startStory({
   bootTemplatePage(html, client, { allowErrors });
   const emit = (name: string, items: Doc[], nextCursor: string | null = null) =>
     listeners[name]?.({ status: "live", items, nextCursor } as never);
-  const emitActions = (items: unknown[]) => actionListener?.({ status: "live", items });
+  const emitActions = (items: unknown[], status = "live") => actionListener?.({ status, items });
   /** Loads the page with these records, as the first polls answer. */
   const load = ({ ideas = null, story = null, series = {}, layout = null }: Records = {}) => {
     emit("ideas", ideas ? [{ id: "current", version: "v1", value: ideas }] : []);
@@ -217,6 +220,24 @@ describe("data story template", () => {
 
     byId("find-empty").click();
     expect(requests).toEqual([{ action: "find_stories", params: { window_days: 7 } }]);
+  });
+
+  it("gates direct story requests until the first action snapshot", async () => {
+    const { load, emitActions, ready, requests } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load();
+    await waitFor(() => expect(byId("empty").hidden).toBe(false));
+    const button = byId("empty-custom-go") as HTMLButtonElement;
+    const field = byId("empty-custom-text") as HTMLInputElement;
+    field.value = "Latency by region";
+    expect(button.disabled).toBe(true);
+    button.click();
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(requests).toEqual([]);
+    emitActions([]);
+    await waitFor(() => expect(button.disabled).toBe(false));
+    button.click();
+    expect(requests).toEqual([{ action: "build_story", params: { request: "Latency by region" } }]);
   });
 
   it("lets the viewer describe a story directly from the empty state without scanning", async () => {
@@ -693,6 +714,69 @@ describe("data story template", () => {
     expect(requests).toEqual([{ action: "refresh_data", params: {} }]);
     emitActions([{ id: "a1", action: "refresh_data", params: {}, status: "running" }]);
     await waitFor(() => expect(byId("run").textContent).toContain("Refreshing the data"));
+  });
+
+  it("does not offer refresh before the first action snapshot after a remount", async () => {
+    const { load, emitActions, ready, requests } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+    expect(byId("refresh").textContent).toBe("Checking…");
+    byId("refresh").click();
+    expect(requests).toEqual([]);
+    emitActions([], "loading");
+    expect(byId("refresh").textContent).toBe("Checking…");
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+
+    load({ ideas: IDEAS });
+    await waitFor(() => expect(byId("ideas").hidden).toBe(false));
+    const ideaButtons = () => [
+      ...document.querySelectorAll<HTMLButtonElement>("#idea-list button.build"),
+    ];
+    expect(ideaButtons()).toHaveLength(2);
+    for (const button of ideaButtons()) {
+      expect(button.disabled).toBe(true);
+      button.click();
+    }
+    const customGo = byId("custom-go") as HTMLButtonElement;
+    const customText = byId("custom-text") as HTMLInputElement;
+    expect(customGo.disabled).toBe(true);
+    customText.value = "Weekly active users by plan";
+    customGo.click();
+    customText.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(requests).toEqual([]);
+
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    expect(byId("refresh").textContent).toBe("Checking…");
+    emitActions([{ id: "a1", action: "refresh_data", status: "running" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    expect((byId("refresh") as HTMLButtonElement).disabled).toBe(true);
+    load({ ideas: IDEAS });
+    await waitFor(() => {
+      expect(ideaButtons()).toHaveLength(2);
+      expect(ideaButtons().every((button) => !button.disabled)).toBe(true);
+      expect(customGo.disabled).toBe(false);
+    });
+    customGo.click();
+    expect(requests).toEqual([
+      { action: "build_story", params: { request: "Weekly active users by plan" } },
+    ]);
+
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refreshing…"));
+    emitActions([{ id: "a1", action: "refresh_data", status: "done" }]);
+    await waitFor(() => expect(byId("refresh").textContent).toBe("Refresh data"));
+  });
+
+  it("releases the initial action check when the watch reports an error", async () => {
+    const { load, emitActions, ready } = startStory({ noInitialActions: true });
+    await waitFor(() => expect(ready()).toBe(true));
+    load({ story: STORY });
+    await waitFor(() => expect(byId("refresh").hidden).toBe(false));
+    emitActions([], "stale");
+    await waitFor(() => expect((byId("refresh") as HTMLButtonElement).disabled).toBe(false));
   });
 
   it("shows an example story in a template preview", async () => {

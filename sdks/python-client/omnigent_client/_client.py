@@ -378,7 +378,7 @@ class OmnigentClient:
         :raises OmnigentError: On non-2xx status or a non-JSON body.
         """
         resp = await self._http.get(f"{self._base_url}/v1/info")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return require_json_object(resp, "GET /v1/info")
 
     async def usage(self) -> UsageReport:
@@ -397,7 +397,7 @@ class OmnigentClient:
             a 2xx body does not match the ``UsageReport`` schema.
         """
         resp = await self._http.get(f"{self._base_url}/v1/usage")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         body = require_json_object(resp, "GET /v1/usage")
         try:
             return UsageReport.model_validate(body)
@@ -423,7 +423,7 @@ class OmnigentClient:
             lacks a well-formed ``hosts`` array.
         """
         resp = await self._http.get(f"{self._base_url}/v1/hosts")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         hosts = require_json_object(resp, "GET /v1/hosts").get("hosts")
         if not isinstance(hosts, list) or not all(isinstance(host, dict) for host in hosts):
             raise OmnigentError(

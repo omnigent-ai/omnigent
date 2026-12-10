@@ -16,6 +16,7 @@ import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
+from omnigent.util.http_retry import RateLimitGate
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_item_request,
     _start_recording_server,
@@ -664,6 +665,55 @@ def test_a_repeated_short_retry_after_still_backs_off(monkeypatch: pytest.Monkey
     ]
     # The larger of the 1 s hint and half the doubling step (1, 2, 4, 8, 16, 30 s).
     assert delays == [1.0, 1.0, 2.0, 4.0, 8.0, 15.0]
+
+
+def test_trackers_sharing_a_rate_limit_gate_back_off_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 on one lane holds the others, keeps doubling to 60 s, and a success resets it."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    request = httpx.Request("POST", "http://omnigent/v1/sessions/conv_x/events")
+    limited = httpx.HTTPStatusError(
+        "rate limited", request=request, response=httpx.Response(429, request=request)
+    )
+    gate = RateLimitGate()
+    items = forwarder._PostRetryTracker(rate_limit_gate=gate)
+    statuses = forwarder._PostRetryTracker(rate_limit_gate=gate)
+
+    assert statuses.retry_delay_s("status:idle") is None
+    assert items.record_failure("item:a", limited, session_id="conv_retry").delay_s == 1.0
+    # The status lane hasn't failed itself, but waits out the item lane's rate limit.
+    held = statuses.retry_delay_s("status:idle")
+    assert held is not None and 0.9 < held <= 1.0
+    # Its own 429 continues the shared backoff instead of starting over at 1 s, and the
+    # backoff grows past the 30 s per-lane cap to 60 s.
+    delays = [
+        statuses.record_failure("status:idle", limited, session_id="conv_retry").delay_s
+        for _ in range(7)
+    ]
+    assert delays == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
+    items.clear("item:a")
+    assert items.record_failure("item:b", limited, session_id="conv_retry").delay_s == 1.0
+
+
+def test_a_rate_limit_that_exhausts_a_key_still_closes_the_shared_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch's last allowed attempt hitting a 429 still holds back the session's other posts."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    request = httpx.Request("POST", "http://omnigent/v1/sessions/conv_x/events")
+    limited = httpx.HTTPStatusError(
+        "rate limited", request=request, response=httpx.Response(429, request=request)
+    )
+    gate = RateLimitGate()
+    batches = forwarder._PostRetryTracker(rate_limit_gate=gate)
+
+    decision = batches.record_failure(
+        "subagent-batch:a", limited, session_id="conv_retry", max_transient_attempts=1
+    )
+
+    assert decision.exhausted is True
+    assert 0.9 < gate.remaining_s() <= 1.0
 
 
 def test_permanent_4xx_still_exhausts_at_three() -> None:

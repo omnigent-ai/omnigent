@@ -85,6 +85,8 @@ export interface Project {
   updated_at?: number | null;
   /** Stored default session settings; `{}` when the project has none. */
   config?: ProjectConfig;
+  /** True when another user owns this Factory project and has shared it with the caller. */
+  shared?: boolean;
 }
 
 interface ProjectListResponse {
@@ -113,6 +115,9 @@ export async function listProjects(): Promise<Project[]> {
   const body = (await res.json()) as ProjectListResponse;
   return body.data;
 }
+
+/** Stable cache identity for an authorized project lookup by ID. */
+export const projectByIdKey = (id: string | null | undefined) => ["projects", "by-id", id] as const;
 
 /** Fetch a single project (including its `config`) by id. 404s if not owned. */
 export async function getProject(id: string): Promise<Project> {

@@ -55,6 +55,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
+from omnigent.factory.board_scan import BoardScan
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -300,6 +301,15 @@ class FactoryNotifications:
         self._election_at = 0.0
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
+        self._board_scan = BoardScan(
+            runtime,
+            owner_scope,
+            batch_writes_enabled,
+            self._router,
+            clock=clock,
+            monotonic=monotonic,
+            enabled=lambda: self._enabled(),
+        )
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
         self._next_lane = 0
@@ -352,6 +362,7 @@ class FactoryNotifications:
 
     async def _run(self) -> None:
         timed = True
+        due_at = self._monotonic()
         while True:
             interval = LEASE_POLL_SECONDS
             try:
@@ -360,6 +371,8 @@ class FactoryNotifications:
                     await self._run_owned_pass()
                 else:
                     await self.run_pass()
+                    if timed and not await asyncio.to_thread(self._elect_scanner):
+                        await self._board_scan.maybe_scan(leased=True)
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = (
                         DIGEST_POLL_SECONDS
@@ -370,9 +383,11 @@ class FactoryNotifications:
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
+            now = self._monotonic()
+            due_at = now + interval if timed else min(due_at, now + interval)
             try:
-                await asyncio.wait_for(self._wake.wait(), interval)
-                timed = False
+                await asyncio.wait_for(self._wake.wait(), max(0, due_at - now))
+                timed = self._monotonic() >= due_at
             except TimeoutError:
                 timed = True
             self._wake.clear()
@@ -430,7 +445,13 @@ class FactoryNotifications:
             return False
         if not await asyncio.to_thread(self._take_lease):
             return False
-        return await self.run_pass(leased=True)
+        again = await self.run_pass(leased=True)
+        if not self._legacy_polling:
+            await self._board_scan.maybe_scan(
+                leased=False,
+                renew=lambda: self._take_lease() and not self._legacy_polling,
+            )
+        return again
 
     async def run_pass(self, *, leased: bool = False) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
