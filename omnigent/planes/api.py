@@ -197,6 +197,7 @@ class RoleSessionRestartRequest(BaseModel):
     workspace_id: int
     project_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     identity_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    source_session_id: str
     session_id: str
     host_id: str | None = None
     runner_id: str | None = None

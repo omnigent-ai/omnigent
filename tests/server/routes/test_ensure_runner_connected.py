@@ -124,6 +124,44 @@ async def test_launches_runner_on_live_host_then_connects(
 
 
 @pytest.mark.asyncio
+async def test_recovery_guard_blocks_a_runner_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A caller can veto recovery immediately before its first mutation."""
+    monkeypatch.setattr(orchestration, "_get_runner_client", _async_return(None))
+    monkeypatch.setattr(
+        orchestration,
+        "_maybe_wake_stale_resumable_managed_sandbox",
+        _async_return(False),
+    )
+    launched = False
+
+    async def _launch(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal launched
+        launched = True
+        return SimpleNamespace(runner_id="runner_new", error_code=None, error=None)
+
+    monkeypatch.setattr(orchestration, "_launch_runner_on_host", _launch)
+    conv = _conv(host_id="host_1", runner_id=None, workspace="/w")
+    app_state = SimpleNamespace(
+        host_registry=SimpleNamespace(get=lambda _host_id: object()),
+        tunnel_registry=None,
+    )
+
+    async def refuse(_candidate: Conversation) -> None:
+        raise OmnigentError("stop wins", code=ErrorCode.CONFLICT)
+
+    with pytest.raises(OmnigentError, match="stop wins"):
+        await orchestration.ensure_runner_connected(
+            session_id=conv.id,
+            conv=conv,
+            app_state=app_state,
+            conversation_store=_Store(conv),
+            runner_router=None,
+            recovery_guard=refuse,
+        )
+    assert not launched
+
+
+@pytest.mark.asyncio
 async def test_workspace_refusal_records_canonical_owner_scoped_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

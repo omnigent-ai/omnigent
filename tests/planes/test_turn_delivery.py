@@ -41,7 +41,7 @@ FIXTURE_HASHES = {
         "6d8821a05536e4832ecfa718ae916a23b9be382b02a1eb00e1dfe6b67ff1266c"
     ),
     "restart-role-session.request.json": (
-        "138ad268cf6651beddb51a8eb288c5358912113fdc9e3b5c8ce0f0a13969bd35"
+        "3eca4dbdc794fc596a00f8dc79fb3bcb08553dbbaced0eaeab7ff2fc454dfec4"
     ),
     "role-created.request.json": (
         "509cfa78d832d93fa9476cfd4d3a903170ab0f419a3b0240e014626758cb08b8"
@@ -780,6 +780,7 @@ async def test_restart_transport_refuses_old_peers_and_only_reroutes_safe_misses
         workspace_id=WORKSPACE,
         project_id=PROJECT,
         identity_id="b" * 32,
+        source_session_id="f" * 32,
         session_id="c" * 32,
         host_id="d" * 32,
         runner_id="e" * 32,

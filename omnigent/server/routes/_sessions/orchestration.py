@@ -867,16 +867,19 @@ async def _best_effort_stop(
     return descendant_ids
 
 
-def _cancel_runner_relays(session_ids: list[str]) -> None:
+def _cancel_runner_relays(session_ids: list[str]) -> list[asyncio.Task[None]]:
     """Cancel the runner relays of deleted sessions.
 
     A relay riding out an offline runner's reconnect grace would otherwise fail
     the deleted session's turn when the grace expires.
     """
+    cancelled = []
     for session_id in session_ids:
         handle = _runner_relay_tasks.get(session_id)
         if handle is not None and not handle.task.done():
             handle.task.cancel()
+            cancelled.append(handle.task)
+    return cancelled
 
 
 # Strong references to detached archive stops so the tasks can't be
@@ -6454,6 +6457,7 @@ async def ensure_runner_connected(
     raise_host_refusal: bool = False,
     request: Any = None,
     unattended: bool = False,
+    recovery_guard: Callable[[Conversation], Awaitable[None]] | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Bring a wakeable session's runner online for out-of-band resource access.
@@ -6498,6 +6502,8 @@ async def ensure_runner_connected(
     :param unattended: Whether no user is waiting, e.g. an automation run;
         its managed wakes back off after failures (see
         :func:`_maybe_relaunch_managed_sandbox`).
+    :param recovery_guard: Optional check immediately before a wake or launch;
+        raising leaves the unavailable session unchanged.
     :returns: ``(runner_client, conv)`` — the client is ``None`` when no
         runner is reachable and none is wakeable; ``conv`` is re-read after
         any wake/relaunch so the caller sees the rebound row.
@@ -6520,12 +6526,17 @@ async def ensure_runner_connected(
     if runner_client is not None:
         return runner_client, conv
 
+    async def guard_recovery() -> None:
+        if recovery_guard is not None:
+            await recovery_guard(conv)
+
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
 
     # A resumable managed host whose persisted liveness has gone stale wakes
     # in place; re-read the row and re-resolve, since the wake may have
     # relaunched the runner and rebound the session.
+    await guard_recovery()
     if conv.host_id is not None and await _maybe_wake_stale_resumable_managed_sandbox(
         session_id=session_id,
         conv=conv,
@@ -6574,6 +6585,7 @@ async def ensure_runner_connected(
                 )
                 if runner_client is not None:
                     return runner_client, await _reread()
+            await guard_recovery()
             launch_attempt = await _launch_runner_on_host(
                 conv,
                 conversation_store,
@@ -6623,7 +6635,9 @@ async def ensure_runner_connected(
                     )
             if _refusal_code is None:
                 relaunched_runner_id = launch_attempt.runner_id
-        elif await _maybe_relaunch_managed_sandbox(
+        else:
+            await guard_recovery()
+        if host_conn is None and await _maybe_relaunch_managed_sandbox(
             session_id=session_id,
             conv=conv,
             app_state=app_state,

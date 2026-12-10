@@ -285,8 +285,14 @@ async def restart_identity_session(
             "The project plane needs a session-plane client to restart role sessions",
             code=ErrorCode.RUNNER_UNAVAILABLE,
         )
+    source_session_id = caller.source_session_id
+    if source_session_id is None:
+        raise OmnigentError(
+            "Only the project's current Lead can restart a teammate",
+            code=ErrorCode.FORBIDDEN,
+        )
     await asyncio.to_thread(
-        factory.require_coordination, caller.source_session_id, "Restarting identity sessions"
+        factory.require_coordination, source_session_id, "Restarting identity sessions"
     )
 
     def current_target() -> tuple[Any, ProjectIdentity, Conversation]:
@@ -307,7 +313,7 @@ async def restart_identity_session(
         factory.check_identity_start(
             project,
             target,
-            source_session_id=caller.source_session_id,
+            source_session_id=source_session_id,
             from_agent=True,
         )
         session = factory.live_identity_session(project, target, read_only=True)
@@ -343,6 +349,7 @@ async def restart_identity_session(
                 workspace_id=current_workspace_id(),
                 project_id=project.id,
                 identity_id=target.id,
+                source_session_id=source_session_id,
                 session_id=session.id,
                 host_id=session.host_id,
                 runner_id=session.runner_id,

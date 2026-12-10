@@ -21,7 +21,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    ROUTER_SETTING,
+    SqlAlchemyProjectIdentityStore,
+)
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
@@ -197,6 +201,56 @@ async def _project_with_identity(
         session_overrides={"workspace": "/work/reviewer"},
     )
     return project_id, identity.id
+
+
+def _bind_lead_session(db_uri: str, project_id: str) -> str:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(
+        title="Lead",
+        agent_id=PROJECT_AGENT_ID,
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(ALICE)
+    permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project_id, LEAD_IDENTITY_UUID, session.id, expected=None
+    )
+    return session.id
+
+
+def _restart_request(
+    db_uri: str, project_id: str, identity_id: str
+) -> tuple[SqlAlchemyConversationStore, Any, RoleSessionRestartRequest]:
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(
+        project_id=project_id,
+        agent_id=IDENTITY_AGENT_ID,
+        host_id=uuid.uuid4().hex,
+        runner_id=uuid.uuid4().hex,
+        workspace="/work/reviewer",
+        labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
+    )
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, session.id, LEVEL_OWNER)
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project_id, identity_id, session.id, expected=None
+    )
+    return (
+        store,
+        session,
+        RoleSessionRestartRequest(
+            workspace_id=0,
+            project_id=project_id,
+            identity_id=identity_id,
+            source_session_id=_bind_lead_session(db_uri, project_id),
+            session_id=session.id,
+            host_id=session.host_id,
+            runner_id=session.runner_id,
+            user_id=ALICE,
+            started_by=ALICE,
+        ),
+    )
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
@@ -485,6 +539,188 @@ async def test_a_project_without_factory_refuses_an_identity_session_without_a_f
     assert plain.status_code == 201, plain.text
 
 
+@pytest.mark.parametrize(
+    ("role_change", "expected_code"),
+    [("router", ErrorCode.CONFLICT), ("retired", ErrorCode.INVALID_INPUT)],
+)
+async def test_role_restart_revalidates_current_roles_and_bounded_owner_grant(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    role_change: str,
+    expected_code: str,
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.server.routes import sessions as session_routes
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    store, session, request = _restart_request(db_uri, project_id, identity_id)
+    receiver_store = app.state.role_session_create._conversations
+    replace_label = receiver_store.replace_label_if
+
+    def change_role_after_claim(*args: Any, **kwargs: Any) -> bool:
+        changed = replace_label(*args, **kwargs)
+        if changed and kwargs.get("value") is not None:
+            if role_change == "router":
+                app.state.factory.settings.update(
+                    project_id,
+                    actor_user_id=ALICE,
+                    changes={ROUTER_SETTING: identity_id},
+                )
+            else:
+                app.state.factory.settings.set_retired(
+                    project_id,
+                    identity_id,
+                    actor_user_id=ALICE,
+                    retirement={"retired_at": 1, "reason": "No longer active"},
+                )
+        return changed
+
+    monkeypatch.setattr(receiver_store, "replace_label_if", change_role_after_claim)
+    permission_get = Mock(wraps=app.state.permission_store.get)
+    deleted_accounts = Mock(wraps=app.state.permission_store.deleted_accounts)
+    monkeypatch.setattr(app.state.permission_store, "get", permission_get)
+    monkeypatch.setattr(app.state.permission_store, "deleted_accounts", deleted_accounts)
+    monkeypatch.setattr(
+        app.state.permission_store,
+        "get_user",
+        Mock(side_effect=AssertionError("an external owner need not have an account row")),
+    )
+    monkeypatch.setattr(
+        receiver_store,
+        "get_session_owner",
+        Mock(side_effect=AssertionError("restart must not scan a session's grantees")),
+    )
+    get_runner = AsyncMock()
+    monkeypatch.setattr(session_routes, "_get_runner_client", get_runner)
+
+    with pytest.raises(OmnigentError) as changed:
+        await app.state.role_session_create.restart(request)
+
+    assert changed.value.code == expected_code
+    permission_get.assert_any_call(ALICE, session.root_conversation_id)
+    deleted_accounts.assert_any_call([ALICE])
+    get_runner.assert_not_awaited()
+    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+
+
+@pytest.mark.parametrize("role_change", ["router", "retired"])
+async def test_role_restart_revalidates_roles_after_runner_stop(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    role_change: str,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.routes import sessions as session_routes
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    store, session, request = _restart_request(db_uri, project_id, identity_id)
+    runner = AsyncMock()
+    monkeypatch.setattr(session_routes, "_get_runner_client", AsyncMock(return_value=runner))
+    stop_started = asyncio.Event()
+    stop_finished = asyncio.Event()
+
+    async def stop(*_args: Any, **_kwargs: Any) -> bool:
+        stop_started.set()
+        await stop_finished.wait()
+        return True
+
+    monkeypatch.setattr(session_routes, "_stop_session_via_runner", stop)
+    restarting = asyncio.create_task(app.state.role_session_create.restart(request))
+    await asyncio.wait_for(stop_started.wait(), 5)
+    if role_change == "router":
+        app.state.factory.settings.update(
+            project_id,
+            actor_user_id=ALICE,
+            changes={ROUTER_SETTING: identity_id},
+        )
+    else:
+        app.state.factory.settings.set_retired(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            retirement={"retired_at": 1, "reason": "No longer active"},
+        )
+    stop_finished.set()
+
+    with pytest.raises(OmnigentError):
+        await restarting
+    runner.delete.assert_not_awaited()
+    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+
+
+async def test_role_restart_joins_retired_relay_and_retains_claim_when_cancelled(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.server.routes import sessions as session_routes
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import _RelayHandle
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    store, session, request = _restart_request(db_uri, project_id, identity_id)
+    runner = AsyncMock()
+    runner.delete.return_value = httpx.Response(204)
+    monkeypatch.setattr(session_routes, "_get_runner_client", AsyncMock(return_value=runner))
+    monkeypatch.setattr(session_routes, "_stop_session_via_runner", AsyncMock(return_value=True))
+    initializer = app.state.runner_session_initializer
+    monkeypatch.setattr(initializer, "invalidate_session", Mock(return_value=[]))
+
+    relay_started = asyncio.Event()
+    relay_joined = asyncio.Event()
+    never = asyncio.Event()
+
+    async def old_relay() -> None:
+        relay_started.set()
+        try:
+            await never.wait()
+        finally:
+            await asyncio.sleep(0)
+            relay_joined.set()
+
+    old_relay_task = asyncio.create_task(old_relay())
+    await relay_started.wait()
+    orchestration._runner_relay_tasks[session.id] = _RelayHandle(
+        runner_id=session.runner_id,
+        task=old_relay_task,
+        ready=asyncio.Event(),
+    )
+    initializing = asyncio.Event()
+
+    async def initialize(*_args: Any, **_kwargs: Any) -> bool:
+        assert relay_joined.is_set()
+        initializing.set()
+        await never.wait()
+        return True
+
+    monkeypatch.setattr(session_routes, "_ensure_runner_session_initialized", initialize)
+    restarting = asyncio.create_task(app.state.role_session_create.restart(request))
+    try:
+        await asyncio.wait_for(initializing.wait(), 5)
+        restarting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await restarting
+        assert store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+        assert old_relay_task.done()
+    finally:
+        orchestration._runner_relay_tasks.pop(session.id, None)
+        if not restarting.done():
+            restarting.cancel()
+        if not old_relay_task.done():
+            old_relay_task.cancel()
+        await asyncio.gather(restarting, old_relay_task, return_exceptions=True)
+
+
 async def test_role_restart_preserves_the_session_and_serializes_start(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -514,6 +750,7 @@ async def test_role_restart_preserves_the_session_and_serializes_start(
         workspace_id=0,
         project_id=project_id,
         identity_id=identity_id,
+        source_session_id=_bind_lead_session(db_uri, project_id),
         session_id=session.id,
         host_id=session.host_id,
         runner_id=session.runner_id,
@@ -576,10 +813,12 @@ async def test_role_restart_preserves_the_session_and_serializes_start(
 async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
 
     from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
     from omnigent.server.routes import sessions as session_routes
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import _RelayHandle
     from omnigent.server.routes.sessions import routes_events
 
     client = client_for("factory")
@@ -604,6 +843,7 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
         workspace_id=0,
         project_id=project_id,
         identity_id=identity_id,
+        source_session_id=_bind_lead_session(db_uri, project_id),
         session_id=session.id,
         host_id=session.host_id,
         runner_id=session.runner_id,
@@ -712,21 +952,112 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
     with pytest.raises(OmnigentError, match="approval or input"):
         await app.state.role_session_create.restart(request)
     assert runner.delete.await_count == 0
-    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    assert store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    store.set_labels(session.id, {PROJECT_IDENTITY_RESTART_LABEL_KEY: "1:expired"})
     store.set_pending_elicitation_count(session.id, 0)
 
+    replacement_runner_id = uuid.uuid4().hex
+    host_stop = AsyncMock(return_value=False)
+    monkeypatch.setattr(session_routes, "_stop_session_host_runner", host_stop)
+    recoverer = Mock()
+    recoverer.stop_recovery.side_effect = RuntimeError("recovery cleanup failed")
+    monkeypatch.setattr(app.state, "host_session_recoverer", recoverer)
+    replacement_init_task: asyncio.Task[None] | None = None
+    replacement_relay_task: asyncio.Task[None] | None = None
+    init_joined = asyncio.Event()
+    relay_joined = asyncio.Event()
+    never = asyncio.Event()
+    initializer = app.state.runner_session_initializer
+    invalidate = initializer.invalidate_session
+
+    async def replacement_work(joined: asyncio.Event) -> None:
+        try:
+            await never.wait()
+        finally:
+            await asyncio.sleep(0)
+            joined.set()
+
+    def invalidate_with_replacement(*args: Any, **kwargs: Any) -> list[asyncio.Task[Any]]:
+        retired = invalidate(*args, **kwargs)
+        if (
+            kwargs.get("runner_id") == replacement_runner_id
+            and replacement_init_task is not None
+            and not replacement_init_task.done()
+        ):
+            replacement_init_task.cancel()
+            retired.append(replacement_init_task)
+        return retired
+
+    monkeypatch.setattr(
+        initializer, "invalidate_session", Mock(side_effect=invalidate_with_replacement)
+    )
+
     async def recover_during_stop(**_kwargs: Any) -> tuple[Any, Any]:
+        nonlocal replacement_init_task, replacement_relay_task
         session_routes._intentional_stop_sessions[session.id] = runner_id
+        original = store.get_conversation(session.id)
+        assert original is not None
+        assert store.clear_runner_id(session.id, expected_runner=original)
+        assert store.set_runner_id(session.id, replacement_runner_id)
+        replacement_init_task = asyncio.create_task(replacement_work(init_joined))
+        replacement_relay_task = asyncio.create_task(replacement_work(relay_joined))
+        orchestration._runner_relay_tasks[session.id] = _RelayHandle(
+            runner_id=replacement_runner_id,
+            task=replacement_relay_task,
+            ready=asyncio.Event(),
+        )
+        await asyncio.sleep(0)
         return runner, store.get_conversation(session.id)
 
     ensure_runner.side_effect = recover_during_stop
     try:
         with pytest.raises(OmnigentError, match="stopped by a person"):
             await app.state.role_session_create.restart(request)
+        assert session_routes._intentional_stop_sessions.get(session.id) == runner_id
     finally:
         session_routes._intentional_stop_sessions.pop(session.id, None)
+        orchestration._runner_relay_tasks.pop(session.id, None)
+    host_stop.assert_awaited_once_with(
+        session.id,
+        host_id,
+        replacement_runner_id,
+        app.state.host_registry,
+        expect_already_stopped=True,
+    )
+    assert init_joined.is_set() and relay_joined.is_set()
     assert runner.delete.await_count == 0
-    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    rebound = store.get_conversation(session.id)
+    assert rebound is not None and rebound.runner_id == runner_id
+    assert store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    store.set_labels(session.id, {PROJECT_IDENTITY_RESTART_LABEL_KEY: "1:expired"})
+    runner.delete.reset_mock()
+
+    for recovery_error in (
+        OmnigentError("role changed", code=ErrorCode.CONFLICT),
+        asyncio.CancelledError(),
+    ):
+        failed_runner_id = uuid.uuid4().hex
+
+        async def recover_then_fail(
+            failed_runner_id: str = failed_runner_id,
+            recovery_error: BaseException = recovery_error,
+            **_kwargs: Any,
+        ) -> tuple[Any, Any]:
+            original = store.get_conversation(session.id)
+            assert original is not None
+            assert store.clear_runner_id(session.id, expected_runner=original)
+            assert store.set_runner_id(session.id, failed_runner_id)
+            raise recovery_error
+
+        ensure_runner.side_effect = recover_then_fail
+        with pytest.raises(type(recovery_error)):
+            await app.state.role_session_create.restart(request)
+        restored = store.get_conversation(session.id)
+        assert restored is not None and restored.runner_id == runner_id
+        assert session_routes._intentional_stop_sessions.get(session.id) is None
+        assert store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+        store.set_labels(session.id, {PROJECT_IDENTITY_RESTART_LABEL_KEY: "1:expired"})
+
     ensure_runner.side_effect = None
     wrong_replica.reset_mock()
     recovered_bound = await app.state.role_session_create.restart(request)
