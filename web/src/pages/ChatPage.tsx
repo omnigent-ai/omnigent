@@ -494,6 +494,10 @@ export function BtwSidechatAnswer({ answer }: { answer: string }) {
   );
 }
 
+/** How long after a send the Interrupt button stays held. */
+export const INTERRUPT_AFTER_SEND_GUARD_MS = 1500;
+export const INTERRUPT_HELD_TITLE = "Just sent. Interrupt is available in a moment.";
+
 /**
  * Single component that drives the chat surface. Streaming + history
  * state lives in `useChatStore` (a Zustand store at module scope), so
@@ -4304,6 +4308,17 @@ function ComposerImpl(
   // Allow continued navigation through recalled entries with quote cards.
   // User edits and quote changes leave recall mode.
   const recallingRef = useRef(false);
+  // Held briefly after a send: Send turns into Interrupt in the same place as
+  // the message goes, so a second tap, or Enter and a tap, would stop the turn
+  // and Claude Code discards the unanswered message.
+  const [interruptHeld, setInterruptHeld] = useState(false);
+  // Each send restarts the hold, so a second send gets its own full wait.
+  const [sendCount, setSendCount] = useState(0);
+  useEffect(() => {
+    if (sendCount === 0) return;
+    const timer = setTimeout(() => setInterruptHeld(false), INTERRUPT_AFTER_SEND_GUARD_MS);
+    return () => clearTimeout(timer);
+  }, [sendCount]);
 
   // Replace the draft with a message brought back for editing, and focus it.
   // Files recovered from history are validated; queued drafts were checked when added.
@@ -4643,6 +4658,8 @@ function ComposerImpl(
     }
     if (draft.quotes.length === 0 && goalMessage) refreshGoalAfterActivity();
     dirtyRef.current = true;
+    setInterruptHeld(true);
+    setSendCount((count) => count + 1);
     clearComposerAfterSend(resetNativeInputSession);
     resetMentions();
     clearAttachments();
@@ -4718,7 +4735,8 @@ function ComposerImpl(
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (showInterruptButton) {
-      onStop();
+      // Shown disabled meanwhile; Esc still interrupts at once.
+      if (!interruptHeld) onStop();
       return;
     }
     submit({ resetNativeInputSession: true });
@@ -5507,7 +5525,7 @@ function ComposerImpl(
                       interrupt={showInterruptButton}
                       disabled={
                         showInterruptButton
-                          ? isReadOnly
+                          ? isReadOnly || interruptHeld
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||
@@ -5517,7 +5535,9 @@ function ComposerImpl(
                       }
                       title={
                         showInterruptButton
-                          ? undefined
+                          ? interruptHeld
+                            ? INTERRUPT_HELD_TITLE
+                            : undefined
                           : (sendDisabledReason ??
                             (sendBlockedOffline ? offlineSendReason : undefined))
                       }
