@@ -17,6 +17,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { cn } from "@/lib/utils";
+import { AttentionDot } from "./FactoryAttentionBadges";
 
 /**
  * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail; a board
@@ -40,6 +41,7 @@ export type FactoryProjectToolId = (typeof FACTORY_PROJECT_TOOLS)[number]["id"];
 /** The `unavailableTools` default: every tool is available. */
 export const NO_UNAVAILABLE_TOOLS: ReadonlySet<FactoryProjectToolId> =
   new Set<FactoryProjectToolId>();
+const NO_ATTENTION: Partial<Record<FactoryProjectToolId, string>> = {};
 
 /** The narrowest a tool panel gets; the board keeps this much room beside it. */
 export const FACTORY_PROJECT_TOOL_MIN_WIDTH_PX = 320;
@@ -100,6 +102,7 @@ export function FactoryProjectToolsRail({
   coversTicket = false,
   renderTool,
   unavailableTools = NO_UNAVAILABLE_TOOLS,
+  attention = NO_ATTENTION,
 }: {
   children: ReactNode;
   /** The wrapper around the board and ticket panel, which bounds the ticket's width. */
@@ -117,6 +120,8 @@ export function FactoryProjectToolsRail({
   renderTool: (tool: FactoryProjectToolId) => ReactNode;
   /** Tools this board can't offer right now, which leave the rail. */
   unavailableTools?: ReadonlySet<FactoryProjectToolId>;
+  /** What waits on the viewer in a tool, which marks its tab and joins the tab's name. */
+  attention?: Partial<Record<FactoryProjectToolId, string>>;
 }) {
   const phone = useIsMobileViewport();
   const panelId = useId();
@@ -174,18 +179,20 @@ export function FactoryProjectToolsRail({
     >
       {tools.map((tool, index) => {
         const selected = tool.id === selectedTool;
+        const needs = attention[tool.id];
+        const name = needs ? `${tool.label}: ${needs}` : tool.label;
         return (
           <Tooltip key={tool.id}>
             <TooltipTrigger asChild>
               <button
                 type="button"
                 role="tab"
-                aria-label={tool.label}
+                aria-label={name}
                 aria-selected={selected}
                 aria-controls={selected ? panelId : undefined}
                 tabIndex={index === tabStop ? 0 : -1}
                 className={cn(
-                  "flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                  "relative flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
                   selected && "bg-muted text-foreground",
                 )}
                 onClick={() => onSelectTool(selected ? null : tool.id)}
@@ -193,9 +200,10 @@ export function FactoryProjectToolsRail({
                 onKeyDown={(event) => moveFocus(event, index)}
               >
                 <tool.Icon aria-hidden className="size-4" />
+                {needs && <AttentionDot corner />}
               </button>
             </TooltipTrigger>
-            <TooltipContent side="left">{tool.label}</TooltipContent>
+            <TooltipContent side="left">{name}</TooltipContent>
           </Tooltip>
         );
       })}

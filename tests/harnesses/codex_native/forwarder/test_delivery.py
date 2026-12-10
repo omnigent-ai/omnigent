@@ -704,3 +704,17 @@ async def test_post_session_event_records_connectivity_failure_for_watchdog(
         assert "No route to host" in detail
     finally:
         health.clear()
+
+
+def test_post_retry_delay_waits_for_retry_after_and_spreads_out() -> None:
+    """A 429's Retry-After sets the wait; every wait is jittered so sessions don't sync."""
+    limited = httpx.Response(429, headers={"Retry-After": "6"})
+    waits = [fwd._post_retry_delay(1, limited) for _ in range(20)]
+    assert all(6.0 <= wait_s <= 7.2 for wait_s in waits)
+    assert len(set(waits)) > 1
+    backoff = [fwd._post_retry_delay(3) for _ in range(20)]
+    assert all(0.2 <= wait_s <= 0.4 for wait_s in backoff)
+    assert len(set(backoff)) > 1
+    # A short hint is a floor: the eighth attempt still waits half to all of 12.8 s.
+    short_hint = httpx.Response(429, headers={"Retry-After": "1"})
+    assert all(6.4 <= fwd._post_retry_delay(8, short_hint) <= 12.8 for _ in range(20))

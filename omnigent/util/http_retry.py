@@ -88,6 +88,33 @@ def jittered_retry_delay(
     return delay + random.uniform(0.0, min(backoff, max_delay - delay))
 
 
+def retry_wait_seconds(
+    response: httpx.Response | None,
+    *,
+    backoff: float,
+    max_hint: float = 120.0,
+    hint_jitter: float = 0.2,
+) -> float:
+    """Return a jittered wait before retrying a failed request, for loops that never give up.
+
+    The wait is half to all of *backoff*, so a capped schedule keeps its jitter at the
+    cap. A ``Retry-After`` on *response* is a floor: capped at *max_hint* and spread over
+    the following *hint_jitter* fraction so clients told the same hint don't return
+    together. A repeated short hint still lets the caller's backoff grow.
+
+    :param response: The failed response, or ``None`` for a transport failure.
+    :param backoff: The caller's current backoff step in seconds, e.g. ``4.0``.
+    :param max_hint: Longest server hint honored, in seconds.
+    :param hint_jitter: Fraction of the hint added at most, e.g. ``0.2``.
+    :returns: Seconds to wait.
+    """
+    wait = backoff * (1 + random.random()) / 2
+    hint = _retry_after_seconds(response) if response is not None else None
+    if hint is not None:
+        wait = max(wait, min(hint, max_hint) * (1 + random.random() * hint_jitter))
+    return wait
+
+
 def _retry_after_seconds(response: httpx.Response) -> float | None:
     return parse_retry_after(response.headers.get("retry-after"))
 

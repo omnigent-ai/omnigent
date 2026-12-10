@@ -93,6 +93,7 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -10811,7 +10812,7 @@ async def _post_session_event_inner(
         if _post_response_is_final(response, attempt, max_attempts):
             return _PostResult(response=response)
         _log_unbounded_post_retry(event_type, session_id, attempt, response=response)
-        await _sleep(_post_retry_delay(attempt))
+        await _sleep(_post_retry_delay(attempt, response))
     return _PostResult(response=None)
 
 
@@ -10938,15 +10939,20 @@ def _should_retry_post_status(status_code: int) -> bool:
     return status_code in _POST_RETRY_STATUS_CODES
 
 
-def _post_retry_delay(attempt: int) -> float:
+def _post_retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
     """
     Return the retry delay for a failed Omnigent event POST attempt.
 
+    A rate limit's ``Retry-After`` is a floor; every wait is jittered so
+    sessions limited together don't retry together.
+
     :param attempt: One-based failed attempt number, e.g. ``1``.
+    :param response: The retryable response, or ``None`` for a transport failure.
     :returns: Delay in seconds before the next attempt.
     """
     exponent = min(max(0, attempt - 1), 32)
-    return min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    backoff = min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    return retry_wait_seconds(response, backoff=backoff)
 
 
 def _turn_id_from_payload(payload: object) -> str | None:

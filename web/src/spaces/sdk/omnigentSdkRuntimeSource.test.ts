@@ -2005,6 +2005,44 @@ describe("omnigent SDK pending input", () => {
       expect(outcome).toBe("DEADLINE_EXCEEDED");
     });
 
+    it.each(["summary", "list"] as const)(
+      "holds a tickets.%s call's deadline, started before or during the decision",
+      async (method) => {
+        const runtime = loadRuntime();
+        const { hostPort, client } = await connected(runtime, {
+          ...CONTEXT,
+          capabilities: ["tickets.read"],
+          ticketsAvailable: true,
+        });
+        const outcomes = { before: "pending", during: "pending" };
+        const start = (key: "before" | "during") =>
+          (method === "summary"
+            ? client.tickets.summary({ timeoutMs: 1_000 })
+            : client.tickets.list({}, { timeoutMs: 1_000 })
+          ).then(
+            () => {
+              outcomes[key] = "read";
+            },
+            (error: { code: string }) => {
+              outcomes[key] = error.code;
+            },
+          );
+
+        start("before");
+        await vi.advanceTimersByTimeAsync(0);
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+        await vi.advanceTimersByTimeAsync(0);
+        start("during");
+        // Well past the ordinary deadline, both still wait for the viewer.
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(outcomes).toEqual({ before: "pending", during: "pending" });
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(outcomes).toEqual({ before: "DEADLINE_EXCEEDED", during: "DEADLINE_EXCEEDED" });
+      },
+    );
+
     it("does not hold a data call's deadline", async () => {
       const runtime = loadRuntime();
       const { hostPort, client } = await connected(runtime);
@@ -3340,5 +3378,71 @@ describe("omnigent SDK error reports", () => {
     }
 
     expect(reportsOf(runtime)).toHaveLength(5);
+  });
+});
+
+// The injected SDK's ticket reads: granted only in a bound Home space with `tickets.read`.
+describe("omnigent SDK tickets", () => {
+  const BOUND_CONTEXT: SpaceInitContext = {
+    ...CONTEXT,
+    capabilities: ["tickets.read"],
+    ticketsAvailable: true,
+  };
+  const page = {
+    items: [
+      { id: "t1", number: 7, title: "Synthetic", stageId: "open", needsInput: false, updatedAt: 1 },
+    ],
+    nextCursor: null,
+  };
+
+  it("reads the bound project's ticket page through the host", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, BOUND_CONTEXT);
+    expect(client.tickets.canRead).toBe(true);
+
+    const pending = client.tickets.list({ stageId: "open", limit: 5 });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "tickets.v1.list",
+        params: { stageId: "open", limit: 5 },
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: page });
+
+    await expect(pending).resolves.toEqual(page);
+  });
+
+  it("is not readable without a project, and the host answers the call UNSUPPORTED", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...CONTEXT,
+      capabilities: ["tickets.read"],
+    });
+    expect(client.tickets.canRead).toBe(false);
+
+    const pending = client.tickets.summary();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "tickets.v1.summary" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: false,
+      error: { code: "UNSUPPORTED", message: "Tickets are available only in a Home space." },
+    });
+
+    await expect(pending).rejects.toMatchObject({ code: "UNSUPPORTED" });
+  });
+
+  it("refuses ticket calls locally without the tickets.read capability", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...BOUND_CONTEXT,
+      capabilities: ["data.read"],
+    });
+    expect(client.tickets.canRead).toBe(false);
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+    await expect(client.tickets.list()).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
   });
 });

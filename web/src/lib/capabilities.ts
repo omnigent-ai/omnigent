@@ -1,7 +1,7 @@
 /**
  * Runtime capabilities probe.
  *
- * Hits ``GET /v1/info`` once at app boot to learn what the server
+ * Hits ``GET /v1/info`` at boot and stale visible show/reconnect triggers to learn what the server
  * supports — currently just whether the accounts auth provider is
  * active. The SPA uses the result to decide whether to register
  * ``/login`` / ``/register`` / ``/members`` routes and whether to
@@ -745,6 +745,43 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let serverInfoUpdatedAt = 0;
+// Set while a failed boot read's background retry is scheduled.
+let serverInfoRetryScheduled = false;
+const serverInfoListeners = new Set<(info: ServerInfo) => void>();
+
+/** What the app runs on after a failed boot read, until the server answers. */
+export const BOOT_FALLBACK_SERVER_INFO: ServerInfo = {
+  ...FALLBACK_SERVER_INFO,
+  features: { reduced_ui_polling: true },
+};
+
+/** Refresh only at visible natural triggers, sharing concurrent requests. */
+export function refreshServerInfoIfStale(): void {
+  if (
+    cachedServerInfo !== null &&
+    typeof document !== "undefined" &&
+    document.visibilityState !== "hidden"
+  )
+    void resolveServerInfo(true);
+}
+
+/**
+ * Observe cache updates without starting a request or a periodic poll. Listeners
+ * get each newly cached result, including an answer that replaces a failed boot's
+ * fallback.
+ */
+export function subscribeServerInfo(listener: (info: ServerInfo) => void): () => void {
+  serverInfoListeners.add(listener);
+  if (serverInfoListeners.size === 1)
+    document.addEventListener("visibilitychange", refreshServerInfoIfStale);
+  return () => {
+    serverInfoListeners.delete(listener);
+    if (serverInfoListeners.size === 0)
+      document.removeEventListener("visibilitychange", refreshServerInfoIfStale);
+  };
+}
+
 let completeInitialServerInfo!: (info: ServerInfo) => void;
 /** The boot probe's result; observing it never starts a capability request. */
 export const initialServerInfo = new Promise<ServerInfo>((resolve) => {
@@ -798,39 +835,25 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
   );
 }
 
-const serverInfoListeners = new Set<(info: ServerInfo) => void>();
-
 /**
- * Fetch ``/v1/info`` once and cache the result.
+ * Fetch ``/v1/info`` at boot, or refresh a copy older than five minutes when asked.
  *
- * Resolves to ``FALLBACK_SERVER_INFO`` on any failure (network error, non-JSON,
- * 5xx). The frontend treats "no probe result" as "accounts is
- * off" — failing closed prevents the accounts UI from rendering
- * against a server that doesn't actually support it. A throttled, 5xx or
- * network failure is retried in the background with the query backoff (at
- * most one read per ~30 s once it ramps up) until the server answers; that
- * answer replaces the fallback and reaches {@link subscribeServerInfo} listeners.
+ * Failed refreshes keep the previous result. A failed boot uses the fallback,
+ * with reduced polling on by default and the other release features off. A
+ * throttled, 5xx or network failure at boot is retried in the background with the
+ * query backoff until the server answers; that answer replaces the fallback and
+ * reaches {@link subscribeServerInfo} listeners.
  */
-export async function resolveServerInfo(): Promise<ServerInfo> {
-  if (cachedServerInfo !== null) return cachedServerInfo;
+export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
+  if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
+    return cachedServerInfo;
   if (pendingServerInfo !== null) return pendingServerInfo;
-  pendingServerInfo = readServerInfo(0);
-  void pendingServerInfo.then(completeInitialServerInfo);
+  pendingServerInfo = readServerInfo(0).then((info) => {
+    pendingServerInfo = null;
+    completeInitialServerInfo(info);
+    return info;
+  });
   return pendingServerInfo;
-}
-
-/**
- * Call *listener* with each ``/v1/info`` answer, including one that replaces
- * the fallback after a failed boot read.
- *
- * @param listener - Receives the newly cached server info.
- * @returns A function that removes the listener.
- */
-export function subscribeServerInfo(listener: (info: ServerInfo) => void): () => void {
-  serverInfoListeners.add(listener);
-  return () => {
-    serverInfoListeners.delete(listener);
-  };
 }
 
 async function readServerInfo(failures: number): Promise<ServerInfo> {
@@ -977,6 +1000,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         branding: parseBranding(data.branding),
         picker: parsePicker(data.picker),
       };
+      serverInfoUpdatedAt = Date.now();
       for (const listener of serverInfoListeners) listener(cachedServerInfo);
       return cachedServerInfo;
     }
@@ -992,14 +1016,26 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
     // Network failure or unreadable body; the check below decides whether to retry.
     failure = error;
   }
-  cachedServerInfo = FALLBACK_SERVER_INFO;
+  serverInfoUpdatedAt = Date.now();
+  // A failed refresh keeps the previous answer; only a boot without one retries.
+  if (cachedServerInfo !== null && cachedServerInfo !== BOOT_FALLBACK_SERVER_INFO) {
+    return cachedServerInfo;
+  }
+  if (cachedServerInfo === null) {
+    cachedServerInfo = BOOT_FALLBACK_SERVER_INFO;
+    for (const listener of serverInfoListeners) listener(cachedServerInfo);
+  }
   const retryable =
     failure instanceof ApiError ? isRetryableRequestError(failure) : isNetworkFailure(failure);
-  if (retryable) {
+  if (retryable && !serverInfoRetryScheduled) {
+    serverInfoRetryScheduled = true;
     // No sooner than the server asked, and no faster than the backoff, so a zero
     // or past Retry-After can't make this a tight loop.
     const delayMs = Math.max(queryRetryDelay(failures, failure), queryRetryDelay(failures, null));
-    setTimeout(() => void readServerInfo(failures + 1), delayMs);
+    setTimeout(() => {
+      serverInfoRetryScheduled = false;
+      void readServerInfo(failures + 1);
+    }, delayMs);
   }
   return cachedServerInfo;
 }

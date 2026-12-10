@@ -317,7 +317,7 @@ describe("resolveServerInfo after a failed read", () => {
       .mockResolvedValueOnce(mockErrorResponse(429, { "Retry-After": "3" }))
       .mockResolvedValueOnce(mockJsonResponse({ features: { workflows: true } }));
     const {
-      FALLBACK_SERVER_INFO,
+      BOOT_FALLBACK_SERVER_INFO,
       getCachedServerInfo,
       isFeatureEnabled,
       resolveServerInfo,
@@ -326,7 +326,7 @@ describe("resolveServerInfo after a failed read", () => {
     const listener = vi.fn();
     subscribeServerInfo(listener);
 
-    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
     await vi.advanceTimersByTimeAsync(2_999);
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
@@ -334,8 +334,9 @@ describe("resolveServerInfo after a failed read", () => {
     await vi.advanceTimersByTimeAsync(3_750 - 2_999);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const recovered = getCachedServerInfo();
-    expect(recovered).not.toBe(FALLBACK_SERVER_INFO);
-    expect(listener).toHaveBeenCalledExactlyOnceWith(recovered);
+    expect(recovered).not.toBe(BOOT_FALLBACK_SERVER_INFO);
+    // Listeners see the boot fallback, then the answer that replaces it.
+    expect(listener.mock.calls).toEqual([[BOOT_FALLBACK_SERVER_INFO], [recovered]]);
     expect(isFeatureEnabled(recovered!, "workflows")).toBe(true);
     expect(await resolveServerInfo()).toBe(recovered);
   });
@@ -344,10 +345,10 @@ describe("resolveServerInfo after a failed read", () => {
     // Midpoint jitter: each delay is exactly its base (1, 2, 4, 8, 16 s, then 30 s).
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
-    const { FALLBACK_SERVER_INFO, getCachedServerInfo, resolveServerInfo } =
+    const { BOOT_FALLBACK_SERVER_INFO, getCachedServerInfo, resolveServerInfo } =
       await import("./capabilities");
 
-    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
     await vi.advanceTimersByTimeAsync(999);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     // A long outage: past the ramp, one read every 30 s for ten minutes.
@@ -359,7 +360,7 @@ describe("resolveServerInfo after a failed read", () => {
     fetchMock.mockResolvedValue(mockJsonResponse({ features: { workflows: true } }));
     await vi.advanceTimersByTimeAsync(30_000);
     expect(fetchMock).toHaveBeenCalledTimes(27);
-    expect(getCachedServerInfo()).not.toBe(FALLBACK_SERVER_INFO);
+    expect(getCachedServerInfo()).not.toBe(BOOT_FALLBACK_SERVER_INFO);
     // Answered: no more reads.
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(fetchMock).toHaveBeenCalledTimes(27);
@@ -368,9 +369,9 @@ describe("resolveServerInfo after a failed read", () => {
   it("keeps the backoff when every throttled answer asks for no wait", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     fetchMock.mockResolvedValue(mockErrorResponse(429, { "Retry-After": "0" }));
-    const { FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+    const { BOOT_FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
 
-    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
     await vi.advanceTimersByTimeAsync(999);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     // Each 429 also holds the page's rate-limit wait, the backoff stretched by its
@@ -405,20 +406,20 @@ describe("resolveServerInfo after a failed read", () => {
     fetchMock
       .mockResolvedValueOnce(stalled)
       .mockResolvedValueOnce(mockJsonResponse({ features: { workflows: true } }));
-    const { FALLBACK_SERVER_INFO, getCachedServerInfo, resolveServerInfo } =
+    const { BOOT_FALLBACK_SERVER_INFO, getCachedServerInfo, resolveServerInfo } =
       await import("./capabilities");
 
-    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
     await vi.advanceTimersByTimeAsync(1_500);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(getCachedServerInfo()).not.toBe(FALLBACK_SERVER_INFO);
+    expect(getCachedServerInfo()).not.toBe(BOOT_FALLBACK_SERVER_INFO);
   });
 
   it("does not retry an answer a retry can't change", async () => {
     fetchMock.mockResolvedValue(mockErrorResponse(404));
-    const { FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+    const { BOOT_FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
 
-    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -427,9 +428,9 @@ describe("resolveServerInfo after a failed read", () => {
     fetchMock
       .mockResolvedValueOnce(mockErrorResponse(429, { "Retry-After": "1" }))
       .mockResolvedValue(mockErrorResponse(404));
-    const { FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
+    const { BOOT_FALLBACK_SERVER_INFO, resolveServerInfo } = await import("./capabilities");
 
-    expect(await resolveServerInfo()).toBe(FALLBACK_SERVER_INFO);
+    expect(await resolveServerInfo()).toBe(BOOT_FALLBACK_SERVER_INFO);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });

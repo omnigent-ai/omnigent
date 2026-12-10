@@ -130,7 +130,7 @@ describe("followServerInfo", () => {
 
   it("applies a retry that answered before it started following", async () => {
     const {
-      FALLBACK_SERVER_INFO: freshFallback,
+      BOOT_FALLBACK_SERVER_INFO: freshFallback,
       followServerInfo,
       getCachedServerInfo,
       settled,
@@ -151,7 +151,7 @@ describe("followServerInfo", () => {
 
   it("follows the fallback with the retry's answer, and stops when asked", async () => {
     const {
-      FALLBACK_SERVER_INFO: freshFallback,
+      BOOT_FALLBACK_SERVER_INFO: freshFallback,
       followServerInfo,
       getCachedServerInfo,
       settled,

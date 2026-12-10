@@ -6,6 +6,7 @@
 
 import { useSyncExternalStore } from "react";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 
 /**
  * Subscribe to whether the session-updates stream is currently connected.
@@ -14,6 +15,7 @@ import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
  *   the server during SSR / before the socket starts).
  */
 export function useSessionUpdatesConnected(): boolean {
+  useSyncExternalStore(subscribeServerInfo, reducedUiPollingEnabled, () => false);
   return useSyncExternalStore(
     (onChange) => sessionUpdatesSocket.subscribeStatus(onChange),
     () => sessionUpdatesSocket.isConnected(),
