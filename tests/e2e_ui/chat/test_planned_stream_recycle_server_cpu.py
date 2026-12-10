@@ -773,8 +773,11 @@ def test_items_published_around_a_recycle_appear_exactly_once(
 def test_a_dropped_stream_backfills_what_it_missed(recycle_stack: _Stack, tab: _Tab) -> None:
     """A connection reset mid-stream reconnects and backfills an item committed in the gap."""
     stack = recycle_stack
+    prefix = f"/v1/sessions/{stack.viewed}/stream"
+    # Right after setup the stream can sit between an abort and its reopen, a page timer.
+    tab.run_until(lambda: stack.proxy.live_streams(prefix) == 1)
     before = tab.opens.count(stack.viewed)
-    assert stack.proxy.drop(f"/v1/sessions/{stack.viewed}/stream", hold_s=2.0) == 1
+    assert stack.proxy.drop(prefix, hold_s=2.0) == 1
     text = f"Committed while the stream was down {uuid.uuid4().hex[:6]}"
     _publish_item(stack.base_url, stack.viewed, text)
     tab.run_until(lambda: tab.opens.count(stack.viewed) > before)
@@ -786,8 +789,10 @@ def test_a_stream_that_stops_delivering_is_backfilled_at_its_recycle(
 ) -> None:
     """A stream stalled before its recycle can't prove continuity; its lost item is backfilled."""
     stack = recycle_stack
+    prefix = f"/v1/sessions/{stack.viewed}/stream"
     tab.advance(tab.due[stack.viewed] - 3_000 - tab.now())
-    assert stack.proxy.freeze(f"/v1/sessions/{stack.viewed}/stream") == 1
+    tab.run_until(lambda: stack.proxy.live_streams(prefix) == 1)
+    assert stack.proxy.freeze(prefix) == 1
     text = f"Sent into a stalled connection {uuid.uuid4().hex[:6]}"
     _publish_item(stack.base_url, stack.viewed, text)
     time.sleep(0.5)
