@@ -2233,12 +2233,12 @@ async def test_a_rate_limited_startup_starts_again_only_once_it_is_due(store, mo
     await scheduler.poll_once()
     poll_over.set()
     await _drain(scheduler)
-    # Deferred outside max_retries, and not due for another 30 s.
-    clock.advance(28)
+    # Deferred outside max_retries, and due 30 s later: still waiting a second before that.
+    clock.advance(29)
     await scheduler.poll_once()
     await _drain(scheduler)
     assert fired == [f"schedule:{task.next_run_at}"]
-    clock.advance(2)
+    clock.advance(1)
     await scheduler.poll_once()
     await _drain(scheduler)
     assert fired == [f"schedule:{task.next_run_at}", f"retry:1:schedule:{task.next_run_at}"]

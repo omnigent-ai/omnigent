@@ -2517,7 +2517,8 @@ def test_a_rate_limited_startup_is_deferred_with_backoff_until_its_deadline(
     waits = []
     while pending := _pending_retries(store, task.id):
         [retry] = pending
-        waits.append(retry.scheduled_at - failed_at)
+        # Saved a second after it's due, like an ordinary retry.
+        waits.append(retry.scheduled_at - 1 - failed_at)
         _, claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
         failed_at = retry.scheduled_at + 30
         store.transition_starting_run(

@@ -305,6 +305,9 @@ def _schedule_retry(
         due_at = _occurrence_due_at(session, run)
         if due_at is None or retry_at >= due_at + DEFERRED_START_DEADLINE_S:
             return
+        # Saved a second after it's due, like an ordinary retry, so the claim check's
+        # one-second allowance starts it on time rather than early.
+        retry_at += 1
     # Dated after the run it retries, so the two never sort the other way round.
     retry_at = max(retry_at, run.scheduled_at + 1)
     if task.next_run_at is not None and retry_at >= task.next_run_at:

@@ -674,8 +674,8 @@ class PersistentTaskScheduler:
             try:
                 if host_ownership_key(run.workspace_id, run.host_id) not in owned:
                     continue
-                # A deferred start waits until it is due. An ordinary retry is due at once,
-                # though dated up to a second after the run it retries.
+                # A retry is saved up to a second after it's due: an ordinary one after the run
+                # it retries, a deferred one after its backoff. So it starts once due, not early.
                 if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
                 waits, queued_task = False, None
