@@ -718,6 +718,8 @@ def _upsert_prepared_labels(
     conversation_id: str,
     updates: dict[str, str],
     updated_at: int,
+    *,
+    known_changed: bool = False,
 ) -> None:
     """UPSERT label values already normalized for the persistence schema.
 
@@ -726,11 +728,14 @@ def _upsert_prepared_labels(
     writer. Dialects without a conflict-time filter first read the keys once and
     skip the write entirely when the whole batch already matches; other
     dialects' ``merge`` fallback restamps every key in a batch it writes.
+
+    :param known_changed: The caller already read these keys and passes only
+        values that differ, so the pre-write read is skipped.
     """
     if not updates:
         return
     dialect = session.bind.dialect.name if session.bind is not None else ""
-    if not _upsert_skips_unchanged_rows(dialect):
+    if not known_changed and not _upsert_skips_unchanged_rows(dialect):
         stored = _stored_label_values(session, conversation_id, list(updates))
         if all(
             stored.get(key) == value and not _label_stamp_is_read(key)
@@ -4438,7 +4443,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if run_id and labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) != run_id:
             _upsert_prepared_labels(
-                session, conversation_id, {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id}, stamp
+                session,
+                conversation_id,
+                {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id},
+                stamp,
+                known_changed=True,
             )
 
     def _fold_latest_activity_error(
@@ -4487,7 +4496,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         }
         changed = {key: value for key, value in labels.items() if stored.get(key) != value}
         if changed:
-            _upsert_prepared_labels(session, conversation_id, changed, stamp)
+            _upsert_prepared_labels(session, conversation_id, changed, stamp, known_changed=True)
 
     def list_projects(
         self,
