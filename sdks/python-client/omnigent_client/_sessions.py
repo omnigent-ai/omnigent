@@ -514,7 +514,7 @@ class SessionsNamespace:
             files={"bundle": (filename, bundle, "application/gzip")},
             extensions=extensions,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         created = require_json_object(resp, "POST /v1/sessions")
         session_id = str(created["session_id"])
         if requested_host_id is not None:
@@ -626,7 +626,7 @@ class SessionsNamespace:
                 "(POST /v1/sessions). The launch may still complete on the server; "
                 "check the host's runners before retrying."
             ) from exc
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         created = require_json_object(resp, "POST /v1/sessions")
         session = Session.from_dict(created)
         if requested_host_id is not None:
@@ -681,7 +681,7 @@ class SessionsNamespace:
             resp = await self._http.get(f"{self._base}/v1/agents", params=catalog.params)
             if catalog.skip_unavailable_scope(resp.status_code):
                 break
-            raise_for_status(resp.status_code, response_body(resp))
+            raise_for_status(resp.status_code, response_body(resp), resp.headers)
             catalog.add_page(require_json_object(resp, "GET /v1/agents"))
         return list(catalog.entries.values())
 
@@ -712,7 +712,7 @@ class SessionsNamespace:
         :raises OmnigentError: If the listing returns a non-2xx status.
         """
         resp = await self._http.get(f"{self._base}/v1/runners")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         listing = require_json_object(resp, "GET /v1/runners")
         data = listing.get("data", [])
         # Accept either spelling on either side, as the server does.
@@ -757,7 +757,7 @@ class SessionsNamespace:
         :raises OmnigentError: If the listing returns a non-2xx status.
         """
         resp = await self._http.get(f"{self._base}/v1/hosts")
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         listing = require_json_object(resp, "GET /v1/hosts")
         hosts = listing.get("hosts")
         if not isinstance(hosts, list):
@@ -861,7 +861,7 @@ class SessionsNamespace:
             f"{self._base}/v1/sessions",
             params=params,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         body = require_json_object(resp, "GET /v1/sessions")
         data = body.get("data", [])
         return [SessionListItem.from_dict(d) for d in data]  # type: ignore[attr-defined]
@@ -892,7 +892,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             json={"runner_id": runner_id},
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
@@ -915,7 +915,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             json={"runner_id": ""},
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
@@ -946,7 +946,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             json={"reasoning_effort": wire_effort},
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
@@ -991,7 +991,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             json=body,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
@@ -1025,7 +1025,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             json={"archived": archived},
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
@@ -1060,7 +1060,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             json={"external_session_id": external_session_id},
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
@@ -1097,7 +1097,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             json={"labels": labels},
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
@@ -1139,7 +1139,7 @@ class SessionsNamespace:
             session_url(self._base, session_id, "items"),
             params=params,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         body = require_json_object(resp, "GET /v1/sessions/{session_id}/items")
         return PaginatedList.from_dict(body)
 
@@ -1189,7 +1189,7 @@ class SessionsNamespace:
             session_url(self._base, session_id, "child_sessions"),
             params=params,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         body = require_json_object(resp, "GET /v1/sessions/{session_id}/child_sessions")
         return PaginatedList.from_dict(body)
 
@@ -1339,7 +1339,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             params=params or None,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return Session.from_dict(require_json_object(resp, "GET /v1/sessions/{session_id}"))
 
     async def delete(
@@ -1372,7 +1372,7 @@ class SessionsNamespace:
             session_url(self._base, session_id),
             params={"delete_branch": "true"} if delete_branch else None,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
 
     async def post_event(
         self,
@@ -1402,7 +1402,7 @@ class SessionsNamespace:
             session_url(self._base, session_id, "events"),
             json=event,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return require_json_object(resp, "POST /v1/sessions/{session_id}/events")
 
     async def resolve_elicitation(
@@ -1441,7 +1441,7 @@ class SessionsNamespace:
             session_url(self._base, session_id, "elicitations", elicitation_id, "resolve"),
             json=result,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return require_json_object(
             resp,
             f"POST /v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
@@ -1486,7 +1486,7 @@ class SessionsNamespace:
             session_url(self._base, source_session_id, "fork"),
             json=body,
         )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return require_json_object(
             resp,
             f"POST /v1/sessions/{source_session_id}/fork",
@@ -1601,7 +1601,7 @@ async def _stream_session_events(
     ) as resp:
         if resp.status_code >= 400:
             await resp.aread()
-            raise_for_status(resp.status_code, response_body(resp))
+            raise_for_status(resp.status_code, response_body(resp), resp.headers)
         elif 300 <= resp.status_code < 400:
             # OmnigentClient follows redirects, so a 3xx here was not
             # followable (no Location header, a 304, or a caller-supplied
