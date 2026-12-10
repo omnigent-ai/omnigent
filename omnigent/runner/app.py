@@ -20,6 +20,7 @@ import math
 import os
 import re
 import time
+import urllib.parse
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
@@ -65,6 +66,7 @@ from omnigent.errors import (
 )
 from omnigent.harness_aliases import (
     canonicalize_harness,
+    is_acp_harness,
     is_native_harness,
 )
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
@@ -9126,6 +9128,19 @@ def create_runner_app(
                     # Confirm the refusal was not kept, so the server may roll it back.
                     return _acknowledge_settings_rollback(response)
                 return response
+            if is_acp_harness(harness):
+                result = await _handle_acp_session_settings_change(
+                    conversation_id, effort=effort, apply_effort=True
+                )
+                if result.status_code == 400:
+                    return result
+                # Unless the agent confirmed a value, remember the request: the
+                # next turn start applies it, also after an unconfirmed attempt.
+                if effort is None:
+                    _session_reasoning_effort.pop(conversation_id, None)
+                elif result.status_code != 200:
+                    _session_reasoning_effort[conversation_id] = effort
+                return result
             # In-process harnesses apply the effort on their next turn, from the
             # forwarded turn body (see ``_turn_reasoning``).
             if effort:
@@ -9151,6 +9166,21 @@ def create_runner_app(
 
         if body_type == "model_change":
             harness = _session_harness_name(conversation_id)
+            if is_acp_harness(harness):
+                model = body.get("model") if isinstance(body, dict) else None
+                if model is not None and not isinstance(model, str):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_input",
+                            "detail": "Body 'model' must be a string or null",
+                        },
+                    )
+                return await _handle_acp_session_settings_change(
+                    conversation_id,
+                    model=model,
+                    apply_model=True,
+                )
             if harness in (
                 "claude-native",
                 "codex-native",
@@ -9709,6 +9739,131 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
+    async def _handle_acp_session_settings_change(
+        conversation_id: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        apply_model: bool = False,
+        apply_effort: bool = False,
+    ) -> Response:
+        if process_manager is None:
+            return Response(status_code=204)
+        try:
+            client = await process_manager.get_client(conversation_id, "any")
+        except (NoLiveHarnessError, RuntimeError):
+            return Response(status_code=204)
+        payload: dict[str, object] = {}
+        if apply_model:
+            payload["model"] = model
+        if apply_effort:
+            payload["reasoning_effort"] = effort
+        try:
+            resp = await client.post(
+                f"/v1/sessions/{urllib.parse.quote(conversation_id, safe='')}/session-settings",
+                json=payload,
+                timeout=15.0,
+            )
+        except (httpx.HTTPError, RuntimeError):
+            _logger.warning(
+                "ACP live settings forward failed for session=%s",
+                conversation_id,
+                exc_info=True,
+                extra={"session_id": conversation_id},
+            )
+            return JSONResponse(status_code=502, content={"error": "acp_session_settings_failed"})
+        if resp.status_code == 404:
+            return Response(status_code=204)
+        if resp.status_code >= 400:
+            _logger.warning(
+                "ACP live settings forward returned HTTP %s for session=%s",
+                resp.status_code,
+                conversation_id,
+                extra={"session_id": conversation_id},
+            )
+            err_payload: dict[str, object] = {"error": "acp_session_settings_failed"}
+            if resp.status_code == 400:
+                try:
+                    raw_err = resp.json()
+                except ValueError:
+                    raw_err = None
+                if isinstance(raw_err, dict) and isinstance(raw_err.get("error"), str):
+                    err_payload = raw_err
+            return JSONResponse(
+                status_code=resp.status_code if resp.status_code in (400, 502, 504) else 502,
+                content=err_payload,
+            )
+        try:
+            resp_json = resp.json()
+        except ValueError:
+            resp_json = None
+        if not isinstance(resp_json, dict) or resp_json.get("applied") is not True:
+            return Response(status_code=204)
+        active_model = resp_json.get("active_model")
+        if apply_model:
+            process_manager.note_applied_model(
+                conversation_id,
+                client,
+                model or (active_model if isinstance(active_model, str) else None),
+            )
+        if apply_model and isinstance(active_model, str) and active_model:
+            await _mirror_acp_setting(
+                conversation_id, "external_model_change", {"model": active_model}
+            )
+        if apply_effort and isinstance(active_effort := resp_json.get("active_effort"), str):
+            if effort is not None:
+                _session_reasoning_effort[conversation_id] = active_effort
+            return JSONResponse({"acp_active_effort": active_effort})
+        return Response(status_code=204)
+
+    async def _mirror_acp_setting(
+        conversation_id: str, event_type: str, data: _JsonObject
+    ) -> None:
+        """Tell the server what the agent runs. Best-effort: never fails the caller."""
+        try:
+            await server_client.post(
+                f"/v1/sessions/{urllib.parse.quote(conversation_id, safe='')}/events",
+                json={"type": event_type, "data": data},
+                timeout=5.0,
+            )
+        except Exception:
+            _logger.debug(
+                "Could not mirror ACP %s for session=%s",
+                event_type,
+                conversation_id,
+                exc_info=True,
+                extra={"session_id": conversation_id},
+            )
+
+    async def _acp_model_options(session_id: str) -> list[_JsonObject] | None:
+        client = process_manager.registered_client(session_id) if process_manager else None
+        if client is None:
+            return None
+        resp = await client.get(
+            f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/model-options",
+            timeout=15.0,
+        )
+        if resp.status_code == 204:
+            return None
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_models = payload.get("models") if isinstance(payload, dict) else None
+        if not isinstance(raw_models, list):
+            raise ValueError("Malformed ACP model catalog")
+        # An effort applied at turn start has no reply to carry the agent's clamp,
+        # so adopt it here, and only if the session still holds that request.
+        clamped, active = payload.get("clamped_effort"), payload.get("active_effort")
+        if (
+            isinstance(active, str)
+            and clamped
+            and _session_reasoning_effort.get(session_id) == clamped
+        ):
+            _session_reasoning_effort[session_id] = active
+            await _mirror_acp_setting(
+                session_id, "external_reasoning_effort_change", {"reasoning_effort": active}
+            )
+        return [dict(item) for item in raw_models if isinstance(item, dict)]
+
     _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {
         "claude-native": _handle_claude_native_compact,
         "codex-native": _handle_codex_native_compact,
@@ -9905,6 +10060,7 @@ def create_runner_app(
         _session_harness_name=_session_harness_name,
         _session_spec_cache=_session_spec_cache,
         server_client=server_client,
+        _acp_model_options=_acp_model_options,
     )
 
     @app.post("/v1/sessions/{session_id}/resources/environments/{environment_id}/shell")
@@ -10916,6 +11072,7 @@ def _build_spawn_env_from_spec(
             env = _build_acp_cli_spawn_env(
                 effective_spec, harness=harness, cwd=cwd, workdir=workdir, session_id=session_id
             )
+            env["HARNESS_ACP_DEFAULT_MODEL"] = ""
         else:
             builder_path = spawn_env_builders().get(harness)
             if builder_path is not None:

@@ -5268,6 +5268,157 @@ describe("NewChatLandingScreen", () => {
     },
   );
 
+  it("probes live host models and per-model efforts for acp:<slug> without blocking launch while loading", async () => {
+    const agentLabels = await import("@/lib/agentLabels");
+    const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+      ...agentLabels.BRAIN_HARNESS_LABELS,
+      "acp:antigravity": "Antigravity",
+    });
+    const agModels: NonNullable<ReturnType<typeof useHostModelOptions>["data"]> = [
+      {
+        id: "gemini-3-pro",
+        displayName: "Gemini 3 Pro",
+        isDefault: true,
+        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+        defaultReasoningEffort: "high",
+      },
+      {
+        id: "claude-opus-ag",
+        displayName: "Claude Opus (AG)",
+        supportedReasoningEfforts: [{ reasoningEffort: "max" }],
+        defaultReasoningEffort: "max",
+      },
+    ];
+    try {
+      mockAgents([
+        {
+          id: "a_ag",
+          name: "antigravity",
+          display_name: "Antigravity",
+          description: null,
+          harness: "acp:antigravity",
+          acpHarness: true,
+          skills: [],
+        },
+      ]);
+      // configured_harnesses intentionally omits "acp:antigravity" (only native SDKs appear there).
+      mockHosts([{ ...host("online"), configured_harnesses: { "claude-native": true } }]);
+
+      useHostModelOptionsMock.mockImplementation(
+        (_hostId, harness) =>
+          (harness === "acp:antigravity"
+            ? { data: undefined, isLoading: true, error: null }
+            : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
+      );
+
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+
+      renderLanding();
+
+      expect(useHostModelOptionsMock).not.toHaveBeenCalledWith("host_1", "acp:antigravity", true, {
+        poll: false,
+        agentId: "a_ag",
+      });
+      openAgentModels("a_ag");
+      expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "acp:antigravity", true, {
+        poll: false,
+        agentId: "a_ag",
+      });
+
+      // Slow cold ACP probe must not block typing or starting a new chat.
+      fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+        target: { value: "still booting" },
+      });
+      expect(screen.getByTestId("new-chat-landing-submit")).not.toBeDisabled();
+
+      // Once the host probe resolves, models & per-model efforts populate and submit cleanly.
+      useHostModelOptionsMock.mockImplementation(
+        (_hostId, harness) =>
+          (harness === "acp:antigravity"
+            ? { data: agModels, isLoading: false, error: null }
+            : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
+      );
+      fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+        target: { value: "ready" },
+      });
+
+      expect(screen.getByTestId("new-chat-landing-agent-model-gemini-3-pro")).toBeTruthy();
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-claude-opus-ag"));
+      expect(screen.getByTestId("new-chat-landing-agent-effort-max")).toBeTruthy();
+      expect(screen.queryByTestId("new-chat-landing-agent-effort-low")).toBeNull();
+      fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-max"));
+      closeMenu();
+
+      const { body } = await submitAndReadBody();
+      expect(body.agent_id).toBe("a_ag");
+      expect(body.model_override).toBe("claude-opus-ag");
+      expect(body.reasoning_effort).toBe("max");
+    } finally {
+      cleanup();
+      catalog.mockRestore();
+    }
+  });
+
+  it("keeps unverified preferences off a cold ACP launch and preserves the agent label", async () => {
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "acp:traex": { model: "unverified-model", effort: "high" } }),
+    );
+    mockAgents([
+      {
+        id: "a_traex",
+        name: "traex",
+        display_name: "TraeX",
+        description: null,
+        harness: "acp:traex",
+        acpHarness: true,
+        skills: [],
+      },
+    ]);
+    mockHosts([{ ...host("online"), configured_harnesses: { acp: true, "acp:traex": true } }]);
+    useHostModelOptionsMock.mockImplementation(
+      (_hostId, harness) =>
+        (harness === "acp:traex"
+          ? { data: undefined, isLoading: false, error: null }
+          : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
+    );
+
+    renderLanding();
+
+    const trigger = screen.getByTestId("new-chat-landing-agent-select");
+    expect(trigger).toHaveTextContent(/traex/i);
+    expect(trigger).not.toHaveTextContent("unverified-model");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBeUndefined();
+    expect(body.reasoning_effort).toBeUndefined();
+    expect(useHostModelOptionsMock).not.toHaveBeenCalledWith("host_1", "acp:traex", true, {
+      poll: false,
+      agentId: "a_traex",
+    });
+    cleanup();
+    useHostModelOptionsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [],
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    renderLanding();
+    openAgentModels("a_traex");
+    expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "acp:traex", true, {
+      poll: false,
+      agentId: "a_traex",
+    });
+    closeMenu();
+    const emptyTrigger = screen.getByTestId("new-chat-landing-agent-select");
+    expect(emptyTrigger).toHaveTextContent(/traex/i);
+    expect(emptyTrigger).not.toHaveTextContent("Models unavailable");
+  });
+
   it.each(catalogAgents)(
     "blocks $display_name's retained catalog while it needs setup",
     (agent) => {

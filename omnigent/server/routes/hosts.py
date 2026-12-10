@@ -40,7 +40,11 @@ from omnigent.debug_logging import (
 )
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harness_aliases import canonicalize_harness, harness_account_key
+from omnigent.harness_aliases import (
+    canonicalize_harness,
+    harness_account_key,
+    resolve_acp_probe_harness,
+)
 from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
 from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
@@ -1197,11 +1201,13 @@ def create_hosts_router(
                 result["sandbox_profile_error"] = exc.detail
         return result
 
+    @router.get("/hosts/{host_id}/agents/{agent_id}/harnesses/{harness}/model-options")
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")
     async def get_host_model_options(
         request: Request,
         host_id: str,
         harness: str,
+        agent_id: str | None = None,
     ) -> HostModelOptionsResponse:
         """Return pre-launch model choices resolved by the selected host.
 
@@ -1224,10 +1230,42 @@ def create_hosts_router(
             raise _host_absent_error(host)
         _require_harness_setup_support(conn, "pre-launch model listing")
 
+        resolved_harness = resolve_acp_probe_harness(harness)
+        if agent_id is not None:
+            from omnigent.harness_aliases import is_acp_harness
+            from omnigent.models.model_catalog import acp_curated_model_options
+            from omnigent.server.routes._session_create_validation import validate_session_agent
+
+            if agent_store is None or agent_cache is None or not is_acp_harness(resolved_harness):
+                raise HTTPException(status_code=404, detail="Agent catalog unavailable")
+            agent = await validate_session_agent(
+                user_id=user_id,
+                agent_id=agent_id,
+                agent_store=agent_store,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            )
+            try:
+                spec = await asyncio.to_thread(
+                    agent_cache.load_spec,
+                    agent.id,
+                    agent.bundle_location,
+                    expand_env=agent.operator_authored,
+                )
+            except (OSError, ValueError, RuntimeError, LookupError) as exc:
+                raise HTTPException(status_code=409, detail="Agent catalog unavailable") from exc
+            declared = spec.executor.config.get("harness") or spec.executor.harness_kind
+            if resolved_harness != resolve_acp_probe_harness(declared):
+                raise HTTPException(status_code=409, detail="Agent harness does not match")
+            curated = await asyncio.to_thread(acp_curated_model_options, spec)
+            if curated or resolved_harness == "acp" or "acp_agent" in spec.executor.config:
+                return HostModelOptionsResponse(
+                    models=curated, routable_models=[row["id"] for row in curated]
+                )
         result = await _proxy_model_options(
             host_registry=host_registry,
             host_conn=conn,
-            harness=canonicalize_harness(harness) or harness,
+            harness=resolved_harness,
         )
         if result.get("status") != "ok":
             raise HTTPException(

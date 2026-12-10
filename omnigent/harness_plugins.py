@@ -682,7 +682,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         _IM.ACP_SUBPROCESS,
         _EL.SSE_PERMISSION,
         _RS.COLD_ONLY,
-        _EF.NONE,
+        _EF.ACP,
         _MF.MULTI,
         _AU.OWN_AUTH,
         subagents=False,
@@ -923,6 +923,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         for spelling in (name, *row.aliases)
     },
     model_env_keys={
+        **dict.fromkeys(ACP_CLI_HARNESSES, "HARNESS_ACP_MODEL"),
         "acp": "HARNESS_ACP_MODEL",
         "antigravity": "HARNESS_ANTIGRAVITY_MODEL",
         "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",

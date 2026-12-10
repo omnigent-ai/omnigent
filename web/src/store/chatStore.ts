@@ -4391,16 +4391,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // SDK harnesses carry no wrapper label, so resolve their declared effort
         // family to recognize that they do take a ``reasoning_effort`` override.
         if (!supportsEffortControl(session, await effortFamilyForSession(session))) {
-          setterFor(conversationId)({ sessionReasoningEffort: null });
+          if (pick.isLatest()) setterFor(conversationId)({ sessionReasoningEffort: null });
           return;
         }
-        await updateSession(conversationId, { reasoningEffort: effort });
-        pick.confirm(effort);
+        const updated = await updateSession(conversationId, { reasoningEffort: effort });
+        const actual = updated.reasoningEffort === undefined ? effort : updated.reasoningEffort;
+        pick.confirm(actual);
+        if (pick.isLatest()) {
+          setterFor(conversationId)((state) =>
+            state.sessionReasoningEffort === effort ? { sessionReasoningEffort: actual } : {},
+          );
+        }
       } catch (err) {
         // Adopt the server's settled effort, not an earlier unconfirmed pick; keep a newer pick.
         const settled = await settledSessionSetting(conversationId, "reasoningEffort", pick);
         setterFor(conversationId)((s) =>
-          s.sessionReasoningEffort === effort ? { sessionReasoningEffort: settled } : {},
+          pick.isLatest() && s.sessionReasoningEffort === effort
+            ? { sessionReasoningEffort: settled }
+            : {},
         );
         throw err;
       } finally {
@@ -5026,13 +5034,17 @@ type LiveSettingField = "reasoningEffort" | "modelOverride";
 
 /** One live pick of a session setting, sharing the confirmed value with overlapping picks. */
 interface LiveSettingPick {
+  isLatest: () => boolean;
   confirm: (value: string | null) => void;
   confirmed: () => string | null;
   done: () => void;
 }
 
 /** Last server-confirmed value of each session setting that has picks in flight. */
-const confirmedLiveSettings = new Map<string, { value: string | null; picks: number }>();
+const confirmedLiveSettings = new Map<
+  string,
+  { value: string | null; picks: number; latest: number; confirmed: number }
+>();
 
 /**
  * Track a live pick of *field*, starting from *current* when no other pick is in flight.
@@ -5047,14 +5059,19 @@ function trackLiveSettingPick(
   const key = `${conversationId}:${field}`;
   let entry = confirmedLiveSettings.get(key);
   if (entry === undefined) {
-    entry = { value: current, picks: 0 };
+    entry = { value: current, picks: 0, latest: 0, confirmed: 0 };
     confirmedLiveSettings.set(key, entry);
   }
   entry.picks += 1;
   const tracked = entry;
+  const revision = ++tracked.latest;
   return {
+    isLatest: () => tracked.latest === revision,
     confirm: (value) => {
-      tracked.value = value;
+      if (revision >= tracked.confirmed) {
+        tracked.confirmed = revision;
+        tracked.value = value;
+      }
     },
     confirmed: () => tracked.value,
     done: () => {

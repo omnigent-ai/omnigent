@@ -1692,13 +1692,41 @@ async def test_model_override_uses_set_model_when_catalog_advertised() -> None:
 
     async def fake_rpc(method, params, timeout=30.0):
         calls.append((method, params))
+        if method == "session/set_model":
+            ex._queue.put_nowait(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": [
+                                {
+                                    "id": "thinking",
+                                    "category": "thought_level",
+                                    "currentValue": "low",
+                                    "options": [{"value": "low"}, {"value": "high"}],
+                                }
+                            ],
+                        }
+                    },
+                }
+            )
         return {"result": {}}
 
     ex._rpc = fake_rpc  # type: ignore[assignment]
-    await ex._apply_model_override("s1", "sub/cheap-flash")
+    ex._session_id = "s1"
+    result = await ex.apply_live_settings(
+        model="sub/cheap-flash", effort="high", apply_model=True, apply_effort=True
+    )
 
-    assert calls == [("session/set_model", {"sessionId": "s1", "modelId": "sub/cheap-flash"})]
-    assert ex._active_model == "sub/cheap-flash"
+    assert calls == [
+        ("session/set_model", {"sessionId": "s1", "modelId": "sub/cheap-flash"}),
+        (
+            "session/set_config_option",
+            {"sessionId": "s1", "configId": "thinking", "value": "high"},
+        ),
+    ]
+    assert result == {"active_model": "sub/cheap-flash", "active_effort": "high", "applied": True}
 
 
 @pytest.mark.asyncio
@@ -2594,7 +2622,9 @@ async def test_spawned_agent_leads_its_own_process_group(tmp_path: Path) -> None
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @pytest.mark.asyncio
-async def test_close_reaps_the_agents_forked_children(tmp_path: Path) -> None:
+async def test_close_reaps_the_agents_forked_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``close()`` stops the agent's descendants, not just the handle it holds.
 
     Under a sandbox the handle is the seatbelt ``run_launcher`` wrapper, which
@@ -2604,7 +2634,8 @@ async def test_close_reaps_the_agents_forked_children(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     agent_path = tmp_path / "forking_agent.py"
     agent_path.write_text(
-        "import pathlib, subprocess, sys, time\n"
+        "import pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "kid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
         f"pathlib.Path({str(pid_file)!r}).write_text(str(kid.pid))\n"
         "time.sleep(300)\n"
@@ -2622,6 +2653,7 @@ async def test_close_reaps_the_agents_forked_children(tmp_path: Path) -> None:
     grandchild = int(pid_file.read_text())
     assert _proc.process_alive(grandchild)
 
+    monkeypatch.setattr(acp_executor_module, "_ACP_TERMINATION_TIMEOUT_SECONDS", 0.2)
     await ex.close()
 
     deadline = time.monotonic() + 10.0
@@ -3110,3 +3142,442 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# Dynamic model & reasoning-effort discovery and live switching
+# ---------------------------------------------------------------------------
+
+
+def test_config_options_parses_grouped_models_and_thought_level_efforts() -> None:
+    """Grouped ``model`` + ``thought_level`` configOptions populate options and efforts."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-3-pro",
+                "options": [
+                    {
+                        "group": "Gemini",
+                        "options": [
+                            {"value": "gemini-3-pro", "name": "Gemini 3 Pro"},
+                            {"value": "gemini-3-flash", "name": "Gemini 3 Flash"},
+                        ],
+                    }
+                ],
+            },
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "currentValue": "extra_high",
+                "options": [
+                    {"value": "off", "name": "Off"},
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"},
+                    {"value": "extra_high", "name": "Extra High"},
+                ],
+            },
+        ]
+    )
+
+    assert ex._active_model == "gemini-3-pro"
+    assert ex._active_effort == "xhigh"
+    assert ex._active_effort_wire == "extra_high"
+    assert ex._effort_config_option_id == "thinking"
+
+    payload = ex._build_model_options_payload()
+    assert payload is not None
+    assert payload["active_model"] == "gemini-3-pro"
+    assert payload["active_effort"] == "xhigh"
+    models = payload["models"]
+    assert [m["id"] for m in models] == ["gemini-3-pro", "gemini-3-flash"]
+    assert models[0]["isDefault"] is True
+    assert models[1].get("isDefault") is not True
+    assert [e["reasoningEffort"] for e in models[0]["supportedReasoningEfforts"]] == [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ]
+    assert models[0]["defaultReasoningEffort"] == "xhigh"
+    assert "supportedReasoningEfforts" not in models[1]
+    ex._note_config_options([{"id": "model", "currentValue": "gemini-3-flash"}])
+    assert ex._active_effort is None
+    assert all(
+        "supportedReasoningEfforts" not in row
+        for row in ex._build_model_options_payload()["models"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_config_options_preserves_literal_none_over_off_alias() -> None:
+    """When an agent offers both ``none`` and ``off``, ``none`` maps to itself."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options(
+        [
+            {
+                "id": "reasoning_effort",
+                "currentValue": "high",
+                "options": [
+                    {"value": "off", "name": "Off"},
+                    {"value": "none", "name": "None"},
+                    {"value": "high", "name": "High"},
+                ],
+            }
+        ]
+    )
+
+    assert ex._effort_canonical_to_wire["none"] == "none"
+    assert "off" not in ex._effort_canonical_to_wire
+    rpc = AsyncMock(return_value={"result": {}})
+    ex._rpc = rpc
+    await ex._apply_effort_override("session", "none")
+    assert rpc.await_args.args[1]["value"] == "none"
+    assert ex._active_effort == "none"
+
+
+def test_build_model_options_payload_synthesizes_default_row_for_effort_only_agent() -> None:
+    """An agent exposing effort choices without a model list yields a synthetic row."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", model="antigravity-default"))
+    ex._note_config_options(
+        [
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "currentValue": "medium",
+                "options": [
+                    {"value": "low"},
+                    {"value": "medium"},
+                    {"value": "high"},
+                ],
+            }
+        ]
+    )
+
+    payload = ex._build_model_options_payload()
+    assert payload is not None
+    assert payload["active_effort"] == "medium"
+    assert payload["models"] == [
+        {
+            "id": "antigravity-default",
+            "model": "antigravity-default",
+            "isDefault": True,
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low"},
+                {"reasoningEffort": "medium"},
+                {"reasoningEffort": "high"},
+            ],
+            "defaultReasoningEffort": "medium",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_live_catalog_read_is_nonblocking_and_host_probe_discovers_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the disposable host probe may initialize an agent."""
+    monkeypatch.delenv("OMNIGENT_ACP_MCP", raising=False)
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=True))
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._start_process = AsyncMock()  # type: ignore[method-assign]
+    ex._ensure_initialized = AsyncMock()  # type: ignore[method-assign]
+
+    async def fake_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
+        assert method == "session/new"
+        return {
+            "result": {
+                "sessionId": "probe-sid",
+                "models": {
+                    "currentModelId": "ag-pro",
+                    "availableModels": [
+                        {"modelId": "ag-pro", "name": "AG Pro"},
+                        {"modelId": "ag-flash", "name": "AG Flash"},
+                    ],
+                },
+                "configOptions": [
+                    {
+                        "id": "thinking",
+                        "category": "thought_level",
+                        "currentValue": "medium",
+                        "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+                    }
+                ],
+            }
+        }
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    async with ex._control_lock:
+        assert await asyncio.wait_for(ex.live_model_options(), timeout=1) is None
+    ex._start_process.assert_not_awaited()
+    payload = await ex.probe_model_options()
+
+    assert payload is not None
+    assert [m["id"] for m in payload["models"]] == ["ag-pro", "ag-flash"]
+    assert payload["active_model"] == "ag-pro"
+    assert payload["active_effort"] == "medium"
+    assert await ex.live_model_options() == payload
+    assert ex._catalog_probed is True
+
+
+@pytest.mark.asyncio
+async def test_apply_live_settings_switches_model_and_effort_and_restores_initial_effort() -> None:
+    """apply_live_settings maps canonical efforts to wire values and clears back to initial."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._session_id = "sid-live"
+    ex._initial_model = "ag-pro"
+    ex._initial_effort = "medium"
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "ag-pro",
+                "options": [{"value": "ag-pro"}, {"value": "ag-flash"}],
+            },
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "currentValue": "MEDIUM",
+                "options": [
+                    {"value": "LOW"},
+                    {"value": "MEDIUM"},
+                    {"value": "EXTRA_HIGH"},
+                ],
+            },
+        ]
+    )
+
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
+        calls.append((method, params))
+        cfg_id = params["configId"]
+        val = params["value"]
+        if cfg_id == "model":
+            return {
+                "result": {
+                    "configOptions": [
+                        {"id": "model", "currentValue": val},
+                        {
+                            "id": "thinking",
+                            "category": "thought_level",
+                            "currentValue": "LOW",
+                            "options": [{"value": "LOW"}, {"value": "EXTRA_HIGH"}],
+                        },
+                    ]
+                }
+            }
+        return {"result": {"configOptions": [{"id": "thinking", "currentValue": val}]}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    res = await ex.apply_live_settings(
+        model="ag-flash",
+        effort="xhigh",
+        apply_model=True,
+        apply_effort=True,
+    )
+    assert res == {"active_model": "ag-flash", "active_effort": "xhigh", "applied": True}
+    assert calls == [
+        (
+            "session/set_config_option",
+            {"sessionId": "sid-live", "configId": "model", "value": "ag-flash"},
+        ),
+        (
+            "session/set_config_option",
+            {"sessionId": "sid-live", "configId": "thinking", "value": "EXTRA_HIGH"},
+        ),
+    ]
+
+    calls.clear()
+    res_reset = await ex.apply_live_settings(effort=None, apply_effort=True)
+    assert res_reset == {"active_model": "ag-flash", "active_effort": "low", "applied": True}
+    assert calls == [
+        (
+            "session/set_config_option",
+            {"sessionId": "sid-live", "configId": "thinking", "value": "LOW"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_apply_live_settings_noop_and_preserves_inflight_queue() -> None:
+    """No session returns applied=False; an in-flight prompt keeps queued chunks untouched."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    assert await ex.apply_live_settings(model="m1", apply_model=True) == {
+        "active_model": None,
+        "active_effort": None,
+        "applied": False,
+    }
+
+    ex._session_id = "sid-busy"
+    ex._prompt_in_flight = True
+    ex._note_config_options(
+        [
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "currentValue": "low",
+                "options": [{"value": "low"}, {"value": "high"}],
+            }
+        ]
+    )
+    queued = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sid-busy",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "hello"},
+            },
+        },
+    }
+    ex._queue.put_nowait(queued)
+
+    async def accept_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
+        del method, timeout
+        return {"result": {"configOptions": [{"id": "thinking", "currentValue": params["value"]}]}}
+
+    ex._rpc = AsyncMock(side_effect=accept_rpc)  # type: ignore[assignment]
+
+    assert await ex.apply_live_settings(model="m1", apply_model=True) == {
+        "active_model": None,
+        "active_effort": "low",
+        "applied": False,
+    }
+    res = await ex.apply_live_settings(
+        model="m1", effort="high", apply_model=True, apply_effort=True
+    )
+    assert res == {"active_model": None, "active_effort": "high", "applied": True}
+    ex._rpc.assert_awaited_once()
+    # Queued message chunk must remain in _queue for the active run_turn consumer.
+    assert ex._queue.qsize() == 1
+    assert ex._queue.get_nowait() is queued
+
+
+@pytest.mark.asyncio
+async def test_apply_effort_override_preserves_clamped_echoed_effort() -> None:
+    """When the agent echoes its unchanged/clamped effort, do not overwrite with request."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._note_config_options(
+        [
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "currentValue": "medium",
+                "options": [{"value": "medium"}, {"value": "high"}],
+            }
+        ]
+    )
+    ex._rpc = AsyncMock(  # type: ignore[assignment]
+        return_value={"result": {"configOptions": [{"id": "thinking", "currentValue": "medium"}]}}
+    )
+    await ex._apply_effort_override("sid-1", "high")
+    assert ex._active_effort_wire == "medium"
+    assert ex._active_effort == "medium"
+    # The catalog names the replaced request, so the runner can adopt the clamp.
+    assert ex._build_model_options_payload()["clamped_effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_unrequested_effort_is_never_sent_to_the_agent() -> None:
+    """Without a user choice the agent keeps its own effort, even after it changes it."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    thinking = {"id": "thinking", "category": "thought_level"}
+    choices = [{"value": "low"}, {"value": "medium"}, {"value": "high"}]
+    ex._note_config_options([{**thinking, "currentValue": "low", "options": choices}])
+    # The agent moves itself to "high"; no choice was made in Omnigent.
+    ex._note_config_options([{**thinking, "currentValue": "high", "options": choices}])
+
+    async def accept_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
+        del method, timeout
+        return {"result": {"configOptions": [{**thinking, "currentValue": params["value"]}]}}
+
+    ex._rpc = AsyncMock(side_effect=accept_rpc)  # type: ignore[assignment]
+    await ex._apply_effort_override("sid-1", None)
+    ex._rpc.assert_not_awaited()
+    assert ex._active_effort == "high"
+
+    # A user choice is sent, and clearing it restores the agent's first effort.
+    await ex._apply_effort_override("sid-1", "medium")
+    await ex._apply_effort_override("sid-1", None)
+    assert [call.args[1]["value"] for call in ex._rpc.await_args_list] == ["medium", "low"]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_catalog_does_not_fail_the_session() -> None:
+    """A catalog the parser cannot read costs the pickers, never the session or the turn."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._rpc = AsyncMock(  # type: ignore[assignment]
+        return_value={"result": {"sessionId": "sid-1", "configOptions": [{"id": "model"}]}}
+    )
+    ex._apply_config_options = Mock(side_effect=TypeError("unexpected shape"))  # type: ignore[method-assign]
+
+    assert await ex._ensure_session() == "sid-1"
+    # The same guard covers an update that arrives during a turn.
+    assert ex._note_config_options([{"id": "model"}]) is None
+
+
+@pytest.mark.asyncio
+async def test_curated_session_defers_a_pick_made_during_a_turn() -> None:
+    """A curated session sends nothing mid-turn; the pick applies at the next turn start."""
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x", omnigent_mcp=False, available_models=("m1", "m2"))
+    )
+    ex._session_id = "sid-busy"
+    ex._prompt_in_flight = True
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+
+    result = await ex.apply_live_settings(
+        model="m2", effort="high", apply_model=True, apply_effort=True
+    )
+    assert result == {"active_model": None, "active_effort": None, "applied": False}
+    ex._rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delayed_initial_effort_captured_until_overridden() -> None:
+    """Delayed initial config_option_update sets _initial_effort only before an override."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    # Initial session/new had no currentValue; delayed notification supplies it.
+    ex._note_config_options(
+        [
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+            }
+        ]
+    )
+    assert ex._initial_effort is None
+
+    ex._note_config_options(
+        [
+            {
+                "id": "thinking",
+                "category": "thought_level",
+                "currentValue": "low",
+                "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}],
+            }
+        ]
+    )
+    assert ex._initial_effort == "low"
+
+    async def accept_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
+        del method, timeout
+        return {"result": {"configOptions": [{"id": "thinking", "currentValue": params["value"]}]}}
+
+    ex._rpc = AsyncMock(side_effect=accept_rpc)  # type: ignore[assignment]
+    await ex._apply_effort_override("sid-1", "high")
+    assert ex._initial_effort == "low"
+    assert ex._active_effort == "high"
+
+    # Resetting effort restores the delayed initial effort.
+    await ex._apply_effort_override("sid-1", None)
+    assert ex._active_effort == "low"

@@ -660,6 +660,23 @@ describe("useInstallHarness + useInstallingHarnesses (concurrent installs)", () 
 });
 
 describe("useHostModelOptions", () => {
+  it.each([
+    ["a 404 from an older server", { detail: "Not found" }, 404],
+    ["a body that is not a model list", { models: "unavailable" }, 200],
+  ])("reports %s as a failed read without trying another ACP target", async (_, body, status) => {
+    fetchMock.mockResolvedValueOnce(mockResponse(body, status));
+    const { result } = renderHook(
+      () =>
+        useHostModelOptions("host_1", "acp:second", true, { agentId: "second-agent", poll: false }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/v1/hosts/host_1/agents/second-agent/harnesses/acp%3Asecond/model-options",
+    ]);
+  });
+
   it("loads the selected host's pre-launch catalog", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse({

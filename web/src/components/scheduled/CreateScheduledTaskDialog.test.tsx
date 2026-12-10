@@ -140,6 +140,7 @@ vi.mock("@/shell/NewChatDialog", () => ({
   AgentHarnessPicker: ({
     onSelectAgent,
     onOpenChange,
+    onConfigOpenChange,
     effectiveAgentId,
     agentLabel,
     host,
@@ -158,6 +159,7 @@ vi.mock("@/shell/NewChatDialog", () => ({
   }: {
     onSelectAgent: (a: AvailableAgent) => void;
     onOpenChange?: (open: boolean) => void;
+    onConfigOpenChange?: (open: boolean) => void;
     effectiveAgentId: string | null;
     agentLabel: string;
     host?: { host_id: string } | null;
@@ -185,6 +187,9 @@ vi.mock("@/shell/NewChatDialog", () => ({
       ? selectedConfigContent.props
       : null;
     const [openConfig, setOpenConfig] = React.useState<"model" | "effort" | null>(null);
+    React.useEffect(() => {
+      onConfigOpenChange?.(openConfig !== null);
+    }, [onConfigOpenChange, openConfig]);
     const modelDetail = triggerDetails?.find((detail) => detail.label === "Model");
     const effortDetail = triggerDetails?.find((detail) => detail.label === "Effort");
     const openChoices = openConfig === "model" ? config?.models?.choices : config?.efforts?.choices;
@@ -6705,6 +6710,33 @@ describe("automation harness settings", () => {
     expect(!!screen.queryByTestId("task-effort-trigger")).toBe(effort);
     expect(!!screen.queryByTestId("task-permission-trigger")).toBe(permission);
     expect(hostsHook.useHostModelOptions).toHaveBeenLastCalledWith("host_1", harness, model);
+  });
+
+  it("probes live host models and per-model efforts for acp:<slug> scheduled tasks", async () => {
+    mockHarness("acp:antigravity");
+    renderDialog();
+    expect(hostsHook.useHostModelOptions).toHaveBeenLastCalledWith(
+      "host_1",
+      "acp:antigravity",
+      false,
+      { poll: false, agentId: "selected-agent" },
+    );
+    fireEvent.keyDown(screen.getByTestId("task-model-trigger"), { key: "Enter" });
+    expect(hostsHook.useHostModelOptions).toHaveBeenLastCalledWith(
+      "host_1",
+      "acp:antigravity",
+      true,
+      {
+        poll: false,
+        agentId: "selected-agent",
+      },
+    );
+    expect(screen.getByTestId("task-model-trigger")).toBeInTheDocument();
+    expect(screen.getByTestId("task-effort-trigger")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-permission-trigger")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("option", { name: "Model B" }));
+    fireEvent.keyDown(screen.getByTestId("task-effort-trigger"), { key: "Enter" });
+    expect(await screen.findByRole("option", { name: "Low" })).toBeInTheDocument();
   });
 
   it.each([

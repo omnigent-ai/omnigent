@@ -14,6 +14,7 @@ import { useSessionModelLabel } from "@/hooks/useSessionModelLabel";
 import { MODEL_PICKER_KEYS } from "@/hooks/useModelPickerHotkey";
 import { codexEffortLevelsForModel, findNativeModelOption } from "@/lib/codexNativeModels";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
+import { getSessionSlim } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 import { nativeModelLabel } from "@/components/HarnessConfigControls";
@@ -35,6 +36,7 @@ import {
 } from "@/lib/composerModelLabel";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
+  acpEffortLevelsForModel,
   effortAfterModelChange,
   selectedModelForPicker,
   type NativeModelPickerKind,
@@ -158,6 +160,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   );
   const routingOn = costRoutingEligible && costControlModeOverride === "on";
   const {
+    llmModel,
     effectiveModel,
     modelLabel,
     modelLabelLoading,
@@ -171,6 +174,14 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     modelLabelOptions,
     modelLabelHostId,
   );
+  useEffect(() => {
+    if (!conversationId || !configOpen || modelPickerKind !== "acp" || inferenceConfigured) return;
+    const controller = new AbortController();
+    void getSessionSlim(conversationId, { listAcpModels: true, signal: controller.signal }).catch(
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [conversationId, configOpen, modelPickerKind, inferenceConfigured, llmModel]);
   const modelSummary = modelLabelLoading
     ? "Loading model…"
     : modelLabelUnavailable
@@ -205,9 +216,11 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       : compactModelTriggerLabel(
           modelSummary ?? nativeAgent?.displayName ?? harnessLabel ?? "Session",
         );
+  const modelEfforts =
+    modelPickerKind === "acp" ? acpEffortLevelsForModel : codexEffortLevelsForModel;
   const availableEfforts =
-    modelPickerKind === "codex"
-      ? codexEffortLevelsForModel(codexModelOptions, pickerSelectedModel)
+    modelPickerKind === "codex" || modelPickerKind === "acp"
+      ? modelEfforts(codexModelOptions, pickerSelectedModel)
       : effortLevels;
   useEffect(() => {
     if (!openNonce || openNonce === appliedOpenNonce.current) return;
@@ -251,11 +264,9 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       selectedEffort !== null &&
       (isFusionModelUid(modelId) ||
         (nextEffort === undefined &&
-          modelPickerKind === "codex" &&
-          effortAfterModelChange(
-            selectedEffort,
-            codexEffortLevelsForModel(codexModelOptions, modelId),
-          ) === null))
+          (modelPickerKind === "codex" || modelPickerKind === "acp") &&
+          effortAfterModelChange(selectedEffort, modelEfforts(codexModelOptions, modelId)) ===
+            null))
     )
       await store.setEffort(null, ...target);
     if (costRoutingEligible && routingOn && currentConversationId() === sourceSessionId)
@@ -265,7 +276,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     cancelCycle();
     void apply(() => changeModel(modelId), modelPickWakesSession);
   };
-  const selectEffort = (effort: string) => {
+  const selectEffort = (effort: string | null) => {
     cancelCycle();
     void apply(() => useChatStore.getState().setEffort(effort, ...target));
   };
@@ -343,22 +354,44 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     current: string | null,
     routed: boolean,
     onSelect: (effort: string) => void,
+    onReset?: () => void,
   ): ComposerConfigSection => ({
     testId: "composer-agent-efforts",
     header: modelPickerKind === "pi" ? "Thinking level" : "Effort",
-    choices: levels.map((effort) => ({
-      key: effort,
-      label: formatStatusEffortLabel(effort) ?? effort,
-      checked: !routed && effort === current,
-      disabled: routed || busy || pendingModelChange !== null,
-      onSelect: () => onSelect(effort),
-      testId: `composer-agent-effort-${effort}`,
-      data: { "data-effort-level": effort },
-    })),
+    choices: [
+      ...(onReset
+        ? [
+            {
+              key: "__default__",
+              label: "Default",
+              checked: !routed && current === null,
+              disabled: routed || busy || pendingModelChange !== null,
+              onSelect: onReset,
+              testId: "composer-agent-effort-default",
+            },
+          ]
+        : []),
+      ...levels.map((effort) => ({
+        key: effort,
+        label: formatStatusEffortLabel(effort) ?? effort,
+        checked: !routed && effort === current,
+        disabled: routed || busy || pendingModelChange !== null,
+        onSelect: () => onSelect(effort),
+        testId: `composer-agent-effort-${effort}`,
+        data: { "data-effort-level": effort },
+      })),
+    ],
   });
   const effortSection =
     showEffort && availableEfforts.length > 0
-      ? buildEffortSection(availableEfforts, selectedEffort, routingOn, selectEffort)
+      ? buildEffortSection(
+          availableEfforts,
+          selectedEffort,
+          routingOn,
+          selectEffort,
+          // The agent owns its default effort, so Default clears the override.
+          modelPickerKind === "acp" ? () => selectEffort(null) : undefined,
+        )
       : undefined;
   const fusionSections: readonly ComposerConfigSection[] | undefined =
     composerFusion !== undefined && fusionSelected && !routingOn
@@ -379,8 +412,8 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   const cycleModel = staged?.model ? staged.model.id : pickerSelectedModel;
   const cycleRoutingOn = routingOn && staged?.model === undefined;
   const cycleEffortLevels =
-    modelPickerKind === "codex" || modelPickerKind === "devin"
-      ? codexEffortLevelsForModel(codexModelOptions, cycleModel)
+    modelPickerKind === "codex" || modelPickerKind === "devin" || modelPickerKind === "acp"
+      ? modelEfforts(codexModelOptions, cycleModel)
       : availableEfforts;
   const stageModel = (
     key: string,
@@ -388,8 +421,8 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   ) => {
     const previous = cycleDraftRef.current;
     const levels =
-      modelPickerKind === "codex" || modelPickerKind === "devin"
-        ? codexEffortLevelsForModel(codexModelOptions, id)
+      modelPickerKind === "codex" || modelPickerKind === "devin" || modelPickerKind === "acp"
+        ? modelEfforts(codexModelOptions, id)
         : availableEfforts;
     const effort = previous?.sessionId === conversationId ? previous.effort : undefined;
     const next = {

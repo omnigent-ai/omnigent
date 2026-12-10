@@ -236,6 +236,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
+    _acp_dynamic_options_probed,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -381,6 +382,7 @@ from omnigent.server.routes._sessions.helpers import (
     _repl_terminal_ui_labels,
     _require_declared_subagent,
     _require_external_status_forward,
+    _resolve_acp_probe_harness_impl,
     _resolve_harness,
     _resolve_llm_model,
     _resolve_subagent_spec,
@@ -2259,9 +2261,9 @@ async def _persist_relay_reported_model(
 ) -> Conversation | None:
     """Persist the concrete model reported by an SDK harness response."""
     usage_obj = resp_obj.get("usage")
-    if not isinstance(usage_obj, dict):
-        return None
-    raw_model = usage_obj.get("model")
+    raw_model = usage_obj.get("model") if isinstance(usage_obj, dict) else None
+    if not raw_model:
+        raw_model = resp_obj.get("reported_model")
     model = concrete_reported_model(raw_model)
     if model is None:
         return None
@@ -11663,7 +11665,16 @@ async def _relay_runner_stream_once(
                         _turn_in = _resp_usage.get("input_tokens")
                         _turn_out = _resp_usage.get("output_tokens")
                         _turn_cost = _resp_usage.get("cost_usd")
-                        _turn_model: str | None = _resp_usage.get("model") or current_model or None
+                        _turn_model: str | None = (
+                            _resp_usage.get("model")
+                            or (
+                                _response.get("reported_model")
+                                if isinstance(_response, dict)
+                                else None
+                            )
+                            or current_model
+                            or None
+                        )
                         _tel_emit(
                             _TelTurnEndEvent(
                                 installation_id=_get_installation_id(),
@@ -15656,6 +15667,7 @@ async def _fetch_model_options(
     conversation_store: ConversationStore | None = None,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
     agent_cache: AgentCache | None = None,
+    list_acp_models: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Resolve the Web UI model-picker options for a native session.
@@ -15674,12 +15686,9 @@ async def _fetch_model_options(
       With no runner bound and a cold cache (server restart while the
       session slept), the session's host resolves a pre-launch preview
       instead — the same source the new-session picker uses.
-    * **acp** — the deployment's curated provider ``models:`` shortlist from
-      the session's explicit provider (provider default first). Local to the
-      server, so a cold cache re-resolves inline with no runner round trip.
-      Served only when the deployment actually curated a set (2+ models); a
-      session configured without one shows no picker, matching pi-native's
-      no-scope-when-uncurated rule.
+    * **acp** — serve deployment-curated options first. Without a shortlist,
+      ordinary snapshots read the cache; only a model-list request can start
+      a probe on the bound runner or, for a sleeping session, its host.
 
     :param runner_client: HTTP client pointed at the bound runner, or
         ``None`` when no runner is bound.
@@ -15730,17 +15739,77 @@ async def _fetch_model_options(
         # Generic ACP sessions carry no native wrapper label; their picker
         # serves the deployment's curated provider ``models:`` shortlist
         # resolved from the spec instead of a runner-owned catalog.
-        from omnigent.harness_aliases import canonicalize_harness
+        from omnigent.harness_aliases import is_acp_harness
 
         is_acp = (
             _resolve_harness_impl_is_acp(conv, agent_store, agent=agent)
             if isinstance(harness, _UnresolvedHarness)
-            else canonicalize_harness(harness) == "acp"
+            else is_acp_harness(harness)
         )
         if is_acp:
-            return await _load_acp_model_options(
-                session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
-            )
+            curated = _acp_dynamic_options_probed.get(session_id)
+            if session_id not in _acp_dynamic_options_probed:
+                curated = await _load_acp_model_options(
+                    session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
+                )
+                if curated and (not list_acp_models or runner_client is None):
+                    return curated
+            cached = _model_options_cache.get(session_id)
+            if not list_acp_models:
+                return cached or []
+
+            async def load_cold_catalog() -> None:
+                if cached:
+                    return
+                probe_harness = await asyncio.to_thread(
+                    _resolve_acp_probe_harness_impl,
+                    conv,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                    agent=agent,
+                )
+                if probe_harness is None or not is_acp_harness(probe_harness):
+                    return
+                host_id = conv.host_id
+                if host_id is None and conversation_store is not None:
+                    host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+                if host_id is not None:
+                    await _load_model_options_from_host(session_id, host_id, probe_harness)
+
+            if runner_client is None and (
+                cached or (conv.host_id is None and conversation_store is None)
+            ):
+                return cached or []
+            if (
+                session_id in _acp_dynamic_options_probed
+                and session_id not in _model_options_stale
+            ):
+                return cached or []
+            if session_id not in _model_options_inflight:
+                task = asyncio.create_task(
+                    load_cold_catalog()
+                    if runner_client is None
+                    else _load_model_options(
+                        runner_client,
+                        session_id,
+                        f"/v1/sessions/{session_id}/model-options",
+                        acp=True,
+                        curated_options=curated or None,
+                        on_cold=None if curated else load_cold_catalog,
+                        timeout_s=20.0,
+                    )
+                )
+                _model_options_inflight[session_id] = task
+
+                def _clear_acp_options_inflight(task: asyncio.Task[None]) -> None:
+                    _model_options_inflight.pop(session_id, None)
+                    if not task.cancelled() and (error := task.exception()) is not None:
+                        _logger.warning(
+                            "ACP catalog unavailable for %s", session_id, exc_info=error
+                        )
+
+                task.add_done_callback(_clear_acp_options_inflight)
+            return cached or []
         return []
     cached = _model_options_cache.get(session_id)
     if runner_client is None:
@@ -15792,21 +15861,18 @@ async def _fetch_model_options(
 def _resolve_harness_impl_is_acp(
     conv: Conversation, agent_store: AgentStore | None, agent: Agent | None = None
 ) -> bool:
-    """Return whether *conv* runs a generic ``acp`` harness.
-
-    ``canonicalize_harness`` folds ``acp:<slug>`` ids to ``"acp"``, so any
-    configured or embedded generic ACP agent matches.
+    """Return whether *conv* runs a generic ACP harness (including ``acp:<slug>`` and ACP CLIs).
 
     :param conv: Conversation row the session snapshot was built from.
     :param agent_store: Optional store for the harness lookup; ``None`` lets
         :func:`_resolve_harness` fall back to the runtime global.
     :param agent: The bound agent row when the caller already read it.
-    :returns: ``True`` when the session's resolved harness is ``"acp"``.
+    :returns: ``True`` when the session's resolved harness is an ACP harness.
     """
-    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.harness_aliases import is_acp_harness
 
     harness = _resolve_harness(conv, agent_store=agent_store, agent=agent)
-    return canonicalize_harness(harness) == "acp"
+    return is_acp_harness(harness)
 
 
 def _validate_session_model_selection(
@@ -15880,8 +15946,6 @@ async def _load_acp_model_options(
     session sleeps without needing a runner round trip. Spec and provider
     configuration reads run off the event loop.
 
-    Fewer than two curated models returns ``[]`` so the picker does not render.
-
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param conv: Conversation row the options are resolved for.
     :param agent_store: Store for the bound-agent spec load; ``None`` falls
@@ -15913,21 +15977,14 @@ async def _load_acp_model_options(
     )
     if spec is None:
         return []
-    from omnigent.models.model_catalog import _acp_launch_model, acp_curated_models
+    from omnigent.models.model_catalog import acp_curated_model_options
     from omnigent.runtime.workflow import _find_spec_by_name
 
     def resolve_options() -> list[dict[str, Any]]:
         resolved_spec = spec
         if conv.sub_agent_name:
             resolved_spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
-        curated = acp_curated_models(resolved_spec)
-        if len(curated) < 2:
-            return []
-        default_model = _acp_launch_model(resolved_spec)
-        return [
-            {"id": model_id, "displayName": model_id, "isDefault": model_id == default_model}
-            for model_id in curated
-        ]
+        return acp_curated_model_options(resolved_spec)
 
     options = await asyncio.to_thread(resolve_options)
     _model_options_cache[session_id] = options
@@ -16093,6 +16150,7 @@ async def _get_session_snapshot(
     viewer_id: str | None = None,
     request: Request | None = None,
     include_usage: bool = True,
+    list_acp_models: bool = False,
     agent: Agent | None = None,
 ) -> SessionResponse:
     """
@@ -16347,6 +16405,7 @@ async def _get_session_snapshot(
             conversation_store=conv_store,
             harness=harness,
             agent_cache=agent_cache,
+            list_acp_models=list_acp_models,
         )
     permission_store = (
         getattr(request.app.state, "permission_store", None) if request is not None else None

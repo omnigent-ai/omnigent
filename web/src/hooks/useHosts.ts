@@ -172,9 +172,11 @@ export function useHosts(options: UseHostsOptions = {}) {
 async function fetchHostModelOptions(
   hostId: string,
   harness: string,
+  agentId?: string,
 ): Promise<NativeModelOption[]> {
+  const agentPath = agentId ? `/agents/${encodeURIComponent(agentId)}` : "";
   const res = await authenticatedFetch(
-    `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options`,
+    `/v1/hosts/${encodeURIComponent(hostId)}${agentPath}/harnesses/${encodeURIComponent(harness)}/model-options`,
   );
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
@@ -187,6 +189,10 @@ async function fetchHostModelOptions(
     throw new Error(detail);
   }
   const body = (await res.json()) as { models?: NativeModelOption[]; error?: string };
+  // A body that is not a model list is a failed read, never a crash in a picker.
+  if (body.models != null && !Array.isArray(body.models)) {
+    throw new Error("The model list could not be read.");
+  }
   const models = body.models ?? [];
   // Backward compatibility with servers that encoded probe failure in a 200.
   if (models.length === 0 && body.error) throw new Error(body.error);
@@ -201,7 +207,7 @@ export function useHostModelOptions(
   hostId: string | null,
   harness: string,
   enabled = true,
-  { poll = true }: { poll?: boolean } = {},
+  { poll = true, agentId }: { poll?: boolean; agentId?: string } = {},
 ) {
   const queryClient = useQueryClient();
   const canRefresh = enabled && hostId !== null && poll;
@@ -224,8 +230,8 @@ export function useHostModelOptions(
     };
   }, [queryClient, pollerKey, canRefresh]);
   const query = useQuery({
-    queryKey: ["host-model-options", hostId, harness, server],
-    queryFn: () => fetchHostModelOptions(hostId as string, harness),
+    queryKey: ["host-model-options", hostId, harness, server, ...(agentId ? [agentId] : [])],
+    queryFn: () => fetchHostModelOptions(hostId as string, harness, agentId),
     enabled: enabled && hostId !== null,
     // Poll the active picker for provider changes; inactive harnesses can
     // fetch eagerly without periodic refreshes or background retries.
@@ -235,7 +241,9 @@ export function useHostModelOptions(
     // Retry boot-probe races while any picker uses this catalog. Persistent
     // failures surface after bounded backoff (~22 s).
     retry: (failureCount) =>
-      (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 && failureCount < 6,
+      !agentId &&
+      (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 &&
+      failureCount < 6,
     retryDelay: (attempt) => Math.min(5_000, 1_000 * 2 ** attempt),
   });
   const previouslyRefreshing = useRef(canRefresh);

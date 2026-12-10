@@ -96,7 +96,10 @@ export function ModelEffortFields({
               componentId="tasks.scheduled.model"
               valueHasNoPii
               onValueChange={(v) => onModelChange(v === MODEL_SELECT_DEFAULT ? "" : v)}
-              onOpenChange={onSelectOpenChange}
+              onOpenChange={(open) => {
+                settings.setFieldOpen(open);
+                onSelectOpenChange?.(open);
+              }}
             >
               <SelectTrigger
                 id={`${idPrefix}-model`}
