@@ -2495,14 +2495,14 @@ def test_a_failed_startup_is_retried_unless_something_rules_it_out(
 def test_a_rate_limited_startup_is_deferred_with_backoff_until_its_deadline(
     store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.server.scheduled.schedule import DEFERRED_START_STEPS_S
+    from omnigent.server.scheduled.schedule import deferred_start_delay_s
     from omnigent.stores.scheduled_task_store import sqlalchemy_store
 
-    # Without jitter each deferred start waits its full step.
+    # At the top of its jitter each deferred start waits its full step.
     monkeypatch.setattr(
         sqlalchemy_store,
         "deferred_start_delay_s",
-        lambda attempt: DEFERRED_START_STEPS_S[min(attempt, len(DEFERRED_START_STEPS_S)) - 1],
+        lambda attempt: deferred_start_delay_s(attempt, jitter=lambda: 1.0),
     )
     task = _due_task(store)
     assert task.max_retries == 0

@@ -40,7 +40,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLease,
     StartupLeaseLost,
 )
-from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps
+from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps, RunnerConnectRateLimited
 from omnigent.server.scheduled.schedule import (
     continued_sandbox_host_id,
     host_ownership_key,
@@ -637,6 +637,34 @@ async def test_a_continued_run_is_not_retried_while_its_sandbox_relaunch_backs_o
     # A retry would wake the same session, and be refused at once while the backoff runs.
     retry = f"retry:1:schedule:{claimed.task.next_run_at}"
     assert list(runs) == ([] if backing_off else [retry])
+
+
+async def test_a_continued_run_whose_runner_is_rate_limited_is_deferred_without_retries(
+    store,
+) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    assert claimed.task.max_retries == 0
+    conversations = _ExistingConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
+    )
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        raise RunnerConnectRateLimited("runner runner_1 is running but couldn't connect")
+
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, managed_launches=ManagedLaunchTracker()),
+        launch_dispatch=dispatch,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    assert (first.status, first.error_code) == ("failed", "rate_limited")
+    # One deferred try, due after its backoff rather than at once.
+    [deferred] = runs.values()
+    assert deferred.trigger_key == f"retry:1:schedule:{claimed.task.next_run_at}"
+    assert deferred.status == "scheduled"
+    assert deferred.scheduled_at > first.finished_at
 
 
 async def test_a_continued_fire_names_its_run_on_the_session_before_sending(store) -> None:

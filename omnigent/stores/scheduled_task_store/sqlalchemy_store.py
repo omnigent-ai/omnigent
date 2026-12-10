@@ -204,23 +204,27 @@ def _occurrence_due_at(session: Session, run: SqlScheduledTaskRun) -> int | None
     )
 
 
-def _rate_limited_tries_before(session: Session, run: SqlScheduledTaskRun) -> tuple[int, bool]:
+def _rate_limited_tries_before(
+    session: Session, run: SqlScheduledTaskRun, *, current: bool = False
+) -> tuple[int, bool]:
     """How many earlier tries of *run*'s occurrence were rate-limited startups, and whether
-    the one just before *run* was, which makes *run* a deferred start."""
+    the one just before *run* was, which makes *run* a deferred start.
+
+    *current* makes it a locking read, as for :func:`_waiting_retry`.
+    """
     assert run.trigger_key is not None  # guarded by the caller
     earlier = earlier_trigger_keys(run.trigger_key)
     if not earlier:
         return 0, False
-    limited = set(
-        session.scalars(
-            select(SqlScheduledTaskRun.trigger_key).where(
-                SqlScheduledTaskRun.workspace_id == run.workspace_id,
-                SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
-                SqlScheduledTaskRun.trigger_key.in_(earlier),
-                SqlScheduledTaskRun.error_code == RATE_LIMITED_STARTUP_ERROR_CODE,
-            )
-        )
+    stmt = select(SqlScheduledTaskRun.trigger_key).where(
+        SqlScheduledTaskRun.workspace_id == run.workspace_id,
+        SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+        SqlScheduledTaskRun.trigger_key.in_(earlier),
+        SqlScheduledTaskRun.error_code == RATE_LIMITED_STARTUP_ERROR_CODE,
     )
+    if current:
+        stmt = stmt.with_for_update()
+    limited = set(session.scalars(stmt))
     return len(limited), earlier[-1] in limited
 
 
@@ -236,15 +240,18 @@ def _has_retry_left(session: Session, task: SqlScheduledTask, run: SqlScheduledT
     return attempt - deferred < task.max_retries
 
 
-def _past_retry_limit(session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun) -> bool:
+def _past_retry_limit(
+    session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun, *, current: bool = False
+) -> bool:
     """Whether *run*, a waiting try, is an ordinary retry beyond the task's ``max_retries``.
 
     A deferred start never is, and earlier deferred starts don't count toward the limit.
+    *current* reads the earlier tries as :func:`_waiting_retry` reads the waiting one.
     """
     attempt = retry_attempt(run.trigger_key)
     if attempt <= task.max_retries:
         return False
-    deferred, deferred_start = _rate_limited_tries_before(session, run)
+    deferred, deferred_start = _rate_limited_tries_before(session, run, current=current)
     return not deferred_start and attempt - deferred > task.max_retries
 
 
@@ -438,7 +445,7 @@ def _drop_ruled_out_retry(session: Session, task: SqlScheduledTask, now: int) ->
         return
     if task.state not in _RETRYABLE_TASK_STATES:
         _skip_run(retry, now, "task_paused")
-    elif _past_retry_limit(session, task, retry):
+    elif _past_retry_limit(session, task, retry, current=True):
         _skip_run(retry, now, "retry_cancelled")
 
 
