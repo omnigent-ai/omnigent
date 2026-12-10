@@ -4330,6 +4330,10 @@ def register_core_routes(
         # An agent's socket sees its own scope, so it reads on its own.
         hub: SessionUpdatesHub | None = None
         last_send_monotonic = time.monotonic()
+        connected_at = last_send_monotonic
+        # When this socket's latest snapshot finished reading; a shared tick read
+        # that began before then is older than the rows the snapshot sent.
+        snapshot_read_at = 0.0
         # Serializes the read-diff-send-update critical section between the
         # reader (snapshot on watch) and the ticker (interval deltas) so
         # they never interleave updates to ``last_sent``.
@@ -4393,7 +4397,9 @@ def register_core_routes(
         async def _emit_snapshot() -> None:
             """Send a full snapshot for the current watch-set and reset the
             diff baseline to it."""
+            nonlocal snapshot_read_at
             items = await _fetch_watched_items(watched, user_id, websocket)
+            snapshot_read_at = time.monotonic()
             dumps = {item["id"]: item for item in items}
             last_sent.clear()
             last_sent.update(dumps)
@@ -4415,7 +4421,10 @@ def register_core_routes(
                     items = await _fetch_watched_items(watched, user_id, websocket)
                     current = {item["id"]: item for item in items}
                 else:
-                    dumps = await hub.tick(tick, _read_tick)
+                    started, dumps = await hub.tick(tick, _read_tick)
+                    if started < snapshot_read_at:
+                        # Older than this socket's snapshot: diff next tick instead.
+                        dumps = {}
                     current = {
                         cid: dump for cid in watched if (dump := dumps.get(cid)) is not None
                     }
@@ -4519,7 +4528,10 @@ def register_core_routes(
             while True:
                 from omnigent.server.routes import sessions as _sf
 
-                tick = await wait_for_tick(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+                tick = await wait_for_tick(
+                    _sf._SESSION_UPDATES_RESCAN_INTERVAL_S,
+                    hub.origin if hub is not None else connected_at,
+                )
                 async with emit_lock:
                     try:
                         await _emit_deltas(tick)

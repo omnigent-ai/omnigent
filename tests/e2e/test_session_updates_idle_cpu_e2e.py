@@ -1,28 +1,4 @@
-"""E2E: idle sidebar sockets must not re-read every watched session on every tick.
-
-Each web tab keeps one ``WS /v1/sessions/updates`` socket that watches the
-sessions its sidebar shows. Every few seconds the server re-checks those rows,
-so a change made anywhere, including on another replica, reaches the sidebar
-within one interval. When that re-check re-reads every watched row in full,
-separately for every socket, an idle tab costs the server a full session-list
-read every interval even when nothing changed, and a user with three tabs pays
-it three times.
-
-Both tests run a real server on SQLite and talk to it through raw sockets that
-speak the web client's protocol (``watch`` in, ``snapshot`` / ``changed`` /
-``removed`` / ``heartbeat`` out).
-
-* ``test_idle_watchers_cost_far_less_than_full_rereads`` seeds 45 sessions,
-  then lets one user's three sockets watch them while idle. The server's extra
-  CPU over a no-socket control (``/proc`` user+system time of the server and
-  any children) is expressed in units of one full watched read, measured on the
-  same server through the snapshot each ``watch`` frame triggers. That keeps
-  the budget independent of machine speed. A single-socket leg is reported too.
-* ``test_watched_rows_stay_fresh_and_quiet`` checks what the sidebar sees: no
-  frames while idle, exactly one ``changed`` frame within one interval for a
-  title change and a status change, nothing for a usage-only write, the same
-  for writes made through a second replica on the same database, and
-  ``changed`` items equal to a fresh snapshot of the same rows.
+"""E2E: real-process CPU budget and cross-replica freshness for idle session-update sockets.
 
 Run: uv run --no-sync pytest tests/e2e/test_session_updates_idle_cpu_e2e.py -v -s
 """
@@ -30,14 +6,12 @@ Run: uv run --no-sync pytest tests/e2e/test_session_updates_idle_cpu_e2e.py -v -
 from __future__ import annotations
 
 import contextlib
-import io
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import threading
 import time
 from collections.abc import Iterator
@@ -49,12 +23,7 @@ import pytest
 from websockets.sync.client import ClientConnection, connect
 
 from tests._helpers.live_server import isolated_local_server
-from tests._helpers.session import post_session_bundle
-
-pytestmark = pytest.mark.skipif(
-    not sys.platform.startswith("linux"),
-    reason="reads /proc/<pid>/stat for per-process CPU accounting",
-)
+from tests._helpers.session import bundle_files, post_session_bundle
 
 _REPO = Path(__file__).resolve().parents[2]
 # Records the server's pid before the CLI starts, so the test can read its CPU.
@@ -90,35 +59,15 @@ _THREE_SOCKET_WINDOW_S = 60.0
 _ONE_SOCKET_WINDOW_S = 30.0
 # Lets snapshots and connect-time work settle before a measured window opens.
 _SETTLE_S = 2.0
-# Budget for the three idle sockets, in full watched reads per minute. A server
-# that re-reads every watched row for every socket on every tick spends about
-# one full read per socket per tick: ~45 a minute for three sockets at 4 s. A
-# server that checks the rows once per user and rebuilds only rows that moved
-# spends a fraction of one read per tick.
+# Full watched reads/min allowed for 3 idle sockets; per-socket re-reads cost ~45/min at 4 s.
 _MAX_IDLE_READS_PER_MINUTE = 18.0
 # The sidebar's own list polls run in every window, so the control nets them out.
 _POLL_INTERVAL_S = 2.0
 
 
-def _bundle() -> bytes:
-    """Gzipped agent bundle for the seeded sessions."""
-    import gzip
-
-    buf = io.BytesIO()
-    with (
-        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
-        tarfile.open(fileobj=gz, mode="w") as tar,
-    ):
-        data = _AGENT_YAML.encode()
-        info = tarfile.TarInfo(name="idle_sidebar.yaml")
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
-
-
 def _seed_sessions(client: httpx.Client, count: int) -> list[str]:
     """Create ``count`` sessions that look like a used sidebar: titles plus context usage."""
-    bundle = _bundle()
+    bundle = bundle_files({"idle_sidebar.yaml": _AGENT_YAML.encode()})
     ids: list[str] = []
     for index in range(count):
         response = post_session_bundle(
@@ -285,7 +234,7 @@ class _Poller:
     def _run(self) -> None:
         while not self._stop.wait(_POLL_INTERVAL_S):
             start = time.monotonic()
-            response = self._client.get("/v1/sessions", params={"limit": 20})
+            response = self._client.get("/v1/sessions", params={"limit": 20, "visibility": "mine"})
             if response.status_code == 200:
                 self.latencies.append(time.monotonic() - start)
 
@@ -330,6 +279,10 @@ def _assert_only_heartbeats(watchers: list[_Watcher], marks: list[int], window: 
 
 # Seeding plus three measured windows outlasts the suite's default per-test cap.
 @pytest.mark.timeout(300)
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="reads /proc/<pid>/stat for per-process CPU accounting",
+)
 def test_idle_watchers_cost_far_less_than_full_rereads(tmp_path: Path) -> None:
     """One user's three idle sockets must cost far less than a full read per socket per tick."""
     pid_file = tmp_path / "server.pid"

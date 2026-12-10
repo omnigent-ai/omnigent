@@ -41,12 +41,15 @@ class SessionUpdatesHub:
     :ivar rows: Per watched session id, the inputs its payload was last
         built from and that payload, e.g. ``{"conv_abc": (inputs, {...})}``.
         Pruned to the watched rows on every tick.
+    :ivar origin: When the hub was created; its ticks fall on this plus whole
+        intervals, so different users' ticks stay spread out.
     """
 
     def __init__(self) -> None:
+        self.origin = time.monotonic()
         self._members: dict[object, Callable[[], list[str]]] = {}
         self._tick: float | None = None
-        self._result: asyncio.Future[TickDumps] | None = None
+        self._result: asyncio.Future[tuple[float, TickDumps]] | None = None
         self.rows: dict[str, tuple[Any, dict[str, Any]]] = {}
 
     def watched(self) -> list[str]:
@@ -55,7 +58,7 @@ class SessionUpdatesHub:
 
     async def tick(
         self, tick: float, read: Callable[[list[str]], Awaitable[TickDumps]]
-    ) -> TickDumps:
+    ) -> tuple[float, TickDumps]:
         """
         Return this tick's payloads, reading them once for all members.
 
@@ -63,8 +66,10 @@ class SessionUpdatesHub:
             waking for it, e.g. ``3600.0``.
         :param read: Reads the payloads for a list of watched ids. Called by
             the first member to reach the tick, in that member's task.
-        :returns: ``{session_id: payload or None}`` for every id watched when
-            the read started; ``None`` marks a row the user can't read.
+        :returns: When the read started (monotonic), so a member can tell it
+            from data it read itself afterwards, and ``{session_id: payload or
+            None}`` for every id watched then; ``None`` marks a row the user
+            can't read.
         :raises Exception: Whatever the read raised, for every member.
         """
         while True:
@@ -78,6 +83,7 @@ class SessionUpdatesHub:
                 # The member that started this read went away; read here instead.
             result = asyncio.get_running_loop().create_future()
             self._tick, self._result = tick, result
+            started = time.monotonic()
             try:
                 dumps = await read(self.watched())
             except asyncio.CancelledError:
@@ -88,8 +94,8 @@ class SessionUpdatesHub:
                 # Members waiting on it re-raise it; don't warn when none are.
                 result.exception()
                 raise
-            result.set_result(dumps)
-            return dumps
+            result.set_result((started, dumps))
+            return started, dumps
 
 
 # Keyed by (user discovery key, admin view, event loop): a hub's tick result is
@@ -127,15 +133,16 @@ def join_hub(
     return hub, leave
 
 
-async def wait_for_tick(interval: float) -> float:
+async def wait_for_tick(interval: float, origin: float) -> float:
     """
-    Sleep until the next tick, which every socket on this process shares.
+    Sleep until the next tick that falls on *origin* plus whole intervals.
 
     :param interval: Seconds between ticks, e.g. ``4.0``.
-    :returns: The tick's scheduled monotonic time, the same for every socket
-        waking for it.
+    :param origin: Monotonic time the ticks are phased from, e.g. a hub's
+        :attr:`SessionUpdatesHub.origin`, shared by every socket waking with it.
+    :returns: The tick's scheduled monotonic time.
     """
     now = time.monotonic()
-    tick = (math.floor(now / interval) + 1) * interval
+    tick = origin + (math.floor((now - origin) / interval) + 1) * interval
     await asyncio.sleep(tick - now)
     return tick

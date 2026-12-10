@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from typing import Any
 
@@ -142,6 +143,14 @@ def _next_changed(ws: Any, session_id: str, timeout: float = 5.0) -> dict[str, A
 
 def _watch(ws: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
     ws.send_text(json.dumps({"type": "watch", "session_ids": ids}))
+    deadline = time.monotonic() + 10
+    while True:
+        frame = receive_json_before(ws, deadline)
+        if frame["type"] == "snapshot":
+            return {item["id"]: item for item in frame["items"]}
+
+
+def _recv_until_snapshot(ws: Any) -> dict[str, dict[str, Any]]:
     deadline = time.monotonic() + 10
     while True:
         frame = receive_json_before(ws, deadline)
@@ -399,31 +408,47 @@ def test_rows_shared_with_the_user_keep_the_full_read(
 
 
 @pytest.mark.parametrize(
-    "source",
-    ["blocked_on", "read_state", "pending_input", "pending_prompt", "child_status", "liveness"],
+    ("source", "field", "expected"),
+    [
+        ("blocked_on", "blocked_on", "permission prompt"),
+        ("read_state", "viewer_unread", True),
+        ("pending_input", "status", "running"),
+        ("pending_prompt", "pending_elicitations_count", 1),
+        ("child_status", "status", "running"),
+        ("liveness", "runner_online", False),
+    ],
 )
 def test_each_in_memory_input_moves_its_row(
-    app: FastAPI, stores, liveness_state, fast_rescan: None, source: str
+    app: FastAPI,
+    stores,
+    liveness_state,
+    fast_rescan: None,
+    source: str,
+    field: str,
+    expected: object,
 ) -> None:
     conversation_store = stores[0]
     session_id = _seed(stores, title="watched", runner_id="runner-1")
     child = conversation_store.create_conversation(
         kind="sub_agent", title="coder:c", parent_conversation_id=session_id, agent_id=_AGENT
     )
-    cleanup: list[Any] = []
+    cache = sessions_routes._session_status_cache
+    cleanup: list[Any] = [lambda: cache.pop(session_id, None), lambda: cache.pop(child.id, None)]
     try:
         with TestClient(app).websocket_connect(
             "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
         ) as ws:
-            before = _watch(ws, [session_id])[session_id]
+            _watch(ws, [session_id])
+            if source == "blocked_on":
+                # A running row first, so only the parked reason moves below.
+                cache[session_id] = "running"
+                assert _next_changed(ws, session_id)["status"] == "running"
             _frames(ws, _TICK_S * 4)
             if source == "blocked_on":
-                sessions_routes._session_status_cache[session_id] = "running"
                 sessions_routes._session_blocked_on_cache[session_id] = "permission prompt"
-                cleanup += [
-                    lambda: sessions_routes._session_status_cache.pop(session_id, None),
-                    lambda: sessions_routes._session_blocked_on_cache.pop(session_id, None),
-                ]
+                cleanup.append(
+                    lambda: sessions_routes._session_blocked_on_cache.pop(session_id, None)
+                )
             elif source == "read_state":
                 sessions_routes._set_read_state(ALICE, session_id, 123, True)
                 cleanup.append(lambda: sessions_routes._prune_session_read_state(session_id))
@@ -442,15 +467,14 @@ def test_each_in_memory_input_moves_its_row(
                     )
                 )
             elif source == "child_status":
-                sessions_routes._session_status_cache[child.id] = "running"
-                cleanup.append(lambda: sessions_routes._session_status_cache.pop(child.id, None))
+                cache[child.id] = "running"
             else:
                 liveness_state[session_id] = SessionLiveness(runner_online=False, host_online=True)
             after = _next_changed(ws, session_id)
     finally:
         for undo in cleanup:
             undo()
-    assert after != before
+    assert after[field] == expected
 
 
 def test_usage_only_writes_send_nothing(app: FastAPI, stores, fast_rescan: None) -> None:
@@ -502,6 +526,80 @@ def test_state_that_moves_while_a_row_is_built_is_built_again(
             assert _next_changed(ws, session_id)["status"] == "idle"
     finally:
         sessions_routes._session_status_cache.pop(session_id, None)
+
+
+def test_a_shared_tick_never_rolls_back_a_newer_snapshot(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch
+) -> None:
+    """A shared read that began before a socket's snapshot can't send it older rows.
+
+    Socket B snapshots while socket A leads a tick read. The row changes
+    between the two reads, so B's snapshot is newer than the shared result
+    B's ticker then receives for that same tick.
+    """
+    conversation_store, _, permission_store = stores
+    watched = _seed(stores, title="old")
+    other = _seed(stores, title="other")
+    ticks = {"n": 0}
+
+    async def manual_tick(interval: float, origin: float) -> float:
+        seen = ticks["n"]
+        while ticks["n"] == seen:
+            await asyncio.sleep(0.005)
+        return float(ticks["n"])
+
+    monkeypatch.setattr(routes_core, "wait_for_tick", manual_tick)
+    snapshot_entered, release_snapshot = threading.Event(), threading.Event()
+    tick_entered, release_tick = threading.Event(), threading.Event()
+    armed = {"snapshot": False, "tick": False}
+    original_grants = permission_store.list_for_sessions
+    original_rows = conversation_store.get_conversations_for_list
+
+    def gated_grants(ids: list[str], **kwargs: Any) -> Any:
+        # B's snapshot reads only the watched row; the shared tick reads both.
+        if armed["snapshot"] and ids == [watched]:
+            armed["snapshot"] = False
+            snapshot_entered.set()
+            assert release_snapshot.wait(10)
+        return original_grants(ids, **kwargs)
+
+    def gated_rows(ids: list[str]) -> Any:
+        rows = original_rows(ids)
+        if armed["tick"]:
+            armed["tick"] = False
+            tick_entered.set()
+            assert release_tick.wait(10)
+        return rows
+
+    monkeypatch.setattr(permission_store, "list_for_sessions", gated_grants)
+    monkeypatch.setattr(conversation_store, "get_conversations_for_list", gated_rows)
+    with (
+        TestClient(app) as client,
+        client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as a,
+        client.websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as b,
+    ):
+        _watch(a, [watched, other])
+        armed["snapshot"] = True
+        b.send_text(json.dumps({"type": "watch", "session_ids": [watched]}))
+        assert snapshot_entered.wait(5)
+        armed["tick"] = True
+        ticks["n"] += 1  # A leads this tick; B's ticker waits behind B's snapshot
+        assert tick_entered.wait(5)
+        conversation_store.update_conversation(watched, title="new")
+        release_snapshot.set()
+        snapshot = _recv_until_snapshot(b)
+        assert snapshot[watched]["title"] == "new"
+        release_tick.set()
+        settled = _frames(b, 0.5)
+        ticks["n"] += 1
+        assert _next_changed(a, watched)["title"] == "new"
+        settled += _frames(b, 0.5)
+    rows = [item for frame in settled if frame["type"] == "changed" for item in frame["items"]]
+    assert [item["title"] for item in rows] == []
 
 
 # ── sharing: one read per user and tick, never across users or views ────
@@ -614,6 +712,21 @@ async def test_hub_leaves_the_registry_with_its_last_member() -> None:
     assert _hubs_for("solo") == []
 
 
+async def test_ticks_are_phased_from_each_hubs_start() -> None:
+    """One user's sockets share a phase; different users' ticks stay spread out."""
+    first = session_updates_hub.SessionUpdatesHub()
+    await asyncio.sleep(0.03)
+    second = session_updates_hub.SessionUpdatesHub()
+    interval = 0.1
+    ticks = [
+        await session_updates_hub.wait_for_tick(interval, first.origin),
+        await session_updates_hub.wait_for_tick(interval, second.origin),
+    ]
+    for tick, hub in zip(ticks, (first, second), strict=True):
+        assert round((tick - hub.origin) / interval, 6).is_integer()
+    assert abs(((ticks[1] - ticks[0]) % interval) - 0.03) < 0.02
+
+
 async def test_members_share_one_read_in_the_callers_task() -> None:
     hub = session_updates_hub.SessionUpdatesHub()
     gate = asyncio.Event()
@@ -629,7 +742,8 @@ async def test_members_share_one_read_in_the_callers_task() -> None:
     second = asyncio.create_task(hub.tick(1.0, read))
     await asyncio.sleep(0)
     gate.set()
-    assert await first == await second == {"a": {"id": "a"}}
+    assert await first == await second
+    assert (await first)[1] == {"a": {"id": "a"}}
     # One read, run by the first member's own task: the hub has no task.
     assert readers == [first]
 
@@ -651,7 +765,7 @@ async def test_a_member_rereads_when_the_reading_member_goes_away() -> None:
     follower = asyncio.create_task(hub.tick(2.0, read))
     await asyncio.sleep(0)
     leader.cancel()
-    assert await follower == {"a": {"n": 2}}
+    assert (await follower)[1] == {"a": {"n": 2}}
     assert calls == [0, 1]
     with pytest.raises(asyncio.CancelledError):
         await leader

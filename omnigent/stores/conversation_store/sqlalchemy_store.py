@@ -405,10 +405,7 @@ def _to_conversation(
                 if meta and meta.inference_snapshot is not None
                 else None
             ),
-            # NULL → None; a stored JSON array (e.g. ``"[]"`` or
-            # ``'["--foo"]'``) decodes back to a list. ``"[]"`` is a
-            # non-empty, truthy string, so an explicitly-empty arg list
-            # round-trips as ``[]`` and stays distinct from NULL/None.
+            # NULL → None; a stored "[]" decodes to [] and stays distinct from None.
             "terminal_launch_args": (
                 json.loads(meta.terminal_launch_args)
                 if meta and meta.terminal_launch_args is not None
