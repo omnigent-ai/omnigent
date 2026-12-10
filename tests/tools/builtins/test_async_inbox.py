@@ -225,8 +225,8 @@ def test_cancel_async_schema_uses_handle_id(
     cancel_tool: SysCancelAsyncTool,
 ) -> None:
     """
-    Schema declares a single required ``handle_id`` string and
-    rejects extras.
+    Schema declares a required ``handle_id`` string, lists the legacy
+    ``task_id`` alias, and rejects extras.
 
     The parameter rename from ``task_id`` (parent) to ``handle_id``
     is the one place the schema differs — pin it. A regression
@@ -238,7 +238,7 @@ def test_cancel_async_schema_uses_handle_id(
     schema = cancel_tool.get_schema()["function"]["parameters"]
     assert schema["required"] == ["handle_id"]
     assert schema["additionalProperties"] is False
-    assert set(schema["properties"].keys()) == {"handle_id"}
+    assert set(schema["properties"].keys()) == {"handle_id", "task_id"}
     handle_desc = schema["properties"]["handle_id"]["description"]
     assert "handle_id" in handle_desc
     assert "task_id field" not in handle_desc

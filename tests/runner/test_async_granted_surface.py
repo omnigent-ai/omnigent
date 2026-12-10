@@ -7,11 +7,12 @@ import json
 from typing import Any
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
-from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 from omnigent.runner import tool_dispatch
-from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.spec.types import AgentSpec, ExecutorSpec, SharePolicy, ToolsConfig
 
 pytestmark = pytest.mark.asyncio
 
@@ -207,6 +208,121 @@ async def test_native_harness_refuses_sys_os_tools_on_every_path(
     assert tasks == {}
     await asyncio.sleep(0)
     assert executed == []
+
+
+@pytest.mark.parametrize("with_spec", [False, True])
+async def test_session_create_unknown_arguments_have_no_server_side_effects(
+    with_spec: bool,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"id": "conv_parent"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await tool_dispatch.execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps({"args": "the child brief", "mesage": "typo"}),
+                agent_spec=AgentSpec(spec_version=1, spawn=True) if with_spec else None,
+                conversation_id="conv_parent",
+                server_client=client,
+            )
+        )
+
+    assert requests == []
+    assert "mesage" in result["error"]
+    assert "accepted" in result["error"].lower() and "args" in result["error"]
+
+
+@pytest.mark.parametrize("spawn", [False, True])
+@pytest.mark.parametrize("harness", ["claude-sdk", "codex-native"])
+async def test_system_tool_argument_keys_match_each_advertised_schema(
+    monkeypatch: pytest.MonkeyPatch, spawn: bool, harness: str
+) -> None:
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", Mock)
+    spec = AgentSpec(
+        spec_version=1,
+        spawn=spawn,
+        timers=True,
+        agent_session_sharing=SharePolicy.PUBLIC,
+        terminals={"shell": TerminalEnvSpec()},
+        tools=ToolsConfig(agents=["worker"] if spawn else []),
+        sub_agents=[AgentSpec(spec_version=1, name="worker")] if spawn else [],
+    )
+    manager = tool_dispatch.ToolManager(spec, os_env_schema_only=True)
+    try:
+        schemas = {s["function"]["name"]: s["function"] for s in manager.get_tool_schemas()}
+    finally:
+        manager.shutdown()
+    if harness == "codex-native":
+        schemas = {s["name"]: s for s in tool_dispatch.build_native_relay_tool_schemas(spec)}
+
+    checked = 0
+    for name, schema in schemas.items():
+        if not name.startswith("sys_"):
+            continue
+        parameters = schema["parameters"]
+        # The key gate must leave value validation to the existing handlers.
+        for key in parameters.get("properties", {}):
+            assert (
+                tool_dispatch._ungranted_tool_reason(name, spec, harness, {key: None}) is None
+            ), (name, key)
+        if parameters.get("additionalProperties") is False:
+            checked += 1
+            result = json.loads(
+                await tool_dispatch.execute_tool(
+                    tool_name=name,
+                    arguments=json.dumps({"unexpected_field": "value must not be echoed"}),
+                    agent_spec=spec,
+                    effective_harness=harness,
+                )
+            )
+            assert "unexpected_field" in result["error"], name
+            assert "value must not be echoed" not in result["error"], name
+            for key in parameters.get("properties", {}):
+                assert key in result["error"], (name, key)
+    assert checked > 0
+
+
+@pytest.mark.parametrize(
+    "extra_schema",
+    [
+        {},
+        {"additionalProperties": True},
+        {"additionalProperties": {"type": "string"}},
+        {"additionalProperties": False, "patternProperties": {"^extra_": {}}},
+    ],
+)
+async def test_schema_allowed_additional_keys_are_preserved(extra_schema: dict[str, Any]) -> None:
+    assert (
+        tool_dispatch._unknown_tool_argument_reason(
+            "sys_example",
+            {"extra_key": "allowed"},
+            {"properties": {"message": {}}, **extra_schema},
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("id_key", ["handle_id", "task_id"])
+async def test_cancel_async_accepts_canonical_and_legacy_handle_keys(id_key: str) -> None:
+    task = asyncio.create_task(asyncio.sleep(0, result="done"))
+    cancel_event = asyncio.Event()
+    try:
+        output = await tool_dispatch.execute_tool(
+            tool_name="sys_cancel_async",
+            arguments=json.dumps({id_key: "handle_example"}),
+            agent_spec=AgentSpec(spec_version=1),
+            session_async_tasks={"handle_example": (task, cancel_event)},
+        )
+        assert json.loads(output) == {"cancelled": True, "handle_id": "handle_example"}
+        assert cancel_event.is_set()
+    finally:
+        await task
 
 
 async def test_granted_tool_names_cached_per_spec_instance() -> None:
