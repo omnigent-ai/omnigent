@@ -937,6 +937,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "qwen": "HARNESS_QWEN_MODEL",
     },
     background_title_generators={
+        "antigravity-native": BackgroundTitleGeneratorSpec(
+            "omnigent.runner.background_titles.antigravity_native:generate_background_title"
+        ),
         "claude-sdk": BackgroundTitleGeneratorSpec(
             "omnigent.runner.background_titles.sdk:generate_background_title"
         ),
