@@ -18,6 +18,11 @@ import {
 import { FactoryAvatar } from "./FactoryAvatar";
 import { personName } from "./factoryTicketLabels";
 
+function ownerDisplay(user: string, viewerId: string | null): string {
+  const name = personName(user);
+  return user === viewerId ? `${name} (you)` : name;
+}
+
 export function FactoryTicketOwner({
   projectId,
   ticket,
@@ -56,7 +61,7 @@ export function FactoryTicketOwner({
   const conflict = reloadRequired.data !== null;
   const owner = ticket.owner_id;
   const ownerName = owner ? personName(owner) : "Unassigned";
-  const ownerLabel = owner && owner === viewerId ? `${ownerName} (you)` : ownerName;
+  const ownerLabel = owner ? ownerDisplay(owner, viewerId) : ownerName;
   return (
     <>
       <dt className="text-muted-foreground">Owner</dt>
@@ -123,7 +128,7 @@ export function FactoryTicketOwner({
                       variant={user === owner ? "secondary" : "ghost"}
                       size="sm"
                       className="w-full justify-start"
-                      aria-label={`${personName(user)}${user === viewerId ? " (you)" : ""} ${user}`}
+                      aria-label={`${ownerDisplay(user, viewerId)} ${user}`}
                       disabled={write.isPending || stale || conflict || user === owner}
                       onClick={() =>
                         write.mutate(
@@ -134,10 +139,7 @@ export function FactoryTicketOwner({
                     >
                       <FactoryAvatar name={personName(user)} colorKey={user} />
                       <span className="flex min-w-0 flex-col items-start">
-                        <span className="max-w-full truncate">
-                          {personName(user)}
-                          {user === viewerId ? " (you)" : ""}
-                        </span>
+                        <span className="max-w-full truncate">{ownerDisplay(user, viewerId)}</span>
                         <span className="max-w-full truncate text-xs text-muted-foreground">
                           {user}
                         </span>
