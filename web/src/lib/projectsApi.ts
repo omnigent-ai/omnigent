@@ -85,6 +85,8 @@ export interface Project {
   updated_at?: number | null;
   /** Stored default session settings; `{}` when the project has none. */
   config?: ProjectConfig;
+  /** True when another user owns this Factory project and has shared it with the caller. */
+  shared?: boolean;
 }
 
 interface ProjectListResponse {
