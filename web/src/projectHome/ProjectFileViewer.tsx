@@ -1,7 +1,6 @@
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
-import { ApiError } from "@/lib/sessionsApi";
 import { FileViewer } from "@/shell/FileViewer";
 import { ProjectFileScopeContext, projectFileScopeId } from "./projectFileViewerScope";
 import { saveProjectFileDraft } from "./projectFileDrafts";
@@ -396,10 +395,6 @@ function ProjectFileDialog({
     (dirty: boolean) => setDirtyDocument(dirty ? documentKey : null),
     [documentKey],
   );
-  useEffect(() => {
-    if (file.error instanceof ApiError && [403, 404].includes(file.error.status))
-      saveProjectFileDraft(projectId, fileId, null, owner);
-  }, [file.error, projectId, fileId, owner]);
   const writePending =
     useIsMutating({
       mutationKey: [...factoryKeys.file(projectId, fileId), "write"],

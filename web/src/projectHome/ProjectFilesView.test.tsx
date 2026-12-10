@@ -861,13 +861,24 @@ describe("Factory files", () => {
       expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep this edit");
       expect(screen.getByLabelText("File comment")).toHaveValue("Keep this new comment");
 
-      metadataFailure = 403;
-      await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
-      expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
-      expect(screen.getByRole("heading", { name: "File" })).toBeInTheDocument();
-      expect(screen.queryByRole("heading", { name: "Design notes" })).toBeNull();
-      expect(screen.queryByLabelText("Edit file comment")).toBeNull();
-      expect(screen.queryByLabelText("File comment")).toBeNull();
+      const refuseAndRecover = async (status: number) => {
+        metadataFailure = status;
+        await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          status === 403 ? "Access removed" : "Temporary failure",
+        );
+        expect(screen.getByRole("heading", { name: "File" })).toBeInTheDocument();
+        expect(screen.queryByRole("heading", { name: "Design notes" })).toBeNull();
+        expect(screen.queryByLabelText("Edit file comment")).toBeNull();
+        expect(screen.queryByLabelText("File comment")).toBeNull();
+        metadataFailure = null;
+        fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+        await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep this edit");
+        expect(screen.getByLabelText("File comment")).toHaveValue("Keep this new comment");
+      };
+      await refuseAndRecover(403);
+      await refuseAndRecover(404);
     },
   );
 
@@ -1314,6 +1325,7 @@ describe("Factory files", () => {
     "insecure",
     "refresh-source",
     "refresh-rich",
+    "existing-highlight",
   ] as const)(
     "keeps a newly selected range while the previous comment post finishes (reopen=%s)",
     async (reopen) => {
@@ -1341,7 +1353,15 @@ describe("Factory files", () => {
           submitted = JSON.parse(init.body as string);
           return pending;
         }
-        return json(page(saved ? [saved] : []));
+        return json(
+          page(
+            saved
+              ? [saved]
+              : reopen === "existing-highlight"
+                ? [{ ...comment, start_index: 8, end_index: 17, anchor_content: "checklist" }]
+                : [],
+          ),
+        );
       });
       const client = show(
         <ProjectFileViewer
@@ -1352,7 +1372,14 @@ describe("Factory files", () => {
           onDeleted={() => {}}
         />,
       );
-      let text = await screen.findByText(documentText);
+      let text =
+        reopen === "existing-highlight"
+          ? await waitFor(() => {
+              const paragraph = screen.getByRole("dialog").querySelector(".tiptap p");
+              expect(paragraph).toHaveTextContent(documentText);
+              return paragraph as HTMLElement;
+            })
+          : await screen.findByText(documentText);
       const selectRange = (start: number, end: number) => {
         const range = document.createRange();
         const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
@@ -1386,6 +1413,28 @@ describe("Factory files", () => {
         fireEvent.mouseDown(add);
       };
       // A refresh must remap or detach live draft/reply highlights without losing their text.
+      if (reopen === "existing-highlight") {
+        selectRange(0, 7);
+        fireEvent.change(screen.getByLabelText("File comment"), {
+          target: { value: "Keep the original passage" },
+        });
+        const highlight = screen
+          .getByRole("dialog")
+          .querySelector('.tiptap [data-comment-id="comment"]');
+        expect(highlight).not.toBeNull();
+        fireEvent.click(highlight!);
+        expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original passage");
+        fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+        await waitFor(() => expect(submitted.body).toBe("Keep the original passage"));
+        expect(submitted).toMatchObject({
+          start_index: 0,
+          end_index: 7,
+          anchor_content: "Release",
+        });
+        saved = { ...comment, ...submitted, id: "new-comment" };
+        await act(async () => finish(json(saved)));
+        return;
+      }
       if (refresh) {
         const createRange = document.createRange.bind(document);
         vi.spyOn(document, "createRange").mockImplementation(() => {
@@ -1655,7 +1704,7 @@ describe("Factory files", () => {
       await waitFor(() => expect(screen.queryByText(/Draft is unanchored/)).toBeNull());
       expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
       fireEvent.click(screen.getByText("First"));
-      expect(screen.getByText(/Comment on selected range \(0–2\)/)).toBeInTheDocument();
+      expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
     },
   );
 
@@ -2105,9 +2154,9 @@ describe("Factory files", () => {
     );
     expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("File comment"), {
-      target: { value: "Discard after access loss" },
+      target: { value: "Keep after access loss" },
     });
-    expect(screen.getByLabelText("File comment")).toHaveValue("Discard after access loss");
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep after access loss");
     metadataDenied = true;
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
     expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
@@ -2117,7 +2166,7 @@ describe("Factory files", () => {
     metadataDenied = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
     expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
-    expect(screen.getByLabelText("File comment")).toHaveValue("");
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep after access loss");
   });
 
   it("keeps cached file details when metadata remains readable after a missing download", async () => {

@@ -70,6 +70,9 @@ export function useWriteFileContent(conversationId: string) {
   const queryClient = useQueryClient();
   const project = useProjectFileScope(conversationId);
   return useMutation({
+    mutationKey: project
+      ? [...factoryKeys.file(project.projectId, project.file.id), "write"]
+      : undefined,
     mutationFn: ({ path, content }: { path: string; content: string }) => {
       void queryClient.cancelQueries({
         queryKey: project

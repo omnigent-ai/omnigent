@@ -1231,6 +1231,9 @@ function FileViewerBody({
         );
         if (comment) nextSelection = { ...selection, comment_id: comment.id };
       }
+      // Reading another comment must not move an unsent draft's anchor.
+      if (project && pendingBodyRef.current && nextSelection?.comment_id)
+        nextSelection = selectionRef.current;
       setActiveSelection(nextSelection);
       if (project && pendingBodyRef.current)
         saveDraft({ body: pendingBodyRef.current, selection: nextSelection });
