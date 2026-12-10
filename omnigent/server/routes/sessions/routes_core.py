@@ -1292,6 +1292,8 @@ def register_core_routes(
             startup=getattr(request.app.state, "startup_inputs", None),
             held_runner_id=held_runner_id,
             registration_timeout_s=registration_timeout_s,
+            host_store=host_store_for_managed,
+            sandbox_config=sandbox_config,
         )
 
     async def _withdraw_managed_launch(request: Request, session_id: str, claim: str) -> None:
