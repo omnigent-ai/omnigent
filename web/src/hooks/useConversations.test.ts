@@ -3809,6 +3809,49 @@ describe("useBulkStopSessions", () => {
     ]);
   });
 
+  it("deletes a session only after its queued bulk archive of it", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const steps: [string, string][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split(/[/?]/)[0] ?? "";
+      const step =
+        init?.method === "PATCH" ? "archive" : init?.method === "DELETE" ? "delete" : "post";
+      steps.push([id, step]);
+      if (step !== "archive")
+        return Promise.resolve(mockResponse({ queued: false, deleted: true }));
+      return new Promise((resolve) => {
+        held.push(() => resolve(mockResponse(conversation({ id, archived: true, updated_at: 1 }))));
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const both = renderHook(
+      () => ({ archive: useBulkArchiveConversations(), remove: useBulkDeleteConversations() }),
+      { wrapper },
+    );
+    both.result.current.archive.mutate({ ids, archived: true });
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    both.result.current.remove.mutate({ ids: ["conv_8"] });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held archive in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await waitFor(() => expect(both.result.current.remove.isIdle).toBe(false));
+    await waitFor(() =>
+      expect(both.result.current.archive.isPending || both.result.current.remove.isPending).toBe(
+        false,
+      ),
+    );
+    const order = steps.filter(([id]) => id === "conv_8").map(([, step]) => step);
+    expect(order.indexOf("archive")).toBeLessThan(order.indexOf("delete"));
+  });
+
   it("throws with failed ids when some stops fail", async () => {
     fetchMock
       .mockResolvedValueOnce(mockResponse({ queued: false }))
