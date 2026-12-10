@@ -889,6 +889,21 @@ def test_claimed_completion_frame_emits_no_spurious_parent_card() -> None:
             },
             True,
         ),
+        (
+            {
+                "title": "Run mcp_omnigent_sys_session_get_info",
+                "name": "mcp_omnigent_sys_session_get_info",
+            },
+            True,
+        ),
+        (
+            {
+                "title": "MCP Tool sys_session_get_info",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "omnigent", "ToolName": "sys_session_get_info"},
+            },
+            True,
+        ),
         ({"title": "GitHub comments", "rawInput": {"tool": "github__list_comments"}}, False),
         ({"title": "shell: git status", "rawInput": {"command": "git status"}}, False),
     ],

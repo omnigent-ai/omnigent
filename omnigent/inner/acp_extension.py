@@ -40,9 +40,14 @@ and vendor-specific tool-gating hooks.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from omnigent.inner.acp_subagents import AcpSubAgentSource
+
+if TYPE_CHECKING:
+    from omnigent.inner.acp_executor import AcpAgentConfig
 
 
 @dataclass(frozen=True)
@@ -55,10 +60,27 @@ class AcpExtension:
     :param subagent_sources: Dialects that recognize this vendor's sub-agent
         lifecycle reporting (see :mod:`omnigent.inner.acp_subagents`). Empty —
         the default — means the executor does no sub-agent scanning at all.
+    :param configure: Adjusts the agent config before the executor is built, e.g.
+        to resolve the vendor's credentials into ``spawn_env`` or wrap the command.
+    :param system_prompt_meta: Given the ``initialize`` result and the system
+        prompt, returns the ``session/new`` ``_meta`` that carries the prompt, or
+        ``None`` to fold it into the first user turn as usual.
+    :param delegate_fs_writes: Whether to offer ``fs.writeTextFile`` when file
+        access is delegated. Some agents switch edits to whole-file writes when
+        it is offered.
+    :param turn_error_text: Given an ``agent_message_chunk`` text, returns an error
+        message when the agent reports a failed turn as message text instead of
+        a JSON-RPC error, else ``None``.
     """
 
     name: str
     subagent_sources: tuple[AcpSubAgentSource, ...] = field(default=())
+    configure: Callable[[AcpAgentConfig], AcpAgentConfig] | None = None
+    system_prompt_meta: Callable[[Mapping[str, object], str], dict[str, object] | None] | None = (
+        None
+    )
+    delegate_fs_writes: bool = True
+    turn_error_text: Callable[[str], str | None] | None = None
 
     @property
     def surfaces_subagents(self) -> bool:

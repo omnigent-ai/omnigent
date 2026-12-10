@@ -1,0 +1,92 @@
+"""Antigravity (``agy acp``) behavior for the generic ACP executor.
+
+Google's Antigravity CLI serves ACP on stdio. This package holds only what differs
+from a protocol-only ACP agent; the composed :data:`ANTIGRAVITY_ACP_EXTENSION` is
+injected by :mod:`omnigent.inner.antigravity_acp.harness`.
+
+- Credentials come from the same Gemini setup as ``antigravity-native``: a Gemini
+  API key or gateway, or a Databricks profile served through the local Unity
+  Gateway proxy. Without one, agy uses its own Google sign-in (``agy acp --login``).
+- The Omnigent system prompt goes in ``session/new`` ``_meta`` when agy advertises
+  ``agentCapabilities._meta.antigravity.systemPrompt.append``.
+- File writes are not delegated: offering them makes agy replace its diff edits
+  with whole-file writes.
+- agy ends a failed turn normally and writes the error as message text; that text
+  becomes a turn error.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import shlex
+from collections.abc import Mapping
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner.acp_executor import AcpAgentConfig
+from omnigent.inner.acp_extension import AcpExtension
+
+GOOGLE_SIGN_IN_METHOD = "oauth-personal"
+API_KEY_METHOD = "gemini-api-key"
+_EXECUTOR_ERROR_PREFIX = "⚠ agent executor error:"
+
+
+def configure_antigravity_acp(config: AcpAgentConfig) -> AcpAgentConfig:
+    """Resolve the Gemini credential and auth method for one ``agy acp`` process.
+
+    :param config: The generic config built from the ``HARNESS_ACP_*`` env.
+    :returns: The config with agy's environment, auth method and, for a
+        Databricks profile, the command wrapped in the Unity Gateway proxy.
+    :raises OmnigentError: When the configured Gemini provider is unusable.
+    """
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+    from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
+
+    env = {**config.spawn_env, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    try:
+        credentials = resolve_antigravity_credentials()
+    except OmnigentError as exc:
+        raise OmnigentError(
+            exc.message + " Run omni setup on the host to repair the Gemini configuration.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        ) from None
+    if credentials is None:
+        return dataclasses.replace(config, spawn_env=env, auth_method_id=GOOGLE_SIGN_IN_METHOD)
+    env.update(credentials.environment())
+    argv = wrap_agy_gateway_launch(shlex.split(config.command), env)
+    return dataclasses.replace(
+        config,
+        command=shlex.join(argv),
+        spawn_env=env,
+        auth_method_id=API_KEY_METHOD,
+        model=config.model or credentials.model,
+    )
+
+
+def antigravity_system_prompt_meta(
+    initialize_result: Mapping[str, object], system_prompt: str
+) -> dict[str, object] | None:
+    """Return the ``session/new`` ``_meta`` that appends *system_prompt*, if supported."""
+    capabilities = initialize_result.get("agentCapabilities")
+    meta = capabilities.get("_meta") if isinstance(capabilities, dict) else None
+    vendor = meta.get("antigravity") if isinstance(meta, dict) else None
+    prompt = vendor.get("systemPrompt") if isinstance(vendor, dict) else None
+    if not isinstance(prompt, dict) or prompt.get("append") is not True:
+        return None
+    return {"antigravity": {"systemPrompt": {"append": system_prompt}}}
+
+
+def antigravity_turn_error(text: str) -> str | None:
+    """Return agy's error message when a message chunk reports a failed turn."""
+    stripped = text.strip()
+    return stripped if stripped.startswith(_EXECUTOR_ERROR_PREFIX) else None
+
+
+ANTIGRAVITY_ACP_EXTENSION = AcpExtension(
+    name="antigravity",
+    configure=configure_antigravity_acp,
+    system_prompt_meta=antigravity_system_prompt_meta,
+    delegate_fs_writes=False,
+    turn_error_text=antigravity_turn_error,
+)
+
+__all__ = ["ANTIGRAVITY_ACP_EXTENSION"]
