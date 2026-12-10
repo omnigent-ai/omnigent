@@ -1361,7 +1361,7 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
 async def test_list_card_query_budget_is_constant(
     board: Any, db_uri: str, count: int, access_mode: str
 ) -> None:
-    """Guards the cold permission and page-size query budget on the actual list route."""
+    """Guards cold permission and page-size budgets after one-time schema discovery."""
     from omnigent.db.utils import now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import LEVEL_OWNER, SharingMode
@@ -1375,6 +1375,7 @@ async def test_list_card_query_budget_is_constant(
     user = AS_ALICE if access_mode == "direct" else AS_BOB
     if access_mode == "restricted":
         board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    await board.request("GET", "?limit=100", user=user)
     with recorded_statements(db_uri) as baseline:
         await board.request("GET", "?limit=100", user=user)
     sessions = SqlAlchemyConversationStore(db_uri)
@@ -1420,7 +1421,7 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 8, "project": 12, "restricted": 15}[access_mode], selects(observed)
+    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
     assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
