@@ -132,7 +132,7 @@ _ROUTE_SLUG = "system.ai.gpt-6-1-sol"
 
 
 def _listed_catalog() -> dict[str, Any]:  # type: ignore[explicit-any]
-    return _catalog(slug=_LISTED_SLUG, context_window=500000)
+    return _catalog(slug=_LISTED_SLUG, context_window=500000, effective_context_window_percent=95)
 
 
 def test_a_route_spelling_gets_the_entry_listed_under_its_catalog_name() -> None:
@@ -142,10 +142,14 @@ def test_a_route_spelling_gets_the_entry_listed_under_its_catalog_name() -> None
 
     assert aliased is not None
     assert aliased["models"][:2] == catalog["models"]
-    alias = aliased["models"][2]
+    source, alias = catalog["models"][1], aliased["models"][2]
     assert alias["slug"] == _ROUTE_SLUG
     assert alias["context_window"] == 500000
-    assert alias["base_instructions"] == "You are Codex..."
+    assert alias["effective_context_window_percent"] == 95
+    replaced = {"slug", "visibility", "availability_nux", "upgrade"}
+    assert {key: value for key, value in alias.items() if key not in replaced} == {
+        key: value for key, value in source.items() if key not in replaced
+    }
     # Hidden so the picker keeps one row for the model.
     assert alias["visibility"] == "hide"
     assert alias["availability_nux"] is None
@@ -212,12 +216,14 @@ def test_the_launch_catalog_is_read_through_the_launch_command(
 
 
 @pytest.mark.parametrize(
-    ("model", "returncode", "stdout"),
+    ("model", "returncode", "stdout", "error"),
     [
-        ("databricks-gpt-6-1-sol", 0, json.dumps(_listed_catalog())),
-        (_ROUTE_SLUG, 1, json.dumps(_listed_catalog())),
-        (_ROUTE_SLUG, 0, "not json"),
-        (_ROUTE_SLUG, 0, json.dumps(_catalog())),
+        ("databricks-gpt-6-1-sol", 0, json.dumps(_listed_catalog()), None),
+        (_ROUTE_SLUG, 1, json.dumps(_listed_catalog()), None),
+        (_ROUTE_SLUG, 0, "not json", None),
+        (_ROUTE_SLUG, 0, json.dumps(_catalog()), None),
+        (_ROUTE_SLUG, 0, "", codex_executor.subprocess.TimeoutExpired("/bin/codex", 10.0)),
+        (_ROUTE_SLUG, 0, "", FileNotFoundError("/bin/codex")),
     ],
 )
 def test_no_launch_catalog_is_written_without_an_alias(
@@ -226,6 +232,7 @@ def test_no_launch_catalog_is_written_without_an_alias(
     model: str,
     returncode: int,
     stdout: str,
+    error: Exception | None,
 ) -> None:
     calls: list[list[str]] = []
 
@@ -239,6 +246,8 @@ def test_no_launch_catalog_is_written_without_an_alias(
     def _run(argv: list[str], **kwargs: object) -> _Completed:
         del kwargs
         calls.append(argv)
+        if error is not None:
+            raise error
         return _Completed()
 
     monkeypatch.setattr(codex_executor.subprocess, "run", _run)
@@ -251,6 +260,26 @@ def test_no_launch_catalog_is_written_without_an_alias(
     assert list(tmp_path.iterdir()) == []
     # Only a Unity Catalog id pays for the probe.
     assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
+
+
+def test_an_unwritable_launch_catalog_leaves_codex_on_its_own_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Completed:
+        returncode = 0
+        stderr = ""
+        stdout = json.dumps(_listed_catalog())
+
+    monkeypatch.setattr(codex_executor.subprocess, "run", lambda *args, **kwargs: _Completed())
+
+    missing_home = tmp_path / "missing"
+    path = write_launch_model_catalog(
+        missing_home, _ROUTE_SLUG, command=["/bin/codex"], env={}, cwd=tmp_path
+    )
+
+    assert path is None
+    assert not missing_home.exists()
 
 
 def test_write_is_skipped_without_a_codex_binary(tmp_path: Path) -> None:

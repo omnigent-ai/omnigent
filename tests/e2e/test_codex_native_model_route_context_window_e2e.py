@@ -112,6 +112,7 @@ async def test_route_spelling_uses_the_context_window_its_provider_lists(
         app_server.listen_url = f"ws://127.0.0.1:{probe.getsockname()[1]}"
     client: CodexAppServerClient | None = None
     windows: list[object] = []
+    turn_outcome: object = None
     try:
         await app_server.start()
         client = client_for_transport(app_server.listen_url, client_name="omnigent-e2e")
@@ -130,6 +131,7 @@ async def test_route_spelling_uses_the_context_window_its_provider_lists(
                 if event.get("method") == "thread/tokenUsage/updated":
                     windows.append(event["params"]["tokenUsage"].get("modelContextWindow"))
                 if event.get("method") in {"turn/completed", "turn/failed"}:
+                    turn_outcome = event.get("method")
                     break
     finally:
         if client is not None:
@@ -140,6 +142,8 @@ async def test_route_spelling_uses_the_context_window_its_provider_lists(
         provider.server_close()
         provider_thread.join(timeout=5)
 
+    assert turn_outcome == "turn/completed", app_server.recent_stderr
+    assert provider.requests, "the turn never reached the loopback provider"
     percent = listed.get("effective_context_window_percent", 100)
     assert windows and windows[-1] == _LISTED_WINDOW * percent // 100, (
         f"Codex reported context windows {windows!r} for {_ROUTE_SLUG}; "
