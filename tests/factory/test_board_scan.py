@@ -138,7 +138,18 @@ async def test_due_wait_reaches_its_setter_once_across_scanner_restarts(scan_boa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["gone", "changed", "readded", "malformed", "old-origin", "labels", "capped"]
+    "case",
+    [
+        "gone",
+        "changed",
+        "readded",
+        "malformed",
+        "old-origin",
+        "labels",
+        "capped",
+        "recent-origin-old-baseline",
+        "timezone-less",
+    ],
 )
 async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
     scan_board, case, caplog
@@ -150,9 +161,14 @@ async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
     lead = board.lead(project)
     role = board.role(project, "Engineer")
     ticket = _ticket(board, project, role)
+    if case == "recent-origin-old-baseline":
+        for _ in range(21):
+            board.comment(project, ticket["id"], "Still looking", by=role.active_session_id)
     until = datetime.fromtimestamp(clock(), UTC).isoformat() + " Inspect the logs"
     if case == "malformed":
         until = "tomorrow Inspect the logs"
+    elif case == "timezone-less":
+        until = datetime.fromtimestamp(clock(), UTC).replace(tzinfo=None).isoformat() + " Wait"
     tickets.update_ticket(
         board.factory,
         board.agent(project, role.active_session_id),
@@ -204,17 +220,21 @@ async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
     wakes = _reminders(board, project, ticket)
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None
-    if case in {"changed", "malformed", "capped"}:
+    if case in {"changed", "malformed", "timezone-less", "capped"}:
         assert wakes == []
         assert any(label["key"] == "waiting" for label in stored.labels)
         if case == "changed":
             assert any(label.get("value") == replacement for label in stored.labels)
         if case == "capped":
             assert "unwritten waits=1" in caplog.text
+        if case in {"malformed", "timezone-less"}:
+            assert "invalid waits=1" in caplog.text
         return
     assert len(wakes) == 1
     assert ticket_store.notification_singleton_recipient(wakes[0]) == (
-        lead if case in {"gone", "old-origin"} else role.active_session_id
+        lead
+        if case in {"gone", "old-origin", "recent-origin-old-baseline"}
+        else role.active_session_id
     )
     if case == "labels":
         assert {"key": "unrelated", "value": "keep"} in stored.labels
@@ -228,6 +248,60 @@ async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
         clock.now += 61
         await board.worker._board_scan.maybe_scan(leased=False)
         assert len({event.id for event in _reminders(board, project, ticket)}) == 2
+
+
+@pytest.mark.asyncio
+async def test_finished_only_board_scans_waits_without_an_invalid_active_page(scan_board, caplog):
+    # A one-column board has no active stage to seek after its finished page.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=None,
+        moves={},
+        document={
+            "stages": [{"id": "done", "name": "Done", "is_complete": True, "outcome": "done"}]
+        },
+    )
+    ticket = _ticket(board, project, role, stage_id="done")
+    tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": datetime.fromtimestamp(clock(), UTC).isoformat()}],
+    )
+    for _ in range(2):
+        await board.worker._board_scan.maybe_scan(leased=False)
+        clock.now += 61
+    assert len(_reminders(board, project, ticket)) == 1
+    assert "deferred project" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("project_minutes", "override", "age", "expected"),
+    [(2, -1, 121, 1), (60, -1, 1801, 0), (60, 2, 121, 1), (2, 60, 1801, 0)],
+)
+async def test_stage_threshold_uses_project_fallback_and_valid_overrides(
+    scan_board, project_minutes, override, age, expected
+):
+    # Both sides of thirty minutes expose a fallback that silently ignores project settings.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    SqlAlchemyProjectStore(board.db_uri).update(
+        project.id,
+        user_id=OWNER,
+        config={
+            "reliability": {"stall_minutes": project_minutes, "stage_minutes": {"open": override}}
+        },
+    )
+    clock.now += age
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(_reminders(board, project, ticket)) == expected
 
 
 @pytest.mark.asyncio

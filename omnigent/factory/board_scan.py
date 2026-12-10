@@ -55,6 +55,7 @@ def parse_wait(ticket: Ticket) -> tuple[str, float, str] | None:
         when, _, note = raw.strip().partition(" ")
         try:
             parsed = datetime.fromisoformat(when)
+            # Never guess the setter's timezone; retain ambiguous waits for correction.
             if parsed.tzinfo is not None:
                 return raw, parsed.timestamp(), note.strip()
         except (ValueError, OverflowError):
@@ -66,6 +67,7 @@ def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     """Identify a proven transition into this wait within the bounded activity window."""
     if any(event.payload_unreadable for event in events):
         return None
+    # Without the earlier label snapshot in these twenty events, use the router fallback.
     known = False
     previous = None
     origin = None
@@ -179,6 +181,13 @@ class BoardScan:
                 return
             thresholds = settings.get("stage_minutes")
             thresholds = thresholds if isinstance(thresholds, dict) else {}
+            stall_minutes = settings.get("stall_minutes", 30)
+            if (
+                not isinstance(stall_minutes, (int, float))
+                or isinstance(stall_minutes, bool)
+                or not stall_minutes > 0
+            ):
+                stall_minutes = 30
             board = project_stages(factory_settings(project.config)).stages
             stages = {
                 stage.id: stage.name
@@ -198,13 +207,14 @@ class BoardScan:
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
             attempts = deferred = untriageable = unwritten_waits = 0
+            invalid_waits = 0
             unreadable_tickets: list[int | None] = []
             active_attempted = router_loaded = False
             router_session = None
             resume_after = after
             for page_index in range(6):
                 finished = page_index == 0
-                if not finished and attempts >= 10:
+                if not finished and (not scan_stages or attempts >= 10):
                     break
                 if finished and not finished_stages:
                     continue
@@ -219,6 +229,11 @@ class BoardScan:
                 if not finished and not ceiling and page.items:
                     first = page.items[0]
                     ceiling = f"{first.created_at}:{first.id}"
+                invalid_waits += sum(
+                    any(label["key"] == "waiting" for label in ticket.labels)
+                    and parse_wait(ticket) is None
+                    for ticket in page.items
+                )
                 candidates = [
                     ticket
                     for ticket in page.items
@@ -338,14 +353,14 @@ class BoardScan:
                     minutes = (
                         triage_minutes
                         if triage
-                        else thresholds.get(ticket.stage_id, settings.get("stall_minutes", 30))
+                        else thresholds.get(ticket.stage_id, stall_minutes)
                     )
                     minutes = (
                         minutes
                         if isinstance(minutes, (int, float))
                         and not isinstance(minutes, bool)
                         and minutes > 0
-                        else 30
+                        else stall_minutes
                     )
                     age = self._clock() - genuine.created_at
                     if (
@@ -388,17 +403,26 @@ class BoardScan:
             if attempts >= 10 and active_attempted:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
-            if after is not None or deferred or untriageable or unwritten_waits or unreadable_tickets:
+            if (
+                after is not None
+                or deferred
+                or untriageable
+                or unwritten_waits
+                or unreadable_tickets
+                or invalid_waits
+            ):
                 _logger.warning(
                     "Board stall scan project %s deferred work: "
                     "more tickets=%s, system windows=%d, "
-                    "untriageable tickets=%d, unwritten waits=%d, unreadable tickets=%s",
+                    "untriageable tickets=%d, unwritten waits=%d, "
+                    "unreadable tickets=%s, invalid waits=%d",
                     project_id,
                     after is not None,
                     deferred,
                     untriageable,
                     unwritten_waits,
                     unreadable_tickets,
+                    invalid_waits,
                 )
 
     @staticmethod
