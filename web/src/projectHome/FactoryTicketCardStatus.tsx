@@ -227,13 +227,7 @@ export function cardActivity(status: TicketCardStatus, now: number): CardActivit
  * The card's top-right mark for its linked sessions: a spinner while one works, an hourglass
  * when they've gone quiet, or a dashed circle when the board can't tell.
  */
-export function TicketCardActivity({
-  status,
-  className,
-}: {
-  status: TicketCardStatus | null | undefined;
-  className?: string;
-}) {
+export function TicketCardActivity({ status }: { status: TicketCardStatus | null | undefined }) {
   const { enabled } = useCardStatus();
   const now = useContext(CardStatusClock);
   if (!enabled || !status) return null;
@@ -251,10 +245,7 @@ export function TicketCardActivity({
             aria-label={label}
             data-testid="factory-card-activity"
             data-activity={activity.kind}
-            className={cn(
-              "mt-1 inline-flex size-4 shrink-0 items-center justify-center",
-              className,
-            )}
+            className="mt-1 inline-flex size-4 shrink-0 items-center justify-center"
           >
             {activity.kind === "running" ? (
               <RunningDot className="size-3.5" />
