@@ -38,6 +38,7 @@ import {
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getProject } from "@/lib/projectsApi";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
@@ -566,6 +567,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
     showProjectName: factoryProject != null,
+    projectReadOnly: isFactoryRoleSession(activeSession) || isFactoryRoleSession(activeConv),
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
     canShare,
@@ -3851,6 +3853,7 @@ function AppShellImpl() {
                     projectName={header.projectName}
                     projectIcon={header.projectIcon}
                     showProjectName={header.showProjectName}
+                    projectReadOnly={header.projectReadOnly}
                     titleLinkTo={header.titleLinkTo}
                     pageTitle={
                       projectHomeName !== null ? (

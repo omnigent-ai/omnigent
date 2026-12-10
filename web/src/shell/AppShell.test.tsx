@@ -1029,6 +1029,22 @@ describe("AppShell header", () => {
     async (permissionLevel) => {
       const projectId = "0123456789abcdef0123456789abcdef";
       let projectName = "Example Factory";
+      const projectReads: string[] = [];
+      if (permissionLevel === 3) {
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(
+            input instanceof Request ? input.url : String(input),
+            location.origin,
+          ).pathname;
+          if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
+          projectReads.push(path);
+          return Promise.resolve(Response.json({ id: projectId, name: projectName, config: {} }));
+        });
+        onTestFinished(() => {
+          vi.stubGlobal("fetch", originalFetch);
+        });
+      }
       const projectsMock = vi.mocked(useProjects);
       projectsMock.mockImplementation(
         () =>
@@ -1070,7 +1086,7 @@ describe("AppShell header", () => {
           client.setQueryData(factoryKeys.identities(projectId), {
             data: [{ id: "orchestrator", name: "Lead" }],
           });
-          if (permissionLevel !== 4)
+          if (permissionLevel === 1)
             client.setQueryData(["projects", "by-id", projectId], {
               id: projectId,
               name: projectName,
@@ -1079,13 +1095,16 @@ describe("AppShell header", () => {
         },
       });
       const breadcrumb = screen.getByRole("navigation", { name: "Conversation" });
-      expect(within(breadcrumb).getByText("Example Factory")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(within(breadcrumb).getByText("Example Factory")).toBeInTheDocument(),
+      );
+      if (permissionLevel === 3) expect(projectReads).toHaveLength(1);
       if (permissionLevel === 4)
         expect(within(breadcrumb).getByTestId("project-icon")).toHaveTextContent("🚀");
       else expect(screen.getByLabelText(`Project: ${projectName}`)).toHaveClass("opacity-100");
       expect(breadcrumb).toHaveTextContent("Example Factory/Lead");
-      if (permissionLevel === 4)
-        expect(screen.getByTestId("header-project-tag")).toHaveTextContent("Example Factory");
+      expect(screen.queryByTestId("header-project-tag")).not.toBeInTheDocument();
+      expect(within(breadcrumb).getByText("Example Factory").closest("button, a")).toBeNull();
 
       projectName = "Renamed Factory";
       if (permissionLevel !== 4)
@@ -1119,7 +1138,9 @@ describe("AppShell header", () => {
       await act(() =>
         shell.queryClient.setQueryData(factoryKeys.settings(projectId), { enabled: false }),
       );
-      expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument();
+      await waitFor(() =>
+        expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
+      );
     },
   );
 

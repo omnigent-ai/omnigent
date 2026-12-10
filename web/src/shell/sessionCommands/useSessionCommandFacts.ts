@@ -19,6 +19,7 @@ import { PIN_WRITE_MUTATION_KEY, PROJECT_LABEL_KEY } from "@/lib/sessionListCach
 import { isInMutedProject, isSessionMuted, useMutedProjects } from "@/lib/sessionMute";
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { isSessionStoppable } from "@/lib/sessionStop";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { PinCapacityContext } from "@/lib/sidebarConfig";
 
 import { useCommandContext } from "../commandContext";
@@ -68,6 +69,7 @@ export function useSessionCommandFacts(
       // As the row decides it, so a family pinned through its leader reads as pinned.
       pinned: isSessionPinned(conversation, new Set(pinnedRows?.map((row) => row.id))),
       indentedSibling: isIndentedSibling(conversation),
+      factoryRole: isFactoryRoleSession(conversation),
       atPinCapacity,
       pinSaving,
       unread: readState.unseen && (!active || readState.explicitlyUnread),

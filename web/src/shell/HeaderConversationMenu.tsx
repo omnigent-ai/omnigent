@@ -51,6 +51,7 @@ import {
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
+import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { exportSessionTranscript } from "@/lib/sessionsApi";
@@ -98,6 +99,7 @@ interface HeaderConversationMenuProps {
   conversation: Conversation;
   workingDirectory?: string | null;
   currentProject: string | null;
+  projectReadOnly?: boolean;
   canShare: boolean;
   canFork: boolean;
   forkDisabledReason?: string;
@@ -121,6 +123,7 @@ export function HeaderConversationMenu({
   conversation,
   workingDirectory = conversation.workspace,
   currentProject,
+  projectReadOnly = false,
   canShare,
   canFork,
   forkDisabledReason,
@@ -146,6 +149,7 @@ export function HeaderConversationMenu({
   // Pin writes don't overlap, so Pin/Unpin is disabled while one is saving.
   const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
   const moveToProject = useMoveToProject();
+  const canMoveProject = !projectReadOnly && !isFactoryRoleSession(conversation);
   const archive = useArchiveConversation();
   const archivePrompt = useArchivePrompt();
   const deleteConversation = useStopAndDeleteConversation();
@@ -202,6 +206,7 @@ export function HeaderConversationMenu({
   };
 
   const handleProjectSelect = (project: string) => {
+    if (!canMoveProject) return;
     closeMenu();
     moveToProject.mutate({ id: conversation.id, project });
   };
@@ -484,7 +489,8 @@ export function HeaderConversationMenu({
       {/* Move to project is also reachable on desktop via the breadcrumb's
           folder tag (HeaderProjectTag); on mobile the native shells hide the
           breadcrumb, so this menu is the sole entry point. */}
-      {!isIndentedSibling(conversation) &&
+      {canMoveProject &&
+        !isIndentedSibling(conversation) &&
         (isMobile ? (
           // Mobile has no room for a side flyout, so this item swaps the menu body
           // to the project picker in place (see the `projectPickerOpen` branch).
@@ -589,7 +595,7 @@ export function HeaderConversationMenu({
           {isMobile && !projectPickerOpen && (
             <SessionMenuHeader title={label} workingDirectory={workingDirectory} />
           )}
-          {projectPickerOpen ? (
+          {projectPickerOpen && canMoveProject ? (
             <>
               <DropdownMenuItem
                 data-testid="header-project-picker-back"

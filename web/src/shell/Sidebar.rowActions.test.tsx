@@ -1536,6 +1536,17 @@ describe("pinned row project flyout", () => {
 });
 
 describe("two-step move menu", () => {
+  it.each([false, true])(
+    "does not offer project filing for a Factory role (mobile=%s)",
+    (mobile) => {
+      mocks.isMobile = mobile;
+      mockConversations([{ ...CONV, labels: { "omnigent.project_identity_id": "reviewer-role" } }]);
+      renderSidebar(undefined, serverInfo({ sibling_sessions: true, session_nest_moves: true }));
+      fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+      expect(screen.queryByTestId("move-to-project")).not.toBeInTheDocument();
+      expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();
+    },
+  );
   it.each([false, true])("offers searchable Projects and Nests (mobile=%s)", async (mobile) => {
     mocks.isMobile = mobile;
     mocks.projects = ["Sprint 42"];

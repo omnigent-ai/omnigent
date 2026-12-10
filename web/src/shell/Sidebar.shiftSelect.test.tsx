@@ -455,6 +455,21 @@ describe("Sidebar shift-click selection", () => {
     expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual(["a0", "a4"]);
   });
 
+  it("does not file a mixed selection containing a Factory role", () => {
+    mockConversations([
+      conv("role", { labels: { "omnigent.project_identity_id": "reviewer-role" } }),
+      conv("ordinary"),
+    ]);
+    renderSidebar();
+    fireEvent.click(screen.getByTestId("toggle-selection-mode"));
+    fireEvent.click(screen.getByRole("link", { name: "role" }));
+    fireEvent.click(screen.getByRole("link", { name: "ordinary" }));
+    expect(screen.getByTestId("bulk-move-to-project")).toBeDisabled();
+    expect(bulkMoveMock.mutate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("link", { name: "role" }));
+    expect(screen.getByTestId("bulk-move-to-project")).not.toBeDisabled();
+  });
+
   it("keeps a folder's listed rows when older sessions are bulk-moved into it", async () => {
     projectsMock.push("Alpha");
     const alpha = Array.from({ length: 6 }, (_, i) =>

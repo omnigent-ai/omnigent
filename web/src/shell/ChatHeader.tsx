@@ -201,6 +201,8 @@ interface ChatHeaderProps {
   projectIcon?: string | null;
   /** Show the authorized Factory name before its Lead's session title. */
   showProjectName?: boolean;
+  /** Factory role sessions keep their project assignment. */
+  projectReadOnly?: boolean;
   /**
    * Route the title links to (the parent session, when inside a sub-agent),
    * making the title a way back out. ``undefined`` renders it as plain text.
@@ -386,6 +388,7 @@ export function ChatHeader({
   projectName,
   projectIcon,
   showProjectName = false,
+  projectReadOnly = false,
   titleLinkTo,
   pageTitle,
   pageActions,
@@ -577,6 +580,7 @@ export function ChatHeader({
         conversation={actionConversation}
         workingDirectory={workingDirectory}
         currentProject={projectName}
+        projectReadOnly={projectReadOnly}
         canShare={canShare}
         canFork={canFork}
         forkDisabledReason={forkDisabledReason}
@@ -614,6 +618,7 @@ export function ChatHeader({
       </div>
     ) : !pending &&
       !isMobile &&
+      !projectReadOnly &&
       actionConversation &&
       !isChildSession &&
       !isIndentedSibling(actionConversation) ? (
@@ -621,7 +626,6 @@ export function ChatHeader({
         conversationId={actionConversation.id}
         projectName={projectName}
         projectIcon={projectIcon}
-        showProjectName={showProjectName}
       />
     ) : null;
   // Click-to-rename on the breadcrumb title, same gating as the folder tag:

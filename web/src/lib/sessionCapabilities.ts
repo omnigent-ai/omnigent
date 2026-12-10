@@ -108,6 +108,11 @@ export function supportsEffortControl(
 
 type LabelSource = { labels?: Record<string, string | null> | null } | null | undefined;
 
+/** Factory role sessions retain the project assigned to their role. */
+export function isFactoryRoleSession(session: LabelSource): boolean {
+  return !!session?.labels?.["omnigent.project_identity_id"]?.trim();
+}
+
 /**
  * Resolve a structural read-only reason from session labels.
  *

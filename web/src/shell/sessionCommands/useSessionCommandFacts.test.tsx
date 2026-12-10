@@ -45,6 +45,17 @@ function Providers({ children }: { children: ReactNode }) {
 afterEach(clearSessionMuteState);
 
 describe("useSessionCommandFacts", () => {
+  it("marks Factory role sessions for the shared command availability gate", () => {
+    const { result } = renderHook(
+      () =>
+        useSessionCommandFacts({
+          ...filed,
+          labels: { "omnigent.project_identity_id": "reviewer-role" },
+        }),
+      { wrapper: Providers },
+    );
+    expect(result.current?.factoryRole).toBe(true);
+  });
   it("follows its project being muted and unmuted, apart from the session's own mute", () => {
     const { result } = renderHook(() => useSessionCommandFacts(filed), { wrapper: Providers });
     expect(result.current).toMatchObject({ muted: false, mutedByProject: false });
