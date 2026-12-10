@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
 import weakref
@@ -122,6 +123,7 @@ _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
 
 # Serializes same-session policy-engine builds: each build seeds declared label initial
 # values with a read-then-write that can overwrite a value an evaluation already updated.
+# Evaluations' store writes take it too (see _write_policy_state_serialized).
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _policy_engine_build_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
@@ -146,11 +148,11 @@ def _policy_engine_build_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
-async def _build_policy_engine_serialized(
+async def _build_policy_engine_serialized[T](
     session_id: str,
-    build: Callable[..., PolicyEngine],
+    build: Callable[..., T],
     *args: Any,
-) -> PolicyEngine:
+) -> T:
     """
     Run ``build`` on a worker thread while holding the session's build lock.
 
@@ -161,10 +163,10 @@ async def _build_policy_engine_serialized(
     :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
     :param build: Synchronous engine factory, e.g. the handler's ``_build_engine``.
     :param args: Positional arguments for ``build``.
-    :returns: The built :class:`PolicyEngine`.
+    :returns: ``build``'s result, e.g. the built :class:`PolicyEngine`.
     """
 
-    async def locked_build() -> PolicyEngine:
+    async def locked_build() -> T:
         async with _policy_engine_build_lock(session_id):
             return await asyncio.to_thread(build, *args)
 
@@ -173,6 +175,26 @@ async def _build_policy_engine_serialized(
     # an unretrieved task exception.
     task.add_done_callback(lambda done: done.cancelled() or done.exception())
     return await asyncio.shield(task)
+
+
+async def _write_policy_state_serialized(
+    session_id: str,
+    write: Callable[..., None],
+    *args: Any,
+) -> None:
+    """
+    Run an evaluation's label and session-state writes on a worker thread, under the build lock.
+
+    Off the event loop the writes no longer hold back every other request. Holding the
+    session's build lock keeps the order they had on the loop: a later same-session write
+    or build waits until this one commits, so writes land in the order evaluations made
+    them and a later build reads the committed state.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :param write: Synchronous store write, e.g. one the engine passes to its ``run_writes``.
+    :param args: Positional arguments for ``write``.
+    """
+    await _build_policy_engine_serialized(session_id, write, *args)
 
 
 def _no_policy_allow_body(
@@ -1064,6 +1086,8 @@ def register_hooks_routes(
 
         # The build makes several synchronous store reads.
         engine = await _build_policy_engine_serialized(session_id, _build_engine, conv)
+        # The evaluation's store writes run off the event loop, under the build lock.
+        run_writes = functools.partial(_write_policy_state_serialized, session_id)
         # Use the turn-initiating human's identity (persisted at forward time)
         # so per-user policies gate on the correct actor even when the HTTP
         # caller is the runner's service-account credential.  Falls back to
@@ -1080,7 +1104,7 @@ def register_hooks_routes(
         ctx = _build_evaluation_context(
             phase, data, event, actor=_build_actor(turn_actor or user_id)
         )
-        result = await engine.evaluate(ctx, read_only=is_read_only)
+        result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1120,7 +1144,9 @@ def register_hooks_routes(
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
                     engine = await _build_policy_engine_serialized(session_id, _build_engine)
-                    result = await engine.evaluate(ctx, read_only=is_read_only)
+                    result = await engine.evaluate(
+                        ctx, read_only=is_read_only, run_writes=run_writes
+                    )
                     if result.action == PolicyAction.ASK and phase in (
                         Phase.TOOL_CALL,
                         Phase.LLM_REQUEST,
@@ -1189,7 +1215,9 @@ def register_hooks_routes(
                 # below with the rebuilt engine and updated result.
 
         if result.set_labels and not is_read_only:
-            engine.apply_label_writes(result.set_labels)
+            await _write_policy_state_serialized(
+                session_id, engine.apply_label_writes, result.set_labels
+            )
 
         resp_body: dict[str, Any] = {
             "result": _PHASE_TO_PROTO_ACTION.get(result.action, "POLICY_ACTION_UNSPECIFIED"),
