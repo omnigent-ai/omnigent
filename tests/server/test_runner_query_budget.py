@@ -1,4 +1,4 @@
-"""With delivery off, idle runners stay quiet and cancelled-input drains stay slow."""
+"""Recovery stays quiet with delivery off and takes one bounded pass with it on."""
 
 from __future__ import annotations
 
@@ -8,13 +8,18 @@ import logging
 import math
 import os
 import re
+import time
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities.conversation import Conversation, MessageData, NewConversationItem
 from omnigent.runner import create_runner_app
@@ -39,11 +44,11 @@ from tests.e2e.conftest import mock_llm_server_url as mock_llm_server_url
 from tests.server.helpers import build_agent_bundle
 from tests.server.integration.test_runner_tunnel_route import _connect_route, _send_hello
 
-# The scan backs off to 30 seconds (startup_inputs.py:879); catch its initial repeats.
+# A short observation includes initial recovery; the long idle row proves it stops.
 _STEADY_SECONDS = 2.0
-# startup_inputs.py:988–990 waits five seconds while off, or 0.25 seconds while on.
+# Cancelled sessions keep the same five-second wait with either gate state.
 _CANCELLED_OFF_POLL_SECONDS = 5.0
-_CANCELLED_ON_POLL_SECONDS = 0.25
+_CANCELLED_ON_POLL_SECONDS = 5.0
 # sqlalchemy_store.py:1590–1597 reads conversation, metadata and labels; :3310 adds inputs.
 _READS_PER_DRAIN_PASS = 4
 # Read metadata, conversations, and labels for the binding list and batch refresh.
@@ -88,7 +93,31 @@ def _counts(statements: list[str]) -> dict[str, int]:
     return {"reads": len(statements) - writes - controls, "writes": writes, "controls": controls}
 
 
+@contextmanager
+def _recovery_queries(store: SqlAlchemyConversationStore) -> Iterator[list[tuple[float, str]]]:
+    """Observe named recovery reads separately from a saved session's own drain."""
+    queries: list[tuple[float, str]] = []
+
+    def record(_connection, _cursor, statement, _parameters, _context, _many):
+        name = current_query_name() or ""
+        if statement.lstrip().upper().startswith("SELECT") and name.rsplit(".", 1)[-1] in {
+            "list_conversations_by_runner_id",
+            "sessions_with_pending_inputs",
+        }:
+            queries.append((time.monotonic(), statement))
+
+    engines = list(dict.fromkeys([store._engine, store._conv_engine]))
+    for engine in engines:
+        sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield queries
+    finally:
+        for engine in engines:
+            sa.event.remove(engine, "before_cursor_execute", record)
+
+
 def _statement_shape(statement: str) -> str:
+    statement = re.sub(r"%\([^)]+\)s", "?", statement)
     statement = re.sub(r"'(?:''|[^'])*'|\b\d+(?:\.\d+)?\b", "?", statement)
     statement = re.sub(r"\?(?:\s*,\s*\?)+", "?", statement)
     return " ".join(statement.split())
@@ -119,7 +148,7 @@ def _create_cancelled_input(app: FastAPI, *, agent_id: str, runner_id: str) -> C
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "runner_count,idle_session_count,features,cancelled_drain,expect_polling",
+    "runner_count,idle_session_count,features,cancelled_drain,delivery_enabled",
     [
         pytest.param(n, m, flags, cancelled, False, id=f"{n}-{m}-{name}")
         for n, m in [(1, 0), (1, 50), (10, 0), (10, 50)]
@@ -141,12 +170,12 @@ async def test_idle_runner_query_budget(
     idle_session_count: int,
     features: str,
     cancelled_drain: bool,
-    expect_polling: bool,
+    delivery_enabled: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     app = budget_app
     assert not app.state.feature_flags.enabled(Feature.FACTORY)
-    assert app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY) == expect_polling
+    assert app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY) == delivery_enabled
     assert app.state.feature_flags.enabled(Feature.HOST_SAVED_INPUT_SCAN) == (
         "-host_saved_input_scan" not in features
     )
@@ -225,15 +254,16 @@ async def test_idle_runner_query_budget(
                         timeout_s=budget(5),
                         interval_s=0.01,
                     )
+            if cancelled_drain and delivery_enabled:
+                # Measure the stopped drain after connection recovery has finished.
+                await poll_until_async(lambda: not inputs._runner_workers, timeout_s=10)
             steady_seconds = (
-                _CANCELLED_OFF_POLL_SECONDS + 1
-                if cancelled_drain and not expect_polling
-                else _STEADY_SECONDS
+                _CANCELLED_OFF_POLL_SECONDS + 1 if cancelled_drain else _STEADY_SECONDS
             )
             steady_start = len(observed)
             await asyncio.sleep(steady_seconds)
             steady = observed[steady_start:]
-        # list_conversations_by_runner_id rescans use ORDER BY id LIMIT; reconnect is unbounded.
+        # Ordered recovery pages are distinct from the connect hook's unpaged attachment.
         rescan_shapes = Counter(
             shape
             for sql in observed
@@ -248,7 +278,7 @@ async def test_idle_runner_query_budget(
             "idle_sessions": idle_session_count,
             "seconds": steady_seconds,
             "cancelled_poll_seconds": (
-                _CANCELLED_ON_POLL_SECONDS if expect_polling else _CANCELLED_OFF_POLL_SECONDS
+                _CANCELLED_ON_POLL_SECONDS if delivery_enabled else _CANCELLED_OFF_POLL_SECONDS
             )
             if cancelled_drain
             else None,
@@ -263,12 +293,12 @@ async def test_idle_runner_query_budget(
                 stream.write(json.dumps(result) + "\n")
         # This grid catches aggregate query growth that a review of one change can miss.
         assert result["steady"]["writes"] <= _STEADY_WRITE_BUDGET, result
-        assert bool(rescan_shapes) == expect_polling, result
-        if expect_polling:
-            # Aggregate positive controls observe enabled background reads, not the drain cadence.
+        assert bool(rescan_shapes) == delivery_enabled, result
+        if delivery_enabled and not cancelled_drain:
+            # The dedicated pass and long-idle rows bound recovery reads.
             return
         if cancelled_drain:
-            # Plain defaults prove other steady reads are zero, so these belong to the drain.
+            # The same budget catches rapid stopped-session polling in either flag state.
             assert (
                 _READS_PER_DRAIN_PASS
                 <= result["steady"]["reads"]
@@ -357,15 +387,20 @@ async def test_saved_delivery_enabled_load_baseline(
         for index, conv in enumerate(queued):
             await env.save(conv, f"baseline-saved-input-{index}")
         try:
-            with recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql:
+            with (
+                recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql,
+                _recovery_queries(env.store) as recovery_queries,
+            ):
                 started = asyncio.get_running_loop().time()
                 for runner in runners:
                     await runner.connect()
                 await asyncio.sleep(max(0.0, started + 10 - asyncio.get_running_loop().time()))
                 first = sql.copy()
                 steady_started = len(sql)
+                recovery_started = len(recovery_queries)
                 await asyncio.sleep(60)
                 steady = sql[steady_started:]
+                idle_recovery = recovery_queries[recovery_started:]
             requests = await env.requests()
             result = {
                 "runners": 10,
@@ -377,6 +412,7 @@ async def test_saved_delivery_enabled_load_baseline(
                 "idle": _counts(steady),
                 "llm_requests": len(requests),
                 "receipt_timeout_seconds": startup_inputs._RECEIPT_TIMEOUT_S,
+                "idle_recovery_reads": len(idle_recovery),
             }
             print("SAVED_LOAD_BASELINE " + json.dumps(result), flush=True)
             record_property("saved_delivery_load", json.dumps(result))
@@ -385,7 +421,305 @@ async def test_saved_delivery_enabled_load_baseline(
                     stream.write(json.dumps(result) + "\n")
             assert len(requests) == 2, result
             assert result["startup"]["reads"] > 0, result
-            assert result["idle"]["reads"] > 0, result
+            assert result["idle_recovery_reads"] == 0, result
         finally:
             for runner in runners:
                 await runner.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(45)
+@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["slow-5s-retry"])
+async def test_runner_recovery_retries_transient_pending_read(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A real driver fault must not strand saved work until the next runner connection.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.session()
+        text = "Deliver this saved input after the database recovers."
+        await env.save(conv, text)
+        attempts: list[float] = []
+
+        def fail_first_batch(_connection, _cursor, statement, parameters, *_args):
+            query = (current_query_name() or "").rsplit(".", 1)[-1]
+            if query == "sessions_with_pending_inputs" and statement.lstrip().upper().startswith(
+                "SELECT"
+            ):
+                attempts.append(time.monotonic())
+                if len(attempts) == 1:
+                    raise sa.exc.OperationalError(
+                        statement,
+                        parameters,
+                        RuntimeError("Injected transient pending-read failure"),
+                    )
+
+        sa.event.listen(env.store._conv_engine, "before_cursor_execute", fail_first_batch)
+        try:
+            await env.connect()
+            await poll_until_async(
+                lambda: bool(attempts) and not env.app.state.session_inputs._runner_workers,
+                timeout_s=20,
+            )
+            assert len(attempts) == 2, attempts
+            assert attempts[1] - attempts[0] >= 5
+
+            async with asyncio.timeout(15):
+                while not any(text in json.dumps(row) for row in await env.requests()):
+                    await asyncio.sleep(0.05)
+            assert not env.app.state.session_inputs._runner_workers
+            print(
+                f"RECOVERY_TRANSIENT_READ attempts={len(attempts)} "
+                f"retry_seconds={attempts[1] - attempts[0]:.3f} delivered=True pass_ended=True",
+                flush=True,
+            )
+        finally:
+            sa.event.remove(env.store._conv_engine, "before_cursor_execute", fail_first_batch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", [""], ids=["200-sessions-one-pass"])
+async def test_runner_recovery_pass_reads_only_four_statements_per_page(
+    budget_app: FastAPI,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Observing a complete real pass catches both per-session reads and a repeating scan.
+    from omnigent.server.feature_flags import FeatureFlags
+
+    app = budget_app
+    runner_id = "page-bound-runner"
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
+    inputs = app.state.session_inputs
+    try:
+        await _send_hello(communicator, app.state.tunnel_registry, runner_id=runner_id)
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                for row in caplog.records
+            )
+        )
+        store = app.state.runner_router._conversation_store
+        for _ in range(200):
+            store.create_conversation(runner_id=runner_id, agent_id=generate_agent_id())
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+        with _recovery_queries(store) as queries:
+            inputs.runner_changed(app, runner_id)
+            worker = next(iter(inputs._runner_workers.values()))[1]
+            await poll_until_async(lambda: worker.done() or len(queries) > 28, timeout_s=10)
+            assert len(queries) <= 28, len(queries)
+            await asyncio.wait_for(asyncio.shield(worker), timeout=10)
+            completed = len(queries)
+            await asyncio.sleep(1)  # custom-lint: disable=sleep-then-assert -- No repeats.
+            assert len(queries) == completed
+        print(f"RECOVERY_PAGE_BOUND statements={completed} sessions=200 pages=7", flush=True)
+    finally:
+        await inputs.shutdown()
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await communicator.wait(timeout=5)
+        grace = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith(f"runner-disconnect-grace-{runner_id}")
+        ]
+        for task in grace:
+            task.cancel()
+        await asyncio.gather(*grace, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["50x200-at-15-per-second"])
+async def test_runner_recovery_connection_storm(
+    budget_app: FastAPI,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    record_property,
+) -> None:
+    # A burst of real tunnel connections exposes aggregate load that one pass cannot show.
+    # Fifty runners with 200 sessions each is a sizing assumption, not a production count.
+    app = budget_app
+    store = app.state.runner_router._conversation_store
+    setup_started = time.monotonic()
+    runner_ids = []
+    for index in range(50):
+        runner_id = f"storm-runner-{index}"
+        for _ in range(200):
+            conv = store.create_conversation(runner_id=runner_id)
+            store.set_session_live_status(conv.id, "idle")
+        runner_ids.append(runner_id)
+        if len(runner_ids) == 20 and (time.monotonic() - setup_started) * 2.5 > 180:
+            break  # Use 20 tunnels if projected setup for 10,000 sessions exceeds three minutes.
+    setup_seconds = time.monotonic() - setup_started
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    communicators = []
+    clients = []
+    server_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    )
+    try:
+        # Nothing is saved, so real runner apps need no harness processes.
+        for runner_id in runner_ids:
+            client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=create_runner_app(server_client=server_client)),
+                base_url="http://runner",
+            )
+            clients.append(client)
+            app.state.runner_router._clients[runner_id] = client
+        all_sql: list[tuple[float, str]] = []
+
+        def record(_connection, _cursor, statement, *_args):
+            if statement.lstrip().upper().startswith(("SELECT", "UPDATE", "INSERT", "DELETE")):
+                all_sql.append((time.monotonic(), statement))
+
+        engines = list(dict.fromkeys([store._engine, store._conv_engine]))
+        for engine in engines:
+            sa.event.listen(engine, "before_cursor_execute", record)
+        try:
+            with _recovery_queries(store) as recovery_queries:
+                started = time.monotonic()
+                for index, runner_id in enumerate(runner_ids):
+                    await asyncio.sleep(max(0, started + index / 15 - time.monotonic()))
+                    communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
+                    communicators.append(communicator)
+                    await _send_hello(communicator, app.state.tunnel_registry, runner_id=runner_id)
+                await poll_until_async(
+                    lambda: (
+                        sum(
+                            getattr(row, "event_name", None) == "runner_recovery"
+                            and row.attributes.get("outcome") == "completed"
+                            for row in caplog.records
+                        )
+                        == len(runner_ids)
+                    ),
+                    timeout_s=120,
+                )
+                await poll_until_async(
+                    lambda: not app.state.session_inputs._runner_workers, timeout_s=120
+                )
+                finished = time.monotonic()
+                recovery_count = len(recovery_queries)
+                await asyncio.sleep(2)  # custom-lint: disable=sleep-then-assert -- No repeats.
+                assert len(recovery_queries) == recovery_count
+            buckets = Counter(int(at - started) for at, _sql in all_sql if at <= finished)
+            result = {
+                "runners": len(runner_ids),
+                "sessions_per_runner": 200,
+                "target_connects_per_second": 15,
+                "setup_seconds": round(setup_seconds, 3),
+                "last_pass_seconds": round(finished - started, 3),
+                "peak_statements_per_second": max(buckets.values(), default=0),
+                "total_statements": sum(buckets.values()),
+                "named_recovery_reads_including_connect_attachment": recovery_count,
+                "all_passes_ended": True,
+                "repeated_recovery_reads": 0,
+            }
+            print("RECOVERY_STORM " + json.dumps(result), flush=True)
+            record_property("recovery_storm", json.dumps(result))
+            if output := os.environ.get("QUERY_BUDGET_MEASUREMENTS"):
+                with Path(output).open("a") as stream:
+                    stream.write(json.dumps(result) + "\n")
+        finally:
+            for engine in engines:
+                sa.event.remove(engine, "before_cursor_execute", record)
+    finally:
+        await app.state.session_inputs.shutdown()
+        relays = [handle.task for handle in sessions._runner_relay_tasks.values()]
+        for task in relays:
+            task.cancel()
+        await asyncio.gather(*relays, return_exceptions=True)
+        sessions._runner_relay_tasks.clear()
+        for communicator in communicators:
+            await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.gather(*(comm.wait(timeout=5) for comm in communicators))
+        grace = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith("runner-disconnect-grace-storm-runner-")
+        ]
+        for task in grace:
+            task.cancel()
+        await asyncio.gather(*grace, return_exceptions=True)
+        for client in clients:
+            await client.aclose()
+        await server_client.aclose()
+
+
+@pytest.mark.parametrize("history_count", [10000], ids=["indexed-pending-batch"])
+def test_pending_batch_query_plan(db_uri: str, history_count: int, record_property) -> None:
+    # A deep transcript can make a position-index plan expensive despite a tiny result.
+    from omnigent.db.db_models import workspace_scope
+
+    store = SqlAlchemyConversationStore(db_uri)
+    convs = [store.create_conversation() for _ in range(32)]
+    store.append(
+        convs[0].id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="history",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "History"}],
+                ),
+            )
+            for _ in range(history_count)
+        ],
+    )
+    store.append(
+        convs[0].id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=[]),
+                status="in_progress",
+            )
+        ],
+    )
+    with workspace_scope(1):
+        other = store.create_conversation(conversation_id=convs[1].id)
+        store.append(
+            other.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    data=MessageData(role="user", content=[]),
+                    status="incomplete",
+                )
+            ],
+        )
+    captured = []
+
+    def record(_connection, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith("SELECT DISTINCT"):
+            captured.append((statement, parameters))
+
+    sa.event.listen(store._conv_engine, "before_cursor_execute", record)
+    try:
+        assert store.sessions_with_pending_inputs([conv.id for conv in convs]) == [convs[0].id]
+    finally:
+        sa.event.remove(store._conv_engine, "before_cursor_execute", record)
+    assert len(captured) == 1
+    statement, parameters = captured[0]
+    assert "ORDER BY" not in statement.upper()
+    dialect = store._conv_engine.dialect.name
+    if dialect not in {"sqlite", "postgresql"}:
+        pytest.skip("The plan assertion covers SQLite and PostgreSQL.")
+    with store._conv_engine.connect() as connection:
+        connection.exec_driver_sql("ANALYZE conversation_items")
+        prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
+        plan = str(connection.exec_driver_sql(prefix + statement, parameters).all())
+    print(f"PENDING_BATCH_PLAN dialect={dialect} {plan}", flush=True)
+    record_property("pending_batch_plan", plan)
+    assert "ix_conversation_items_response_id" in plan or "pending_status" in plan
+    assert "ix_conversation_items_conversation_id_position" not in plan

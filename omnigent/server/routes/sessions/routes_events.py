@@ -127,6 +127,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
+from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
@@ -2046,7 +2047,10 @@ def register_events_routes(
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
-            if startup is not None and await startup.retry(session_id):
+            if startup is not None and (
+                await startup.retry(session_id)
+                or request.app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+            ):
                 await startup.deliver_pending(request.app, session_id)
                 return {**result, "queued": True}
             return result

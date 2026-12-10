@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import random
 import re
 import time
 import weakref
@@ -1013,7 +1014,7 @@ class ManagedStartupInputs:
         task.add_done_callback(remove_worker)
 
     def runner_changed(self, app: Any, runner_id: str) -> None:
-        """Recover saved turns in bounded pages while this replica owns the runner tunnel."""
+        """Recover saved turns in one paged pass for this runner connection."""
         key = (current_workspace_id(), runner_id)
         tunnels = app.state.tunnel_registry
         connection = tunnels.get(runner_id)
@@ -1030,9 +1031,9 @@ class ManagedStartupInputs:
             return
 
         async def serve() -> None:
+            await asyncio.sleep(random.uniform(0, 1))
             after = None
-            idle_delay = 0.25
-            scan_busy = False
+            attempts = 0
             while tunnels.get(runner_id) is connection and _feature_enabled(
                 app, Feature.SAVED_MESSAGE_DELIVERY
             ):
@@ -1042,29 +1043,53 @@ class ManagedStartupInputs:
                         runner_id,
                         limit=32,
                         after=after,
+                        label_keys=(STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL),
+                    )
+                    if not conversations:
+                        return
+                    if tunnels.get(runner_id) is not connection or not _feature_enabled(
+                        app, Feature.SAVED_MESSAGE_DELIVERY
+                    ):
+                        return
+                    pending = set(
+                        await asyncio.to_thread(
+                            self.conversations.sessions_with_pending_inputs,
+                            [conv.id for conv in conversations],
+                        )
                     )
                     for conv in conversations:
-                        if tunnels.get(runner_id) is not connection:
+                        if tunnels.get(runner_id) is not connection or not _feature_enabled(
+                            app, Feature.SAVED_MESSAGE_DELIVERY
+                        ):
                             return
                         if not self.drains_here(app, conv):
                             continue
-                        await restore_pending_inputs(self.conversations, conv.id)
-                        undelivered = await self.has_undelivered(conv.id)
-                        if not undelivered and await self._housekeeping(
-                            app, conv.id, probe_count=True
-                        ):
-                            undelivered = await self.has_undelivered(conv.id)
-                        if undelivered:
-                            scan_busy |= await self.deliver_pending(app, conv.id, conv)
-                    after = conversations[-1].id if len(conversations) == 32 else None
+                        if conv.id in pending:
+                            await restore_pending_inputs(self.conversations, conv.id)
+                            await self.deliver_pending(app, conv.id, conv)
+                        elif parse_automatic_expiry(
+                            conv.labels.get(EXPIRED_AUTOMATIC_LABEL)
+                        ).count:
+                            if await self._housekeeping(app, conv.id):
+                                # Housekeeping may have just saved a catch-up note.
+                                await self.deliver_pending(app, conv.id, conv)
+                    attempts = 0
+                    if len(conversations) < 32:
+                        return
+                    after = conversations[-1].id
                 except Exception:
                     _logger.exception("Unable to recover saved inputs on runner %s", runner_id)
-                    after = None
-                if after is None:
-                    # Full pages alone must not reset the backoff for an idle runner.
-                    idle_delay = 0.25 if scan_busy else min(idle_delay * 2, 30.0)
-                    scan_busy = False
-                await asyncio.sleep(0.25 if after is not None else idle_delay)
+                    attempts += 1
+                    if attempts >= 3:
+                        _logger.warning(
+                            "Giving up saved-input recovery for runner %s after cursor %s",
+                            runner_id,
+                            after,
+                        )
+                        return
+                    await asyncio.sleep(5 * attempts)
+                    continue
+                await asyncio.sleep(0.25)
 
         task = asyncio.create_task(serve(), name=f"runner-inputs-{runner_id}")
         self._runner_workers[key] = (connection, task)
@@ -1173,9 +1198,7 @@ class ManagedStartupInputs:
                             with contextlib.suppress(TimeoutError):
                                 await asyncio.wait_for(
                                     wake.wait(),
-                                    timeout=0.25
-                                    if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
-                                    else 5.0,
+                                    timeout=5.0,
                                 )
                             continue
                         await self._finish(session_id)

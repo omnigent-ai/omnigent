@@ -360,6 +360,9 @@ async def test_saved_message_recovery(
             timeout_s=5,
         )
         await asyncio.wrap_future(session_live_state.submit("recovery grid barrier", lambda: None))
+        await poll_until_async(
+            lambda: not env.app.state.session_inputs._runner_workers, timeout_s=10
+        )
     assert env.app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY) == enabled
     with recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as statements:
         started = time.monotonic()
@@ -429,7 +432,7 @@ async def test_saved_message_recovery(
             assert response.status_code == 202, response.text
         else:
             await env.connect()
-        limit = 6.0 if case == "stopped" else 40.0
+        limit = 6.0 if case in {"stopped", "other_replica"} else 40.0
         if not enabled:
             limit = math.ceil(_ON_SECONDS.get(case, 2.0)) + 5.0
         delivered = False
@@ -459,5 +462,30 @@ async def test_saved_message_recovery(
     if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
         with Path(output).open("a") as stream:
             stream.write(json.dumps(result) + "\n")
-    expected = case == "scheduled_first" or (enabled and case != "stopped")
+    expected = case == "scheduled_first" or (enabled and case not in {"stopped", "other_replica"})
     assert delivered == expected, result
+    if case == "other_replica" and enabled:
+        # A remote save after the single pass waits for a reconnect or another delivery event.
+        await env.disconnect()
+        with recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql:
+            started = time.monotonic()
+            await env.connect()
+
+            async def reached_llm() -> bool:
+                return any(text in json.dumps(row) for row in await env.requests())
+
+            async with asyncio.timeout(40):
+                while not await reached_llm():
+                    await asyncio.sleep(0.05)
+            reconnect = {
+                "case": "other_replica_reconnect",
+                "flag": "on",
+                "delivered": True,
+                "seconds": round(time.monotonic() - started, 3),
+                "statements": _counts(sql),
+            }
+        print("SAVED_RECOVERY " + json.dumps(reconnect), flush=True)
+        record_property("saved_recovery_reconnect", json.dumps(reconnect))
+        if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
+            with Path(output).open("a") as stream:
+                stream.write(json.dumps(reconnect) + "\n")
