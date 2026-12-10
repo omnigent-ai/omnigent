@@ -397,7 +397,8 @@ class _SendOrder:
 
     Inputs still wait for the runner (and share its relaunch) concurrently; only
     the step that stores and dispatches an input waits for every earlier ticket
-    to finish, so a later input can't be stored first.
+    to finish, so a later input can't be stored first. Inputs that a refused or
+    failed launch consumes are recorded before that step, in the order they fail.
     """
 
     def __init__(self) -> None:
