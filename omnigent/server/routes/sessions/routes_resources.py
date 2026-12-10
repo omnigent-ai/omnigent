@@ -45,7 +45,7 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
-from omnigent.native.image_content import IMAGE_REFERENCE_HEADER, image_file_id
+from omnigent.native.image_content import image_file_id
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
@@ -122,6 +122,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _native_coding_agent_for_session,
     _persist_resource_event,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
@@ -2379,8 +2380,10 @@ def register_resources_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         from omnigent.inner.native_attachments import (
+            CLAUDE_IMAGE_MEDIA_TYPES,
             DELIVERY_KEY,
             FILESYSTEM_DELIVERY,
+            NATIVE_IMAGE_DELIVERY,
             filesystem_attachment_capability,
             requires_filesystem,
         )
@@ -2402,11 +2405,6 @@ def register_resources_routes(
             file.content_type,
             file.filename,
         )
-        reuse_image = (
-            not initial_input
-            and request.headers.get(IMAGE_REFERENCE_HEADER) == "1"
-            and content_type.startswith("image/")
-        )
         # Listed extensions are checked by name first so a misleading MIME cannot
         # skip the harness requirement or the quotas for files that need local tools.
         policy = _filesystem_attachment_policy(request.app.state)
@@ -2427,11 +2425,21 @@ def register_resources_routes(
                     file.filename,
                     filesystem_attachment_capability([file.filename]),
                 )
+        native_image = False
+        if (
+            not filesystem_required
+            and content_type in CLAUDE_IMAGE_MEDIA_TYPES
+            and getattr(request.app.state, "feature_flags", FeatureFlags()).enabled(
+                Feature.CLAUDE_NATIVE_IMAGES
+            )
+        ):
+            native_agent = await asyncio.to_thread(_native_coding_agent_for_session, conv)
+            native_image = native_agent is not None and native_agent.harness == "claude-native"
         # Hold the quota check through the store below, so parallel uploads can't
         # all spend the same remaining allowance.
         attachment_lock = (
             _attachment_upload_lock(session_id)
-            if filesystem_required or reuse_image
+            if filesystem_required or native_image
             else contextlib.nullcontext()
         )
         async with attachment_lock:
@@ -2501,24 +2509,33 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
+            elif native_image:
+                source_metadata = {**(source_metadata or {}), DELIVERY_KEY: NATIVE_IMAGE_DELIVERY}
 
             def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
-                shared_blob = image_file_id(session_id, content) if reuse_image else None
-                if shared_blob is not None and not blobs.exists(shared_blob):
-                    # A published reference must already have readable image bytes.
-                    blobs.put(shared_blob, content)
-                stored = files.create(
-                    session_id=session_id,
-                    filename=filename,
-                    bytes=len(content),
-                    content_type=content_type,
-                    source_metadata=source_metadata,
-                    blob_key=shared_blob,
-                )
-                if shared_blob is not None:
-                    return stored
+                if native_image:
+                    # Claude Code's transcript returns these bytes; the host finds them by hash.
+                    stored = files.create_shared_image(
+                        session_id=session_id,
+                        filename=filename,
+                        bytes=len(content),
+                        content_type=content_type,
+                        source_metadata=source_metadata,
+                        blob_key=image_file_id(session_id, content),
+                    )
+                else:
+                    stored = files.create(
+                        session_id=session_id,
+                        filename=filename,
+                        bytes=len(content),
+                        content_type=content_type,
+                        source_metadata=source_metadata,
+                    )
+                blob_key = stored.blob_key or stored.id
                 try:
-                    blobs.put(stored.id, content)
+                    # Written even when shared bytes exist: deleting their last other copy
+                    # can remove them before this row is saved.
+                    blobs.put(blob_key, content)
                 except Exception as exc:
                     # Release quota before another upload can acquire the session lock.
                     try:
@@ -2531,7 +2548,8 @@ def register_resources_routes(
                             exc_info=True,
                         )
                     try:
-                        blobs.delete(stored.id)
+                        if not native_image or files.is_blob_key_orphaned(blob_key):
+                            blobs.delete(blob_key)
                     except Exception:
                         _logger.warning(
                             "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
@@ -2571,26 +2589,6 @@ def register_resources_routes(
 
     if register_initial_file_upload is not None:
         register_initial_file_upload(_upload_initial_file)
-
-    @router.post(
-        "/sessions/{session_id}/resources/files/{file_id}/reference",
-        response_model=None,
-        dependencies=[Depends(require_json_content_type)],
-    )
-    async def reference_session_image(
-        request: Request, session_id: str, file_id: str
-    ) -> dict[str, Any]:
-        await _validate_session(session_id, request, LEVEL_EDIT)
-        if file_store is None:
-            raise HTTPException(status_code=501, detail="file store not configured")
-        if re.fullmatch(r"[0-9a-f]{32}", file_id) is None:
-            raise HTTPException(status_code=400, detail="Invalid image reference")
-        uploaded = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
-        blob_key = uploaded.blob_key or uploaded.id if uploaded is not None else file_id
-        stored = await asyncio.to_thread(file_store.reference_image, session_id, blob_key)
-        if stored is None:
-            raise HTTPException(status_code=404, detail="Image not found")
-        return _stored_file_to_resource(session_id, stored)
 
     @router.get(
         "/sessions/{session_id}/resources/files/{file_id}",

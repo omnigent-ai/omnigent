@@ -6,8 +6,6 @@ from dataclasses import dataclass
 
 from omnigent.util.json_types import JsonObject
 
-IMAGE_REFERENCE_HEADER = "X-Omnigent-Deduplicate-Image"
-
 
 @dataclass(frozen=True)
 class NativeUserInput:
@@ -21,7 +19,7 @@ class NativeUserInput:
 
 
 def image_file_id(session_id: str, content: bytes) -> str:
-    """Keep image references stable across retries and scoped to one session."""
+    """Id of a session's first upload of these image bytes, so a retry or an echo finds it."""
     digest = hashlib.sha256(content).hexdigest()
     return uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent-session-image:{session_id}:{digest}").hex
 

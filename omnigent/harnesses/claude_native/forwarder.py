@@ -54,6 +54,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    strip_image_labels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -95,6 +96,7 @@ from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runtime.tool_output import cap_tool_output
+from omnigent.server.feature_flags import Feature
 from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
@@ -6479,24 +6481,50 @@ def _validated_transcript_state(
     )
 
 
+def _is_inline_image(block: object) -> bool:
+    return (
+        isinstance(block, dict)
+        and block.get("type") == "input_image"
+        and isinstance(block.get("image_url"), str)
+    )
+
+
+async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
+    """Read the server's ``claude_native_images`` flag; servers that predate it omit it."""
+    response = await client.get("/v1/info", timeout=5.0)
+    response.raise_for_status()
+    try:
+        info = response.json()
+    except ValueError as exc:
+        raise httpx.HTTPError("The server info is not JSON.") from exc
+    features = info.get("features") if isinstance(info, dict) else None
+    return isinstance(features, dict) and features.get(Feature.CLAUDE_NATIVE_IMAGES.value) is True
+
+
 async def _reference_user_images(
     client: httpx.AsyncClient, *, session_id: str, item: ClaudeTranscriptItem
 ) -> ClaudeTranscriptItem:
+    """
+    Mirror a user message's images as session files while the server's flag is on.
+
+    Off, the images are dropped and their labels stay in the text, as hosts without
+    this mirroring sent them.
+    """
     content = item.data.get("content")
     if (
         item.item_type != "message"
         or item.data.get("role") != "user"
         or not isinstance(content, list)
-        or not any(
-            isinstance(block, dict)
-            and block.get("type") == "input_image"
-            and isinstance(block.get("image_url"), str)
-            for block in content
-        )
+        or not any(_is_inline_image(block) for block in content)
     ):
         return item
-    referenced = await reference_inline_images(client, session_id=session_id, content=content)
-    return replace(item, data={**item.data, "content": referenced})
+    if await _server_attaches_claude_images(client):
+        content = await reference_inline_images(
+            client, session_id=session_id, content=strip_image_labels(content)
+        )
+    else:
+        content = [block for block in content if not _is_inline_image(block)]
+    return replace(item, data={**item.data, "content": content})
 
 
 async def _post_external_conversation_item(
@@ -6519,6 +6547,9 @@ async def _post_external_conversation_item(
 
     _log_transcript_failure(session_id, item)
     item = await _reference_user_images(client, session_id=session_id, item=item)
+    if item.item_type == "message" and item.data.get("content") == []:
+        # It held only images the server refused or the chat leaves out.
+        return
     item_data = item.data
     receipt = None
     if (

@@ -106,11 +106,18 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
             ]
         if isinstance(body, dict) and body.get("type") == "external_subagent_start":
             return {"queued": False, "child_session_id": "conv_child_beta"}
-        if body == {} and image_count:
-            return {"id": "stored-image", "name": "image.png"}
         return {}
 
-    server, _thread, base_url = _start_recording_server_with_responses(response_for)
+    def get_response_for(path: str) -> object | None:
+        if path == "/v1/info":
+            return {"features": {"claude_native_images": True}}
+        if "/resources/files/" in path:
+            return {"id": "stored-image", "name": "image.png"}
+        return None
+
+    server, _thread, base_url = _start_recording_server_with_responses(
+        response_for, get_response_for=get_response_for
+    )
     task = asyncio.create_task(
         forwarder.forward_claude_transcript_to_session(
             base_url=base_url,

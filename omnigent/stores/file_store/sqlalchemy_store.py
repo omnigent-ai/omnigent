@@ -195,43 +195,34 @@ class SqlAlchemyFileStore(FileStore):
 
         return run_write_transaction(self._session_immediate, "insert_file", write)
 
-    def reference_image(self, session_id: str, blob_key: str) -> StoredFile | None:
-        def write(session: Session) -> StoredFile | None:
-            existing = session.get(SqlFile, (current_workspace_id(), blob_key))
-            if existing is not None:
-                if (
-                    existing.session_id != normalize_uuid(session_id)
-                    or not existing.content_type
-                    or not existing.content_type.startswith("image/")
-                ):
-                    return None
-                return _to_entity(existing)
-            source = session.scalar(
-                select(SqlFile)
-                .where(
-                    SqlFile.workspace_id == current_workspace_id(),
-                    SqlFile.session_id == normalize_uuid(session_id),
-                    SqlFile.blob_key == normalize_uuid(blob_key),
-                    SqlFile.content_type.startswith("image/"),
-                )
-                .limit(1)
-            )
-            if source is None:
-                return None
-            referenced = SqlFile(
-                id=blob_key,
-                created_at=now_epoch(),
-                filename=source.filename,
-                bytes=source.bytes,
-                content_type=source.content_type,
-                session_id=source.session_id,
-                blob_key=source.blob_key,
-                source_metadata=source.source_metadata,
-            )
-            session.add(referenced)
-            return _to_entity(referenced)
+    def create_shared_image(
+        self,
+        filename: str,
+        bytes: int,
+        content_type: str,
+        session_id: str,
+        blob_key: str,
+        source_metadata: dict[str, Any] | None = None,
+    ) -> StoredFile:
+        created_at = now_epoch()
+        encoded_metadata = json.dumps(source_metadata) if source_metadata is not None else None
 
-        return run_write_transaction(self._session_immediate, "reference_image", write)
+        def write(session: Session) -> StoredFile:
+            first = session.get(SqlFile, (current_workspace_id(), blob_key)) is None
+            row = SqlFile(
+                id=blob_key if first else generate_file_id(),
+                created_at=created_at,
+                filename=filename,
+                bytes=bytes,
+                content_type=content_type,
+                session_id=session_id,
+                blob_key=blob_key,
+                source_metadata=encoded_metadata,
+            )
+            session.add(row)
+            return _to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "insert_shared_image", write)
 
     def is_blob_key_orphaned(self, blob_key: str) -> bool:
         """

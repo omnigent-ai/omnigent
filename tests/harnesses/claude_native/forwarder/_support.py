@@ -206,6 +206,8 @@ async def _wait_for_json_state(
 
 def _start_recording_server_with_responses(
     response_for: Callable[[object], object] | None = None,
+    *,
+    get_response_for: Callable[[str], object | None] | None = None,
 ) -> tuple[_RecordingHTTPServer, threading.Thread, str]:
     """
     Start a local HTTP server that records POST bodies AND returns
@@ -220,6 +222,8 @@ def _start_recording_server_with_responses(
     :param response_for: Callback that takes the decoded request
         body and returns the JSON value to send back. ``None`` (the
         default) responds with ``{}`` like the standard recorder.
+    :param get_response_for: Callback that takes a GET path and returns
+        the JSON value to send back, or ``None`` for a 404. GETs are not recorded.
     :returns: ``(server, thread, base_url)``.
     """
     requests: queue.Queue[dict[str, Any]] = queue.Queue()
@@ -250,6 +254,17 @@ def _start_recording_server_with_responses(
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(json.dumps(response_body).encode("utf-8"))
+
+        def do_GET(self) -> None:
+            """Answer a GET from ``get_response_for``, or 404.
+
+            :returns: None.
+            """
+            response_body = None if get_response_for is None else get_response_for(self.path)
+            self.send_response(404 if response_body is None else 200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(response_body or {}).encode("utf-8"))
 
         def do_PATCH(self) -> None:
             """Record a JSON PATCH body and respond ``{}``.

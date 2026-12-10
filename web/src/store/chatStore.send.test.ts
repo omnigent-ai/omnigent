@@ -13,7 +13,6 @@ import {
   initChatStore,
   isStaleCompletedResponse,
   SEND_STILL_SENDING_AFTER_MS,
-  uploadFileBlocks,
   useChatStore,
   type PendingUserMessage,
 } from "./chatStore";
@@ -2929,30 +2928,5 @@ describe("chatStore — stop", () => {
         activeResponse: { responseId: "resp_2", state: "streaming" },
       });
     });
-  });
-});
-
-describe("chatStore — uploads to a Claude Code session", () => {
-  const SESSION = "conv_images";
-  const FILES = `/v1/sessions/${SESSION}/resources/files`;
-
-  it.each([
-    ["claude-native", "image/png", "1"],
-    ["codex-native", "image/png", null],
-    ["claude-native", "text/plain", null],
-  ])("a %s upload of %s sends the shared-bytes header: %s", async (harness, type, header) => {
-    conversationRegistry.acquire(SESSION).setState({ sessionHarness: harness });
-    onTestFinished(() => conversationRegistry.release(SESSION));
-    const route = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((input, init) =>
-      String(input).endsWith(FILES)
-        ? mockResponse({ id: "file_1", filename: "upload" })
-        : route(input, init),
-    );
-
-    await uploadFileBlocks(SESSION, [new File(["x"], "upload", { type })]);
-
-    const upload = fetchMock.mock.calls.find(([url]) => String(url).endsWith(FILES));
-    expect(new Headers(upload?.[1]?.headers).get("X-Omnigent-Deduplicate-Image")).toBe(header);
   });
 });

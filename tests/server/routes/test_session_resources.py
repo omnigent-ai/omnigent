@@ -15,7 +15,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
@@ -35,6 +35,7 @@ from omnigent.harnesses.claude_native.bridge import ClaudeTranscriptItem
 from omnigent.harnesses.claude_native.forwarder import _post_external_conversation_item
 from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
 from omnigent.host.workspace_tokens import TOKEN_TTL_S, WorkspaceGrant, verify_token
+from omnigent.native.image_content import image_file_id
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.runtime import (
     _globals,
@@ -2589,23 +2590,48 @@ async def test_upload_and_list_session_files(
     assert file_id in ids
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("deduplicate", [False, True])
-async def test_session_image_upload_deduplication_is_explicit(
-    file_client: httpx.AsyncClient, file_store: Any, deduplicate: bool
+_IMAGE_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_OTHER_IMAGE_SESSION = "5d29bee4350489d66feafecfebd94a97"
+
+
+def _attach_claude_images(
+    app: FastAPI, conv_store: _ConversationStore, *, flag: bool, claude_sessions: Sequence[str]
 ) -> None:
-    path = "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files"
-    headers = {"X-Omnigent-Deduplicate-Image": "1"} if deduplicate else {}
+    """Set the image flag, serve ``/v1/info`` and label the given sessions as Claude Code ones."""
+    app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.CLAUDE_NATIVE_IMAGES}) if flag else frozenset()
+    )
+    app.add_api_route("/v1/info", lambda: {"features": app.state.feature_flags.frontend_dict()})
+    for session_id in claude_sessions:
+        conv_store._conversations[session_id].labels["omnigent.wrapper"] = "claude-code-native-ui"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("flag", "claude"), [(True, True), (False, True), (True, False)])
+async def test_claude_session_images_share_bytes_while_the_flag_is_on(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    flag: bool,
+    claude: bool,
+) -> None:
+    _attach_claude_images(
+        file_app, file_conv_store, flag=flag, claude_sessions=[_IMAGE_SESSION] if claude else []
+    )
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
     files = {"file": ("image.png", b"image-bytes", "image/png")}
 
-    first = await file_client.post(path, files=files, headers=headers)
-    second = await file_client.post(path, files=files, headers=headers)
+    first = await file_client.post(path, files=files)
+    second = await file_client.post(path, files=files)
 
     assert first.status_code == second.status_code == 201
-    assert first.json()["id"] != second.json()["id"]
     first_file = file_store.get(first.json()["id"])
     second_file = file_store.get(second.json()["id"])
-    assert (first_file.blob_key == second_file.blob_key) is deduplicate
+    native = flag and claude
+    assert (first_file.id == image_file_id(_IMAGE_SESSION, b"image-bytes")) is native
+    assert (first_file.blob_key == second_file.blob_key) is native
+    assert first_file.source_metadata == ({"delivery": "native_image"} if native else None)
     listed = await file_client.get(path)
     assert len(listed.json()["data"]) == 2
     content = await file_client.get(f"{path}/{second.json()['id']}/content")
@@ -2613,59 +2639,86 @@ async def test_session_image_upload_deduplication_is_explicit(
 
 
 @pytest.mark.asyncio
-async def test_deduplicated_images_keep_session_ownership(
-    file_client: httpx.AsyncClient,
+async def test_shared_images_stay_in_their_session(
+    file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
 ) -> None:
+    sessions = (_IMAGE_SESSION, _OTHER_IMAGE_SESSION)
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=sessions)
+
     responses = [
         await file_client.post(
             f"/v1/sessions/{session_id}/resources/files",
             files={"file": ("image.png", b"same-image", "image/png")},
-            headers={"X-Omnigent-Deduplicate-Image": "1"},
         )
-        for session_id in (
-            "79b22ebd2309e48fdeb450c65611d51b",
-            "5d29bee4350489d66feafecfebd94a97",
-        )
+        for session_id in sessions
     ]
 
-    assert all(response.status_code == 201 for response in responses)
-    assert responses[0].json()["id"] != responses[1].json()["id"]
-
-
-@pytest.mark.asyncio
-async def test_image_reference_keeps_uploaded_bytes_after_upload_deletion(
-    file_client: httpx.AsyncClient, file_store: Any
-) -> None:
-    session_id = "79b22ebd2309e48fdeb450c65611d51b"
-    path = f"/v1/sessions/{session_id}/resources/files"
-    uploaded = await file_client.post(
-        path,
-        files={"file": ("image.png", b"image-bytes", "image/png")},
-        headers={"X-Omnigent-Deduplicate-Image": "1"},
-    )
-    blob_key = file_store.get(uploaded.json()["id"]).blob_key
-
-    first = await file_client.post(f"{path}/{blob_key}/reference", json={})
-    second = await file_client.post(f"{path}/{blob_key}/reference", json={})
-
-    assert first.status_code == second.status_code == 200
-    assert first.json()["id"] == second.json()["id"] == blob_key
-    deleted = await file_client.delete(f"{path}/{uploaded.json()['id']}")
-    assert deleted.status_code == 200
-    content = await file_client.get(f"{path}/{blob_key}/content")
-    assert content.content == b"image-bytes"
-    foreign = await file_client.post(
-        f"/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources/files/{blob_key}/reference",
-        json={},
+    ids = [response.json()["id"] for response in responses]
+    assert ids == [image_file_id(session_id, b"same-image") for session_id in sessions]
+    assert ids[0] != ids[1]
+    foreign = await file_client.get(
+        f"/v1/sessions/{_OTHER_IMAGE_SESSION}/resources/files/{ids[0]}/content"
     )
     assert foreign.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_large_native_image_message_reuses_uploaded_bytes(
-    file_client: httpx.AsyncClient,
+async def test_shared_image_bytes_outlive_a_deleted_copy(
+    file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
 ) -> None:
-    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+    first = await file_client.post(path, files=files)
+    second = await file_client.post(path, files=files)
+
+    deleted = await file_client.delete(f"{path}/{first.json()['id']}")
+
+    assert deleted.status_code == 200
+    content = await file_client.get(f"{path}/{second.json()['id']}/content")
+    assert content.content == b"image-bytes"
+
+
+@pytest.mark.asyncio
+async def test_a_shared_upload_keeps_its_bytes_when_their_last_copy_is_deleted_meanwhile(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+    first = await file_client.post(path, files=files)
+    entered, release = threading.Event(), threading.Event()
+    create = file_store.create_shared_image
+
+    def create_after_the_delete(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        release.wait(5)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(file_store, "create_shared_image", create_after_the_delete)
+    second = asyncio.create_task(file_client.post(path, files=files))
+    assert await asyncio.to_thread(entered.wait, 5)
+    # Deleting the only saved copy removes the bytes before the second upload saves its row.
+    deleted = await file_client.delete(f"{path}/{first.json()['id']}")
+    release.set()
+    uploaded = await second
+
+    assert deleted.status_code == 200
+    assert uploaded.status_code == 201
+    content = await file_client.get(f"{path}/{uploaded.json()['id']}/content")
+    assert content.content == b"image-bytes"
+
+
+@pytest.mark.asyncio
+async def test_large_native_image_message_reuses_uploaded_bytes(
+    file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
+) -> None:
+    session_id = _IMAGE_SESSION
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[session_id])
     image = Image.frombytes("RGB", (700, 700), random.Random(0).randbytes(700 * 700 * 3))
     encoded = BytesIO()
     image.save(encoded, format="PNG")
@@ -2680,7 +2733,6 @@ async def test_large_native_image_message_reuses_uploaded_bytes(
     uploaded = await file_client.post(
         f"/v1/sessions/{session_id}/resources/files",
         files={"file": ("image.png", image_bytes, "image/png")},
-        headers={"X-Omnigent-Deduplicate-Image": "1"},
     )
     assert uploaded.status_code == 201
     image_url = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")

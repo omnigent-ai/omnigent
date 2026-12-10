@@ -741,6 +741,7 @@ async def test_run_turn_stages_images_for_native_input(
                         {
                             "type": "input_image",
                             "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
                             "filename": "screenshot.png",
                         },
                         {"type": "input_text", "text": "what is this?"},
@@ -866,6 +867,7 @@ async def test_run_turn_image_only_no_text_still_injects(
                         {
                             "type": "input_image",
                             "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
                             "filename": "photo.png",
                         },
                     ],
@@ -1029,8 +1031,10 @@ def test_non_native_images_keep_file_delivery(
         "type": "input_image",
         "filename": filename,
         "image_url": f"data:{mime};base64," + base64.b64encode(data).decode(),
+        "delivery": "native_image",
     }
-    content = [{"type": "input_image", "image_url": _TINY_PNG_DATA_URI}] if with_png else []
+    png = {"type": "input_image", "image_url": _TINY_PNG_DATA_URI, "delivery": "native_image"}
+    content = [png] if with_png else []
     content += [block, {"type": "input_text", "text": "explain this"}]
     prompt = claude_native_executor._content_to_input(content, tmp_path)
     assert len(prompt.image_paths) == int(with_png)
@@ -1038,6 +1042,18 @@ def test_non_native_images_keep_file_delivery(
         prompt.text == f"[Attached: {attachment_cache_dir(tmp_path) / filename}]\n\nexplain this"
     )
     assert (attachment_cache_dir(tmp_path) / filename).read_bytes() == data
+
+
+def test_images_without_native_delivery_stay_file_references(tmp_path: Path) -> None:
+    content = [
+        {"type": "input_image", "image_url": _TINY_PNG_DATA_URI, "filename": "shot.png"},
+        {"type": "input_text", "text": "explain this"},
+    ]
+    prompt = claude_native_executor._content_to_input(content, tmp_path)
+    assert prompt.image_paths == ()
+    assert (
+        prompt.text == f"[Attached: {attachment_cache_dir(tmp_path) / 'shot.png'}]\n\nexplain this"
+    )
 
 
 @pytest.mark.asyncio
@@ -1062,11 +1078,13 @@ async def test_run_turn_dedup_same_filename(
         "type": "input_image",
         "image_url": _TINY_PNG_DATA_URI,
         "filename": "dup.png",
+        "delivery": "native_image",
     }
     other_block = {
         "type": "input_image",
         "image_url": "data:image/png;base64," + base64.b64encode(other_bytes).decode(),
         "filename": "dup.png",
+        "delivery": "native_image",
     }
     executor = ClaudeNativeExecutor(tmp_path)
     events = [
@@ -1123,7 +1141,11 @@ async def test_run_turn_image_without_filename_gets_generated_name(
                 {
                     "role": "user",
                     "content": [
-                        {"type": "input_image", "image_url": _TINY_PNG_DATA_URI},
+                        {
+                            "type": "input_image",
+                            "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
+                        },
                     ],
                 }
             ],
@@ -1170,6 +1192,7 @@ async def test_enqueue_session_message_materializes_image(
             {
                 "type": "input_image",
                 "image_url": _TINY_PNG_DATA_URI,
+                "delivery": "native_image",
                 "filename": "steering_img.png",
             },
             framework_notice_block(dimensions),
@@ -1262,6 +1285,7 @@ async def test_run_turn_path_traversal_filename_sanitized(
                         {
                             "type": "input_image",
                             "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
                             "filename": "../../.bashrc",
                         },
                     ],

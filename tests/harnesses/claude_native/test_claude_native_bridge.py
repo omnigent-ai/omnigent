@@ -78,6 +78,7 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
     start_tool_relay,
     stop_hook_seen_since,
+    strip_image_labels,
     write_tmux_target,
 )
 from omnigent.inner.native_attachments import materialize_attachment
@@ -1439,8 +1440,11 @@ def test_image_echo_removes_only_native_leading_markers(
     _, _, items = read_transcript_items_since(transcript, 0, agent_name="claude-native-ui")
     assert len(items) == 1
     content = items[0].data["content"]
-    assert sum(block["type"] == "input_image" for block in content) == 2
-    assert [block["text"] for block in content if block["type"] == "input_text"] == (
+    # The transcript text stays whole for hosts that leave the images out of the chat.
+    assert [block["text"] for block in content if block["type"] == "input_text"] == [text]
+    mirrored = strip_image_labels(content)
+    assert sum(block["type"] == "input_image" for block in mirrored) == 2
+    assert [block["text"] for block in mirrored if block["type"] == "input_text"] == (
         [expected_text] if expected_text else []
     )
 

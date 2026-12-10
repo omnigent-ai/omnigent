@@ -5631,6 +5631,24 @@ def _strip_leading_image_labels(text: str, count: int) -> str:
     return text[offset:]
 
 
+def strip_image_labels(content: Sequence[object]) -> list[object]:
+    """Drop Claude Code's label per attached image from the text that opens a user message."""
+    blocks = list(content)
+    image_count = sum(
+        isinstance(block, dict) and block.get("type") == "input_image" for block in blocks
+    )
+    for index, block in enumerate(blocks if image_count else []):
+        text = block.get("text") if isinstance(block, dict) else None
+        if isinstance(block, dict) and block.get("type") == "input_text" and isinstance(text, str):
+            stripped = _strip_leading_image_labels(text, image_count)
+            if stripped:
+                blocks[index] = {**block, "text": stripped}
+            else:
+                del blocks[index]
+            break
+    return blocks
+
+
 def _wait_for_image_draft(socket_path: str, tmux_target: str, count: int) -> str:
     """Wait until the composer shows a label for each pasted image, then return the pane."""
     deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
@@ -12283,17 +12301,6 @@ def _user_transcript_items_from_entry(
         )
         item_index += 1
 
-    # Claude's text starts with a label per attached image; the image blocks replace the labels.
-    image_count = sum(block.get("type") == "input_image" for block in user_blocks)
-    for index, block in enumerate(user_blocks if image_count else []):
-        text = block.get("text")
-        if block.get("type") == "input_text" and isinstance(text, str):
-            stripped = _strip_leading_image_labels(text, image_count)
-            if stripped:
-                block["text"] = stripped
-            else:
-                del user_blocks[index]
-            break
     if user_blocks:
         items.insert(
             0,

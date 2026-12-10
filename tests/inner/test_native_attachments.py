@@ -35,7 +35,7 @@ from omnigent.inner.native_attachments import (
     unresolved_attachment_marker,
     uses_filesystem_delivery,
 )
-from omnigent.native.image_content import IMAGE_REFERENCE_HEADER, image_file_id
+from omnigent.native.image_content import image_file_id
 
 # A 1x1 transparent PNG, base64-encoded — small but a real decodable image.
 _PNG_B64 = (
@@ -76,19 +76,16 @@ async def test_inline_images_use_session_file_references(stored: bool) -> None:
         {"type": "input_text", "text": "after"},
     ]
     requests: list[httpx.Request] = []
-    available = stored
 
     def handle(request: httpx.Request) -> httpx.Response:
-        nonlocal available
         requests.append(request)
         resource = {"id": file_id, "name": "stored.png"}
+        if request.method == "GET":
+            assert str(request.url).endswith(f"/session%2Fone/resources/files/{file_id}")
+            return httpx.Response(200, json=resource) if stored else httpx.Response(404)
         assert request.method == "POST"
-        if request.url.path.endswith("/reference"):
-            assert str(request.url).endswith(f"/session%2Fone/resources/files/{file_id}/reference")
-            return httpx.Response(200, json=resource) if available else httpx.Response(404)
-        assert request.headers[IMAGE_REFERENCE_HEADER] == "1"
+        assert str(request.url).endswith("/session%2Fone/resources/files")
         assert image_bytes in request.content
-        available = True
         return httpx.Response(201, json=resource)
 
     async with httpx.AsyncClient(
@@ -104,9 +101,7 @@ async def test_inline_images_use_session_file_references(stored: bool) -> None:
         content[2],
     ]
     assert content[1]["image_url"] == _PNG_DATA_URI
-    assert [request.url.path.endswith("/reference") for request in requests] == (
-        [True] if stored else [True, False, True]
-    )
+    assert [request.method for request in requests] == (["GET"] if stored else ["GET", "POST"])
 
 
 @pytest.mark.asyncio
@@ -748,8 +743,10 @@ def test_unnamed_sqlite_bytes_are_refused_by_default(mime: str) -> None:
     ("source_metadata", "client_delivery", "expected"),
     [
         ({"delivery": "filesystem"}, None, "filesystem"),
+        ({"delivery": "native_image"}, None, "native_image"),
         # The client's block cannot choose delivery for a stored file.
         (None, "filesystem", None),
+        (None, "native_image", None),
     ],
 )
 async def test_re_resolution_carries_the_recorded_delivery(

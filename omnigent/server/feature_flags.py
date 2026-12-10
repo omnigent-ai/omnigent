@@ -90,6 +90,7 @@ class Feature(StrEnum):
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    CLAUDE_NATIVE_IMAGES = "claude_native_images"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
     COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
     GITHUB_READ_BUDGET = "github_read_budget"
@@ -652,6 +653,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.TERMINAL_FILE_UPLOAD,
         description="Take files pasted or dropped on a terminal instead of losing them",
         owner="web",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.CLAUDE_NATIVE_IMAGES,
+        description="Attach chat images to Claude Code as images and show its images in the chat",
+        owner="server",
         review_by_release="0.30.0",
     ),
     FeatureDefinition(

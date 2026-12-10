@@ -83,8 +83,21 @@ class FileStore(ABC):
         ...
 
     @abstractmethod
-    def reference_image(self, session_id: str, blob_key: str) -> StoredFile | None:
-        """Retain shared image bytes independently of the upload that introduced them."""
+    def create_shared_image(
+        self,
+        filename: str,
+        bytes: int,
+        content_type: str,
+        session_id: str,
+        blob_key: str,
+        source_metadata: dict[str, Any] | None = None,
+    ) -> StoredFile:
+        """
+        Record an image upload whose bytes are kept once per session under *blob_key*.
+
+        The first upload of the bytes gets *blob_key* as its id, so a later copy of the
+        same image finds that row by id. Each later upload gets a fresh id.
+        """
         ...
 
     @abstractmethod

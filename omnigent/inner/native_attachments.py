@@ -35,12 +35,12 @@ from typing import Any, Literal
 import httpx
 
 from omnigent.debug_logging import debug_event
-from omnigent.native.image_content import IMAGE_REFERENCE_HEADER, image_file_id
+from omnigent.native.image_content import image_file_id
 from omnigent.process_logging import data_dir
 
 _logger = logging.getLogger(__name__)
 # Image types Claude Code attaches from a pasted path. Others stay file references.
-_CLAUDE_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+CLAUDE_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _ATTACHMENT_READ_ATTEMPTS = 3
 _ATTACHMENT_RESOLVE_TIMEOUT_S = 60.0
 _ATTACHMENT_RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})
@@ -128,7 +128,7 @@ def claude_image_data(block: Mapping[str, object]) -> DataUri | None:
         image = parse_data_uri(image_url)
     except ValueError:
         return None
-    return image if image.mime_type in _CLAUDE_IMAGE_MEDIA_TYPES else None
+    return image if image.mime_type in CLAUDE_IMAGE_MEDIA_TYPES else None
 
 
 def _file_resource_response(response: httpx.Response) -> dict[str, Any]:
@@ -172,37 +172,25 @@ async def reference_inline_images(
         filename = block.get("filename")
         if not isinstance(filename, str) or not filename:
             filename = f"image{_extension_for_mime(parsed.mime_type)}"
-        file_id = image_file_id(session_id, image)
-        reference_path = f"{files_path}/{file_id}/reference"
-        response = await client.post(reference_path, json={}, timeout=10.0)
-        if response.status_code in (404, 405):
-            uploaded = await client.post(
+        # The session's first upload of these bytes has this id.
+        first_upload = f"{files_path}/{image_file_id(session_id, image)}"
+        response = await client.get(first_upload, timeout=10.0)
+        if response.status_code == 404:
+            response = await client.post(
                 files_path,
                 files={"file": (filename, image, parsed.mime_type)},
-                headers={IMAGE_REFERENCE_HEADER: "1"},
                 timeout=60.0,
             )
-            if uploaded.status_code in _REFUSED_IMAGE_STATUSES:
+            if response.status_code in _REFUSED_IMAGE_STATUSES:
                 _logger.warning(
                     "Mirroring a user message without an image the server refused: "
                     "session=%s status=%d bytes=%d",
                     session_id,
-                    uploaded.status_code,
+                    response.status_code,
                     len(image),
                 )
                 continue
-            uploaded_resource = _file_resource_response(uploaded)
-            uploaded_id = urllib.parse.quote(uploaded_resource["id"], safe="")
-            response = await client.post(
-                f"{files_path}/{uploaded_id}/reference", json={}, timeout=10.0
-            )
-            resource = (
-                uploaded_resource
-                if response.status_code in (404, 405)
-                else _file_resource_response(response)
-            )
-        else:
-            resource = _file_resource_response(response)
+        resource = _file_resource_response(response)
         stored_id = resource["id"]
         stored_name = resource.get("name")
         referenced.append(
@@ -260,6 +248,7 @@ CAP_FILESYSTEM_ATTACHMENT_DELIVERY = "filesystem_attachment_delivery"
 DELIVERY_KEY = "delivery"
 FILESYSTEM_DELIVERY = "filesystem"
 INLINE_DELIVERY = "inline"
+NATIVE_IMAGE_DELIVERY = "native_image"
 
 
 @dataclass(frozen=True)
@@ -958,7 +947,7 @@ async def resolve_file_id_block(
         else None
     )
     delivery = source_metadata.get(DELIVERY_KEY) if isinstance(source_metadata, Mapping) else None
-    if delivery in (FILESYSTEM_DELIVERY, INLINE_DELIVERY):
+    if delivery in (FILESYSTEM_DELIVERY, INLINE_DELIVERY, NATIVE_IMAGE_DELIVERY):
         new_block[DELIVERY_KEY] = delivery
     notice: dict[str, int] | None = None
     if block.get("type") == "input_image":
