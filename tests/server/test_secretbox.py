@@ -228,6 +228,16 @@ def test_malformed_envelope_returns_none(bad: str) -> None:
     assert _cipher().decrypt(bad, context=CTX_ALICE) is None
 
 
+@pytest.mark.parametrize("released_key_bytes", [10, 16])
+def test_envelope_with_direct_ciphertext_as_data_key_returns_none(released_key_bytes: int) -> None:
+    # A direct ciphertext for the same row is released by KMS but is not an
+    # AES-256 data key, so the envelope is malformed rather than an error.
+    box = _cipher()
+    direct = box.encrypt("s" * released_key_bytes, context=CTX_ALICE)
+    _data_key, nonce, sealed = box.encrypt(LARGE, context=CTX_ALICE).split(":")[1:]
+    assert box.decrypt(f"kms-envelope-v1:{direct}:{nonce}:{sealed}", context=CTX_ALICE) is None
+
+
 def test_legacy_direct_ciphertext_still_decrypts() -> None:
     # Rows written before envelopes existed are plain base64 KMS blobs.
     client = _FakeKmsClient()

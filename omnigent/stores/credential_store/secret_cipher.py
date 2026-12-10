@@ -315,6 +315,13 @@ class KmsSecretCipher:
                 )
                 return None
             raise
+        # KMS also releases a direct ciphertext for this row; only AES-256 keys are ours.
+        if len(response["Plaintext"]) != 32:
+            _logger.warning(
+                "secretbox: stored KMS envelope is malformed (data key is not 32 bytes), "
+                "the affected integration will read as disconnected until reconnected"
+            )
+            return None
         try:
             plaintext = AESGCM(response["Plaintext"]).decrypt(
                 nonce, sealed, _envelope_aad(context)
