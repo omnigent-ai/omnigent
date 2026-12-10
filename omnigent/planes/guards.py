@@ -17,6 +17,7 @@ CONVERSATION_READS = frozenset(
         "get_session_recovery",
         "get_session_interruption_time",
         "list_host_conversation_ids",
+        "list_host_startup_work_page",
         "get_conversation",
         "find_conversation_by_external_session_id",
         "get_runner_ids",
