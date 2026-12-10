@@ -1,9 +1,11 @@
 // The planned stream handoff in the store: proven handoffs, the reconnect a failed proof
-// becomes, rate-limit windows, the queue deadline and stream-slot use.
+// becomes, the connect snapshot at the switch, presence, rate-limit windows, the queue
+// deadline and stream-slot use.
 import type * as IdentityModule from "@/lib/identity";
 
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { PRESENCE_IDLE_AFTER_MS } from "@/lib/presenceIdle";
+import { type TerminalInfo, terminalsQueryKey } from "@/lib/terminals";
 import { RATE_LIMIT_BASE_MS, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -402,6 +404,42 @@ describe("chatStore — planned stream handoff", () => {
     },
   );
 
+  it.each(unproven)(
+    "reopens with the current presence when the tab is shown while a replacement fails to prove continuity: %s",
+    async (name, provoke) => {
+      const id = `conv_handoff_unproven_shown_${name.replace(/\W+/g, "_")}`;
+      let hidden = false;
+      const hiddenSpy = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+      const flip = async (nextHidden: boolean) => {
+        hidden = nextHidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+        await settle(1);
+      };
+      try {
+        const opens = routeStreams();
+        const { stop } = await startViewed(id, opens);
+        // Hidden long enough to go idle: the flip hands off to an idle replacement.
+        await flip(true);
+        await advanceWithHeartbeats(opens[0]!.sink!, PRESENCE_IDLE_AFTER_MS + 1_000);
+        expect(opens.map((open) => open.idle)).toEqual([false, true]);
+        // Shown again while that replacement can't prove continuity.
+        await flip(false);
+        await provoke(opens);
+        // Past any reconnect stagger, as for the fallbacks below.
+        await settle(6_000);
+        // The idle replacement is dropped for a stream that reports the tab visible.
+        expect(opens.map((open) => open.idle)).toEqual([false, true, false]);
+        expect(opens.map((open) => open.signal?.aborted)).toEqual([true, true, false]);
+        opens[2]!.sink!.push(ready(0));
+        await advanceWithHeartbeats(opens[2]!.sink!, 25_000);
+        expect(opens).toHaveLength(3);
+        await stop();
+      } finally {
+        hiddenSpy.mockRestore();
+      }
+    },
+  );
+
   // A replacement that never answers: reopen, as before the handoff existed.
   const dead: [string, Provoke, ((index: number) => Response | null) | undefined][] = [
     [
@@ -651,6 +689,135 @@ describe("chatStore — planned stream handoff", () => {
     expect(once).toHaveLength(1);
     await stop();
   });
+
+  // The replacement joins at 3, and its connect snapshot shows the terminals and viewers as
+  // of 3. Event 4 then changes one of them; the snapshot reaches the pump after event 4's
+  // copy on the old stream unless the switch happens right at 3.
+  const terminal = (session: string, name: string) => ({
+    id: `terminal_${name}`,
+    type: "terminal",
+    name,
+    session_id: session,
+    metadata: { terminal_name: name, session_key: name, running: true },
+  });
+  const viewers = (session: string, users: string[]) => ({
+    conversation_id: session,
+    viewers: users.map((user) => ({ user_id: user, idle: false })),
+  });
+  const throughJoin = (session: string) => [
+    positioned("session.resource.created", { resource: terminal(session, "gone") }, 1),
+    positioned("session.resource.created", { resource: terminal(session, "kept") }, 2),
+    positioned("session.presence", viewers(session, ["alice", "bob"]), 3),
+  ];
+  type Change = (session: string) => string;
+  const joinedAtThree = (session: string, change: Change) => [
+    ready(3),
+    sse("session.resource.created", { resource: terminal(session, "gone") }),
+    sse("session.resource.created", { resource: terminal(session, "kept") }),
+    sse("session.changed_files.invalidated", { session_id: session, environment_id: "default" }),
+    sse("session.presence", viewers(session, ["alice", "bob"])),
+    change(session),
+  ];
+  interface Seen {
+    terminals: TerminalInfo[] | undefined;
+    viewers: unknown;
+  }
+  const seen = (id: string): Seen =>
+    structuredClone({
+      terminals: client.getQueryData<TerminalInfo[]>(terminalsQueryKey(id)),
+      viewers: useChatStore.getState().viewers,
+    });
+  const names = ({ terminals, viewers: present }: Seen) => ({
+    terminals: (terminals ?? []).map((info) => info.name),
+    viewers: (present as { userId: string }[]).map((viewer) => viewer.userId),
+  });
+  const changes: [string, Change, ReturnType<typeof names>][] = [
+    [
+      "a terminal deleted",
+      (session) =>
+        positioned(
+          "session.resource.deleted",
+          { resource_id: "terminal_gone", resource_type: "terminal", session_id: session },
+          4,
+        ),
+      { terminals: ["kept"], viewers: ["alice", "bob"] },
+    ],
+    [
+      "the viewers changing",
+      (session) => positioned("session.presence", viewers(session, ["alice"]), 4),
+      { terminals: ["gone", "kept"], viewers: ["alice"] },
+    ],
+  ];
+
+  it.each(changes)(
+    "falls back and ends as a fresh reopen does when the old stream delivers %s past the replacement's joining position first",
+    async (name, change, expected) => {
+      const slug = name.replace(/\W+/g, "_");
+      // A fresh reopen: the old stream ends after event 4, and the reconnect's stream
+      // sends what the replacement does.
+      const reopenId = `conv_handoff_reopen_${slug}`;
+      const reopenOpens = routeStreams();
+      const reopen = await startViewed(reopenId, reopenOpens);
+      for (const text of [...throughJoin(reopenId), change(reopenId)]) {
+        reopenOpens[0]!.sink!.push(text);
+      }
+      await settle();
+      reopenOpens[0]!.sink!.error(new Error("dropped"));
+      await settle(6_000);
+      expect(reopenOpens).toHaveLength(2);
+      for (const text of joinedAtThree(reopenId, change)) reopenOpens[1]!.sink!.push(text);
+      await settle(200);
+      const reopened = seen(reopenId);
+      expect(names(reopened)).toEqual(expected);
+      await reopen.stop();
+
+      const id = `conv_handoff_past_${slug}`;
+      const opens = routeStreams();
+      const { stop } = await startViewed(id, opens);
+      for (const text of throughJoin(id)) opens[0]!.sink!.push(text);
+      await settle();
+      const before = reads(id);
+      await reachAgeCap(opens[0]!.sink!);
+      // Event 4 reaches the client on the old stream before the replacement's first frame.
+      opens[0]!.sink!.push(change(id));
+      await settle();
+      for (const text of joinedAtThree(id, change)) opens[1]!.sink!.push(text);
+      await settle(200);
+      // Unproven: the replacement, read from its first byte, is the reconnect's stream.
+      expect(opens).toHaveLength(2);
+      expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+      expect(reads(id).items).toBeGreaterThan(before.items);
+      expect(seen(id)).toEqual(reopened);
+      await stop();
+    },
+  );
+
+  it.each(changes)(
+    "switches right at the replacement's joining position when %s follows it on the old stream",
+    async (name, change, expected) => {
+      const id = `conv_handoff_at_join_${name.replace(/\W+/g, "_")}`;
+      const opens = routeStreams();
+      const { stop } = await startViewed(id, opens);
+      const [first, second, atJoin] = throughJoin(id);
+      opens[0]!.sink!.push(first!);
+      opens[0]!.sink!.push(second!);
+      await settle();
+      const before = reads(id);
+      await reachAgeCap(opens[0]!.sink!);
+      // The replacement sends everything before the old stream reaches 3.
+      for (const text of joinedAtThree(id, change)) opens[1]!.sink!.push(text);
+      await settle();
+      expect(opens[0]!.signal?.aborted).toBe(false);
+      // Then the old stream delivers 3 and 4 in one chunk: the switch comes between them.
+      opens[0]!.sink!.push(atJoin! + change(id));
+      await settle(200);
+      expect(opens).toHaveLength(2);
+      expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+      expect(reads(id).items).toBe(before.items);
+      expect(names(seen(id))).toEqual(expected);
+      await stop();
+    },
+  );
 
   it("leaves one stream and one slot when a lift recovery rebinds during a deferred recycle", async () => {
     const slots = makeFakeSlotManager();

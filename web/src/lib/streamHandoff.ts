@@ -7,10 +7,12 @@
 // report an event (the snapshot-on-connect, heartbeats, child-session
 // summaries) carry none. A replacement opened while the old stream is still
 // subscribed joins the same topic (same token), and every event after its
-// joining position reaches it in order. So once the old stream has delivered
-// through that position, switching drops the replacement's frames at or before
-// the old stream's position and passes the rest: the pump's parser and reducer
-// see one continuous stream.
+// joining position reaches it in order, after its snapshot-on-connect. So
+// switching right after the old stream hands over exactly that position, and
+// dropping the replacement's frames at or before it, gives the pump's parser and
+// reducer what one stream joining there delivers. An old stream already past it
+// can't switch: the replacement's snapshot can predate events the old stream
+// delivered, and the switch would drop the replacement's copies of them.
 
 /** Where a frame sits in its session's stream on one server process. */
 export interface StreamPosition {
@@ -120,10 +122,10 @@ export class SseFrameReader {
  * The bytes a stream pump parses: whole frames from its live connection, and the
  * position of the last one handed over.
  *
- * A planned recycle switches it to a replacement connection once
- * {@link SpliceableSseBody.reached} proves the old one delivered through the
+ * A planned recycle switches it to a replacement connection with
+ * {@link SpliceableSseBody.switchAt}, right after the old connection hands over the
  * replacement's joining position. Frames already handed over are still parsed;
- * the replacement's frames at or before the handed-over position are dropped.
+ * the replacement's frames at or before that position are dropped.
  */
 export class SpliceableSseBody {
   /** Pass to the SSE parser in place of the response body. */
@@ -149,12 +151,33 @@ export class SpliceableSseBody {
   }
 
   /**
-   * Wait until frames through `position` have been handed to the parser.
+   * Continue from `next`, a replacement that joined at `position` and whose first frame
+   * has already been read, right after the old connection's frame at `position`: at once
+   * if that is the last positioned frame handed over, else as the old connection hands it
+   * over, before any later frame of its own. Closes the old connection's body.
    *
-   * @returns `true` once they have; `false` after `timeoutMs` or when `signal` aborts.
+   * @returns `true` once switched; `false`, still on the old connection, when it already
+   *   handed over a later position or another topic's, after `timeoutMs`, or when `signal`
+   *   aborts.
    */
-  reached(position: StreamPosition, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
-    if (deliveredThrough(this.delivered, position)) return Promise.resolve(true);
+  switchAt(
+    position: StreamPosition,
+    next: SseFrameReader,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    // Switch now (`true`), never (`false`), or wait for the next positioned frame (`null`).
+    const decide = (): boolean | null => {
+      const delivered = this.delivered;
+      if (delivered === null) return null;
+      if (delivered.token !== position.token || delivered.seq > position.seq) return false;
+      if (delivered.seq < position.seq) return null;
+      this.switchTo(next);
+      return true;
+    };
+    if (signal.aborted) return Promise.resolve(false);
+    const now = decide();
+    if (now !== null) return Promise.resolve(now);
     return new Promise((resolve) => {
       const finish = (value: boolean): void => {
         clearTimeout(timer);
@@ -162,22 +185,20 @@ export class SpliceableSseBody {
         signal.removeEventListener("abort", onAbort);
         resolve(value);
       };
+      // Runs as each positioned frame is handed over, before the next one is read.
       const check = (): void => {
-        if (deliveredThrough(this.delivered, position)) finish(true);
+        const outcome = decide();
+        if (outcome !== null) finish(outcome);
       };
       const onAbort = (): void => finish(false);
       const timer = setTimeout(() => finish(false), timeoutMs);
       this.waiters.add(check);
       signal.addEventListener("abort", onAbort, { once: true });
-      if (signal.aborted) finish(false);
     });
   }
 
-  /**
-   * Continue from `next`, a replacement whose first frame has already been read,
-   * after the frames handed over so far. Closes the old connection's body.
-   */
-  switchTo(next: SseFrameReader): void {
+  // Continue from `next` after the frames handed over so far; closes the old connection's body.
+  private switchTo(next: SseFrameReader): void {
     this.source.cancel();
     this.source = next;
     this.generation += 1;
