@@ -1380,13 +1380,11 @@ def test_shared_read_scope_nesting_reuses_outer(db_uri: str) -> None:
                 assert inner is outer, "nested scope reuses the outer session"
 
 
-def test_shared_read_scope_closes_session_when_its_first_read_fails(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_shared_read_scope_closes_session_when_its_first_read_fails(db_uri: str) -> None:
     """A failure in the scope session's first statement must not leak its
     checked-out connection — the session is registered as soon as it opens,
     so the scope's cleanup closes it and the pool checkout is returned."""
-    from sqlalchemy.orm import Session as _Session
+    from sqlalchemy.exc import DBAPIError
 
     engine = get_or_create_engine(db_uri)
     maker = make_managed_session_maker(engine)
@@ -1402,21 +1400,11 @@ def test_shared_read_scope_closes_session_when_its_first_read_fails(
     event.listen(engine, "checkout", _out)
     event.listen(engine, "checkin", _in)
 
-    real_execute = _Session.execute
-
-    def _boom(self: _Session, statement: Any, *args: Any, **kwargs: Any) -> Any:
-        # Opening the session has already checked out its connection.
-        if "scope_probe" in str(statement):
-            raise RuntimeError("simulated read failure")
-        return real_execute(self, statement, *args, **kwargs)
-
-    monkeypatch.setattr(_Session, "execute", _boom)
-
     try:
-        with pytest.raises(RuntimeError, match="simulated read failure"):
+        with pytest.raises(DBAPIError):
             with shared_read_scope():
                 with maker() as session:
-                    session.execute(text("SELECT 1 AS scope_probe"))
+                    session.execute(text("SELECT id FROM scope_probe_missing_table"))
     finally:
         event.remove(engine, "checkout", _out)
         event.remove(engine, "checkin", _in)
