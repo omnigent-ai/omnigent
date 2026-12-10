@@ -1416,10 +1416,17 @@ entries and rename such policy selectors to the `sys_` names.
 `sys_agent_list` / `sys_agent_get`.
 
 The session read tools (`sys_session_list` / `sys_session_get_history` /
-`sys_session_get_info`), `sys_session_rename`, `ui_open_file`, and `sys_cancel_task`
+`sys_session_get_info`), `sys_session_rename`, `sys_session_compact`, `ui_open_file`, and `sys_cancel_task`
 have no key: any agent in a multi-agent session needs the reads, and async work
 handles point at the cancel tool. [`ui_open_file`](agent-ui-api.md) asks current
 session viewers to open a workspace-relative file without switching sessions.
+`sys_session_compact()` queues compaction of the calling session after its turn
+ends. Save essential working state first, call it directly, then finish the turn.
+Pending requests coalesce; a queued result confirms acceptance, not completion.
+A pending request has no time limit; stopping, clearing or deleting the
+session, or restarting the runner, drops it.
+It uses the existing compaction support in Claude SDK and native Claude, Codex,
+OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 
 ## Complete example
 

@@ -1,8 +1,14 @@
-// Compact router snapshots and routed comments keep their original prompt behind System details.
+// Compact router snapshots, routed comments and review handoffs keep their original prompt behind
+// System details.
 
 import { type ReactNode, useState } from "react";
 import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, CircleAlertIcon, MessageSquareIcon } from "lucide-react";
+import {
+  ChevronRightIcon,
+  CircleAlertIcon,
+  ClipboardCheckIcon,
+  MessageSquareIcon,
+} from "lucide-react";
 import { useSession } from "@/hooks/useSession";
 import { useProjects } from "@/hooks/useConversations";
 import { useViewerId } from "@/hooks/useViewerId";
@@ -109,7 +115,8 @@ export function TicketUpdatePreview({
   createdAtS: number | undefined;
 }) {
   const { project, loading } = useTicketUpdateProject(sessionId);
-  const loadingLabel = props.message.comment ? "Loading ticket" : "Loading ticket activity";
+  const loadingLabel =
+    props.message.comment || props.message.review ? "Loading ticket" : "Loading ticket activity";
   if (loading)
     return (
       <div
@@ -221,21 +228,40 @@ export function TicketUpdateCards({
       ticketId,
       new URLSearchParams({ projectId: project.projectId }),
     )}`;
-  const comment = message.comment;
-  if (comment) {
+  const { comment, review } = message;
+  if (comment || review) {
     const [row] = rows;
     // The card records the message, so it names the ticket as the message did.
-    const title = comment.title;
+    const title = (comment ?? review)!.title;
+    // An unreadable ticket still shows the stage the handoff named, plainly once no stage has
+    // that name any more.
+    const stage =
+      row?.stage ??
+      (review &&
+        (project.settings.stages.stages.find((entry) => entry.name === review.stage) ?? {
+          id: "",
+          name: review.stage,
+          color: "gray",
+        }));
     return (
       <section
-        aria-label="Ticket comment"
+        aria-label={comment ? "Ticket comment" : "Ticket ready for review"}
         className="w-full overflow-hidden rounded-xl border bg-background text-sm shadow-xs"
       >
         <p className="flex min-w-0 items-center gap-1.5 px-3.5 py-2 text-muted-foreground">
-          <MessageSquareIcon aria-hidden className="size-3.5 shrink-0" />
-          <span className="min-w-0 truncate" title={`${comment.author} commented`}>
-            <span className="font-medium text-foreground">{comment.author}</span> commented
-          </span>
+          {comment ? (
+            <>
+              <MessageSquareIcon aria-hidden className="size-3.5 shrink-0" />
+              <span className="min-w-0 truncate" title={`${comment.author} commented`}>
+                <span className="font-medium text-foreground">{comment.author}</span> commented
+              </span>
+            </>
+          ) : (
+            <>
+              <ClipboardCheckIcon aria-hidden className="size-3.5 shrink-0" />
+              <span className="min-w-0 truncate">Ready for review</span>
+            </>
+          )}
         </p>
         {row && (
           <div className="flex min-w-0 flex-col gap-1 border-t px-3.5 py-2">
@@ -244,7 +270,7 @@ export function TicketUpdateCards({
               aria-label={`Open ticket: ${title}`}
               className="group flex min-w-0 items-center gap-2.5"
             >
-              {row.stage && <StageBadge stage={row.stage} className="h-[18px] px-1.5 text-xs" />}
+              {stage && <StageBadge stage={stage} className="h-[18px] px-1.5 text-xs" />}
               <span
                 className="min-w-0 flex-1 truncate font-medium group-hover:underline"
                 title={title}
@@ -252,15 +278,17 @@ export function TicketUpdateCards({
                 {title}
               </span>
             </Link>
-            <div className="text-muted-foreground">
-              <FoldedTicketMarkdown
-                sessionId={sessionId}
-                projectId={project.projectId}
-                className="text-[13px]"
-              >
-                {row.snippet}
-              </FoldedTicketMarkdown>
-            </div>
+            {comment && (
+              <div className="text-muted-foreground">
+                <FoldedTicketMarkdown
+                  sessionId={sessionId}
+                  projectId={project.projectId}
+                  className="text-[13px]"
+                >
+                  {row.snippet}
+                </FoldedTicketMarkdown>
+              </div>
+            )}
           </div>
         )}
         <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />

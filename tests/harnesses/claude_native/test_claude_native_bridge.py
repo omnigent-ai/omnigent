@@ -5028,6 +5028,7 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 # changes get Omnigent's human review, and a workflow run's timer and journal calls happen
 # unattended.
 _OMNIGENT_ALLOW_RULES = (
+    "mcp__omnigent__sys_session_compact",
     "mcp__omnigent__sys_scheduled_task_create",
     "mcp__omnigent__sys_scheduled_task_update",
     "mcp__omnigent__sys_timer_set",

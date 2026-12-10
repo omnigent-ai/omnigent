@@ -1,6 +1,6 @@
 # Automation sharing
 
-An automation's owner can share it with users and groups at Read access. Each
+An automation's owner can share it with users and groups as Viewers. Each
 run's session is then shared with them, and a continue-session automation keeps
 its one session's sharing in step with the automation's list. The session's own
 share dialog warns its owner when an automation manages that session's sharing.
@@ -20,8 +20,8 @@ runs' sessions in their own Omnigent Automation folder.
 - `load-error`: when the grants list fails to load, the automation and session
   dialogs say they couldn't load who has access, with the server's message,
   instead of No grants yet.
-- `read-only`: Read is the only level. Rows and the add form show a fixed Read,
-  with no level picker.
+- `read-only`: Viewer is the only role. Rows and the add form show a fixed
+  Viewer, with no role picker.
 - `no-public`: there is no General access, Copy link or Open in mobile app.
 - `refusals`: the server's message appears under the form when it refuses a
   grant (the owner, `__public__` or a reserved ID; a sharing-policy refusal) or a
@@ -196,7 +196,7 @@ uses, because the session Share button is disabled on a local server.
   the creation time a clone keeps. Run
   them with plain `uv run --no-sync pytest`.
 - **Detail page and row menu, manually:** as alice, open an automation you own
-  and choose Share. Add bob: he appears with Read, and the dialog offers no level
+  and choose Share. Add bob: he appears as Viewer, and the dialog offers no role
   picker or General access. Add `__public__`: the refusal appears under the form.
   Remove bob. Repeat from the row's ⋯ menu and right-click menu. With sharing off
   (`OMNIGENT_SHARING_MODE=off`), Share is disabled with its tooltip in both places.

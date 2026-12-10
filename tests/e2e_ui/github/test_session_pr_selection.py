@@ -195,12 +195,14 @@ def test_session_pr_list_long_title(
     page: Page, seeded_session: tuple[str, str], tmp_path: Path, viewport_width: int
 ) -> None:
     base_url, session_id = seeded_session
-    url = "https://github.com/example/one/pull/42"
+    # With the Repository field shown, a long identity follows the title in the row.
+    repository = "example/an-extremely-long-repository-name-for-narrow-workspace-panels"
+    url = f"https://github.com/{repository}/pull/42"
     title = (
         "Keep pull requests recognizable across multiple repositories while preserving "
         "the full descriptive title for reviewers using narrow workspace panels"
     )
-    label = f"example/one #42 — {title}"
+    label = f"{repository} #42 — {title}"
     info = {
         **_INFO,
         "tracking_available": True,
@@ -209,15 +211,15 @@ def test_session_pr_list_long_title(
             {
                 "url": url,
                 "host": "github.com",
-                "repository": "example/one",
+                "repository": repository,
                 "number": 42,
                 "title": title,
                 "relationship": "created",
             },
             {
-                "url": "https://github.com/example/one/pull/43",
+                "url": f"https://github.com/{repository}/pull/43",
                 "host": "github.com",
-                "repository": "example/one",
+                "repository": repository,
                 "number": 43,
                 "title": None,
                 "relationship": "attached",
@@ -227,6 +229,10 @@ def test_session_pr_list_long_title(
     }
     page.route(re.compile(r"/resources/github(?:\?|$)"), lambda route: route.fulfill(json=info))
     stub_session_pull_requests(page, lambda: info["prs"], lambda _url: None)
+    page.add_init_script(
+        "window.localStorage.setItem("
+        "'omnigent:pull-request-panel-fields', JSON.stringify({repository: true}))"
+    )
     page.set_viewport_size({"width": viewport_width, "height": 900})
     page.goto(f"{base_url}/c/{session_id}")
     open_session_pull_requests(page, mobile=viewport_width < 1181)
@@ -244,18 +250,20 @@ def test_session_pr_list_long_title(
         panel.get_by_role("button", name="Cancel", exact=True).click()
     row = panel.get_by_role("button", name=label, exact=True)
     expect(row).to_have_attribute("title", label)
-    title_text = row.locator(".truncate")
+    title_text = row.locator(".truncate", has_text="Keep pull requests recognizable")
     expect(title_text).to_have_css("white-space", "nowrap")
     expect(title_text).to_have_css("text-overflow", "ellipsis")
     assert title_text.evaluate("element => element.scrollWidth > element.clientWidth")
     assert title_text.evaluate("element => element.scrollHeight <= element.clientHeight")
+    # Overflow alone holds for a zero-width span, so also require a usable title width.
+    assert title_text.evaluate("element => element.getBoundingClientRect().width > 40")
     expect(panel.get_by_role("button", name="Link a PR", exact=True)).to_be_in_viewport()
-    menu = panel.get_by_role("button", name="Actions for example/one #42", exact=True)
+    menu = panel.get_by_role("button", name=f"Actions for {repository} #42", exact=True)
     expect(menu).to_be_in_viewport(ratio=1)
     for element in (row, menu):
         box = element.bounding_box()
         assert box and box["x"] >= 0 and box["x"] + box["width"] <= viewport_width
-    expect(panel.get_by_role("button", name="example/one #43", exact=True)).to_be_visible()
+    expect(panel.get_by_role("button", name=f"{repository} #43", exact=True)).to_be_visible()
     page.screenshot(path=tmp_path / "session-pr-long-title.png", animations="disabled")
     row.focus()
     row.press("Enter")

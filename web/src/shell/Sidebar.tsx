@@ -12,6 +12,7 @@ import {
   isSessionPinned,
   sessionFamilyGroups,
 } from "@/lib/sessionFamilies";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import {
   forkSourceRegistrations,
@@ -35,7 +36,10 @@ import {
 } from "@/lib/projectFolderPaginationPreferences";
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
-import { useFactorySessionRole } from "@/projectHome/useFactorySessionRole";
+import {
+  useFactorySessionRole,
+  useFactorySessionProjectFixed,
+} from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -80,6 +84,7 @@ import {
   CheckIcon as CheckMarkIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  CopyIcon,
   ClockIcon,
   ClockPlusIcon,
   CircleAlertIcon,
@@ -93,6 +98,7 @@ import {
   GitBranchIcon,
   GitForkIcon,
   GitPullRequestIcon,
+  Grid2X2Icon,
   InboxIcon,
   ListChecksIcon,
   ListChevronsDownUpIcon,
@@ -310,6 +316,18 @@ import {
 } from "@/hooks/useUnseenConversations";
 import { collectUnreadInboxItems } from "@/lib/inbox";
 import { cn } from "@/lib/utils";
+import { parseSessionPullRequestUrl } from "@/lib/sessionPullRequestUrl";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { COPY_BRANCH_NAME_LABEL, copyBranchName } from "@/pullRequestPage/PullRequestBranchRow";
+import {
+  useFileViewerConversationId,
+  useShowPullRequests,
+  useShowsPullRequestTabs,
+} from "@/shell/FileViewerContext";
+import { IconButton } from "@/shell/PullRequestPanelControls";
+import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import { useRegisterPullRequestTabOpener } from "@/shell/pullRequestLinks/linkRequests";
+import { sessionCodeHostLinks } from "@/shell/pullRequestReview";
 import { useFloatingPanes } from "@/shell/useFloatingPanes";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -408,7 +426,7 @@ import { SidebarServerPicker } from "./SidebarServerPicker";
 import { isRowFullyVisible } from "./sidebarRowVisibility";
 import { useHarnessLabels } from "@/lib/agentLabels";
 import { nativeCodingAgentForSession } from "@/lib/nativeCodingAgents";
-import { usePullRequestInfo } from "@/hooks/usePullRequests";
+import { normalizePullRequestInfo, usePullRequestInfo } from "@/hooks/usePullRequests";
 import {
   getPullRequestStatus,
   hasNewerPullRequestLifecycle,
@@ -1355,9 +1373,91 @@ function SidebarImpl({
   // the finger, reusing the iOS edge swipe's progress rendering below.
   const drawerRef = useRef<HTMLElement>(null);
   const scrimRef = useRef<HTMLButtonElement>(null);
-  const [closeSwipeProgress, setCloseSwipeProgress] = useState<number | null>(null);
-  const [openSwipeProgress, setOpenSwipeProgress] = useState<number | null>(null);
   const mobileLayout = useIsMobileViewport();
+  const gestureProgressRef = useRef<number | null>(null);
+  const gestureFrameRef = useRef<number | null>(null);
+  const gestureDraggingRef = useRef(false);
+  const [gestureDragging, setGestureDragging] = useState(false);
+  const applyGestureProgress = useCallback(
+    (progress: number) => {
+      const drawer = drawerRef.current;
+      if (drawer) {
+        drawer.style.transition = "none";
+        if (sideBySide) {
+          const offset = (progress - 1) * sidebarWidth;
+          drawer.style.opacity = String(progress);
+          drawer.style.transform = `translateX(${offset}px)`;
+          drawer.style.marginRight = `${offset}px`;
+        } else {
+          drawer.style.transform = `translateX(${(progress - 1) * 100}%)`;
+          if (scrimRef.current) {
+            scrimRef.current.style.opacity = String(progress);
+            scrimRef.current.style.transition = "none";
+          }
+        }
+      }
+
+      if (!gestureDraggingRef.current) {
+        gestureDraggingRef.current = true;
+        setGestureDragging(true);
+      }
+    },
+    [sideBySide, sidebarWidth],
+  );
+  const restoreGestureStyles = useCallback(
+    (restingOpen: boolean) => {
+      const drawer = drawerRef.current;
+      if (drawer) {
+        drawer.style.transition = "";
+        drawer.style.opacity = "";
+        if (sideBySide) {
+          const offset = restingOpen ? 0 : -sidebarWidth;
+          drawer.style.transform = `translateX(${offset}px)`;
+          drawer.style.marginRight = `${offset}px`;
+        } else {
+          drawer.style.transform = "";
+          drawer.style.marginRight = "";
+        }
+      }
+      if (scrimRef.current) {
+        scrimRef.current.style.opacity = "";
+        scrimRef.current.style.transition = "";
+      }
+    },
+    [sideBySide, sidebarWidth],
+  );
+  const updateGestureProgress = useCallback(
+    (progress: number | null) => {
+      if (progress == null) {
+        if (gestureFrameRef.current != null) {
+          cancelAnimationFrame(gestureFrameRef.current);
+          gestureFrameRef.current = null;
+        }
+        restoreGestureStyles(open);
+        gestureProgressRef.current = null;
+        if (gestureDraggingRef.current) {
+          gestureDraggingRef.current = false;
+          setGestureDragging(false);
+        }
+        return;
+      }
+
+      gestureProgressRef.current = progress;
+      if (gestureFrameRef.current != null) return;
+      gestureFrameRef.current = requestAnimationFrame(() => {
+        gestureFrameRef.current = null;
+        const latestProgress = gestureProgressRef.current;
+        if (latestProgress != null) applyGestureProgress(latestProgress);
+      });
+    },
+    [applyGestureProgress, open, restoreGestureStyles],
+  );
+  useEffect(
+    () => () => {
+      if (gestureFrameRef.current != null) cancelAnimationFrame(gestureFrameRef.current);
+    },
+    [],
+  );
   const closeSwipeEnabled = open && mobileLayout && dragProgress == null;
   const openSwipeEnabled = !open && !peek && mobileLayout && dragProgress == null;
   useSidebarSwipeToOpen({
@@ -1365,8 +1465,9 @@ function SidebarImpl({
     drawerRef,
     surfaceSelector: ".app-shell",
     holdMs: TOUCH_SENSOR_OPTIONS.activationConstraint.delay,
-    onDragProgress: setOpenSwipeProgress,
+    onDragProgress: updateGestureProgress,
     onSettle: (shouldOpen) => {
+      restoreGestureStyles(shouldOpen);
       if (shouldOpen) onOpen?.();
     },
   });
@@ -1374,22 +1475,23 @@ function SidebarImpl({
     enabled: closeSwipeEnabled,
     drawerRef,
     scrimRef,
+    surfaceSelector: ".app-shell",
+    adjacentEdgeHitPx: sideBySide ? 24 : 0,
     holdMs: TOUCH_SENSOR_OPTIONS.activationConstraint.delay,
-    onDragProgress: setCloseSwipeProgress,
+    onDragProgress: updateGestureProgress,
     onSettle: (close) => {
+      restoreGestureStyles(!close);
       if (close) onClose();
     },
   });
-  const liveDragProgress =
-    dragProgress ??
-    (closeSwipeEnabled ? closeSwipeProgress : null) ??
-    (openSwipeEnabled ? openSwipeProgress : null);
+  const liveDragProgress = dragProgress ?? (gestureDragging ? gestureProgressRef.current : null);
 
-  // While a swipe is dragging, the overlay is on-screen and interactive even
+  // While a swipe is dragging, the sidebar is on-screen and interactive even
   // though `open` hasn't flipped yet — treat a live drag as visually open so it
-  // isn't `inert`/`aria-hidden` mid-gesture. The docked side-by-side sidebar
-  // can't be partially slid, so there a swipe only settles on release.
-  const dragging = liveDragProgress != null && !sideBySide;
+  // isn't `inert`/`aria-hidden` mid-gesture. Overlay drawers track progress with
+  // a transform; side-by-side drawers track it with their in-flow width.
+  const dragging = liveDragProgress != null;
+  const overlayDragging = dragging && !sideBySide;
   const effectiveOpen = open || dragging || peek;
   const sidebarInertRef = useInertRef<HTMLElement>(!effectiveOpen, drawerRef);
   const nativeSidebarSurface = isIOSShell() || isAndroidShell();
@@ -1515,7 +1617,7 @@ function SidebarImpl({
             // invisible: the macOS shell makes any rendered button a no-drag title-bar region.
             effectiveOpen ? "opacity-100" : "pointer-events-none invisible opacity-0",
           )}
-          style={dragging ? { opacity: liveDragProgress, transition: "none" } : undefined}
+          style={overlayDragging ? { opacity: liveDragProgress, transition: "none" } : undefined}
         />
       )}
       {/* Docked beside the chat, a pointer-only band runs along the divider over
@@ -1573,23 +1675,23 @@ function SidebarImpl({
           // `max-md:right-14` is the ChatGPT-style peek strip: the drawer covers
           // most of the phone but stops short of the right edge so the chat stays
           // visible (and tappable through the scrim) behind it.
-          "fixed inset-0 z-50",
+          "fixed inset-0 z-50 max-md:transform-gpu max-md:will-change-transform",
           !sideBySide && "max-md:right-14",
           // Mobile only: animate the slide so the iOS edge-swipe settles
           // smoothly on release. Suppressed inline while a drag is live (the
           // overlay must track the finger 1:1). Scoped to transform so it can't
           // re-introduce the width-animation lag the base comment warns about,
           // and gated to mobile so the desktop floating card is unaffected.
-          "max-md:transition-transform max-md:duration-200 max-md:ease-out",
-          effectiveOpen ? "translate-x-0" : "-translate-x-full",
-          // Side by side: an in-flow panel that pushes the chat aside, opening
-          // and collapsing by width like the desktop sidebar.
+          !sideBySide && "max-md:transition-transform max-md:duration-200 max-md:ease-out",
+          !sideBySide && (effectiveOpen ? "translate-x-0" : "-translate-x-full"),
+          // Side by side: offset the fixed-width panel's layout footprint by
+          // the same distance it translates, keeping the divider under the
+          // finger while the chat expands into the space it vacates.
           sideBySide && [
-            "max-md:relative max-md:inset-auto max-md:z-auto max-md:shrink-0 max-md:translate-x-0 max-md:overflow-hidden",
-            !resizing && "max-md:transition-[width,opacity] max-md:duration-200 max-md:ease-in-out",
-            effectiveOpen
-              ? "max-md:w-[var(--sidebar-width)]"
-              : "max-md:w-0 max-md:border-0 max-md:opacity-0",
+            "max-md:relative max-md:inset-auto max-md:z-auto max-md:w-[var(--sidebar-width)] max-md:shrink-0 max-md:overflow-hidden",
+            !resizing &&
+              "max-md:transition-[margin-right,opacity,transform] max-md:duration-150 max-md:ease-out",
+            !effectiveOpen && "max-md:border-0 max-md:opacity-0",
           ],
           // Desktop: a full-height panel flush to the window edge, carrying
           // the brand gradient canvas (see html:not(.dark) .conversations-sidebar
@@ -1625,15 +1727,32 @@ function SidebarImpl({
             ...(keyboardInset > 0 ? { paddingBottom: keyboardInset } : null),
             // Track the finger: map the 0→1 open fraction to translateX
             // -100%→0% and kill the transition so it follows the drag exactly.
-            ...(dragging
+            ...(overlayDragging
               ? { transform: `translateX(${(liveDragProgress - 1) * 100}%)`, transition: "none" }
               : null),
-          } as CSSProperties
+            // The landscape sidebar stays 20rem wide. Its transform moves the
+            // visible panel while the matching negative margin gives that
+            // space back to the chat at exactly the same rate.
+            ...(dragging && sideBySide
+              ? {
+                  opacity: liveDragProgress,
+                  transform: `translateX(${(liveDragProgress - 1) * sidebarWidth}px)`,
+                  marginRight: `${(liveDragProgress - 1) * sidebarWidth}px`,
+                  transition: "none",
+                }
+              : sideBySide
+                ? {
+                    transform: `translateX(${effectiveOpen ? 0 : -sidebarWidth}px)`,
+                    marginRight: `${effectiveOpen ? 0 : -sidebarWidth}px`,
+                  }
+                : null),
+          } as CSSProperties & { "--sidebar-width": string }
         }
         // Hide from the accessibility tree when closed so screen readers
         // don't see the empty-state contents while focus is elsewhere.
         aria-hidden={!effectiveOpen}
         data-collapsed={!effectiveOpen || undefined}
+        data-side-by-side={sideBySide || undefined}
         data-sidebar-motion={sidebarMotion || undefined}
         data-floating={peek ? "true" : "false"}
       >
@@ -2301,6 +2420,9 @@ function ProjectFolder({
         return;
       }
       setPendingName(null);
+      // A newer rename of this project, say from its menu, replaced this one while it waited out
+      // a 429; that rename owns the outcome.
+      if (isSupersededWrite(error)) return;
       const message = error instanceof Error ? error.message : String(error);
       showToast(`Couldn't rename the project: ${message}`);
     }
@@ -5943,6 +6065,7 @@ export function ConversationMenuItems({
   /** The neighbours Move up/down swap with in the Custom order. */
   reorder?: { previousId?: string; nextId?: string };
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const info = useServerInfo();
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
@@ -5953,7 +6076,12 @@ export function ConversationMenuItems({
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   const nestMoves = useContext(NestMoveContext);
-  const canMoveNest = !!nestMoves && !isArchived && !conversation.parent_session_id;
+  const canMoveNest =
+    !!nestMoves &&
+    !isArchived &&
+    !conversation.parent_session_id &&
+    !hasFixedFactoryProject(conversation);
+  const canMoveProject = !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation);
   const moveSession = useContext(SessionReorderContext);
   const grids = useGridSessions();
   const gridLayout = grids?.enabled
@@ -5988,6 +6116,7 @@ export function ConversationMenuItems({
   // side-flyout submenu and the mobile in-place sub-view so both behave
   // identically (same moveToProject.mutate, confirmation, and menu close).
   const handleProjectSelect = (project: string) => {
+    if (!canMoveProject) return;
     setMenuOpen(false);
     // Moving to another project is harmless — apply it now, and expand that
     // (possibly new) project so the session is visible in it rather than
@@ -6011,10 +6140,15 @@ export function ConversationMenuItems({
         onSelect={handleProjectSelect}
       />
     ) : (
-      <NestPickerMenu components={C} conversation={conversation} close={() => setMenuOpen(false)} />
+      <NestPickerMenu
+        components={C}
+        conversation={conversation}
+        canMove={canMoveNest}
+        close={() => setMenuOpen(false)}
+      />
     );
   const choices = (["projects", "nests"] as const)
-    .filter((target) => (target === "projects" ? !isIndentedSibling(conversation) : canMoveNest))
+    .filter((target) => (target === "projects" ? canMoveProject : canMoveNest))
     .map((target) =>
       isMobile ? (
         <C.Item
@@ -6047,7 +6181,12 @@ export function ConversationMenuItems({
         </C.Sub>
       ),
     );
-  if (isMobile && view !== "main")
+  if (
+    isMobile &&
+    view !== "main" &&
+    (view !== "projects" || canMoveProject) &&
+    (view !== "nests" || canMoveNest)
+  )
     return (
       <>
         <C.Item
@@ -6081,7 +6220,10 @@ export function ConversationMenuItems({
       )}
       {!kanbanCard && !isArchived && gridOptions.length > 0 && (
         <C.Sub>
-          <C.SubTrigger className="mobile-touch-target">Open in grid</C.SubTrigger>
+          <C.SubTrigger className="mobile-touch-target">
+            <Grid2X2Icon aria-hidden className="size-3.5" />
+            Open in grid
+          </C.SubTrigger>
           <C.SubContent>
             {gridOptions.map(({ targetId, edge, label }) => (
               <C.Item
@@ -6273,7 +6415,7 @@ export function ConversationMenuItems({
       {/* Projects are a My-sessions-only tool, so filing is owner-only — a
           shared session shows no project affordance. */}
       {isOwner &&
-        (!isIndentedSibling(conversation) || canMoveNest) &&
+        (canMoveProject || canMoveNest) &&
         (isMobile ? (
           // Mobile: no room for a side flyout, so this item swaps the menu
           // body to the project picker in place (see the `view === "projects"`
@@ -6494,7 +6636,7 @@ function SessionTooltipDetail({
   label: string;
   icon: LucideIcon;
   testId: string;
-  suffix?: string;
+  suffix?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -6532,6 +6674,74 @@ function SessionCreatorDetail({ sessionId }: { sessionId: string }) {
 // The divider-topped group holding a session card's label/value rows.
 function SessionTooltipDetailsBlock({ children }: { children: ReactNode }) {
   return <div className="mt-2.5 flex flex-col gap-1 border-t border-border pt-2.5">{children}</div>;
+}
+
+// An absolute http(s) URL, as the link will open it. Without `//` the browser would resolve a
+// value like `https:settings` against this app's page, so that and relative paths don't count.
+function webUrl(href: string): string | null {
+  if (!/^https?:\/\//i.test(href)) return null;
+  try {
+    return new URL(href).href;
+  } catch {
+    return null;
+  }
+}
+
+// A detail's value as a link to its page on the code host, or plain text without one. The URL
+// comes from the session's host, possibly another user's, so only a web page becomes a link.
+function SessionTooltipLink({
+  href,
+  onClick,
+  children,
+}: {
+  href: string | null;
+  onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
+  children: ReactNode;
+}) {
+  const url = href ? webUrl(href) : null;
+  if (!url) return children;
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noreferrer"
+      className="text-link hover:underline"
+      onClick={onClick}
+    >
+      {children}
+    </a>
+  );
+}
+
+// The PR opens where the user chose, as a chat's PR links do. Only the session on screen has a
+// sidebar to show it in, so another row's PR opens on its code host, without switching sessions.
+function SessionTooltipPullRequestLink({
+  sessionId,
+  url,
+  children,
+}: {
+  sessionId: string;
+  url: string;
+  children: ReactNode;
+}) {
+  // The on-screen session's sidebar opens PRs only while a link offers it, as each of its chat's
+  // PR links does; a chat with none would otherwise send this click to the code host.
+  useRegisterPullRequestTabOpener(
+    useFileViewerConversationId(),
+    useShowPullRequests(),
+    useShowsPullRequestTabs(),
+  );
+  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  // The session's own PR, so its host counts as GitHub's even with no live info naming it.
+  const pullRequest = usePullRequestsV2() ? parseSessionPullRequestUrl(url) : null;
+  return (
+    <SessionTooltipLink
+      href={url}
+      onClick={pullRequest ? (event) => behavior.onClick(pullRequest, event) : undefined}
+    >
+      {children}
+    </SessionTooltipLink>
+  );
 }
 
 // The tooltip's detail rows. Repo, PR and a non-worktree branch come from the
@@ -6585,6 +6795,18 @@ function SessionTooltipDetails({
   // The stored state may be old while the host is offline; say how old.
   const asOf = fromStored ? stateAsOf(stored?.state_checked_at) : null;
   const branch = conversation.git_branch ?? github?.branch ?? null;
+  // Older hosts send no provider, meaning GitHub; an unavailable answer names none.
+  const provider =
+    (github ? normalizePullRequestInfo(github).provider : null) ?? stored?.provider ?? null;
+  const prUrl = pr?.url ?? association?.url ?? stored?.url ?? null;
+  const { repoUrl, branchUrl } = sessionCodeHostLinks({
+    provider,
+    pullRequestUrl: prUrl,
+    // The lifecycle the card shows: a newer stored merge means the branch may be gone.
+    pullRequest: pr && storedIsNewer ? { ...pr, state: stored?.state ?? pr.state } : pr,
+    checkoutRepository: github?.repo,
+    branch,
+  });
   if (
     !shownFamilyDetail &&
     creatorId === null &&
@@ -6610,7 +6832,7 @@ function SessionTooltipDetails({
       )}
       {repo !== null && (
         <SessionTooltipDetail label="Repo" icon={FolderGit2Icon} testId="session-tooltip-repo">
-          {repo}
+          <SessionTooltipLink href={repoUrl}>{repo}</SessionTooltipLink>
         </SessionTooltipDetail>
       )}
       {prNumber !== null && (
@@ -6619,14 +6841,33 @@ function SessionTooltipDetails({
           icon={prStatus?.Icon ?? GitPullRequestIcon}
           testId="session-tooltip-pr"
         >
-          #{prNumber}
+          {prUrl ? (
+            <SessionTooltipPullRequestLink sessionId={conversation.id} url={prUrl}>
+              #{prNumber}
+            </SessionTooltipPullRequestLink>
+          ) : (
+            `#${prNumber}`
+          )}
           {prStatus ? ` · ${prStatus.label}` : ""}
           {asOf ? ` (as of ${asOf})` : ""}
         </SessionTooltipDetail>
       )}
       {branch !== null && (
-        <SessionTooltipDetail label="Branch" icon={GitBranchIcon} testId="session-tooltip-branch">
-          {branch}
+        <SessionTooltipDetail
+          label="Branch"
+          icon={GitBranchIcon}
+          testId="session-tooltip-branch"
+          suffix={
+            <IconButton
+              label={COPY_BRANCH_NAME_LABEL}
+              onClick={() => copyBranchName(branch)}
+              className="size-5"
+            >
+              <CopyIcon className="size-3" />
+            </IconButton>
+          }
+        >
+          <SessionTooltipLink href={branchUrl}>{branch}</SessionTooltipLink>
         </SessionTooltipDetail>
       )}
     </SessionTooltipDetailsBlock>
@@ -6755,8 +6996,8 @@ function SessionTooltipContent({
   }
   return (
     <HoverCardContent
+      // Not an ARIA tooltip: its details hold links. The row still names it as its description.
       id={id}
-      role="tooltip"
       side="right"
       align="start"
       sideOffset={8}
@@ -6853,6 +7094,7 @@ function ConversationRowImpl({
   nextId?: string;
   reorderIndex?: number;
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   let pinTooltip = isPinned ? "Unpin" : "Pin";
@@ -7120,7 +7362,12 @@ function ConversationRowImpl({
   // Owners' live rows reorder; any row in the same list is a target.
   const canReorder = reorderGroup !== undefined && isOwner && !isArchived;
   const nestMoves = useContext(NestMoveContext);
-  const canMoveNest = !!nestMoves && isOwner && !isArchived && !conversation.parent_session_id;
+  const canMoveNest =
+    !!nestMoves &&
+    isOwner &&
+    !isArchived &&
+    !conversation.parent_session_id &&
+    !hasFixedFactoryProject(conversation);
   const { setNodeRef: setNestNodeRef, isOver: isNestTarget } = useDroppable({
     id: `nest:${conversation.id}`,
     data: { type: "session-nest", destination: conversation },
@@ -7144,7 +7391,7 @@ function ConversationRowImpl({
       project: currentProject,
       isPinned,
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),
-      canMoveProject: !isIndentedSibling(conversation),
+      canMoveProject: !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation),
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
@@ -7334,6 +7581,8 @@ function ConversationRowImpl({
           onClick={onToggleFamily}
           className={cn(
             "absolute top-1/2 left-2 z-10 -translate-y-1/2 rounded p-0.5",
+            // Touch fills the row's leading gutter, so a near-miss tap toggles instead of opening the row.
+            "max-md:inset-y-0 max-md:left-0 max-md:grid max-md:w-8 max-md:translate-y-0 max-md:place-items-center max-md:p-0",
             !selectionMode && isActive
               ? "text-[var(--sidebar-active-foreground)]"
               : "text-muted-foreground hover:text-foreground",
@@ -7444,7 +7693,7 @@ function ConversationRowImpl({
                 <FactoryAvatar
                   name={factoryRole.name}
                   colorKey={factoryRole.id}
-                  className="data-[size=sm]:size-4 [&_[data-slot=avatar-fallback]]:text-[0.5625rem]"
+                  className="size-4"
                 />
               ) : (
                 <SessionHarnessIcon
@@ -8703,10 +8952,12 @@ function ProjectFolderMenu({
 function NestPickerMenu({
   components: C,
   conversation,
+  canMove,
   close,
 }: {
   components: MenuComponents;
   conversation: Conversation;
+  canMove: boolean;
   close: () => void;
 }) {
   const nests = useContext(NestMoveContext)!;
@@ -8729,6 +8980,7 @@ function NestPickerMenu({
       })
     : [];
   const select = (destination: Conversation | null) => {
+    if (!canMove) return;
     nests.move(conversation.id, destination);
     close();
   };
@@ -8891,6 +9143,7 @@ function BulkActionBar({
   onExit: () => void;
   onProjectAssigned?: (projectName: string) => void;
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const quickPick = useQuickPickPaletteEnabled();
@@ -9001,8 +9254,9 @@ function BulkActionBar({
     ownedSelected.length > 0 &&
     ownedSelected.every(
       (row) =>
-        !isIndentedSibling(row) ||
-        ownedSelected.some((other) => other.id === row.family?.representative_id),
+        !hasFixedFactoryProject(row) &&
+        (!isIndentedSibling(row) ||
+          ownedSelected.some((other) => other.id === row.family?.representative_id)),
     );
 
   function handleMoveToProject(project: string) {

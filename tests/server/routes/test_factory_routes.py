@@ -78,6 +78,43 @@ async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = T
     return project_id
 
 
+@pytest.mark.asyncio
+async def test_explicit_ticket_sign_off_routes(server: Any, db_uri: str) -> None:
+    """HTTP sign-offs enforce project isolation, human authority and stale-view refusal."""
+    client, _provider, _app = await server("factory")
+    project = await _project(client, db_uri)
+    _share(db_uri, project, LEVEL_MANAGE)
+    path = f"/v1/projects/{project}/tickets"
+    created = await client.post(
+        path, json={"title": "Rollout", "labels": [{"key": "risk"}]}, headers=AS_ALICE
+    )
+    assert created.status_code == 200, created.text
+    ticket = created.json()["id"]
+    action = path + f"/{ticket}/sign-offs"
+    read = await client.get(action, headers=AS_BOB)
+    assert read.status_code == 200, read.text
+    submission = {"key": "risk-ok", "snapshot": read.json()["snapshot"]}
+    assert (
+        await client.post(action, json=submission, headers=_from_agent(db_uri, BOB))
+    ).status_code == 403
+    other = await _project(client, db_uri)
+    foreign = f"/v1/projects/{other}/tickets/{ticket}/sign-offs"
+    assert (await client.get(foreign, headers=AS_ALICE)).status_code == 404
+    assert (await client.post(foreign, json=submission, headers=AS_ALICE)).status_code == 404
+    accepted = await client.post(action, json=submission, headers=AS_BOB)
+    assert accepted.status_code == 200 and accepted.json()["pending"] == []
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 409
+    events = (await client.get(path + f"/{ticket}/events", headers=AS_ALICE)).json()["data"]
+    assert events[-1]["user_id"] == BOB and events[-1]["session_id"] is None
+    assert events[-1]["payload"]["sign_off"]["key"] == "risk-ok"
+    assert (
+        await client.post(action, json={**submission, "key": "owner-ok"}, headers=AS_ALICE)
+    ).status_code == 422
+    # A downgraded reader can inspect requirements, but cannot replay an old Manager action.
+    _share(db_uri, project, LEVEL_READ)
+    assert (await client.post(action, json=submission, headers=AS_BOB)).status_code == 403
+
+
 def _share(db_uri: str, project_id: str, level: int) -> None:
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
@@ -610,10 +647,12 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_on.json()["enabled"] is True
     assert turned_on.json()["permission_level"] == LEVEL_MANAGE
     assert "board_readers" in turned_on.json()
+    assert turned_on.json()["home_space_id"] is None
     lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None
     managed = (await client.get(url, headers=AS_BOB)).json()
     assert managed["permission_level"] == LEVEL_MANAGE and "board_readers" not in managed
+    assert "home_space_id" not in managed
     # A Manager still can't turn it off; the owner can.
     assert (await client.put(url, json={"enabled": False}, headers=AS_BOB)).status_code == 404
 
@@ -647,6 +686,8 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
     disabled = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
     assert disabled.status_code == 200, disabled.text
     assert disabled.json()["enabled"] is False
+    # With Factory off, the view carries no helper limit.
+    assert "max_concurrent_helpers" not in disabled.json()
 
 
 @pytest.mark.asyncio
@@ -663,13 +704,23 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     url = f"/v1/projects/{project_id}/factory/settings"
     changed = await client.patch(url, json={"mandate": "Ship weekly."}, headers=AS_BOB)
     assert changed.status_code == status, changed.text
+    # The helper limit takes the same level as the mandate: a Manager, not a viewer or editor.
+    limited_by_bob = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_BOB)
+    assert limited_by_bob.status_code == status, limited_by_bob.text
     view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
     assert view["mandate"] == ("Ship weekly." if status == 200 else "")
     assert view["permission_level"] == level and "board_readers" not in view
+    assert "home_space_id" not in view
     other = uuid.uuid4().hex
     # The default stages' review stage, until the owner names another.
     assert view["review_stage"] == "review"
-    for owner_only in ({"board_readers": [other]}, {"review_stage": "review"}):
+    # The helper limit defaults to ten until someone with the level sets it.
+    assert view["max_concurrent_helpers"] == (4 if status == 200 else 10)
+    for owner_only in (
+        {"board_readers": [other]},
+        {"review_stage": "review"},
+        {"home_space_id": "overview_1"},
+    ):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
 
@@ -680,8 +731,24 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
     reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
     assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
+    linked = await client.patch(url, json={"home_space_id": "overview_1"}, headers=AS_ALICE)
+    assert linked.status_code == 200 and linked.json()["home_space_id"] == "overview_1"
+    unlinked = await client.patch(url, json={"home_space_id": None}, headers=AS_ALICE)
+    assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
+    limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
+    assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
+    for refused_limit in (0, 21):
+        out_of_range = await client.patch(
+            url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
+        )
+        assert out_of_range.status_code == 400, out_of_range.text
+    assert (
+        await client.patch(url, json={"max_concurrent_helpers": "4"}, headers=AS_ALICE)
+    ).status_code == 422
     invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
     assert invalid.status_code == 400
+    invalid_space = await client.patch(url, json={"home_space_id": "Bad Space"}, headers=AS_ALICE)
+    assert invalid_space.status_code == 400
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
     assert removed.status_code == 200 and removed.json()["mandate"] == ""
     assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422

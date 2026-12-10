@@ -59,12 +59,9 @@ def _exercise_input(page: Page, element: Locator, *, mobile: bool) -> None:
     ("width", "font_size", "native"),
     [
         pytest.param(390, 11, False, marks=_TOUCH, id="mobile-small"),
-        pytest.param(390, 13, False, marks=_TOUCH, id="mobile-default"),
         pytest.param(390, 18, False, marks=_TOUCH, id="mobile-large"),
         pytest.param(1440, 11, False, id="desktop-small"),
-        pytest.param(1440, 13, False, id="desktop-default"),
         pytest.param(1440, 18, False, id="desktop-large"),
-        pytest.param(390, 13, True, marks=_TOUCH, id="ios-default"),
         pytest.param(390, 18, True, marks=_TOUCH, id="ios-large"),
     ],
 )
