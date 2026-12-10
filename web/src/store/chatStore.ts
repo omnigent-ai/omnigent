@@ -3015,8 +3015,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             return;
           }
           // A rate-limit resend that failed otherwise may have arrived: it waits for Retry.
+          // One only held behind another (never refused itself) keeps the usual cooldown.
           const requeued =
-            head.rateLimit === undefined
+            head.rateLimit === undefined || head.rateLimit.retries === 0
               ? head
               : { ...head, rateLimit: undefined, requiresRetry: true };
           backgroundFlushCooldownUntil.set(

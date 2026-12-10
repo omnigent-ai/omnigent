@@ -15146,6 +15146,35 @@ describe("chatStore — background cross-session flush", () => {
     expect(posts).toBe(1);
   });
 
+  it("keeps the usual cooldown for a background send only held behind a refused one", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "waited behind",
+          conversationId: "conv_bg",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        },
+      ],
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        return mockResponse({}, { ok: false, status: 503 });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    await tick();
+
+    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["waited behind"]);
+    expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBeFalsy();
+  });
+
   it("re-queues a failed head ahead of its own successors (FIFO preserved)", async () => {
     // conv_bg has two queued messages; only the head fails. It must land back
     // in front of its successor, not behind it.
