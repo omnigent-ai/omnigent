@@ -9,6 +9,7 @@ import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FileViewerContext } from "@/shell/FileViewerContext";
+import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import {
   holdRequest,
@@ -660,29 +661,34 @@ describe("Factory files", () => {
     await screen.findByText("1 / 1");
   });
 
-  it("routes same-project links in Markdown Preview before the session-file fallback", async () => {
-    const state = await serve();
-    state.content =
-      "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)";
-    paths.length = 0;
-    mount(
-      <FileViewerContext.Provider value={navigation}>
-        <URLState />
-        <ProjectFileViewerHost projectId="project" level={2} />
-      </FileViewerContext.Provider>,
-      undefined,
-      ["/?artifact=file&comment=comment"],
-    );
-    await mode("Preview");
-    fireEvent.click(await screen.findByText("Relative notes"));
-    expect(paths).toEqual([]);
-    expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");
-    const link = await screen.findByText("Related notes");
-    fireEvent.click(link);
-    await waitFor(() =>
-      expect(state.requests.some((r) => r.url.pathname.endsWith("/files/other"))).toBe(true),
-    );
-    expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
-    expect(paths).toEqual([]);
-  });
+  it.each(["", "/mount"])(
+    "routes same-project links in Markdown Preview before the session-file fallback: %s",
+    async (prefix) => {
+      const state = await serve();
+      state.content =
+        "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)";
+      paths.length = 0;
+      mount(
+        <RoutingProvider value={basenamedRouting(prefix)}>
+          <FileViewerContext.Provider value={navigation}>
+            <URLState />
+            <ProjectFileViewerHost projectId="project" level={2} />
+          </FileViewerContext.Provider>
+        </RoutingProvider>,
+        undefined,
+        [`${prefix}/?artifact=file&comment=comment`],
+      );
+      await mode("Preview");
+      fireEvent.click(await screen.findByText("Relative notes"));
+      expect(paths).toEqual([]);
+      expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");
+      const link = await screen.findByText("Related notes");
+      fireEvent.click(link);
+      await waitFor(() =>
+        expect(state.requests.some((r) => r.url.pathname.endsWith("/files/other"))).toBe(true),
+      );
+      expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
+      expect(paths).toEqual([]);
+    },
+  );
 });

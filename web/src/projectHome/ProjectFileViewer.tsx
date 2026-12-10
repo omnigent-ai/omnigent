@@ -886,7 +886,6 @@ export function ProjectFileViewerHost({
     return unsubscribe;
   }, [client, projectId, owner]);
   const [search, setSearch] = useSearchParams();
-  const rebasePath = useRebasePath();
   const id = search.get("artifact");
   const [displayedId, setDisplayedId] = useState(id);
   const authorizedScope = useRef<{
@@ -996,7 +995,7 @@ export function ProjectFileViewerHost({
       } catch {
         return false;
       }
-      const prefix = rebasePath(`/v1/projects/${encodeURIComponent(projectId)}/files/`);
+      const prefix = `/v1/projects/${encodeURIComponent(projectId)}/files/`;
       if (url.origin !== window.location.origin || !url.pathname.startsWith(prefix)) return false;
       const match = /^([^/]+)\/content$/.exec(url.pathname.slice(prefix.length));
       if (!match) return false;
@@ -1011,7 +1010,7 @@ export function ProjectFileViewerHost({
       else void open(fileId, null, url.searchParams.get("comment"));
       return true;
     },
-    [projectId, level, open, rebasePath],
+    [projectId, level, open],
   );
   useLayoutEffect(() => {
     if (!projectId || level === null) return;
