@@ -760,7 +760,7 @@ def _parse_credential_output(output: str) -> tuple[str | None, str]:
     if output.startswith("{"):
         try:
             payload = json.loads(output)
-        except ValueError:
+        except (ValueError, RecursionError):  # e.g. pathologically nested output
             payload = None
         if isinstance(payload, dict):
             client_id = payload.get("client_id")

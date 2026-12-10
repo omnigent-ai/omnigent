@@ -284,13 +284,24 @@ def test_client_secret_command_output_selects_client_credentials(
     assert client.auth == [expected_auth]
 
 
+_DEEPLY_NESTED_JSON = '{"a": ' + "[" * 100_000 + "]" * 100_000 + "}"
+
+
+@pytest.mark.parametrize(
+    "first_output",
+    [
+        pytest.param("secret-a", id="bare-secret"),
+        # json.loads raises RecursionError here; it must fall back to a bare secret.
+        pytest.param(_DEEPLY_NESTED_JSON, id="deeply-nested-json"),
+    ],
+)
 def test_bare_secret_without_any_client_id_holds_rows_and_retries(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, first_output: str
 ) -> None:
     monkeypatch.setattr(dl, "_diag_last", {})
     caplog.set_level(logging.WARNING, logger=dl.__name__)
     _set_command_credential_env(monkeypatch, client_id=None)
-    outputs = iter(("secret-a", '{"client_id": "client-a", "client_secret": "secret-a"}'))
+    outputs = iter((first_output, '{"client_id": "client-a", "client_secret": "secret-a"}'))
     command_calls = 0
 
     def run(*_: object, **__: object) -> object:
