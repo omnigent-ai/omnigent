@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 
+import httpx
 from playwright.sync_api import Locator, Page, expect
 
 from tests.e2e_ui.conftest import open_right_rail
@@ -346,21 +347,20 @@ def test_a_files_tab_shown_as_a_pane_names_its_file_once(
     """A Files tab's breadcrumbs end in the file's name in the sidebar; moved out as a pane, the
     pane's title row names the file and the breadcrumbs show only its folders."""
     base_url, session_id = panes_session
+    # The session's workspace starts empty; the file to show goes in before the page loads.
+    httpx.put(
+        f"{base_url}/v1/sessions/{session_id}"
+        "/resources/environments/default/filesystem/src/answer.ts",
+        json={"content": "export const answer = 42;\n", "encoding": "utf-8"},
+        timeout=10.0,
+    ).raise_for_status()
     page.set_viewport_size({"width": 1440, "height": 900})
     _open(page, base_url, session_id, floating=True)
     _select_view(page, "chat")
     expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
 
-    # The session's workspace starts empty, so a sidebar shell writes the file to show.
-    sidebar, _ = _open_sidebar_shell(page)
-    shell = _connected(sidebar.get_by_test_id("terminal-view").last)
-    shell.focus()
-    page.keyboard.type("mkdir -p src && printf 'export const answer = 42;\\n' > src/answer.ts")
-    page.keyboard.press("Enter")
-    # The shell draws to a canvas, so there's no text to wait on; the write is local and quick.
-    page.wait_for_timeout(1_000)
-    # The tree lists the workspace as it loads, so a reload shows the new file.
-    page.reload()
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
     strip = sidebar.get_by_role("tablist", name="Workspace tabs")
     strip.get_by_role("tab", name="Files", exact=True).click()
@@ -382,3 +382,9 @@ def test_a_files_tab_shown_as_a_pane_names_its_file_once(
     expect(pane_path).to_contain_text("src", timeout=30_000)
     _capture_both_schemes(page, "files-tab-as-pane")
     expect(pane_path).not_to_contain_text("answer.ts")
+    # The file's folder lists its own items, so the file's siblings stay a click away.
+    pane_path.get_by_role("button", name="src", exact=True).click()
+    folder = page.get_by_role("dialog", name="Browse src")
+    expect(folder.get_by_role("treeitem", name="answer.ts", exact=True)).to_be_visible(
+        timeout=30_000
+    )

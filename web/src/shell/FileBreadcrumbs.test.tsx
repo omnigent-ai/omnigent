@@ -237,6 +237,50 @@ describe("FileBreadcrumbs", () => {
     }
   });
 
+  it("scrolls the deepest folder into view when the file's name is left out", () => {
+    // A 100px strip whose last folder sits at 120–180px of its content.
+    const scroll = { left: 0 };
+    const rects = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute("data-tab-strip-viewport")) return new DOMRect(0, 0, 100, 20);
+        if (this.textContent === "lib" && this.tagName === "BUTTON") {
+          return new DOMRect(120 - scroll.left, 0, 60, 20);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      });
+    const view = (path: string) => (
+      <TooltipProvider>
+        <FileBreadcrumbs
+          conversationId="conv_1"
+          path={path}
+          workspaceName="repo"
+          onOpenFile={() => {}}
+          showFileName={false}
+        />
+      </TooltipProvider>
+    );
+    try {
+      const { rerender } = render(view("src/lib/file-a.ts"));
+      const strip = document.querySelector<HTMLElement>("[data-tab-strip-viewport]")!;
+      Object.defineProperty(strip, "clientWidth", { configurable: true, value: 100 });
+      Object.defineProperty(strip, "scrollLeft", {
+        configurable: true,
+        get: () => scroll.left,
+        set: (value: number) => {
+          scroll.left = value;
+        },
+      });
+      scroll.left = 0;
+
+      rerender(view("src/lib/file-b.ts"));
+
+      expect(scroll.left).toBe(80);
+    } finally {
+      rects.mockRestore();
+    }
+  });
+
   it.each([
     ["a drive", "C:\\Users\\dev\\notes.txt", ["C:", "Users", "dev"]],
     ["a network share", "\\\\server\\share\\notes.txt", ["server", "share"]],
@@ -262,6 +306,31 @@ describe("FileBreadcrumbs", () => {
     expect(within(breadcrumbs).queryByText("AppState.swift")).toBeNull();
     // The path still copies whole.
     expect(within(breadcrumbs).getByRole("button", { name: /^Copy/ })).toBeInTheDocument();
+  });
+
+  it("lets the file's folder list its own items, with the file selected, while the name is left out", () => {
+    const { breadcrumbs } = renderBreadcrumbs("Macterm/App/AppState.swift", {
+      showFileName: false,
+    });
+    const folder = within(breadcrumbs).getByRole("button", { name: "App" });
+    expect(folder).toHaveAttribute("title", "Show items in App");
+    fireEvent.click(folder);
+    const tree = screen.getByTestId("folder-tree");
+    expect(tree).toHaveAttribute("data-folder", "Macterm/App");
+    expect(tree).toHaveAttribute("data-reveal", "AppState.swift");
+    cleanup();
+    // A folder above it still lists its siblings.
+    const above = renderBreadcrumbs("Macterm/App/AppState.swift", { showFileName: false });
+    fireEvent.click(within(above.breadcrumbs).getByRole("button", { name: "Macterm" }));
+    expect(screen.getByTestId("folder-tree")).toHaveAttribute("data-folder", "");
+  });
+
+  it("keeps a root-level file's name, which has no folder to stand in for it", () => {
+    const { breadcrumbs } = renderBreadcrumbs("README.md", { showFileName: false });
+    expect(within(breadcrumbs).getByRole("button", { name: "README.md" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
   });
 
   it("shows plain segments when the viewer can't open other files", () => {

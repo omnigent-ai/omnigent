@@ -50,7 +50,13 @@ export function FileBreadcrumbs({
   showFileName = true,
 }: FileBreadcrumbsProps) {
   const allSegments = breadcrumbSegments(path);
-  const segments = showFileName ? allSegments : allSegments.filter((segment) => !segment.isFile);
+  // A root-level file keeps its name: there's no folder to stand in for it.
+  const leavesNameOut = !showFileName && allSegments.length > 1;
+  const segments = leavesNameOut ? allSegments.filter((segment) => !segment.isFile) : allSegments;
+  // With the name left out, the file's folder lists its own items, so the file's siblings
+  // stay a click away; every other segment lists the items beside it.
+  const listsOwnItems = (segment: BreadcrumbSegment) =>
+    leavesNameOut && segment === segments[segments.length - 1];
   const browsable = onOpenFile !== undefined && canBrowseBreadcrumbs(path);
   // The segment whose tree is open; another file or conversation closes it for good.
   const viewedFile = `${conversationId}\0${path}`;
@@ -66,7 +72,7 @@ export function FileBreadcrumbs({
   useLayoutEffect(() => {
     const segmentsShown = navRef.current?.querySelectorAll<HTMLElement>("[data-breadcrumb]");
     scrollTabIntoView(segmentsShown?.[segmentsShown.length - 1] ?? null);
-  }, [viewedFile, showFileName]);
+  }, [viewedFile, leavesNameOut]);
   const dark = useResolvedThemeMode() === "dark";
   const { root: workspaceRoot } = useWorkspacePaths();
   const browsed = useRememberedBrowseLocation(conversationId);
@@ -82,7 +88,7 @@ export function FileBreadcrumbs({
     return plan.availability.available ? () => showTreeRoot(conversationId, plan.root) : undefined;
   };
   const tree = (segment: BreadcrumbSegment) => {
-    const folder = segmentFolder(segment);
+    const folder = listsOwnItems(segment) ? segment.path : segmentFolder(segment);
     const title = folderTitle(folder, workspaceName);
     return (
       <FolderTreeContent
@@ -92,7 +98,7 @@ export function FileBreadcrumbs({
           <WorkspaceFolderTree
             conversationId={conversationId}
             folder={folder}
-            revealPath={pathWithinFolder(segment.path, folder)}
+            revealPath={pathWithinFolder(listsOwnItems(segment) ? path : segment.path, folder)}
             label={`Files in ${title}`}
             dark={dark}
             onOpenFile={(pathInFolder) => {
@@ -131,7 +137,7 @@ export function FileBreadcrumbs({
                 data-breadcrumb
                 className={className}
                 aria-current={segment.isFile ? "page" : undefined}
-                title={`Show items beside ${segment.label}`}
+                title={`Show items ${listsOwnItems(segment) ? "in" : "beside"} ${segment.label}`}
                 {...menuProps}
               >
                 {segment.label}

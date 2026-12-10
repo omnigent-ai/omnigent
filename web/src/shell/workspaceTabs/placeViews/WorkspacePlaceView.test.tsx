@@ -271,14 +271,6 @@ describe("Files tab", () => {
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
 
-  it("tells its file viewer whether it shows in a pane, whose title names the file", () => {
-    renderView({ kind: "files", path: "a.ts" });
-    expect(captured.viewer?.inPane).toBeFalsy();
-    cleanup();
-    renderView({ kind: "files", path: "a.ts" }, { inPane: true });
-    expect(captured.viewer?.inPane).toBe(true);
-  });
-
   it("shows the file at its cited lines and opens its changes there for Show changes", () => {
     const { onOpen } = renderView({ kind: "files", path: "a.ts", line: { start: 3, end: 5 } });
     expect(captured.viewer).toMatchObject({
@@ -303,16 +295,18 @@ describe("Files tab", () => {
     );
   });
 
-  it("prefers the tab's own citation and passes its leave guard and linked comment to the viewer", () => {
+  it("prefers the tab's own citation and passes its leave guard, linked comment and pane to the viewer", () => {
     const citation = { line: 9 };
     const registerLeaveGuard = vi.fn(() => () => {});
     renderView(
       { kind: "files", path: "a.ts", line: { start: 3 }, comment: "c1" },
-      { position: citation, registerLeaveGuard },
+      { position: citation, registerLeaveGuard, inPane: true },
     );
     expect(captured.viewer!.position).toBe(citation);
     expect(captured.viewer!.registerLeaveGuard).toBe(registerLeaveGuard);
     expect(captured.viewer!.commentId).toBe("c1");
+    // Shown as a pane, whose title names the file.
+    expect(captured.viewer!.inPane).toBe(true);
   });
 
   it("opens a comment's thread in the same tab, as a comment link does", () => {
