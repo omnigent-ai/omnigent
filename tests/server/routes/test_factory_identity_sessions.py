@@ -4543,6 +4543,21 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert after == before and after is not None and after.runner_id == "f" * 32
     shown = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()
     assert shown["items"] == items_before
+    # In a Factory project, the project and the runner change in separate requests, so a
+    # refused move never leaves the runner change it carried committed.
+    assert conversations.set_runner_id(solo_plain, "e" * 32)
+    plain_before = conversations.get_conversation(solo_plain)
+    plain_items = (await on.get(f"/v1/sessions/{solo_plain}", headers=HEADERS)).json()["items"]
+    split = await on.patch(
+        f"/v1/sessions/{solo_plain}",
+        json={"project_id": other_id, "runner_id": ""},
+        headers=HEADERS,
+    )
+    assert split.status_code == 400, split.text
+    assert "Change the project and the runner in separate requests" in split.text
+    assert conversations.get_conversation(solo_plain) == plain_before
+    shown_plain = (await on.get(f"/v1/sessions/{solo_plain}", headers=HEADERS)).json()
+    assert shown_plain["items"] == plain_items
     # A bulk move sends one request per session: only the plain session leaves.
     bulk = await asyncio.gather(*(move(on, s, other_id) for s in (solo_plain, solo_role, plain)))
     assert [r.status_code for r in bulk] == [200, 409, 409]
@@ -4556,6 +4571,15 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert moved.status_code == 200, moved.text
     # An exact real-route SQL budget: the off path reads no session owner.
     assert len(statements) == 87, statements
+    # With Factory off, one request still changes the project and the runner, as before.
+    together = await off.patch(
+        f"/v1/sessions/{solo_plain}",
+        json={"project_id": project_id, "runner_id": ""},
+        headers=HEADERS,
+    )
+    assert together.status_code == 200, together.text
+    rebound = conversations.get_conversation(solo_plain)
+    assert rebound is not None and rebound.project_id == project_id and rebound.runner_id is None
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

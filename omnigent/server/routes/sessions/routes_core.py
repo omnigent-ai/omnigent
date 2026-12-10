@@ -543,6 +543,22 @@ async def _refuse_role_project_move(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
     await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
+    if body.runner_id is not None and project_store is not None:
+        # The runner block writes before the move; in a Factory project a family change
+        # in between would leave a refused request half done, so the two go separately.
+        touched = {member.project_id for member in members if member.id == session_id}
+        touched.add(body.project_id or None)
+        project_ids = sorted(project for project in touched if project)
+        projects = (
+            await asyncio.to_thread(project_store.get_for_access, project_ids)
+            if project_ids
+            else {}
+        )
+        if any(factory.enabled_for(project.user_id) for project in projects.values()):
+            raise OmnigentError(
+                "Change the project and the runner in separate requests",
+                code=ErrorCode.INVALID_INPUT,
+            )
     return members, None
 
 
