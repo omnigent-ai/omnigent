@@ -27,6 +27,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock
 from tests.factory.test_notifications import OWNER, _Board
@@ -329,6 +330,38 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board
             break
     assert len(_reminders(board, project, oldest)) == 1
     assert "more tickets=True" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("election", [False, True])
+async def test_frequent_wakes_do_not_starve_timed_board_scan(scan_board, election):
+    # Direct scanner calls bypass the loop, so existing tests miss wake-driven starvation.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    SqlAlchemyProjectStore(board.db_uri).update(
+        project.id, user_id=OWNER, config={"reliability": {"stage_minutes": {"open": 0.5}}}
+    )
+    board.worker = _worker(board, clock, election=election)
+    board.worker.start(turn_end_enabled=lambda: True)
+    try:
+        await poll_until_async(lambda: bool(board.worker._wake._waiters), interval_s=0)
+        for _ in range(2):
+            for _ in range(36):
+                waiting = tuple(board.worker._wake._waiters)
+                clock.now += 2
+                board.worker.wake()
+                await poll_until_async(
+                    lambda waiting=waiting: (
+                        bool(board.worker._wake._waiters)
+                        and all(waiter not in waiting for waiter in board.worker._wake._waiters)
+                    ),
+                    interval_s=0,
+                )
+            assert len(_reminders(board, project, ticket)) == 1
+    finally:
+        await board.worker.stop()
 
 
 @pytest.mark.asyncio

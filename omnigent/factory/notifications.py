@@ -361,6 +361,7 @@ class FactoryNotifications:
 
     async def _run(self) -> None:
         timed = True
+        due_at = self._monotonic()
         while True:
             interval = LEASE_POLL_SECONDS
             try:
@@ -381,9 +382,11 @@ class FactoryNotifications:
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
+            now = self._monotonic()
+            due_at = now + interval if timed else min(due_at, now + interval)
             try:
-                await asyncio.wait_for(self._wake.wait(), interval)
-                timed = False
+                await asyncio.wait_for(self._wake.wait(), max(0, due_at - now))
+                timed = self._monotonic() >= due_at
             except TimeoutError:
                 timed = True
             self._wake.clear()
