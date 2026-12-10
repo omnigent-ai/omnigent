@@ -98,6 +98,14 @@ export function askingComments(events: readonly TicketEvent[]): Map<string, Tick
   return asks;
 }
 
+/** The whole text of the comment that raised the ask at *askPosition*, once it has loaded. */
+export function askCommentText(events: readonly TicketEvent[], askPosition: number): string | null {
+  const asks = askingComments(events);
+  const comment = events.find((event) => asks.get(event.id)?.position === askPosition);
+  const text = comment?.payload.text;
+  return typeof text === "string" ? text.trim() : null;
+}
+
 /** The text an entry shows under its summary: a comment, an update or a question. */
 export function eventBody(event: TicketEvent): string | null {
   const { payload } = event;

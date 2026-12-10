@@ -96,6 +96,8 @@ it.each([
   expect(card.classList.contains("border-brand-accent/60!")).toBe(needsViewer);
   const mayReply = needsViewer && ask.reason === "question";
   expect(within(detail).queryAllByRole("button").length > 0).toBe(mayReply);
+  // A short question shows whole, with no fold.
+  expect(within(detail).queryByRole("button", { name: "Show more" })).toBeNull();
   if (ask.reason !== "question") expect(detail).toHaveTextContent("Required sign-off: risk-ok");
   expect(screen.queryByRole("button", { name: /approve|decline/i })).toBeNull();
   expect(post).not.toHaveBeenCalled();

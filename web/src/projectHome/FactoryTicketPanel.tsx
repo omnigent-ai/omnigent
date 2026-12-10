@@ -75,6 +75,8 @@ import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { askCommentText } from "./factoryTicketEvents";
+import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
@@ -175,7 +177,7 @@ export function FactoryTicketPanel({
     },
     [attachmentContainer],
   );
-  const [search] = useSearchParams();
+  const [search, setSearch] = useSearchParams();
   // A role chat can change data while ticket activity is paused.
   // Refresh the ticket, attachments, linked pull requests and statuses on return.
   const wasPaused = useRef(activityPaused);
@@ -196,6 +198,7 @@ export function FactoryTicketPanel({
   const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
+  const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
   const assigneeLabelId = useId();
   const ownerReloadKey = factoryKeys.ticketOwnerReload(projectId, ticketId);
   const ownerWrite = useTicketWrite(projectId, ticketId, async (change: TicketOwnerChange) => {
@@ -562,6 +565,25 @@ export function FactoryTicketPanel({
                 answer={answer}
                 onReply={() => {
                   commentBox.current?.focus({ preventScroll: true });
+                }}
+                askText={
+                  typeof ticket.ask.position === "number"
+                    ? askCommentText(loadedEvents, ticket.ask.position)
+                    : null
+                }
+                onShowAsk={(position) => {
+                  // The timeline seeks, scrolls to and highlights the linked entry.
+                  if (search.get("event") === String(position)) {
+                    document
+                      .querySelector(`[data-ticket-event-position="${position}"]`)
+                      ?.scrollIntoView({ block: "center" });
+                    return;
+                  }
+                  setSearch((current) => {
+                    const next = new URLSearchParams(current);
+                    next.set("event", String(position));
+                    return next;
+                  });
                 }}
               />
             )}

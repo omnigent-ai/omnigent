@@ -1,8 +1,9 @@
 // The ticket's open ask. For someone it waits on: the question, who asked and when,
 // and the choices it lists as one-click answers. Other responders stay explicitly named.
 // An answer is an ordinary comment; the server decides whether it answers the ask.
+// A long question folds behind Show more, which shows the whole comment that raised it.
 
-import { useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { HandIcon } from "lucide-react";
 import type { UseMutationResult } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -22,6 +23,75 @@ import {
 import { personLabel } from "./factoryTicketLabels";
 
 const QUESTION_REASON = "question";
+/** The server keeps at most this many characters of a question (`ASK_QUESTION_MAX_CHARS`). */
+const STORED_QUESTION_LIMIT = 500;
+
+/**
+ * The question as the server stored it, then, behind Show more, the whole comment that
+ * raised it. A stored question at the server's limit may have been cut, so it can expand
+ * even before that comment has loaded, and then it says the rest isn't loaded.
+ */
+function FoldedQuestion({
+  stored,
+  whole,
+  render,
+}: {
+  stored: string;
+  whole: string | null;
+  render: (text: string) => ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const contentId = useId();
+  const more =
+    whole !== null ? whole.length > stored.length : stored.length >= STORED_QUESTION_LIMIT;
+  const shown = expanded && whole !== null ? whole : more && !expanded ? `${stored}…` : stored;
+  return (
+    <div className="flex flex-col items-start gap-1">
+      {/* Remounts on each toggle, so the longer text doesn't linger after Show less. */}
+      <div id={contentId} key={expanded ? "whole" : "stored"} className="w-full min-w-0">
+        {render(shown)}
+        {expanded && whole === null && (
+          <p className="mt-1 text-xs text-muted-foreground">
+            The rest of this question hasn’t loaded here. See the full ask below.
+          </p>
+        )}
+      </div>
+      {more && (
+        <Button
+          type="button"
+          variant="link"
+          size="xs"
+          className="h-auto px-0 text-muted-foreground hover:text-foreground"
+          aria-controls={contentId}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? "Show less" : "Show more"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function SeeFullAsk({
+  position,
+  onShowAsk,
+}: {
+  position: number;
+  onShowAsk: (position: number) => void;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="link"
+      size="sm"
+      className="h-auto self-start px-0 text-muted-foreground hover:text-foreground"
+      onClick={() => onShowAsk(position)}
+    >
+      See the full ask
+    </Button>
+  );
+}
 
 function askerName(
   ask: TicketAsk,
@@ -41,6 +111,8 @@ export function FactoryTicketDecision({
   canAnswer,
   answer,
   onReply,
+  askText = null,
+  onShowAsk,
 }: {
   ask: TicketAsk;
   viewerId: string | null;
@@ -51,6 +123,10 @@ export function FactoryTicketDecision({
   answer: UseMutationResult<unknown, Error, string>;
   /** Takes the viewer to the comment box, where a reply in their own words answers it too. */
   onReply?: () => void;
+  /** The whole text of the comment that raised the ask, once the timeline has loaded it. */
+  askText?: string | null;
+  /** Scrolls the timeline to the ask's comment and highlights it. */
+  onShowAsk?: (position: number) => void;
 }) {
   // The ask a one-click answer went to; its buttons stay off until the ticket shows the next one.
   // An ask is known by where it was raised, when and what it asks; any of them may be absent.
@@ -61,6 +137,10 @@ export function FactoryTicketDecision({
   const question = (ask.question ?? "").trim();
   const isQuestion = ask.reason === QUESTION_REASON;
   const title = askAttentionText(ask, viewerId);
+  const position = typeof ask.position === "number" ? ask.position : null;
+  const seeFullAsk = position !== null && onShowAsk && (
+    <SeeFullAsk position={position} onShowAsk={onShowAsk} />
+  );
   if (audience.kind !== "you") {
     return (
       <section
@@ -72,8 +152,15 @@ export function FactoryTicketDecision({
           <HandIcon aria-hidden className="mt-0.5 size-4 shrink-0" />
           {title}
         </p>
-        {question && <p className="text-sm whitespace-pre-wrap">{question}</p>}
+        {question && (
+          <FoldedQuestion
+            stored={question}
+            whole={askText}
+            render={(text) => <p className="text-sm whitespace-pre-wrap">{text}</p>}
+          />
+        )}
         {!isQuestion && <p className="text-sm">Required sign-off: {ask.reason}</p>}
+        {seeFullAsk}
       </section>
     );
   }
@@ -84,6 +171,16 @@ export function FactoryTicketDecision({
   const options = isQuestion && canAnswer ? decisionOptions(question) : [];
   const recommendation = askRecommendation(question, options);
   const stem = questionStem(question, recommendation?.line ?? null, options.length > 0);
+  // The whole ask hides its choices only when they're exactly the buttons shown, so a choice
+  // past the stored cut stays readable as text.
+  const wholeStem =
+    askText === null
+      ? null
+      : questionStem(
+          askText,
+          recommendation?.line ?? null,
+          options.length > 0 && decisionOptions(askText).length === options.length,
+        ) || null;
   return (
     <section
       aria-label={title}
@@ -105,9 +202,15 @@ export function FactoryTicketDecision({
         )}
       </p>
       {stem ? (
-        <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
-          {stem}
-        </TicketMarkdown>
+        <FoldedQuestion
+          stored={stem}
+          whole={wholeStem}
+          render={(text) => (
+            <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
+              {text}
+            </TicketMarkdown>
+          )}
+        />
       ) : (
         <p className="text-sm font-medium">This ticket needs your response.</p>
       )}
@@ -175,6 +278,7 @@ export function FactoryTicketDecision({
           {options.length > 0 ? "Or reply in your own words" : "Reply in your own words"}
         </Button>
       )}
+      {seeFullAsk}
       {answered && (
         <p role="status" className="text-sm text-muted-foreground">
           Answer posted.

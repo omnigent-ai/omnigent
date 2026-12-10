@@ -1414,6 +1414,45 @@ it("shows a question once, as its full comment, and lands a link and unread mark
   expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
 });
 
+it("folds a long ask on its card, then jumps to and expands the whole comment", async () => {
+  // The card's question is capped at 500 characters, so the rest exists only in the ask's
+  // comment, which may not be on the loaded activity page yet.
+  const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
+  const server = serve();
+  server.events.push(
+    { ...comment(1, text), payload: { text, audience: "human", ask: true } },
+    {
+      ...comment(2, ""),
+      kind: "ask",
+      payload: { reason: "question", question: text.slice(0, 500) },
+    },
+    comment(3, "Noted"),
+    comment(4, "Still waiting"),
+  );
+  server.ticket = {
+    ...server.ticket,
+    last_position: 4,
+    ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 2 },
+  };
+  await resolveIdentity();
+  mount(<TicketView />);
+  const card = await screen.findByRole("region", { name: "Question for you" });
+  await screen.findByText("Still waiting");
+  expect(card).not.toHaveTextContent("Reply by Friday.");
+  fireEvent.click(within(card).getByRole("button", { name: "Show more" }));
+  expect(card).toHaveTextContent("The rest of this question hasn’t loaded here.");
+  fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position);
+  await waitFor(() => expect(entry("1")).toHaveAttribute("aria-current", "true"));
+  expect(card).toHaveTextContent("Reply by Friday.");
+  expect(card).not.toHaveTextContent("hasn’t loaded");
+  fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
+  expect(card).not.toHaveTextContent("Reply by Friday.");
+});
+
 it.each(["", "login"])(
   "uses both header rows and preserves settings drafts (pending query %j)",
   async (pendingQuery) => {
