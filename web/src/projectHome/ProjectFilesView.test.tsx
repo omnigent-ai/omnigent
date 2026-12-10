@@ -146,6 +146,17 @@ describe("Factory files", () => {
         await client.invalidateQueries({ queryKey: refusalKey, exact: true });
         await screen.findByRole("heading", { name: "File" });
         expect(screen.queryByText(state.content as string)).toBeNull();
+        if (source === "text") {
+          state.metadataStatus = 500;
+          click("Retry file");
+          await waitFor(() => expect(button("Retry file")).toBeEnabled());
+          expect(screen.queryByText(state.content as string)).toBeNull();
+          expect(screen.queryByLabelText("File comment")).toBeNull();
+          expect(writes(state)).toEqual([]);
+          state.metadataStatus = 200;
+          click("Retry file");
+          expect(await screen.findByText(state.content as string)).toBeVisible();
+        }
       }
       expect(document.querySelector("video")).toBeNull();
       expect(screen.queryByRole("menuitem", { name: "Manage file…" })).toBeNull();

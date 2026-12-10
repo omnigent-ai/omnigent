@@ -375,17 +375,13 @@ function ProjectFileDialog({
   const projectReadRefused =
     !!projectReadRefusal && projectReadRefusal !== acknowledgedProjectReadRefusal.current;
   useLayoutEffect(() => {
-    if (
-      file.data?.type === "link" &&
-      (fileReadDenied(file.error) || fileReadDenied(recovery.error))
-    )
-      setLinkReadRefused(true);
-  }, [file.data?.type, file.error, recovery.error]);
+    if (fileReadDenied(file.error) || fileReadDenied(recovery.error)) setLinkReadRefused(true);
+  }, [file.error, recovery.error]);
   const accessLost =
     hostAccessLost ||
     fileReadDenied(file.error) ||
     projectReadRefused ||
-    (file.data?.type === "link" && linkReadRefused) ||
+    linkReadRefused ||
     fileReadDenied(recovery.error);
   const documentKey = JSON.stringify([owner, projectId, fileId]);
   const writePending =
