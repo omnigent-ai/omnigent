@@ -213,6 +213,9 @@ _SUBAGENT_POST_TIMEOUT_S = 30.0
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 5.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 120.0
 _MAX_SEEN_SOURCE_IDS = 2000
+# A rate limit's backlog drains through slices of at most this many transcript records,
+# so each poll parses a bounded batch whose posted ids fit the seen-id window.
+_DRAIN_MAX_RECORDS = 100
 _SUBAGENT_FORWARD_CONCURRENCY = 8
 # A batch gets a bounded number of attempts before it is split into
 # source-keyed individual posts. Individual transient failures stay pending
@@ -5711,6 +5714,9 @@ async def _forward_available_items(
     ):
         dedupe.pending_settled_response_id = state.pending_settled_response_id
         dedupe.pending_settled_at = state.pending_settled_at
+    # A rate limit's backlog is read one slice at a time; the cursor moves past each
+    # slice once it is posted, so posted ids never need to outlive the seen-id window.
+    max_records = min(_DRAIN_MAX_RECORDS, _MAX_SEEN_SOURCE_IDS) if retry_tracker.draining else None
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
         state,
@@ -5718,12 +5724,16 @@ async def _forward_available_items(
         dedupe.settled_response_id,
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
+        max_records,
     )
+    sliced = max_records is not None and len(result.record_items) >= max_records
     items = result.items
     if not items:
         if result.line_cursor == state.line_cursor and result.byte_offset == (
             state.byte_offset or 0
         ):
+            # Nothing is left to post, so a rate limit's backlog is drained.
+            retry_tracker.draining = False
             # A quiet poll can activate a pending settle once the file is
             # present and its last complete record reaches EOF.
             promoted = _promote_pending_settle(
@@ -5976,11 +5986,12 @@ async def _forward_available_items(
         )
         await _write_forward_state_async(bridge_dir, updated)
         if retry_tracker.draining and len(items) <= _MAX_SEEN_SOURCE_IDS:
-            # The rest waits for the next poll; seen source ids skip what was posted. A batch
-            # larger than that window posts in one pass, or evicted ids would be re-posted.
+            # The rest waits for the next poll; seen source ids skip what was posted. A slice
+            # with more items than that window posts in one pass, or evicted ids would repeat.
             return updated
-    # Nothing was left to post, so a rate limit's backlog is drained.
-    retry_tracker.draining = False
+    if not sliced:
+        # Nothing was left to post, so a rate limit's backlog is drained.
+        retry_tracker.draining = False
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(
@@ -6233,6 +6244,7 @@ def _read_transcript_items_for_state(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    max_records: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -6244,6 +6256,8 @@ def _read_transcript_items_for_state(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; peer inputs can already establish a new turn.
     :param pending_settled_at: Timestamp of the pending Stop edge.
+    :param max_records: Read at most this many records after a byte-offset
+        cursor; ``None`` reads to the end.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -6266,6 +6280,7 @@ def _read_transcript_items_for_state(
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        max_records=max_records,
     )
 
 

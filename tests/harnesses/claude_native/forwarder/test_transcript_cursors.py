@@ -669,6 +669,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
             settled_response_id: str | None,
             pending_settled_response_id: str | None = None,
             pending_settled_at: float | None = None,
+            max_records: int | None = None,
         ) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
             result = read_items(
@@ -677,6 +678,7 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
                 settled_response_id,
                 pending_settled_response_id,
                 pending_settled_at,
+                max_records,
             )
             _relocate()
             return result
@@ -1507,12 +1509,12 @@ def _assistant_transcript(path: Path, count: int) -> forwarder.TranscriptForward
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("rate_limited", "count", "seen_window", "expected_per_poll"),
+    ("rate_limited", "count", "seen_window"),
     [
-        (False, 3, None, [3, 0, 0, 0, 0]),
-        (True, 3, None, [0, 1, 1, 1, 0]),
-        # A backlog larger than the seen-id window posts in one pass, each item once.
-        (True, 5, 3, [0, 5, 0, 0, 0]),
+        (False, 3, None),
+        (True, 3, None),
+        # A backlog larger than the seen-id window drains the same way, never re-posting.
+        (True, 7, 3),
     ],
 )
 async def test_a_rate_limited_backlog_drains_one_item_per_poll(
@@ -1521,7 +1523,6 @@ async def test_a_rate_limited_backlog_drains_one_item_per_poll(
     rate_limited: bool,
     count: int,
     seen_window: int | None,
-    expected_per_poll: list[int],
 ) -> None:
     """A backlog posts in one poll, but one built up by a 429 drains one item per poll."""
     if seen_window is not None:
@@ -1541,17 +1542,12 @@ async def test_a_rate_limited_backlog_drains_one_item_per_poll(
 
     tracker = forwarder._PostRetryTracker(base_delay_s=0.0)
     dedupe = forwarder._ForwardDedupeState()
-    per_poll: list[int] = []
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handle_request), base_url="http://test"
     ) as client:
-        for poll in range(6):
-            if poll == 1:
-                limited = False
-            if poll == 5:
-                # Once the backlog is drained, new output posts in one poll again.
-                with transcript.open("a", encoding="utf-8") as fh:
-                    fh.write(_assistant_lines(range(count, count + 2)))
+
+        async def _poll() -> int:
+            nonlocal state
             before = len(posted)
             state = await forwarder._forward_available_items(
                 client=client,
@@ -1562,9 +1558,24 @@ async def test_a_rate_limited_backlog_drains_one_item_per_poll(
                 retry_tracker=tracker,
                 dedupe=dedupe,
             )
-            per_poll.append(len(posted) - before)
+            return len(posted) - before
+
+        per_poll = [await _poll()]
+        limited = False
+        while tracker.draining and len(per_poll) < 4 * count:
+            per_poll.append(await _poll())
+        drained_to_end = state.byte_offset == transcript.stat().st_size
+        # Once the backlog is drained, new output posts in one poll again.
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(_assistant_lines(range(count, count + 2)))
+        fresh = await _poll()
 
     assert posted == [f"a-{index}:0:message" for index in range(count + 2)]
-    assert per_poll == [*expected_per_poll, 2]
+    if rate_limited:
+        assert per_poll[0] == 0
+        assert max(per_poll) == 1, per_poll
+    else:
+        assert per_poll == [count]
     assert tracker.draining is False
-    assert state.byte_offset == transcript.stat().st_size
+    assert drained_to_end
+    assert fresh == 2
