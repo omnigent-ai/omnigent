@@ -84,8 +84,16 @@ describe("space consent store", () => {
     );
     expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: "project-2" }))).toBe(true);
 
+    rememberSpaceConsent(scope({ kind: "tickets", projectId: "project-3" }));
     expect(hasRememberedSpaceConsent("tickets", SCOPE.viewerId, SCOPE.spaceId)).toBe(true);
     forgetSpaceConsentEverywhere("tickets", SCOPE.viewerId, SCOPE.spaceId);
+    // Both remaining projects go; the sessions Allow stays.
+    expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: "project-2" }))).toBe(
+      false,
+    );
+    expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: "project-3" }))).toBe(
+      false,
+    );
     expect(hasRememberedSpaceConsent("tickets", SCOPE.viewerId, SCOPE.spaceId)).toBe(false);
     expect(isSpaceConsentRemembered(SCOPE)).toBe(true);
   });

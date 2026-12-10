@@ -2367,6 +2367,8 @@ class SpaceService:
             "approved_capabilities": approved,
             "collection_identities": identities,
             "published": published,
+            # Who published, with their registration: a username registered again is someone else.
+            "publisher_key": self.viewer.key,
         }
         operation_id = "publish-" + _digest(
             {"revision": revision["id"], "expected": expected, "actor": self.viewer.user_id}
@@ -2470,9 +2472,9 @@ class SpaceService:
             "capabilities": sorted(granted),
             "collection_scopes": scopes,
             "automation": revision.get("automation"),
-            # The browser keeps an Allow for the viewer's own publication across new revisions.
-            "published_by_viewer": bool(self.viewer.user_id)
-            and publication.get("updated_by") == self.viewer.user_id,
+            # The browser keeps an Allow for the viewer's own publication across new revisions. A
+            # publication from before the publisher was recorded counts as someone else's.
+            "published_by_viewer": publication["value"].get("publisher_key") == self.viewer.key,
             "viewer": {
                 "id": self._space_user_id(space, self.viewer.user_id),
                 "display_name": self._shown_name(),

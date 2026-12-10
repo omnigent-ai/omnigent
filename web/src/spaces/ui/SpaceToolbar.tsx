@@ -242,10 +242,12 @@ const REMEMBERED_CONSENT_KINDS: Record<string, SpaceConsentKind> = {
 
 /** Ask again: drops the browser's remembered Allow; the running page keeps its own. */
 function AskAgainButton({ kind, space }: { kind: SpaceConsentKind; space: Space }) {
-  const [remembered, setRemembered] = useState(() =>
-    hasRememberedSpaceConsent(kind, space.viewer_id, space.id),
+  // Allows are kept per account registration, which an older server does not send.
+  const viewerId = space.viewer_principal_id;
+  const [remembered, setRemembered] = useState(
+    () => viewerId !== undefined && hasRememberedSpaceConsent(kind, viewerId, space.id),
   );
-  if (!remembered) return null;
+  if (!remembered || viewerId === undefined) return null;
   return (
     <Button
       variant="ghost"
@@ -254,9 +256,9 @@ function AskAgainButton({ kind, space }: { kind: SpaceConsentKind; space: Space 
       title="Ask again the next time this space opens"
       componentId="spaces.details.consent_forget"
       onClick={() => {
-        forgetSpaceConsentEverywhere(kind, space.viewer_id, space.id);
+        forgetSpaceConsentEverywhere(kind, viewerId, space.id);
         // Stays when the browser refused the write, since the Allow is then still stored.
-        setRemembered(hasRememberedSpaceConsent(kind, space.viewer_id, space.id));
+        setRemembered(hasRememberedSpaceConsent(kind, viewerId, space.id));
       }}
     >
       Ask again

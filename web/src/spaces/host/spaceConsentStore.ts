@@ -5,7 +5,7 @@ export type SpaceConsentKind = "sessions" | "tickets";
 
 export interface SpaceConsentScope {
   kind: SpaceConsentKind;
-  /** Space.viewer_id */
+  /** Space.viewer_principal_id: the viewer with their account registration, not the username. */
   viewerId: string;
   spaceId: string;
   /** Tickets only: the project whose Home shows the space. */

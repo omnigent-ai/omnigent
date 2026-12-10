@@ -2437,12 +2437,27 @@ describe("ticket read consent", () => {
     expect(await screen.findByText(PROMPT)).toBeVisible();
     otherProject.view.unmount();
 
+    // The same username under another account registration is another viewer.
     const otherViewer = connectTickets({
-      app: { ...MANAGER_APP, viewer_id: "other@example.com" },
+      app: { ...MANAGER_APP, viewer_principal_id: "43" },
     });
     otherViewer.list("t3");
     expect(await screen.findByText(PROMPT)).toBeVisible();
     // Only the first mount's read, under its own Allow, reached the reader.
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks on every page load when the server does not say who the viewer's account is", async () => {
+    const olderServerApp = { ...MANAGER_APP, viewer_principal_id: undefined };
+    const first = connectTickets({ app: olderServerApp });
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets({ app: olderServerApp });
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
     expect(ticketRead).toHaveBeenCalledTimes(1);
   });
 

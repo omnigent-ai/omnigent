@@ -760,11 +760,14 @@ export function SpaceFrame({
     (kind: SpaceConsentKind): SpaceConsentScope | null => {
       if (preview) return null;
       const latest = latestRef.current;
+      // The username alone would carry an Allow to an account that later takes the same name.
+      const viewerId = latest.app.viewer_principal_id;
+      if (viewerId === undefined) return null;
       const projectId = latest.ticketsProject?.id;
       if (kind === "tickets" && projectId === undefined) return null;
       return {
         kind,
-        viewerId: latest.app.viewer_id,
+        viewerId,
         spaceId: latest.app.id,
         ...(kind === "tickets" ? { projectId } : {}),
         revisionId: latest.content.revision_id,

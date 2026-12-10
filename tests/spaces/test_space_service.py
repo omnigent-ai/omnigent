@@ -4749,6 +4749,12 @@ def test_content_says_whether_the_viewer_published_the_live_revision(spaces: Fix
     assert owner.content(app["id"])["published_by_viewer"] is False
     assert teammate.content(app["id"])["published_by_viewer"] is True
 
+    # The teammate's username registered again is someone else, and did not publish it.
+    registered_again = SpaceService(
+        spaces.store, spaces.access, SpaceViewer(person(2), "registered-again"), None
+    )
+    assert registered_again.content(app["id"])["published_by_viewer"] is False
+
 
 def test_space_code_never_learns_who_its_viewers_are(spaces: Fixture) -> None:
     """Space code gets an opaque ID per viewer, the same across the space's records and
