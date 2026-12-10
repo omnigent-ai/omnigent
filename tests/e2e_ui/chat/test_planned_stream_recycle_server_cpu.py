@@ -1,0 +1,773 @@
+"""E2E server-CPU budget: a planned stream recycle hands off instead of catching up.
+
+The chat page keeps one live SSE stream per open conversation, the one on screen
+plus warm background ones, and recycles each before the platform ingress's
+~5-minute cap (``SSE_MAX_STREAM_AGE_MS``, 270 s) and on presence flips. A recycle
+that aborts and reopens leaves a gap, so the page catches up: it re-reads the
+transcript's newest items, the session and its usage, and for the conversation on
+screen re-reads status three more times over the next 20 s. When the replacement
+opens while the old stream is still live, the server's stream positions (SSE
+``id:``) can prove nothing fell between the two, and only the reads for state no
+event signals remain owed.
+
+This boots a real server and runner, holds two conversations live in one Chromium
+tab over HTTP/1.1 (one on screen, one warm; the third stream slot is free for an
+overlap) and drives the age-cap recycle with the page clock. The server's stream
+heartbeat runs every second instead of every 15 s, patched in the server process
+the way the e2e suite patches ``_LEAVE_GRACE_S``, so the page clock can advance in
+25 s steps without a silent stream tripping the 45 s stall guard. The browser
+reaches the server through a small TCP proxy that can drop or freeze one stream's
+connection.
+
+The budget is the median, over rounds, of the server instructions one round of
+recycles costs (60 s of page time holding both conversations' recycles, net of
+what the server retires idle over the same wall time) divided by the instructions of
+one plain stream open, measured in the same run. Instructions, not CPU time, carry
+the assertion; ``/proc`` CPU time, latency and throughput are printed alongside.
+The budget is a constant, identical on every branch, and runs only with
+``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's threads:
+
+    OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest --ui-skip-build -s \\
+        tests/e2e_ui/chat/test_planned_stream_recycle_server_cpu.py
+
+Correctness always runs: items published around a recycle appear exactly once; a
+dropped connection, and a stream that stops delivering before its replacement can
+prove continuity, are both backfilled; and a recycle while the page is rate
+limited keeps the old stream and opens no new one until the window passes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import statistics
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+
+import httpx
+import pytest
+from playwright.sync_api import Browser, Page, expect
+
+from omnigent.entities import MessageData, NewConversationItem
+from tests._helpers.cpu_budget import process_tree_cpu_s, requires_cpu_budgets
+from tests._helpers.instruction_count import count_process, instruction_counting_unavailable
+from tests._helpers.live_server import find_free_port
+from tests._helpers.server_runner import ServerRunner, server_runner
+from tests._helpers.session import bind_session_runner, post_session_bundle
+from tests.e2e_ui.conftest import _build_hello_world_bundle, seed_committed_items
+
+pytestmark = pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="counts the server's instructions and reads /proc for CPU time",
+)
+
+# Server heartbeat, patched from 15 s so each 25 s clock step sees fresh bytes.
+_HEARTBEAT_S = 1.0
+_BOOTSTRAP = (
+    "import omnigent.server.routes._sessions.helpers as _helpers\n"
+    f"_helpers._SESSION_STREAM_HEARTBEAT_INTERVAL_S = {_HEARTBEAT_S}\n"
+    "from omnigent.cli import main\n"
+    "main()\n"
+)
+# The web client's `SSE_MAX_STREAM_AGE_MS`.
+_MAX_STREAM_AGE_MS = 270_000
+# Each page-clock step stays well under the stall guard's 45 s.
+_STEP_MS = 25_000
+# Page time each measured round spans, from 2 s before the first stream's age cap. It covers
+# both recycles, the old reconnect re-reads at 3, 8 and 20 s after them, and exactly one tick
+# of the on-screen conversation's 60 s status check, whatever that tick's phase.
+_ROUND_MS = 60_000
+_REAL_STEP_WAIT_S = 1.5
+_ITEMS_PER_SESSION = 40
+
+WARMUP_ROUNDS = 1
+ROUNDS = 6
+CONTROL_OPENS = 4
+
+# Median over rounds of the server instructions one recycle round costs, net of idle,
+# over the instructions of one plain stream open, measured in the same run.
+INSTRUCTION_RATIO_BUDGET = 4.5
+
+
+# ── A proxy that can drop or freeze one stream's connection ────────────────
+
+_REQUEST_LINE = re.compile(rb"^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\S+) HTTP/1\.[01]\r?$")
+
+
+@dataclass(eq=False)
+class _Connection:
+    client: asyncio.StreamWriter
+    upstream: asyncio.StreamWriter | None = None
+    path: str = ""
+    frozen: bool = False
+    pending: bytes = b""
+
+
+class _StreamProxy:
+    """
+    Plain TCP between the browser and the server, aware of each connection's request.
+
+    ``freeze`` stops delivering a stream's bytes while its socket stays open, as a
+    proxy that silently stalls does. ``drop`` resets its connection and holds the
+    session's next stream connection for a moment, so the page reconnects across a gap.
+    """
+
+    def __init__(self, upstream_port: int) -> None:
+        self.upstream_port = upstream_port
+        self.port = find_free_port()
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
+        self._connections: set[_Connection] = set()
+        self._held: dict[str, float] = {}
+        self._server: asyncio.base_events.Server | None = None
+
+    def start(self) -> None:
+        self._thread.start()
+        asyncio.run_coroutine_threadsafe(self._listen(), self._loop).result(timeout=10)
+
+    def stop(self) -> None:
+        async def close() -> None:
+            if self._server is not None:
+                self._server.close()
+            for connection in list(self._connections):
+                connection.client.transport.abort()
+                if connection.upstream is not None:
+                    connection.upstream.transport.abort()
+
+        asyncio.run_coroutine_threadsafe(close(), self._loop).result(timeout=10)
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=10)
+
+    def freeze(self, path_prefix: str) -> int:
+        """Stop delivering bytes on connections serving ``path_prefix``; return how many."""
+
+        def run() -> int:
+            matched = [c for c in self._connections if c.path.startswith(path_prefix)]
+            for connection in matched:
+                connection.frozen = True
+            return len(matched)
+
+        return self._call(run)
+
+    def drop(self, path_prefix: str, hold_s: float) -> int:
+        """Reset connections serving ``path_prefix`` and hold new ones for ``hold_s``."""
+
+        def run() -> int:
+            self._held[path_prefix] = time.monotonic() + hold_s
+            matched = [c for c in self._connections if c.path.startswith(path_prefix)]
+            for connection in matched:
+                connection.client.transport.abort()
+                if connection.upstream is not None:
+                    connection.upstream.transport.abort()
+            return len(matched)
+
+        return self._call(run)
+
+    def live_streams(self, path_prefix: str) -> int:
+        """How many open connections serve ``path_prefix``: two while a handoff overlaps."""
+        return self._call(
+            lambda: sum(1 for c in self._connections if c.path.startswith(path_prefix))
+        )
+
+    def _call(self, run: Callable[[], int]) -> int:
+        async def wrapped() -> int:
+            return run()
+
+        return asyncio.run_coroutine_threadsafe(wrapped(), self._loop).result(timeout=10)
+
+    async def _listen(self) -> None:
+        self._server = await asyncio.start_server(self._accept, "127.0.0.1", self.port)
+
+    async def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connection = _Connection(client=writer)
+        try:
+            first = await reader.readline()
+            match = _REQUEST_LINE.match(first.rstrip(b"\n"))
+            path = match.group(1).decode("latin-1") if match else ""
+            for prefix, until in list(self._held.items()):
+                if path.startswith(prefix) and (wait := until - time.monotonic()) > 0:
+                    await asyncio.sleep(wait)
+            connection.path = path
+            upstream_reader, upstream = await asyncio.open_connection(
+                "127.0.0.1", self.upstream_port
+            )
+            connection.upstream = upstream
+            self._connections.add(connection)
+            upstream.write(first)
+            await asyncio.gather(
+                self._client_to_server(reader, connection),
+                self._server_to_client(upstream_reader, connection),
+                return_exceptions=True,
+            )
+        finally:
+            self._connections.discard(connection)
+            writer.transport.abort()
+            if connection.upstream is not None:
+                connection.upstream.transport.abort()
+
+    async def _client_to_server(
+        self, reader: asyncio.StreamReader, connection: _Connection
+    ) -> None:
+        assert connection.upstream is not None
+        while chunk := await reader.read(65536):
+            # Track the request each keep-alive connection serves.
+            lines = (connection.pending + chunk).split(b"\n")
+            connection.pending = lines.pop()[-4096:]
+            for line in lines:
+                if match := _REQUEST_LINE.match(line):
+                    connection.path = match.group(1).decode("latin-1")
+            connection.upstream.write(chunk)
+            await connection.upstream.drain()
+        connection.upstream.write_eof()
+
+    async def _server_to_client(
+        self, reader: asyncio.StreamReader, connection: _Connection
+    ) -> None:
+        while chunk := await reader.read(65536):
+            if connection.frozen:
+                continue
+            connection.client.write(chunk)
+            await connection.client.drain()
+        connection.client.write_eof()
+
+
+# ── The stack: a server and runner, two runner-bound sessions with transcripts ──
+
+
+@dataclass
+class _Stack:
+    server: ServerRunner
+    proxy: _StreamProxy
+    viewed: str
+    warm: str
+    viewed_title: str
+    warm_title: str
+
+    @property
+    def base_url(self) -> str:
+        return self.server.base_url
+
+    @property
+    def page_url(self) -> str:
+        return f"http://127.0.0.1:{self.proxy.port}"
+
+    @property
+    def server_pid(self) -> int:
+        assert self.server.server is not None
+        return self.server.server.pid
+
+
+def _create_session(stack: ServerRunner, title: str) -> str:
+    response = post_session_bundle(
+        httpx.post,
+        f"{stack.base_url}/v1/sessions",
+        _build_hello_world_bundle(),
+        metadata={"title": title},
+        timeout=30.0,
+    )
+    response.raise_for_status()
+    session_id = str(response.json()["session_id"])
+    bind_session_runner(httpx.patch, stack.base_url, session_id, stack.runner_id, timeout=10.0)
+    seed_committed_items(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"resp_seed_{index // 2}",
+                data=MessageData(
+                    role="user" if index % 2 == 0 else "assistant",
+                    content=[
+                        {
+                            "type": "input_text" if index % 2 == 0 else "output_text",
+                            "text": f"Seeded {title} message {index}: " + "lorem ipsum " * 20,
+                        }
+                    ],
+                    agent=None if index % 2 == 0 else "hello_world",
+                ),
+            )
+            for index in range(_ITEMS_PER_SESSION)
+        ],
+        database_uri=stack.database_uri,
+    )
+    return session_id
+
+
+@pytest.fixture(scope="module")
+def recycle_stack(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Stack]:
+    tag = uuid.uuid4().hex[:6]
+    with server_runner(
+        tmp_path_factory.mktemp("planned-recycle"), server_bootstrap=_BOOTSTRAP
+    ) as stack:
+        stack.start_runner()
+        viewed_title, warm_title = f"Recycle on screen {tag}", f"Recycle warm {tag}"
+        warm = _create_session(stack, warm_title)
+        viewed = _create_session(stack, viewed_title)
+        proxy = _StreamProxy(stack.port)
+        proxy.start()
+        try:
+            yield _Stack(stack, proxy, viewed, warm, viewed_title, warm_title)
+        finally:
+            proxy.stop()
+
+
+# ── Driving the page ─────────────────────────────────────────────────────────
+
+
+# Records, in the page, the page time of every stream request it makes.
+_RECORD_STREAM_OPENS = """
+(() => {
+  const originalFetch = window.fetch.bind(window);
+  window.__streamOpens = [];
+  window.fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input.url;
+    const match = /\\/v1\\/sessions\\/([^/?]+)\\/stream$/.exec(
+      new URL(url, window.location.origin).pathname,
+    );
+    if (match) window.__streamOpens.push([match[1], Date.now()]);
+    return originalFetch(input, init);
+  };
+})()
+"""
+
+
+@dataclass
+class _StreamOpens:
+    """Every stream request the page has made: session id and page time."""
+
+    page: Page
+
+    def all(self) -> list[tuple[str, float]]:
+        return [(sid, float(at)) for sid, at in self.page.evaluate("window.__streamOpens")]
+
+    def count(self, session_id: str | None = None) -> int:
+        return sum(1 for sid, _ in self.all() if session_id is None or sid == session_id)
+
+
+def _wait_until(done: Callable[[], bool], timeout_s: float) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not done():
+        assert time.monotonic() < deadline, "timed out waiting for the page"
+        time.sleep(0.05)
+
+
+@dataclass
+class _Tab:
+    """A page holding live streams, with the page time each one reaches its age cap."""
+
+    page: Page
+    opens: _StreamOpens
+    sessions: tuple[str, ...]
+    proxy: _StreamProxy
+    due: dict[str, float] = field(default_factory=dict)
+    seen: dict[str, int] = field(default_factory=dict)
+
+    def now(self) -> float:
+        return float(self.page.evaluate("Date.now()"))
+
+    def note_opens(self) -> set[str]:
+        """Record the streams that opened since the last call; each cap restarts at its open."""
+        fresh = set()
+        opens = self.opens.all()
+        for session_id in self.sessions:
+            times = [at for sid, at in opens if sid == session_id]
+            if len(times) > self.seen.get(session_id, 0):
+                self.seen[session_id] = len(times)
+                self.due[session_id] = times[-1] + _MAX_STREAM_AGE_MS
+                fresh.add(session_id)
+        return fresh
+
+    def advance(
+        self, total_ms: float, step_ms: int = _STEP_MS, wait_s: float = _REAL_STEP_WAIT_S
+    ) -> None:
+        """Move page time forward in steps; between steps a real heartbeat reaches every stream."""
+        remaining = total_ms
+        while remaining > 0:
+            step = int(min(step_ms, remaining))
+            self.page.clock.run_for(step)
+            remaining -= step
+            time.sleep(wait_s)
+            self.note_opens()
+
+    def advance_to_cap(self, before_ms: float) -> None:
+        """Move page time to ``before_ms`` before the next stream reaches its age cap."""
+        self.advance(min(self.due.values()) - before_ms - self.now())
+
+    def settle(self, timeout_s: float = 30.0) -> None:
+        """Wait in real time until each session has exactly one live stream connection.
+
+        Page time stands still meanwhile, so a replacement that is slow to answer under
+        load is never judged by a deadline that page time ran past.
+        """
+        _wait_until(
+            lambda: all(
+                self.proxy.live_streams(f"/v1/sessions/{session_id}/stream") == 1
+                for session_id in self.sessions
+            ),
+            timeout_s,
+        )
+
+    def step_through_recycles(self, timeout_ms: int = 30_000) -> None:
+        """Step page time a second at a time until every stream has reopened and settled."""
+        pending = set(self.sessions)
+        stepped = 0
+        while pending:
+            assert stepped <= timeout_ms, f"streams never recycled: {sorted(pending)}"
+            self.page.clock.run_for(1_000)
+            stepped += 1_000
+            time.sleep(0.25)
+            pending -= self.note_opens()
+            self.settle()
+
+
+def _sidebar_link(page: Page, title: str):  # type: ignore[no-untyped-def]
+    sidebar = page.get_by_role("complementary", name="Conversations", exact=True)
+    return sidebar.get_by_role("link", name=title, exact=True)
+
+
+def _open_two_live_streams(browser: Browser, stack: _Stack) -> tuple[_Tab, Callable[[], None]]:
+    """Show the warm conversation, then switch to the viewed one; both streams stay live."""
+    context = browser.new_context(viewport={"width": 1280, "height": 900})
+    page = context.new_page()
+    page.add_init_script(_RECORD_STREAM_OPENS)
+    opens = _StreamOpens(page)
+    page.clock.install()
+    page.goto(f"{stack.page_url}/c/{stack.warm}")
+    expect(page.get_by_text(f"Seeded {stack.warm_title} message 1:").first).to_be_visible(
+        timeout=60_000
+    )
+    _sidebar_link(page, stack.viewed_title).click()
+    page.wait_for_url(f"{stack.page_url}/c/{stack.viewed}")
+    expect(page.get_by_text(f"Seeded {stack.viewed_title} message 1:").first).to_be_visible(
+        timeout=60_000
+    )
+    _wait_until(lambda: opens.count(stack.viewed) >= 1 and opens.count(stack.warm) >= 1, 30)
+    tab = _Tab(page, opens, (stack.warm, stack.viewed), stack.proxy)
+    tab.note_opens()
+    # Freeze page time: from here only the tab's steps move it.
+    page.clock.pause_at(tab.now() + 1_000)
+    time.sleep(_REAL_STEP_WAIT_S)
+    return tab, context.close
+
+
+def _publish_item(base_url: str, session_id: str, text: str) -> None:
+    httpx.post(
+        f"{base_url}/v1/sessions/{session_id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": f"resp_{uuid.uuid4().hex[:8]}",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": "hello_world",
+                    "content": [{"type": "output_text", "text": text}],
+                },
+            },
+        },
+        timeout=10.0,
+    ).raise_for_status()
+
+
+def _publish_status(base_url: str, session_id: str, status: str) -> None:
+    httpx.post(
+        f"{base_url}/v1/sessions/{session_id}/events",
+        json={"type": "external_session_status", "data": {"status": status}},
+        timeout=10.0,
+    ).raise_for_status()
+
+
+def _bubbles(page: Page, text: str):  # type: ignore[no-untyped-def]
+    return page.locator('[data-testid="message-bubble"]').filter(
+        has=page.get_by_text(text, exact=True)
+    )
+
+
+def _expect_once(page: Page, text: str, timeout_s: float = 30.0) -> None:
+    """``text`` renders in exactly one message bubble."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        # Flush the page's animation-frame batching under the paused clock.
+        page.clock.run_for(100)
+        found = _bubbles(page, text).count()
+        if found == 1:
+            return
+        assert found == 0, f"{text!r} rendered in {found} bubbles"
+        assert time.monotonic() < deadline, f"{text!r} never rendered"
+        time.sleep(0.1)
+
+
+# ── The budget ───────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _Round:
+    instructions: float
+    idle_instructions_per_s: float
+    wall_s: float
+    server_cpu_ms: float
+    runner_cpu_ms: float
+    opens: int
+
+    @property
+    def net_instructions(self) -> float:
+        return self.instructions - self.idle_instructions_per_s * self.wall_s
+
+
+@dataclass
+class _Measured:
+    rounds: list[_Round]
+    control_instructions: list[float]
+    unavailable: str | None
+    loadavg: tuple[float, float, float]
+
+
+def _stream_open_once(base_url: str, session_id: str) -> None:
+    """Open the session stream, read through its snapshot-on-connect, and close it."""
+    with httpx.Client(base_url=base_url, timeout=30, trust_env=False) as client:
+        with client.stream("GET", f"/v1/sessions/{session_id}/stream") as response:
+            response.raise_for_status()
+            for line in response.iter_lines():
+                # The presence frame ends the snapshot-on-connect.
+                if line.startswith("event: session.presence"):
+                    return
+
+
+def _idle_instructions_per_s(pid: int, window_s: float = 3.0) -> float:
+    started = time.monotonic()
+    counts, _ = count_process(pid, lambda: time.sleep(window_s))
+    return counts.instructions / (time.monotonic() - started)
+
+
+def _measure_round(tab: _Tab, stack: _Stack, counting: bool) -> _Round:
+    """Both streams' age-cap recycles in a fixed span of page time, net of idle."""
+    pid = stack.server_pid
+    tab.advance_to_cap(before_ms=2_000)
+    before = tab.opens.count()
+    idle_rate = _idle_instructions_per_s(pid) if counting else 0.0
+    runner_pid = stack.server.runner.pid if stack.server.runner is not None else None
+
+    def window() -> None:
+        start = tab.now()
+        tab.step_through_recycles()
+        tab.advance(start + _ROUND_MS - tab.now(), step_ms=5_000, wait_s=0.3)
+        # Let the last reads land.
+        time.sleep(1.5)
+
+    server_before = process_tree_cpu_s(pid)
+    runner_before = process_tree_cpu_s(runner_pid) if runner_pid else 0.0
+    started = time.monotonic()
+    if counting:
+        counts, _ = count_process(pid, window)
+        instructions = float(counts.instructions)
+    else:
+        window()
+        instructions = 0.0
+    return _Round(
+        instructions=instructions,
+        idle_instructions_per_s=idle_rate,
+        wall_s=time.monotonic() - started,
+        server_cpu_ms=(process_tree_cpu_s(pid) - server_before) * 1000,
+        runner_cpu_ms=(process_tree_cpu_s(runner_pid) - runner_before) * 1000
+        if runner_pid
+        else 0.0,
+        opens=tab.opens.count() - before,
+    )
+
+
+def _measure_control(stack: _Stack, counting: bool) -> float:
+    if not counting:
+        return 0.0
+
+    def opens() -> None:
+        for _ in range(CONTROL_OPENS):
+            _stream_open_once(stack.base_url, stack.warm)
+
+    counts, _ = count_process(stack.server_pid, opens)
+    return counts.instructions / CONTROL_OPENS
+
+
+@pytest.fixture(scope="module")
+def measured(browser: Browser, recycle_stack: _Stack) -> Iterator[_Measured]:
+    stack = recycle_stack
+    unavailable = instruction_counting_unavailable(stack.server_pid)
+    counting = unavailable is None
+    tab, close = _open_two_live_streams(browser, stack)
+    rounds: list[_Round] = []
+    controls: list[float] = []
+    try:
+        for _ in range(WARMUP_ROUNDS):
+            _measure_round(tab, stack, counting=False)
+        for _ in range(ROUNDS):
+            controls.append(_measure_control(stack, counting))
+            rounds.append(_measure_round(tab, stack, counting))
+        controls.append(_measure_control(stack, counting))
+    finally:
+        close()
+    loadavg = os.getloadavg()
+    for index, result in enumerate(rounds):
+        control = statistics.mean(controls[index : index + 2])
+        ratio = f" ratio={result.net_instructions / control:.3f}" if counting and control else ""
+        print(
+            f"[planned-recycle-cpu] round {index + 1}:{ratio}"
+            f" net_Minstr={result.net_instructions / 1e6:.1f}"
+            f" (raw {result.instructions / 1e6:.1f},"
+            f" idle {result.idle_instructions_per_s / 1e6:.2f}/s"
+            f" x {result.wall_s:.1f}s) server_cpu={result.server_cpu_ms:.0f}ms"
+            f" runner_cpu={result.runner_cpu_ms:.0f}ms opens={result.opens}"
+            f" control_Minstr={control / 1e6:.2f}"
+        )
+    print(
+        f"[planned-recycle-cpu] counting={unavailable or 'perf_event_open'}"
+        f" loadavg={loadavg[0]:.1f}/{loadavg[1]:.1f}/{loadavg[2]:.1f}"
+    )
+    yield _Measured(rounds, controls, unavailable, loadavg)
+
+
+def test_every_round_recycles_both_streams(measured: _Measured) -> None:
+    """Each round recycles each live conversation's stream once, with no extra reconnects."""
+    assert [result.opens for result in measured.rounds] == [2] * ROUNDS
+
+
+@requires_cpu_budgets
+def test_planned_recycle_server_instructions_within_budget(measured: _Measured) -> None:
+    """A recycle round stays under its instruction budget relative to one stream open."""
+    if measured.unavailable is not None:
+        pytest.skip(f"cannot count server instructions: {measured.unavailable}")
+    ratios = [
+        result.net_instructions / statistics.mean(measured.control_instructions[index : index + 2])
+        for index, result in enumerate(measured.rounds)
+    ]
+    ratio = statistics.median(ratios)
+    assert ratio <= INSTRUCTION_RATIO_BUDGET, (
+        f"median server instructions per recycle round / per stream open = {ratio:.3f}"
+        f" > budget {INSTRUCTION_RATIO_BUDGET}; per round: {[round(r, 3) for r in ratios]}"
+    )
+
+
+# ── Correctness ──────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def tab(browser: Browser, recycle_stack: _Stack) -> Iterator[_Tab]:
+    opened, close = _open_two_live_streams(browser, recycle_stack)
+    try:
+        yield opened
+    finally:
+        close()
+
+
+def test_items_published_around_a_recycle_appear_exactly_once(
+    recycle_stack: _Stack, tab: _Tab
+) -> None:
+    """Items and a status change published while the streams recycle each land once."""
+    stack = recycle_stack
+    tab.advance_to_cap(before_ms=2_000)
+    texts = [f"Published around the recycle {index} {uuid.uuid4().hex[:6]}" for index in range(12)]
+    stop = threading.Event()
+
+    def publish() -> None:
+        _publish_status(stack.base_url, stack.viewed, "running")
+        for text in texts:
+            if stop.is_set():
+                return
+            _publish_item(stack.base_url, stack.viewed, text)
+            time.sleep(0.25)
+        _publish_status(stack.base_url, stack.viewed, "idle")
+
+    publisher = threading.Thread(target=publish)
+    publisher.start()
+    try:
+        time.sleep(0.5)
+        tab.step_through_recycles()
+        publisher.join(timeout=30)
+    finally:
+        stop.set()
+        publisher.join(timeout=30)
+    for text in texts:
+        _expect_once(tab.page, text)
+    expect(tab.page.locator('[data-testid="working-indicator"]')).to_have_count(0, timeout=15_000)
+
+
+def test_a_dropped_stream_backfills_what_it_missed(recycle_stack: _Stack, tab: _Tab) -> None:
+    """A connection reset mid-stream reconnects and backfills an item committed in the gap."""
+    stack = recycle_stack
+    before = tab.opens.count(stack.viewed)
+    assert stack.proxy.drop(f"/v1/sessions/{stack.viewed}/stream", hold_s=2.0) == 1
+    text = f"Committed while the stream was down {uuid.uuid4().hex[:6]}"
+    _publish_item(stack.base_url, stack.viewed, text)
+    _wait_until(lambda: tab.opens.count(stack.viewed) > before, 30)
+    _expect_once(tab.page, text)
+
+
+def test_a_stream_that_stops_delivering_is_backfilled_at_its_recycle(
+    recycle_stack: _Stack, tab: _Tab
+) -> None:
+    """A stream stalled before its recycle can't prove continuity; its lost item is backfilled."""
+    stack = recycle_stack
+    tab.advance(tab.due[stack.viewed] - 3_000 - tab.now())
+    assert stack.proxy.freeze(f"/v1/sessions/{stack.viewed}/stream") == 1
+    text = f"Sent into a stalled connection {uuid.uuid4().hex[:6]}"
+    _publish_item(stack.base_url, stack.viewed, text)
+    time.sleep(0.5)
+    assert _bubbles(tab.page, text).count() == 0
+    before = tab.opens.count(stack.viewed)
+    # Past the viewed stream's cap, then past a replacement's 5 s proof deadline.
+    tab.advance(10_000, step_ms=1_000, wait_s=0.25)
+    _wait_until(lambda: tab.opens.count(stack.viewed) > before, 30)
+    _expect_once(tab.page, text)
+
+
+def _refuse_next_stream(page: Page, session_id: str, retry_after_s: int) -> list[float]:
+    refused: list[float] = []
+
+    def refuse_once(route) -> None:  # type: ignore[no-untyped-def]
+        if refused:
+            route.continue_()
+            return
+        refused.append(time.monotonic())
+        route.fulfill(
+            status=429,
+            headers={"content-type": "application/json", "retry-after": str(retry_after_s)},
+            body='{"error": {"code": "rate_limited", "message": "Too many requests"}}',
+        )
+
+    page.route(re.compile(rf"/v1/sessions/{session_id}/stream"), refuse_once)
+    return refused
+
+
+def test_a_rate_limited_recycle_opens_no_stream_until_the_window_passes(
+    recycle_stack: _Stack, tab: _Tab
+) -> None:
+    """A recycle refused with 429 opens no new stream until Retry-After passes."""
+    stack = recycle_stack
+    retry_after_s = 10
+    refused = _refuse_next_stream(tab.page, stack.viewed, retry_after_s)
+    tab.advance(tab.due[stack.viewed] - 2_000 - tab.now())
+    tab.advance(3_000, step_ms=1_000, wait_s=0.25)
+    _wait_until(lambda: bool(refused), 30)
+    refused_at = tab.opens.count(stack.viewed)
+    # Inside the window: no new stream.
+    tab.advance((retry_after_s - 1) * 1_000, step_ms=1_000, wait_s=0.25)
+    assert tab.opens.count(stack.viewed) == refused_at
+    # Past it, with the window's jitter: the stream opens again.
+    tab.advance(4_000, step_ms=1_000, wait_s=0.25)
+    _wait_until(lambda: tab.opens.count(stack.viewed) > refused_at, 30)
+
+
+def test_the_old_stream_keeps_delivering_while_a_refused_recycle_waits(
+    recycle_stack: _Stack, tab: _Tab
+) -> None:
+    """While a recycle refused with 429 waits out the window, the old stream still delivers."""
+    stack = recycle_stack
+    refused = _refuse_next_stream(tab.page, stack.viewed, retry_after_s=10)
+    tab.advance(tab.due[stack.viewed] - 2_000 - tab.now())
+    tab.advance(3_000, step_ms=1_000, wait_s=0.25)
+    _wait_until(lambda: bool(refused), 30)
+    text = f"Delivered while the recycle waits {uuid.uuid4().hex[:6]}"
+    _publish_item(stack.base_url, stack.viewed, text)
+    _expect_once(tab.page, text, timeout_s=5.0)
