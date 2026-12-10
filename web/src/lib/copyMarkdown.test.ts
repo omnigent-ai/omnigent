@@ -66,6 +66,12 @@ describe("markdownToHtml", () => {
     );
   });
 
+  it("keeps single newlines as line breaks, as chat bubbles render them", () => {
+    expect(markdownToHtml("TL;DR:\n• first\n• second")).toBe(
+      "<p>TL;DR:<br>\n• first<br>\n• second</p>",
+    );
+  });
+
   it("renders inline HTML, so a <br> between two words does not fuse them", () => {
     expect(markdownToHtml("line a<br>line b")).toBe("<p>line a<br>line b</p>");
     expect(markdownToHtml("H<sub>2</sub>O")).toBe("<p>H<sub>2</sub>O</p>");
