@@ -24,8 +24,12 @@ export interface OpeningChromeTab {
   cancelled: boolean;
   /** A blank tab, which a further request for a blank tab joins. */
   blank: boolean;
+  /** The address asked for; none for a blank tab. */
+  url?: string;
   /** Sent to the host, on a connection that may since have gone. */
   sent: boolean;
+  /** A remembered page the host refused on this connection; tried again on the next. */
+  failed: boolean;
   /** The remembered tab this one reopens, after the host lost the session's tabs. */
   restoreId?: string;
 }
@@ -93,6 +97,29 @@ function inRailOrder(
   const known = reported.filter((tab) => place.has(tab.id));
   known.sort((a, b) => (place.get(a.id) ?? 0) - (place.get(b.id) ?? 0));
   return [...known, ...reported.filter((tab) => !place.has(tab.id))];
+}
+
+/** Whether two addresses name the same page, ignoring the part after `#`. */
+function sameAddress(a: string, b: string): boolean {
+  try {
+    const left = new URL(a);
+    const right = new URL(b);
+    left.hash = "";
+    right.hash = "";
+    return left.href === right.href;
+  } catch {
+    return a === b;
+  }
+}
+
+/** Whether *tab* is what *request* asked for: a blank tab, or a page of the site asked for. */
+function isRequestedTab(request: OpeningChromeTab, tab: ChromeBrowserTab): boolean {
+  if (request.url === undefined) return tab.url === "about:blank" || tab.url === "";
+  try {
+    return new URL(request.url).host === new URL(tab.url).host;
+  } catch {
+    return false;
+  }
 }
 
 function sameRail(a: RailState, b: RailState): boolean {
@@ -175,7 +202,7 @@ export function useChromeBrowserTab(conversationId: string) {
   const markNewTabSent = useCallback(
     () =>
       update((previous) => {
-        const index = previous.opening.findIndex((tab) => !tab.sent);
+        const index = previous.opening.findIndex((tab) => !tab.sent && !tab.failed);
         if (index === -1) return previous;
         const opening = [...previous.opening];
         opening[index] = { ...opening[index], sent: true };
@@ -215,7 +242,9 @@ export function useChromeBrowserTab(conversationId: string) {
                   show: true,
                   cancelled: false,
                   blank: options.url === undefined,
+                  url: options.url,
                   sent: false,
+                  failed: false,
                 },
               ],
         };
@@ -304,40 +333,65 @@ export function useChromeBrowserTab(conversationId: string) {
             opening: [],
           };
         }
-        let { opening, closing, pick } = previous;
+        let { opening, closing, pick, restoring, restoringShown, replacing } = previous;
         const listed = new Set(report.tabs.map((tab) => tab.id));
-        // New tabs sent on an earlier connection got no answer on it. Each took the place of a
-        // tab the host now has that the rail didn't, in order; one with none never opened.
-        if (report.firstOfConnection && opening.some((tab) => tab.sent)) {
+        // How a new tab ends once the rail knows the tab it opened as, now or after a reconnect.
+        const finish = (tab: OpeningChromeTab, id: string) => {
+          if (tab.cancelled) {
+            closing = [...closing, id];
+            wake = true;
+            return;
+          }
+          if (tab.show) pick = id;
+          results.push([tab.key, { ok: true }]);
+          if (tab.restoreId !== undefined) {
+            restoring = restoring.filter((each) => each.id !== tab.restoreId);
+            if (restoring.length === 0) restoringShown = null;
+            // A reopened page stands in for the host's blank tab.
+            closing = [...closing, ...replacing.filter((each) => each !== id)];
+            wake = wake || replacing.length > 0;
+            replacing = [];
+          }
+        };
+        if (report.firstOfConnection) {
+          // New tabs sent on an earlier connection got no answer on it. One counts as opened
+          // only for a tab the host now has that the rail didn't and that is what it asked for.
           const known = new Set((previous.tabs ?? []).map((tab) => tab.id));
-          const appeared = report.tabs.filter((tab) => !known.has(tab.id)).map((tab) => tab.id);
-          for (const tab of opening.filter((each) => each.sent)) {
-            // A tab taken off the rail meanwhile is left alone: the rail can't tell which it is.
-            if (tab.cancelled) continue;
-            const id = appeared.shift();
-            if (id === undefined) {
+          const appeared = report.tabs.filter((tab) => !known.has(tab.id));
+          const waiting: OpeningChromeTab[] = [];
+          for (const tab of opening) {
+            if (!tab.sent && !tab.failed) {
+              waiting.push(tab);
+              continue;
+            }
+            // A remembered page is tried again below; one taken off the rail is dropped.
+            if (tab.failed || tab.cancelled) continue;
+            const match = appeared.find((each) => isRequestedTab(tab, each));
+            if (match !== undefined) {
+              appeared.splice(appeared.indexOf(match), 1);
+              finish(tab, match.id);
+            } else if (tab.restoreId === undefined) {
               results.push([tab.key, { ok: false, reason: "failed" }]);
-            } else {
-              if (tab.show) pick = id;
-              results.push([tab.key, { ok: true }]);
             }
           }
-          opening = opening.filter((tab) => !tab.sent);
-        }
-        // After a Stop or a Chrome restart the host has none of the saved tabs, so reopen them
-        // at their pages, as Browser pages restore. They stay remembered until each reopens,
-        // so one the host refuses is tried again on the next connection, even after a reload.
-        let { restoring, restoringShown, replacing } = previous;
-        if (report.firstOfConnection) {
+          opening = waiting;
+          // After a Stop or a Chrome restart the host has none of the saved tabs, so reopen
+          // them at their pages, as Browser pages restore, with any still being reopened. They
+          // stay remembered until each reopens, even across a reload.
           const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
-          if (
-            restoring.length === 0 &&
-            saved.length > 0 &&
-            !saved.some((tab) => listed.has(tab.id))
-          ) {
-            restoring = saved.filter((tab) => isPersistableBrowserUrl(tab.url));
-            restoringShown = previous.shown;
+          if (saved.length > 0 && !saved.some((tab) => listed.has(tab.id))) {
+            const lost = saved.filter(
+              (tab) =>
+                isPersistableBrowserUrl(tab.url) && !restoring.some((each) => each.id === tab.id),
+            );
+            restoring = [...restoring, ...lost];
+            if (lost.some((tab) => tab.id === previous.shown)) restoringShown = previous.shown;
           }
+          // One the host has open at its page already, as when its answer was lost, is done.
+          restoring = restoring.filter(
+            (item) => !report.tabs.some((tab) => sameAddress(tab.url, item.url)),
+          );
+          if (restoring.length === 0) restoringShown = null;
           const underway = new Set(opening.map((tab) => tab.restoreId));
           const again = restoring.filter((tab) => !underway.has(tab.id));
           if (again.length > 0) {
@@ -349,7 +403,9 @@ export function useChromeBrowserTab(conversationId: string) {
                 show: tab.id === restoringShown,
                 cancelled: false,
                 blank: false,
+                url: tab.url,
                 sent: false,
+                failed: false,
                 restoreId: tab.id,
               })),
             ];
@@ -358,29 +414,20 @@ export function useChromeBrowserTab(conversationId: string) {
             replacing = report.tabs.filter((tab) => tab.url === "about:blank").map((tab) => tab.id);
           }
         }
-        const [oldest, ...later] = opening;
-        if (report.openedTabId !== undefined && oldest !== undefined) {
-          opening = later;
-          if (oldest.cancelled) {
-            closing = [...closing, report.openedTabId];
-            wake = true;
+        const answered = opening.find((tab) => tab.sent);
+        if (report.openedTabId !== undefined && answered !== undefined) {
+          opening = opening.filter((tab) => tab !== answered);
+          finish(answered, report.openedTabId);
+        } else if (report.failed?.action === "new_tab" && answered !== undefined) {
+          if (answered.restoreId !== undefined && !answered.cancelled) {
+            // Stays on the rail, where it can be closed, and is tried again next connection.
+            opening = opening.map((tab) =>
+              tab === answered ? { ...tab, sent: false, failed: true, show: false } : tab,
+            );
           } else {
-            if (oldest.show) pick = report.openedTabId;
-            results.push([oldest.key, { ok: true }]);
+            opening = opening.filter((tab) => tab !== answered);
+            results.push([answered.key, { ok: false, reason: "failed" }]);
           }
-          // A reopened page stands in for the host's blank tab, unless it was taken off the rail.
-          if (oldest.restoreId !== undefined && !oldest.cancelled) {
-            restoring = restoring.filter((tab) => tab.id !== oldest.restoreId);
-            if (restoring.length === 0) restoringShown = null;
-            const openedId = report.openedTabId;
-            closing = [...closing, ...replacing.filter((id) => id !== openedId)];
-            wake = wake || replacing.length > 0;
-            replacing = [];
-          }
-        }
-        if (report.failed?.action === "new_tab" && opening.length > 0) {
-          results.push([opening[0].key, { ok: false, reason: "failed" }]);
-          opening = opening.slice(1);
         }
         const failedTab = report.failed?.tabId;
         // The host kept a tab it couldn't close, so it goes back on the rail.

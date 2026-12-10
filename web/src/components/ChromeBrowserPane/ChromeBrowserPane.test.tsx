@@ -2280,40 +2280,37 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     expect(onNewTabsDropped).not.toHaveBeenCalled();
   });
 
-  it("tells the rail once it stops dialing, even with only sent new tabs left", async () => {
-    vi.useFakeTimers();
-    const { onNewTabsDropped } = renderWithRail();
-    await connect();
-    act(() => queueChromeBrowserNewTab("conv_1"));
-    expect(socket(0).sentOfType("new_tab")).toHaveLength(1);
-    act(() => socket(0).drop(4502));
-    act(() => {
-      vi.advanceTimersByTime(120_000);
-    });
+  it.each(["queued", "sent"])(
+    "tells the rail once it stops dialing, with its new tabs %s",
+    async (phase) => {
+      vi.useFakeTimers();
+      const { onNewTabsDropped } = renderWithRail();
+      if (phase === "sent") {
+        await connect();
+        act(() => queueChromeBrowserNewTab("conv_1"));
+        expect(socket(0).sentOfType("new_tab")).toHaveLength(1);
+        act(() => socket(0).drop(4502));
+        act(() => {
+          vi.advanceTimersByTime(120_000);
+        });
+      } else {
+        act(() => queueChromeBrowserNewTab("conv_1"));
+      }
 
-    act(() => socket(1).closed(4404));
+      act(() => socket(phase === "sent" ? 1 : 0).closed(4404));
 
-    expect(takeChromeBrowserNewTabs("conv_1")).toEqual([]);
-    expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
-  });
-
-  it("drops the rail's new tabs once it stops dialing", async () => {
-    const { onNewTabsDropped } = renderWithRail();
-    act(() => queueChromeBrowserNewTab("conv_1"));
-
-    act(() => socket().closed(4404));
-
-    expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
-    expect(takeChromeBrowserNewTabs("conv_1")).toEqual([]);
-  });
+      expect(takeChromeBrowserNewTabs("conv_1")).toEqual([]);
+      expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
+    },
+  );
 
   describe("with the rail's state", () => {
     let rail: ReturnType<typeof useChromeBrowserTab> | null = null;
-    function Rail({ shown = true }: { shown?: boolean }) {
-      rail = useChromeBrowserTab("conv_1");
+    function Rail({ shown = true, id = "conv_1" }: { shown?: boolean; id?: string }) {
+      rail = useChromeBrowserTab(id);
       return rail.open && shown ? (
         <ChromeBrowserPane
-          conversationId="conv_1"
+          conversationId={id}
           pickedTabId={rail.pickedTabId}
           onTabsChange={rail.applyReport}
           onNewTabsDropped={rail.dropOpening}
@@ -2420,6 +2417,51 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(socket(1).sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t3" }]);
     });
 
+    it("doesn't take an unrelated blank tab for a page sent before the stream dropped", async () => {
+      vi.useFakeTimers();
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      const results: unknown[] = [];
+      act(() => rail?.openTab({ url: "https://example.net/" }, (result) => results.push(result)));
+
+      // Chrome restarted meanwhile: its own blank tab isn't the page asked for.
+      act(() => socket(0).drop(4502));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      await act(async () => {
+        socket(1).receiveJson(
+          stateOn("b9", [{ id: "b9", title: "about:blank", url: "about:blank" }]),
+        );
+        socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+      });
+
+      expect(results).toEqual([{ ok: false, reason: "failed" }]);
+    });
+
+    it("finishes a new tab asked for before switching sessions and back", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      writeSessionWorkspaceState("conv_2", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      const view = render(<Rail id="conv_1" />);
+      await connect();
+      const results: unknown[] = [];
+      act(() => rail?.openTab({}, (result) => results.push(result)));
+      expect(socket(0).sentOfType("new_tab")).toHaveLength(1);
+
+      view.rerender(<Rail id="conv_2" />);
+      view.rerender(<Rail id="conv_1" />);
+      expect(rail?.opening).toHaveLength(1);
+      const last = FakeWebSocket.instances.length - 1;
+      await act(async () => {
+        socket(last).receiveJson(stateOn("t3", [...TABS, NEW_TAB]));
+        socket(last).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+      });
+
+      expect(results).toEqual([{ ok: true }]);
+      expect(rail?.selectedTabId).toBe("t3");
+    });
+
     it("drops a new tab sent before the stream dropped that the host never opened", async () => {
       vi.useFakeTimers();
       writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
@@ -2466,6 +2508,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     });
 
     it("keeps remembered pages the host refused to reopen, for the next connection", async () => {
+      vi.useFakeTimers();
       writeSessionWorkspaceState("conv_1", {
         chromeBrowserOpen: true,
         chromeBrowserTabs: TABS,
@@ -2477,40 +2520,97 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
         socket().receiveJson(stateOn("b0", [blank]));
         socket().receiveJson({ type: "ready", read_only: false, tab_controls: true });
       });
-      const refused = {
+      // Home reopens; the host refuses Docs.
+      const n1 = { id: "n1", title: "Home", url: "https://example.com/" };
+      await receive(stateOn("n1", [blank, n1]));
+      await receive({
         type: "notice",
         message: "Chrome doesn't allow showing that tab.",
         failed_tab_action: "new_tab",
-      };
-      await receive(refused);
-      await receive(refused);
+      });
+      // Docs stays on the rail, where it can be closed, and stays remembered.
+      expect(rail?.opening.map((tab) => [tab.title, tab.failed])).toEqual([["Docs", true]]);
+      expect(
+        readSessionWorkspaceState("conv_1").restoringChromeBrowserTabs?.map((tab) => tab.url),
+      ).toEqual(["https://example.org/"]);
+      // Another page opened meanwhile.
+      act(() => rail?.openTab({ url: "https://example.net/" }));
+      const n3 = { id: "n3", title: "Notes", url: "https://example.net/" };
+      await receive(stateOn("n3", [n1, n3]));
 
-      // Nothing reopened: the host's blank tab stays, and the pages stay remembered.
-      expect(socket().sentOfType("close_tab")).toEqual([]);
-      expect(rail?.opening).toEqual([]);
-      const saved = readSessionWorkspaceState("conv_1");
-      expect(saved.restoringChromeBrowserTabs?.map((tab) => tab.url)).toEqual([
-        "https://example.com/",
-        "https://example.org/",
-      ]);
-
-      // Reloaded, the next connection tries them again.
-      view.unmount();
-      render(<Rail />);
+      // Chrome restarts: its pages join Docs, still remembered, to be reopened.
+      act(() => socket(0).drop(4502));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      const b9 = { id: "b9", title: "about:blank", url: "about:blank" };
       await act(async () => {
-        socket(1).receiveJson(stateOn("b0", [blank]));
+        socket(1).receiveJson(stateOn("b9", [b9]));
         socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
       });
-      expect(socket(1).sentOfType("new_tab")).toEqual([
-        { type: "new_tab", url: "https://example.com/" },
-        { type: "new_tab", url: "https://example.org/" },
-      ]);
+      const retried = ["https://example.org/", "https://example.com/", "https://example.net/"];
+      expect(
+        socket(1)
+          .sentOfType("new_tab")
+          .map((message) => message.url),
+      ).toEqual(retried);
+
+      // Reloaded before any reopens, the next connection tries them again.
+      view.unmount();
+      resetChromeBrowserTabsForTests();
+      render(<Rail />);
+      await act(async () => {
+        socket(2).receiveJson(stateOn("b9", [b9]));
+        socket(2).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+      });
+      expect(
+        socket(2)
+          .sentOfType("new_tab")
+          .map((message) => message.url),
+      ).toEqual(retried);
       // A page taken off the rail while it reopens isn't tried again.
       act(() => rail?.cancelOpening(rail.opening[0].key));
       expect(
         readSessionWorkspaceState("conv_1").restoringChromeBrowserTabs?.map((tab) => tab.url),
-      ).toEqual(["https://example.org/"]);
+      ).toEqual(retried.slice(1));
     });
+
+    it.each(["dropped", "reloaded"])(
+      "reopens no remembered page twice when its answer was lost (%s)",
+      async (how) => {
+        vi.useFakeTimers();
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        const view = render(<Rail />);
+        const blank = { id: "b0", title: "about:blank", url: "about:blank" };
+        await act(async () => {
+          socket().receiveJson(stateOn("b0", [blank]));
+          socket().receiveJson({ type: "ready", read_only: false, tab_controls: true });
+        });
+        expect(socket(0).sentOfType("new_tab")).toHaveLength(2);
+
+        // The host opens both, but the stream drops before it says so.
+        act(() => socket(0).drop(4502));
+        if (how === "reloaded") {
+          view.unmount();
+          resetChromeBrowserTabsForTests();
+          render(<Rail />);
+        } else {
+          act(() => {
+            vi.advanceTimersByTime(120_000);
+          });
+        }
+        const n1 = { id: "n1", title: "Home", url: "https://example.com/" };
+        const n2 = { id: "n2", title: "Docs", url: "https://example.org/" };
+        await act(async () => {
+          socket(1).receiveJson(stateOn("n2", [blank, n1, n2]));
+          socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+        });
+
+        expect(socket(1).sentOfType("new_tab")).toEqual([]);
+        expect(rail?.opening).toEqual([]);
+        expect(readSessionWorkspaceState("conv_1").restoringChromeBrowserTabs).toEqual([]);
+      },
+    );
 
     it("puts a tab back that the host couldn't close", async () => {
       writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });

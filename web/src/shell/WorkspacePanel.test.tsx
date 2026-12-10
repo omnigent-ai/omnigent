@@ -1554,15 +1554,17 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       shownTabId: string | null,
       extra: { tabControls?: boolean; openedTabId?: string } = {},
     ) =>
-      act(() =>
+      act(() => {
+        // The pane sends a new tab before the host can say what it opened as.
+        if (extra.openedTabId !== undefined) chromePane.props?.onNewTabSent?.();
         chromePane.props?.onTabsChange?.({
           tabs,
           shownTabId,
           tabControls: extra.tabControls ?? true,
           firstOfConnection: false,
           ...(extra.openedTabId === undefined ? {} : { openedTabId: extra.openedTabId }),
-        }),
-      );
+        });
+      });
     const closing = () => readSessionWorkspaceState("conv_ws").closingChromeBrowserTabs ?? [];
 
     it("shows each Chrome tab the host listed as its own rail tab", () => {
@@ -3706,15 +3708,16 @@ describe("WorkspacePanel desktop menu commands", () => {
       // Still opening after the round trip, then settled by the host.
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
-      act(() =>
+      act(() => {
+        chromePane.props?.onNewTabSent?.();
         chromePane.props?.onTabsChange?.({
           tabs: [TABS[0], reopened],
           shownTabId: "t9",
           tabControls: true,
           firstOfConnection: false,
           openedTabId: "t9",
-        }),
-      );
+        });
+      });
 
       expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
       expect(toast.error).not.toHaveBeenCalled();
@@ -3749,15 +3752,16 @@ describe("WorkspacePanel desktop menu commands", () => {
         { url: "https://example.org/guide" },
       ]);
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
-      act(() =>
+      act(() => {
+        chromePane.props?.onNewTabSent?.();
         chromePane.props?.onTabsChange?.({
           tabs: [TABS[0], reopened],
           shownTabId: "t9",
           tabControls: true,
           firstOfConnection: false,
           openedTabId: "t9",
-        }),
-      );
+        });
+      });
       expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
       reopen();
       expect(takeChromeBrowserNewTabs("conv_reopen")).toEqual([]);

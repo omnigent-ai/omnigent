@@ -77,9 +77,8 @@ export interface SessionWorkspaceState {
 /** One of the session's Chrome tabs, as the host listed it. */
 export type SavedChromeBrowserTab = ChromeBrowserTab;
 
-// Bounds what a stored Chrome tab list may hold.
+// Bounds what a stored Chrome tab list may hold; addresses and titles share Browser pages' limits.
 const MAX_SAVED_CHROME_TABS = 100;
-const MAX_SAVED_CHROME_TAB_TEXT = 8192;
 
 /** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
 function savedChromeTabTitle(title: string): string {
@@ -87,7 +86,7 @@ function savedChromeTabTitle(title: string): string {
   if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && URL.canParse(trimmed)) {
     return isPersistableBrowserUrl(trimmed) ? trimmed : "";
   }
-  return title.slice(0, MAX_SAVED_CHROME_TAB_TEXT);
+  return title.slice(0, MAX_BROWSER_TITLE_LENGTH);
 }
 
 function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
@@ -336,13 +335,20 @@ function writeStore(store: Store): boolean {
     if (
       !(error instanceof DOMException) ||
       error.name !== "QuotaExceededError" ||
-      !store.some(({ state }) => state.browserPages)
+      !store.some(
+        ({ state }) =>
+          state.browserPages || state.chromeBrowserTabs || state.restoringChromeBrowserTabs,
+      )
     ) {
       return false;
     }
   }
   // Page metadata is expendable when it prevents workspace settings from being saved.
-  for (const { state } of store) delete state.browserPages;
+  for (const { state } of store) {
+    delete state.browserPages;
+    delete state.chromeBrowserTabs;
+    delete state.restoringChromeBrowserTabs;
+  }
   try {
     window.localStorage.setItem(SESSION_WORKSPACE_STATE_KEY, JSON.stringify(store));
     return true;
