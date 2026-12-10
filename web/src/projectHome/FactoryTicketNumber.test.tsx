@@ -83,17 +83,35 @@ describe("FactoryTicketNumber", () => {
     },
   );
 
-  it.each([412, null])(
-    "copies number %s through the embedded prefix and host transform",
-    async (number) => {
+  // Relative host transforms must still yield absolute links, or pasted links lose their origin.
+  it.each([
+    ["absolute", 412],
+    ["absolute", null],
+    ["relative", 412],
+    ["relative", null],
+  ] as const)(
+    "copies number %s/%s through the embedded prefix and host transform",
+    async (kind, number) => {
+      class FakeClipboardItem {
+        items: Record<string, Blob>;
+        constructor(items: Record<string, Blob>) {
+          this.items = items;
+        }
+      }
+      const write = vi.fn().mockResolvedValue(undefined);
       const writeText = vi.fn().mockResolvedValue(undefined);
-      vi.stubGlobal("navigator", { clipboard: { writeText } });
+      vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+      vi.stubGlobal("navigator", { clipboard: { write, writeText } });
       setOmnigentHostConfig({
-        transformShareLink: (path) => `https://host.example/embed?host=1#${path}`,
+        transformShareLink:
+          kind === "absolute"
+            ? (path) => `https://host.example/embed?host=1#${path}`
+            : (path) => `/embed${path}?host=1`,
       });
       render(
         <RoutingProvider value={basenamedRouting("/mount")}>
           <MemoryRouter initialEntries={["/mount/projects/Example?projectId=project-1"]}>
+            <FactoryTicketNumberCopy number={number} ticketId="ticket-1" projectId="project-1" />
             <CopyTicketLinkButton ticketId="ticket-1" projectId="project-1" number={number} />
           </MemoryRouter>
         </RoutingProvider>,
@@ -101,11 +119,24 @@ describe("FactoryTicketNumber", () => {
       await act(async () =>
         fireEvent.click(screen.getByRole("button", { name: "Copy link to ticket" })),
       );
-      const url =
-        number === null
-          ? "https://host.example/embed?host=1#/mount/projects/Example?ticket=ticket-1&projectId=project-1"
-          : "https://host.example/embed?host=1#/mount/projects/project-1/T-412";
+      const origin = window.location.origin;
+      const url = {
+        absolute:
+          number === null
+            ? "https://host.example/embed?host=1#/mount/projects/Example?ticket=ticket-1&projectId=project-1"
+            : "https://host.example/embed?host=1#/mount/projects/project-1/T-412",
+        relative:
+          number === null
+            ? `${origin}/embed/mount/projects/Example?host=1&ticket=ticket-1&projectId=project-1`
+            : `${origin}/embed/mount/projects/project-1/T-412?host=1`,
+      }[kind];
       expect(writeText).toHaveBeenCalledExactlyOnceWith(url);
+      if (number === null) return;
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy T-412" })));
+      const [item] = write.mock.calls[0]![0] as FakeClipboardItem[];
+      expect(await item!.items["text/html"]!.text()).toBe(
+        `<a href="${url.replaceAll("&", "&amp;")}">T-412</a>`,
+      );
     },
   );
 
