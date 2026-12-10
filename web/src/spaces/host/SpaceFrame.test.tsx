@@ -56,13 +56,10 @@ import * as sessionsApi from "@/lib/sessionsApi";
 // The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
 const ticketRead = vi.hoisted(() => vi.fn(async () => ({ items: [], nextCursor: null })));
 vi.mock("./spaceTickets", () => ({ createSpaceTicketReader: () => ({ read: ticketRead }) }));
-// Whether anyone holds a grant on the space; the default answers "nobody".
-const spaceHasGrants = vi.hoisted(() => vi.fn(async (_appId: string) => false));
 
 vi.mock("../api/spaceApi", async (importActual) => ({
   ...(await importActual<typeof spaceApi>()),
   reportSpaceFrameError: vi.fn(() => Promise.resolve()),
-  spaceHasGrants,
 }));
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
@@ -478,6 +475,8 @@ describe("SpaceFrame", () => {
       });
 
     await list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledOnce());
     expect(ticketRead).toHaveBeenLastCalledWith(
       { projectId: "project-1", viewerId: null },
       expect.anything(),
@@ -487,6 +486,7 @@ describe("SpaceFrame", () => {
     // The identity arrives; the same connection's next read uses it.
     view.rerender(frameFor("viewer@example.com"));
     await list("t2");
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledTimes(2));
     expect(ticketRead).toHaveBeenLastCalledWith(
       { projectId: "project-1", viewerId: "viewer@example.com" },
       expect.anything(),
@@ -1965,8 +1965,6 @@ describe("ticket read consent", () => {
 
   beforeEach(() => {
     ticketRead.mockClear();
-    spaceHasGrants.mockReset();
-    spaceHasGrants.mockResolvedValue(false);
     vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
     FakeMessageChannel.created = [];
     vi.stubGlobal("MessageChannel", FakeMessageChannel);
@@ -2026,46 +2024,7 @@ describe("ticket read consent", () => {
     return { list, responseFor };
   }
 
-  it("reads without asking when nobody else holds a grant on the space", async () => {
-    const { list, responseFor } = connectTickets();
-
-    list("t1");
-
-    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
-    expect(spaceHasGrants).toHaveBeenCalledWith("app-1");
-    expect(ticketRead).toHaveBeenCalledOnce();
-    expect(screen.queryByText(PROMPT)).toBeNull();
-  });
-
-  it("reads without a grants request when nothing on the server can be shared", async () => {
-    const { list, responseFor } = connectTickets({
-      app: APP,
-      info: { ...SPACES_INFO, space_shared_list: false },
-    });
-
-    list("t1");
-
-    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
-    expect(spaceHasGrants).not.toHaveBeenCalled();
-    expect(ticketRead).toHaveBeenCalledOnce();
-    expect(screen.queryByText(PROMPT)).toBeNull();
-  });
-
-  it("still asks when sharing is switched off but an earlier grant remains", async () => {
-    spaceHasGrants.mockResolvedValue(true);
-    const { list } = connectTickets({
-      info: { ...SPACES_INFO, space_sharing: false, space_shared_list: true },
-    });
-
-    list("t1");
-
-    expect(await screen.findByText(PROMPT)).toBeVisible();
-    expect(spaceHasGrants).toHaveBeenCalledOnce();
-    expect(ticketRead).not.toHaveBeenCalled();
-  });
-
-  it("asks before reading a shared space, and Allow lasts for the page load", async () => {
-    spaceHasGrants.mockResolvedValue(true);
+  it("asks before the first ticket read even when the viewer manages the space, and Allow lasts for the page load", async () => {
     const { list, responseFor } = connectTickets();
 
     list("t1");
@@ -2079,11 +2038,9 @@ describe("ticket read consent", () => {
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
     expect(ticketRead).toHaveBeenCalledTimes(2);
     expect(screen.queryByText(PROMPT)).toBeNull();
-    expect(spaceHasGrants).toHaveBeenCalledOnce();
   });
 
   it("refuses for the page load after Don't allow, without asking again", async () => {
-    spaceHasGrants.mockResolvedValue(true);
     const { list, responseFor } = connectTickets();
 
     list("t1");
@@ -2112,7 +2069,6 @@ describe("ticket read consent", () => {
   });
 
   it("asks again after Not now, which only dismisses the prompt", async () => {
-    spaceHasGrants.mockResolvedValue(true);
     const { list, responseFor } = connectTickets();
 
     list("t1");
@@ -2127,41 +2083,21 @@ describe("ticket read consent", () => {
     expect(ticketRead).not.toHaveBeenCalled();
   });
 
-  it("asks a viewer who cannot manage the space, without a grants request", async () => {
-    const { list } = connectTickets({ app: APP });
-
-    list("t1");
-
-    expect(await screen.findByText(PROMPT)).toBeVisible();
-    expect(spaceHasGrants).not.toHaveBeenCalled();
-    expect(ticketRead).not.toHaveBeenCalled();
-  });
-
-  it("asks when the grants request fails, rather than treating the space as unshared", async () => {
-    spaceHasGrants.mockRejectedValue(new Error("Server error"));
-    const { list } = connectTickets();
-
-    list("t1");
-
-    expect(await screen.findByText(PROMPT)).toBeVisible();
-    expect(ticketRead).not.toHaveBeenCalled();
-  });
-
-  it("checks the share state once for two concurrent first reads", async () => {
-    spaceHasGrants.mockResolvedValue(false);
+  it("asks once for two first reads that arrive together", async () => {
     const { list, responseFor } = connectTickets();
 
     list("t1");
     list("t2");
+    expect(await screen.findAllByText(PROMPT)).toHaveLength(1);
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
 
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
     expect(responseFor("t1")).toMatchObject({ ok: true });
-    expect(spaceHasGrants).toHaveBeenCalledOnce();
     expect(ticketRead).toHaveBeenCalledTimes(2);
   });
 
-  it("refuses reads while the project's Home is not on screen, before any request or prompt", async () => {
-    spaceHasGrants.mockResolvedValue(true);
+  it("refuses reads while the project's Home is not on screen, before any prompt", async () => {
     const { list, responseFor } = connectTickets({ active: false });
 
     list("t1");
@@ -2173,7 +2109,6 @@ describe("ticket read consent", () => {
       }),
     );
     expect(ticketRead).not.toHaveBeenCalled();
-    expect(spaceHasGrants).not.toHaveBeenCalled();
     expect(screen.queryByText(PROMPT)).toBeNull();
   });
 });

@@ -785,18 +785,6 @@ export async function reportSpaceFrameError(
   });
 }
 
-/**
- * Whether anyone holds a grant on the space: its first page of grants, so one request. Throws when
- * the answer is unreadable, so a failed check is never taken for "nobody holds one".
- */
-export async function spaceHasGrants(appId: string, signal?: AbortSignal): Promise<boolean> {
-  const body = await spaceRequest(appPath(appId, "/permissions?limit=1"), { signal });
-  if (!isRecord(body) || !Array.isArray(body.permissions)) {
-    throw malformed("space grant list");
-  }
-  return body.permissions.length > 0;
-}
-
 /** Renames the space for everyone; needs edit access to the space. */
 export async function renameSpace(appId: string, name: string): Promise<Space> {
   return parseSpace(

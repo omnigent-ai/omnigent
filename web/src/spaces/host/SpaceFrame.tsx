@@ -87,9 +87,7 @@ import {
   getSpaceActionProgress,
   listViewerSessions,
   reportSpaceFrameError,
-  spaceHasGrants,
 } from "../api/spaceApi";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
 import type {
   SpaceCapability,
   SpaceFrameErrorCategory,
@@ -485,11 +483,8 @@ export function SpaceFrame({
   const [ticketsAccess, setTicketsAccess] = useState<PendingConfirmation | null>(null);
   const ticketsAccessRef = useRef<Promise<boolean> | null>(null);
   const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
-  // Whether anyone else can reach the space, checked at most once per mount.
-  const ticketsUnsharedRef = useRef<Promise<boolean> | null>(null);
   // The consent decisions open now; the calls they hold wait while any is open.
   const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
-  const serverInfo = useServerInfo();
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -506,7 +501,6 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
-    serverInfo,
   });
   latestRef.current = {
     app,
@@ -517,7 +511,6 @@ export function SpaceFrame({
     ticketsProject,
     ticketsViewerId,
     ticketsActive,
-    serverInfo,
   };
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
@@ -721,8 +714,8 @@ export function SpaceFrame({
   }, []);
 
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first. Only Allow
-  // lasts for the page load; a refusal is asked again by the next call.
+  // viewer's sessions where its author can read them, so the viewer decides first. Allow and
+  // Don't allow last for this page load; Not now asks again.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setSessionsAccess({ resolve });
@@ -731,32 +724,16 @@ export function SpaceFrame({
     return sessionsAccessRef.current;
   }, [setConsentWaiting]);
 
-  // Whether nobody else can reach the space, so reading its project's tickets needs no prompt. A
-  // server where nothing can be shared has no grants; `space_sharing` off does not say that, since
-  // grants made earlier keep working. Otherwise a manager lists the first grant, and a check that
-  // cannot run or fails counts as shared, so the viewer is asked.
-  const checkTicketsUnshared = useCallback(async (): Promise<boolean> => {
-    const { app: current, serverInfo: info } = latestRef.current;
-    if (info !== "loading" && info.space_shared_list === false) return true;
-    if (!current.permissions.manage) return false;
-    try {
-      return !(await spaceHasGrants(current.id));
-    } catch {
-      return false;
-    }
-  }, []);
-
-  // A space's first ticket read asks the viewer unless the space is unshared. Like sessions, only
-  // Allow lasts for the page load; a refusal is asked again by the next call.
-  const askTicketsAccess = useCallback(async () => {
-    ticketsUnsharedRef.current ??= checkTicketsUnshared();
-    if (await ticketsUnsharedRef.current) return true;
+  // Space code that reads the project's tickets could copy them where others who can reach the
+  // space see them, and only the server knows who can, so the viewer always decides first. Allow
+  // and Don't allow last for this page load; Not now asks again.
+  const askTicketsAccess = useCallback(() => {
     ticketsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setTicketsAccess({ resolve });
       setConsentWaiting("tickets", true);
     });
     return ticketsAccessRef.current;
-  }, [checkTicketsUnshared, setConsentWaiting]);
+  }, [setConsentWaiting]);
 
   const listSessions = useCallback(
     async (request: SpaceSessionListRequest, signal: AbortSignal) => {
@@ -1172,7 +1149,6 @@ export function SpaceFrame({
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
     ticketsAccessRef.current = null;
-    ticketsUnsharedRef.current = null;
     setTicketsAccess(null);
     consentWaitsRef.current.clear();
     closePendingInput();

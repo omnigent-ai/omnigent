@@ -600,6 +600,27 @@ describe("startSpaceBridge", () => {
       });
     });
 
+    it("holds a ticket call's deadline while a decision is open, as it does a session call's", async () => {
+      const read = vi.fn(neverAnswers);
+      const { port, bridge } = start({
+        context: { ...CONTEXT, capabilities: ["tickets.read" as const] },
+        tickets: { read },
+      });
+      bridge.setConsentPending(true);
+      port.fromFrame(sessionRequest("r1", "tickets.v1.list", 1_000));
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(port.responseFor("r1")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
     it("keeps a data call's deadline running while the decision is open", async () => {
       const callRpc = vi.fn<CallRpc>((_method, _params, signal) => neverAnswers(undefined, signal));
       const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, callRpc });
