@@ -6106,6 +6106,25 @@ describe("chatStore — session configuration scope", () => {
     await useChatStore.getState().setEffort("high");
     expect(patchCallsFor("conv_acp_clamp")).toEqual([{ reasoning_effort: "high" }]);
     expect(useChatStore.getState().sessionReasoningEffort).toBe("medium");
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let patches = 0;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (init?.method !== "PATCH") return serve(input, init);
+      if (++patches === 1) {
+        await gate;
+        return mockResponse({ id: "conv_acp_clamp", reasoning_effort: "medium" });
+      }
+      return mockResponse({ id: "conv_acp_clamp", reasoning_effort: "high" });
+    });
+    const older = useChatStore.getState().setEffort("high");
+    await vi.waitFor(() => expect(patches).toBe(1));
+    await useChatStore.getState().setEffort("high");
+    release();
+    await older;
+    expect(useChatStore.getState().sessionReasoningEffort).toBe("high");
   });
 
   it("PATCHes effort on an active claude-native session", async () => {

@@ -98,6 +98,10 @@ it("makes one best-effort ACP catalog request per settings open", async () => {
   fireEvent.focus(window);
   window.dispatchEvent(new Event("online"));
   expect(lookup).toHaveBeenCalledTimes(1);
+  act(() => useChatStore.setState({ sessionModelOverride: "sonnet" }));
+  expect(lookup).toHaveBeenCalledTimes(1);
+  act(() => useChatStore.setState({ llmModel: "sonnet" }));
+  await waitFor(() => expect(lookup).toHaveBeenCalledTimes(2));
 });
 
 it("without a ⌘K source, mounts none of the settings and renders the same picker", () => {

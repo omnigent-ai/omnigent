@@ -1,7 +1,7 @@
 import type { NativeModelOption } from "./types";
 import { isAcpHarnessAgent, isGenericAcpHarness } from "./agentGrouping";
 import { nativeCodingAgentForHarness } from "./nativeCodingAgents";
-import { codexEffortLevelsForModel, findNativeModelOption } from "./codexNativeModels";
+import { codexEffortLevelsForModel } from "./codexNativeModels";
 import { findModelLabelOption } from "./composerModelLabel";
 import { effortLevelsForFamily, supportsEffortControl } from "./sessionCapabilities";
 
@@ -32,22 +32,10 @@ export function acpEffortLevelsForModel(
   options: readonly NativeModelOption[],
   currentModel: string | null | undefined,
 ): readonly string[] {
-  if (currentModel) {
-    const exactLevels = codexEffortLevelsForModel(options, currentModel);
-    if (exactLevels.length > 0) return exactLevels;
-    if (findNativeModelOption(options, currentModel) !== null) return [];
-  }
+  if (currentModel) return codexEffortLevelsForModel(options, currentModel);
   const fallback =
     options.find((option) => option.isDefault) ?? (options.length === 1 ? options[0] : undefined);
-  if (!fallback) return [];
-  const efforts = fallback.supportedReasoningEfforts ?? [];
-  return Array.from(
-    new Set(
-      efforts
-        .map((option) => option.reasoningEffort)
-        .filter((effort): effort is string => typeof effort === "string" && effort.length > 0),
-    ),
-  );
+  return codexEffortLevelsForModel(options, fallback?.id);
 }
 
 /** Preserve inherited effort; clear an explicit choice that the new model cannot use. */

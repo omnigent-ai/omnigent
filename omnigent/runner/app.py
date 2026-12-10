@@ -9796,10 +9796,14 @@ def create_runner_app(
             resp_json = None
         if not isinstance(resp_json, dict) or resp_json.get("applied") is not True:
             return Response(status_code=204)
-        if apply_model:
-            process_manager.note_applied_model(conversation_id, client, model)
         active_model = resp_json.get("active_model")
-        if apply_model and model is not None and isinstance(active_model, str) and active_model:
+        if apply_model:
+            process_manager.note_applied_model(
+                conversation_id,
+                client,
+                model or (active_model if isinstance(active_model, str) else None),
+            )
+        if apply_model and isinstance(active_model, str) and active_model:
             try:
                 await server_client.post(
                     f"/v1/sessions/{urllib.parse.quote(conversation_id, safe='')}/events",

@@ -149,14 +149,6 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   const currentConversationId = () => sessionId ?? useChatStore.getState().conversationId;
   // Store calls for the active conversation keep their exact arguments; a fixed session adds its id.
   const target: [] | [string] = sessionId === undefined ? [] : [sessionId];
-  useEffect(() => {
-    if (!conversationId || !configOpen || modelPickerKind !== "acp" || inferenceConfigured) return;
-    const controller = new AbortController();
-    void getSessionSlim(conversationId, { listAcpModels: true, signal: controller.signal }).catch(
-      () => undefined,
-    );
-    return () => controller.abort();
-  }, [conversationId, configOpen, modelPickerKind, inferenceConfigured]);
   const sessionHarness = useSessionField(sessionId, (state) => state.sessionHarness);
   const subAgentName = useSessionField(sessionId, (state) => state.subAgentName);
   const pendingModelChange = useSessionField(sessionId, (state) => state.pendingModelChange);
@@ -168,6 +160,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   );
   const routingOn = costRoutingEligible && costControlModeOverride === "on";
   const {
+    llmModel,
     effectiveModel,
     modelLabel,
     modelLabelLoading,
@@ -181,6 +174,14 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     modelLabelOptions,
     modelLabelHostId,
   );
+  useEffect(() => {
+    if (!conversationId || !configOpen || modelPickerKind !== "acp" || inferenceConfigured) return;
+    const controller = new AbortController();
+    void getSessionSlim(conversationId, { listAcpModels: true, signal: controller.signal }).catch(
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [conversationId, configOpen, modelPickerKind, inferenceConfigured, llmModel]);
   const modelSummary = modelLabelLoading
     ? "Loading model…"
     : modelLabelUnavailable

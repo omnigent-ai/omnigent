@@ -359,6 +359,11 @@ describe("ACP dynamic model & thought-effort controls", () => {
     expect(acpEffortLevelsForModel(acpOptions, "ag-flash")).toEqual(["none", "low"]);
     // Matched model with no declared efforts returns [] without falling back to default.
     expect(acpEffortLevelsForModel(acpOptions, "ag-plain")).toEqual([]);
+    expect(acpEffortLevelsForModel(acpOptions, "unknown")).toEqual([]);
+    expect(acpEffortLevelsForModel([{ ...acpOptions[1], isDefault: false }], null)).toEqual([
+      "none",
+      "low",
+    ]);
     // Pre-Turn-1 unset model falls back to the isDefault row's efforts.
     expect(acpEffortLevelsForModel(acpOptions, null)).toEqual(["low", "medium", "high", "xhigh"]);
     expect(effortLevelsForConv(acpConv, acpOptions, "ag-flash", "acp")).toEqual(["none", "low"]);

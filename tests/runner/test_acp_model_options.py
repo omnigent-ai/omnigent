@@ -53,6 +53,7 @@ class _AcpControlProcessManager:
     def __init__(self, client: _FakeAcpHarnessClient, *, initially_live: bool) -> None:
         self._client = client
         self._live = initially_live
+        self.applied_models: list[str | None] = []
         self.get_client_calls: list[tuple[str, str, dict[str, str] | None]] = []
 
     async def get_client(
@@ -66,6 +67,7 @@ class _AcpControlProcessManager:
 
     def note_applied_model(self, conversation_id, client, model):
         assert client is self._client
+        self.applied_models.append(model)
 
     def registered_client(self, conversation_id: str) -> _FakeAcpHarnessClient | None:
         del conversation_id
@@ -212,6 +214,7 @@ async def test_acp_events_forward_model_and_effort_changes_and_mirror_model() ->
             "/v1/sessions/sess_acp_evt/events",
             json={"type": "model_change", "model": "ag-flash"},
         )
+        harness_client.settings_payload["active_model"] = "agent-default"
         r_reset = await client.post(
             "/v1/sessions/sess_acp_evt/events",
             json={"type": "model_change", "model": None},
@@ -225,11 +228,15 @@ async def test_acp_events_forward_model_and_effort_changes_and_mirror_model() ->
         ("/v1/sessions/sess_acp_evt/session-settings", {"model": "ag-flash"}),
         ("/v1/sessions/sess_acp_evt/session-settings", {"model": None}),
     ]
-    # Effort updates and model resets (model=None) must not re-pin model_override.
+    assert pm.applied_models == ["ag-flash", "agent-default"]
     assert server_client.posted == [
         (
             "/v1/sessions/sess_acp_evt/events",
             {"type": "external_model_change", "data": {"model": "ag-flash"}},
+        ),
+        (
+            "/v1/sessions/sess_acp_evt/events",
+            {"type": "external_model_change", "data": {"model": "agent-default"}},
         ),
     ]
 
