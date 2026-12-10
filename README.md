@@ -780,7 +780,8 @@ with session policies around built-in or external backends, see the
 Direct MCP requests use the caller's connected account. A shared session's runner
 uses its authenticated account (normally the owner), while policies evaluate the
 turn's initiating user. Databricks connections ask for a workspace URL before
-OAuth. KMS limits serialized grants to 4096 bytes; use Vault for larger grants.
+OAuth. KMS envelope-encrypts serialized grants over 4096 bytes, which needs the
+`kms:GenerateDataKey` permission; smaller grants need only `kms:Encrypt`.
 
 An agent is a short YAML file: your prompt, your tools — local Python
 functions, MCP servers, and sub-agents a supervisor can delegate to. You don't

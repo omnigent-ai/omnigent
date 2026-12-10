@@ -90,7 +90,10 @@ as associated data, and the row stores
 data key under the same context, and anything else is a direct blob decrypted
 as before, so rows written before envelopes existed keep working. Only
 deployments that store large secrets need the `kms:GenerateDataKey`
-permission.
+permission. A server without envelope support reads an envelope row as
+disconnected and leaves the stored bytes untouched, so upgrade every reader
+before relying on large secrets; rolling back hides them until you upgrade
+again.
 
 `build_secret_cipher()` is the single seam where a deployment selects the
 backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,
