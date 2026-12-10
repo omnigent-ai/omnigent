@@ -669,7 +669,6 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
             settled_response_id: str | None,
             pending_settled_response_id: str | None = None,
             pending_settled_at: float | None = None,
-            max_records: int | None = None,
         ) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
             result = read_items(
@@ -678,7 +677,6 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
                 settled_response_id,
                 pending_settled_response_id,
                 pending_settled_at,
-                max_records,
             )
             _relocate()
             return result
@@ -1496,41 +1494,28 @@ def _assistant_lines(indexes: range) -> str:
     )
 
 
-def _assistant_transcript(path: Path, count: int) -> forwarder.TranscriptForwardState:
-    """Write *count* assistant lines to *path* and return a cursor at its start."""
-    path.write_text(_assistant_lines(range(count)), encoding="utf-8")
-    return forwarder.TranscriptForwardState(
-        transcript_path=path,
-        line_cursor=0,
-        byte_offset=0,
-        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(path, 0),
-    )
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("rate_limited", "count", "seen_window"),
-    [
-        (False, 3, None),
-        (True, 3, None),
-        # A backlog larger than the seen-id window drains the same way, never re-posting.
-        (True, 7, 3),
-    ],
-)
-async def test_a_rate_limited_backlog_drains_one_item_per_poll(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    rate_limited: bool,
-    count: int,
-    seen_window: int | None,
+@pytest.mark.parametrize("rate_limited", [False, True])
+async def test_a_rate_limited_backlog_drains_at_a_steady_pace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate_limited: bool
 ) -> None:
-    """A backlog posts in one poll, but one built up by a 429 drains one item per poll."""
-    if seen_window is not None:
-        monkeypatch.setattr(forwarder, "_MAX_SEEN_SOURCE_IDS", seen_window)
+    """A backlog built up behind a 429 posts one item per interval, in one ordered pass."""
+    pauses: list[float] = []
+
+    async def _record_pause(seconds: float) -> None:
+        pauses.append(seconds)
+
+    monkeypatch.setattr(forwarder, "_drain_pause", _record_pause)
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     transcript = tmp_path / "sid.jsonl"
-    state = _assistant_transcript(transcript, count)
+    transcript.write_text(_assistant_lines(range(4)), encoding="utf-8")
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript, 0),
+    )
     limited = rate_limited
     posted: list[str] = []
 
@@ -1546,9 +1531,8 @@ async def test_a_rate_limited_backlog_drains_one_item_per_poll(
         transport=httpx.MockTransport(_handle_request), base_url="http://test"
     ) as client:
 
-        async def _poll() -> int:
+        async def _poll() -> None:
             nonlocal state
-            before = len(posted)
             state = await forwarder._forward_available_items(
                 client=client,
                 session_id="conv_drain",
@@ -1558,24 +1542,22 @@ async def test_a_rate_limited_backlog_drains_one_item_per_poll(
                 retry_tracker=tracker,
                 dedupe=dedupe,
             )
-            return len(posted) - before
 
-        per_poll = [await _poll()]
+        await _poll()
         limited = False
-        while tracker.draining and len(per_poll) < 4 * count:
-            per_poll.append(await _poll())
-        drained_to_end = state.byte_offset == transcript.stat().st_size
-        # Once the backlog is drained, new output posts in one poll again.
+        await _poll()
+        # The whole backlog posted within that one call, and the cursor moved past it.
+        drained = list(posted)
+        drain_pauses = list(pauses)
+        assert tracker.draining is False
+        assert state.byte_offset == transcript.stat().st_size
+        # New output after the drain posts at full speed again.
         with transcript.open("a", encoding="utf-8") as fh:
-            fh.write(_assistant_lines(range(count, count + 2)))
-        fresh = await _poll()
+            fh.write(_assistant_lines(range(4, 6)))
+        await _poll()
 
-    assert posted == [f"a-{index}:0:message" for index in range(count + 2)]
-    if rate_limited:
-        assert per_poll[0] == 0
-        assert max(per_poll) == 1, per_poll
-    else:
-        assert per_poll == [count]
-    assert tracker.draining is False
-    assert drained_to_end
-    assert fresh == 2
+    assert drained == [f"a-{index}:0:message" for index in range(4)]
+    interval = forwarder._DRAIN_ITEM_INTERVAL_S
+    assert drain_pauses == ([interval] * 3 if rate_limited else [])
+    assert posted == [f"a-{index}:0:message" for index in range(6)]
+    assert pauses == drain_pauses

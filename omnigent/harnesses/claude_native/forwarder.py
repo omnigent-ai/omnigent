@@ -213,9 +213,8 @@ _SUBAGENT_POST_TIMEOUT_S = 30.0
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 5.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 120.0
 _MAX_SEEN_SOURCE_IDS = 2000
-# A rate limit's backlog drains through slices of at most this many transcript records,
-# so each poll parses a bounded batch whose posted ids fit the seen-id window.
-_DRAIN_MAX_RECORDS = 100
+# A backlog that built up behind a failed post drains no faster than one item per interval.
+_DRAIN_ITEM_INTERVAL_S = 0.25
 _SUBAGENT_FORWARD_CONCURRENCY = 8
 # A batch gets a bounded number of attempts before it is split into
 # source-keyed individual posts. Individual transient failures stay pending
@@ -1164,7 +1163,7 @@ class _PostRetryTracker:
         self._base_delay_s = max(0.0, base_delay_s)
         self._max_delay_s = max(0.0, max_delay_s)
         self._entries: dict[str, _PostRetryEntry] = {}
-        # Set by a rate limit: post the backlog it built up one item per poll, not in one burst.
+        # Set by a failed post: the backlog behind it drains gradually instead of in one burst.
         self.draining = False
 
     @property
@@ -3755,6 +3754,11 @@ async def _forward_session_cost(
         dedupe.posted_subagent_costs = subagent_costs
 
 
+async def _drain_pause(seconds: float) -> None:
+    """Pause between a draining backlog's item posts; a helper so tests can stub it."""
+    await asyncio.sleep(seconds)
+
+
 async def _supervisor_sleep(seconds: float) -> None:
     """
     Sleep helper used between forwarder restarts.
@@ -5714,9 +5718,6 @@ async def _forward_available_items(
     ):
         dedupe.pending_settled_response_id = state.pending_settled_response_id
         dedupe.pending_settled_at = state.pending_settled_at
-    # A rate limit's backlog is read one slice at a time; the cursor moves past each
-    # slice once it is posted, so posted ids never need to outlive the seen-id window.
-    max_records = min(_DRAIN_MAX_RECORDS, _MAX_SEEN_SOURCE_IDS) if retry_tracker.draining else None
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
         state,
@@ -5724,16 +5725,12 @@ async def _forward_available_items(
         dedupe.settled_response_id,
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
-        max_records,
     )
-    sliced = max_records is not None and len(result.record_items) >= max_records
     items = result.items
     if not items:
         if result.line_cursor == state.line_cursor and result.byte_offset == (
             state.byte_offset or 0
         ):
-            # Nothing is left to post, so a rate limit's backlog is drained.
-            retry_tracker.draining = False
             # A quiet poll can activate a pending settle once the file is
             # present and its last complete record reaches EOF.
             promoted = _promote_pending_settle(
@@ -5773,6 +5770,7 @@ async def _forward_available_items(
     )
     if updated != state:
         await _write_forward_state_async(bridge_dir, updated)
+    posted_this_pass = 0
     for item in items:
         if item.source_id in seen:
             continue
@@ -5874,7 +5872,11 @@ async def _forward_available_items(
             continue
         retry_key = f"item:{item.source_id}"
         if retry_tracker.retry_delay_s(retry_key) is not None:
+            retry_tracker.draining = True
             return updated
+        if retry_tracker.draining and posted_this_pass:
+            # Pace the backlog in this same pass, so cursor, turn and hook order stay as is.
+            await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         try:
             await _post_external_conversation_item(
                 client,
@@ -5884,8 +5886,7 @@ async def _forward_available_items(
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
-            if _http_status_for_log(exc) == 429:
-                retry_tracker.draining = True
+            retry_tracker.draining = True
             if decision.exhausted:
                 _logger.error(
                     "Dropping Claude transcript item after permanent HTTP failures; "
@@ -5969,6 +5970,7 @@ async def _forward_available_items(
             )
             return updated
         retry_tracker.clear(retry_key)
+        posted_this_pass += 1
         await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=item)
         seen.add(item.source_id)
         seen_source_ids.append(item.source_id)
@@ -5985,13 +5987,8 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
-        if retry_tracker.draining and len(items) <= _MAX_SEEN_SOURCE_IDS:
-            # The rest waits for the next poll; seen source ids skip what was posted. A slice
-            # with more items than that window posts in one pass, or evicted ids would repeat.
-            return updated
-    if not sliced:
-        # Nothing was left to post, so a rate limit's backlog is drained.
-        retry_tracker.draining = False
+    # Everything read was posted, so a backlog behind a failed post is drained.
+    retry_tracker.draining = False
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(
@@ -6244,7 +6241,6 @@ def _read_transcript_items_for_state(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
-    max_records: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -6256,8 +6252,6 @@ def _read_transcript_items_for_state(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; peer inputs can already establish a new turn.
     :param pending_settled_at: Timestamp of the pending Stop edge.
-    :param max_records: Read at most this many records after a byte-offset
-        cursor; ``None`` reads to the end.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -6280,7 +6274,6 @@ def _read_transcript_items_for_state(
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
-        max_records=max_records,
     )
 
 

@@ -4325,7 +4325,6 @@ def read_transcript_items_from_offset(
     pending_settled_at: float | None = None,
     include_sidechains: bool = False,
     legacy_agent_messages: bool = False,
-    max_records: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -4359,16 +4358,12 @@ def read_transcript_items_from_offset(
         unchanged.
     :param legacy_agent_messages: Offline imports hide unproven historical
         team envelopes; preserve assistant response identity across them.
-    :param max_records: Read at most this many complete records, e.g.
-        ``100``; the cursors then stop after the last one read. ``None``
-        reads to the end of the file.
     :returns: Parsed items plus updated line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
         transcript_path,
         byte_offset=byte_offset,
         start_line=start_line,
-        max_records=max_records,
     )
     items: list[ClaudeTranscriptItem] = []
     active_response_id = current_response_id
@@ -5120,7 +5115,6 @@ def _read_complete_jsonl_records(
     byte_offset: int,
     start_line: int,
     emit_after_line: int | None = None,
-    max_records: int | None = None,
 ) -> _JsonlReadResult:
     """
     Read complete newline-terminated records from a JSONL file.
@@ -5137,8 +5131,6 @@ def _read_complete_jsonl_records(
     :param emit_after_line: When provided, complete records at or
         before this line number are counted for cursor migration but
         not decoded or stored.
-    :param max_records: Stop after storing this many records, e.g.
-        ``100``; ``None`` reads to the end.
     :returns: Complete records plus updated line and byte cursors.
     """
     if byte_offset < 0:
@@ -5158,7 +5150,7 @@ def _read_complete_jsonl_records(
                 position = 0
             else:
                 handle.seek(byte_offset)
-            while max_records is None or len(records) < max_records:
+            while True:
                 record_start = position
                 raw = handle.readline()
                 if not raw:
