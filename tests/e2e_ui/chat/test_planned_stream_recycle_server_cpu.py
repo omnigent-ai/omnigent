@@ -22,13 +22,14 @@ connection.
 The budget is the median, over rounds, of the instructions every server thread
 retires over one round (60 s of page time holding both conversations' recycles and
 everything else the page and server do meanwhile) divided by the instructions of one
-bare ``GET /health``, measured in the same run. The control runs the server's
-middleware and app but no store and nothing this change touches, so the ratio
-cancels the interpreter build and machine. Instructions, not CPU time, carry the
-assertion; ``/proc`` CPU time, the server's idle rate and each round's request mix
-are printed alongside. The budget is a constant, identical on every branch, and runs
-only with ``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's
-threads:
+bare ``GET /health``: the median of batches measured before every round and after the
+last, so one batch that catches a background burst can't skew the rounds beside it.
+The control runs the server's middleware and app but no store and nothing this change
+touches, so the ratio cancels the interpreter build and machine. Instructions, not
+CPU time, carry the assertion; ``/proc`` CPU time, the server's idle rate and each
+round's request mix are printed alongside. The budget is a constant, identical on
+every branch, and runs only with ``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open``
+may count the server's threads:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest --ui-skip-build -s \\
         tests/e2e_ui/chat/test_planned_stream_recycle_server_cpu.py
@@ -98,7 +99,7 @@ ROUNDS = 8
 CONTROL_REQUESTS = 40
 
 # Median over rounds of the server instructions one recycle round retires, over the
-# instructions of one bare `GET /health` measured in the same run.
+# run's median instructions per bare `GET /health`.
 INSTRUCTION_RATIO_BUDGET = 4.5
 
 
@@ -661,12 +662,16 @@ def measured(browser: Browser, recycle_stack: _Stack) -> Iterator[_Measured]:
         print(
             f"[planned-recycle-cpu] round {index + 1}:{ratio}"
             f" Minstr={result.instructions / 1e6:.1f}"
-            f" control_Minstr={statistics.mean(controls[index : index + 2]) / 1e6:.3f}"
+            f" control_Minstr={_control(measured) / 1e6:.3f}"
             f" idle_Minstr_per_s={result.idle_instructions_per_s / 1e6:.2f}"
             f" wall={result.wall_s:.1f}s server_cpu={result.server_cpu_ms:.0f}ms"
             f" runner_cpu={result.runner_cpu_ms:.0f}ms opens={result.opens}"
         )
         print(f"[planned-recycle-cpu]   requests {result.requests}")
+    print(
+        "[planned-recycle-cpu] control batches (M instr per bare /health):"
+        f" {[round(value / 1e6, 3) for value in controls]}"
+    )
     print(
         f"[planned-recycle-cpu] counting={unavailable or 'perf_event_open'}"
         f" loadavg={loadavg[0]:.1f}/{loadavg[1]:.1f}/{loadavg[2]:.1f}"
@@ -674,12 +679,15 @@ def measured(browser: Browser, recycle_stack: _Stack) -> Iterator[_Measured]:
     yield measured
 
 
+def _control(measured: _Measured) -> float:
+    """The run's instructions per bare ``GET /health``: the median over its batches."""
+    return statistics.median(measured.control_instructions)
+
+
 def _ratios(measured: _Measured) -> list[float]:
-    """Each round's instructions over the mean of the controls measured either side of it."""
-    return [
-        result.instructions / statistics.mean(measured.control_instructions[index : index + 2])
-        for index, result in enumerate(measured.rounds)
-    ]
+    """Each round's instructions over the run's control."""
+    control = _control(measured)
+    return [result.instructions / control for result in measured.rounds]
 
 
 def test_every_round_recycles_both_streams(measured: _Measured) -> None:
