@@ -1866,6 +1866,10 @@ export function DiffReview<A = undefined>({
       const expanded = !item.collapsed;
       return (
         <span data-github-file={path} className="inline-flex">
+          {/* A rich preview is a plain file to the diff view, so its header icon shows no change. */}
+          {item.type !== "diff" && (file.change === "added" || file.change === "deleted") && (
+            <PlaceholderChangeIcon change={file.change} />
+          )}
           <Button
             type="button"
             variant="ghost"

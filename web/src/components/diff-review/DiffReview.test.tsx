@@ -1191,6 +1191,25 @@ describe("DiffReview rich Markdown diff", () => {
     expect(item().type).toBe("file");
   });
 
+  it("keeps an added or deleted Markdown file's mark beside its chevron in the rich diff", () => {
+    const prefix = () =>
+      within(render(<div>{codeView.props!.renderHeaderPrefix!(item())}</div>).container);
+    for (const [change, label] of [
+      ["added", "Added"],
+      ["deleted", "Deleted"],
+    ] as const) {
+      render(<DiffReview {...markdownProps({ files: [reviewFile(MARKDOWN, change)] })} />);
+      // The source diff's own header icon shows the change, so the prefix adds none.
+      expect(prefix().queryByRole("img")).toBeNull();
+      clickRichToggle();
+      expect(item().type).toBe("file");
+      expect(prefix().getByRole("img", { name: label })).toBeInTheDocument();
+      expect(prefix().getByRole("button", { name: `Collapse ${MARKDOWN}` })).toBeInTheDocument();
+      cleanup();
+      window.localStorage.clear();
+    }
+  });
+
   it("switches a Markdown file to its rendered diff from the header and back", async () => {
     render(<DiffReview {...markdownProps()} />);
     expect(item().type).toBe("diff");
