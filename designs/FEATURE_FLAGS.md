@@ -82,6 +82,7 @@ when people should be able to try it before it ramps;
 | `terminal_theme_colors` | Off | Web | 0.30.0 | Terminal panes (the session terminal, split panes and terminal-styled shell output in chat) take their background, text, border and selection colors from the active theme, custom themes included, in the appearance the terminal theme setting picks, and update when the theme or a custom theme's colors change, without reconnecting. Off keeps the fixed terminal palette. The cursor and ANSI colors are the same either way. Overridable per browser from ⌘K → **Override UI feature flag…**. |
 | `claude_osc_status` | On | Runner | 0.20.0 | Uses Claude OSC 7501 reports for working status, with legacy file/pane fallback. Set on the host/runner; applies to newly launched Claude-native terminals after restart. Not exposed in `/v1/info`. |
 | `claude_empty_stdin_shell` | Off | Runner | 0.33.0 | Gives Bash commands empty stdin in automatically created Claude-native terminals. Read from the current runner environment at every launch; changes apply to the next terminal launch, and existing terminals keep their selection. Off keeps the normal shell without wrapper settings reads. Not exposed in `/v1/info`. |
+| `kms_envelope_writes` | Off | Server | 0.32.0 | Stores KMS-encrypted credentials over 4096 serialized bytes with a KMS data key (`kms:GenerateDataKey`), one request per oversized write, instead of rejecting them. Off rejects them before any KMS request, as before. Envelope reads are always on, so turning it off never hides a stored credential. Server-only; not exposed in `/v1/info`. See `CREDENTIAL_STORE.md`. |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -146,6 +147,13 @@ Ownership, private-source ancestry and runner-binding checks always apply.
 Legacy sessions without the scheduled-origin marker remain eligible; the default
 change does not backfill old scheduling history. See the
 [orchestration feature map](../feature-map/session-orchestration.md).
+
+Before enabling `kms_envelope_writes`, deploy a release that reads KMS envelopes
+to every server replica, and grant the server role `kms:GenerateDataKey`. A
+replica on an older release reads an envelope row as disconnected and rejects
+the unknown flag name at startup, so keep the name out of its configuration.
+The server checks the flag from its own `OMNIGENT_FEATURES` at each oversized
+credential write. Disabling it stops new envelopes; stored ones stay readable.
 
 Before enabling `automations_v2`, deploy the schema and updated code to every server replica. Older servers cannot read `starting` runs or preserve their cleanup records when deleting tasks.
 

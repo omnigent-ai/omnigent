@@ -311,10 +311,14 @@ before opening the existing Databricks OAuth flow.
 Personal bearer/OAuth connections require the existing KMS or Vault cipher;
 there is no plaintext fallback. Connections are scoped to workspace and user.
 
-KMS-backed connections larger than 4096 bytes after JSON serialization and
-UTF-8 encoding, including both access and refresh tokens, are envelope-encrypted
-with a KMS data key, which needs the `kms:GenerateDataKey` permission; smaller
-ones keep the single `kms:Encrypt` call. OAuth connection failures return to the
+KMS-backed connections must fit within 4096 bytes after JSON serialization and
+UTF-8 encoding, including both access and refresh tokens, unless the
+`kms_envelope_writes` feature is on (`OMNIGENT_FEATURES=kms_envelope_writes`).
+While it is off, oversized credentials are rejected before encryption with an
+operator-facing message. While it is on, they are envelope-encrypted with a KMS
+data key, which also needs the `kms:GenerateDataKey` permission. Turn it on only
+after every server replica runs a release that reads envelopes; an older replica
+reads an envelope as disconnected. OAuth connection failures return to the
 UI as sign-in errors, with the storage-limit diagnosis in the server log.
 The new `mcp:<id>` records do not register a credential-vending provider.
 For an already-supported credential provider, reuse its configured connection:

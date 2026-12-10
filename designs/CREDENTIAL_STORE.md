@@ -88,12 +88,19 @@ as associated data, and the row stores
 `kms-envelope-v1:<b64 encrypted data key>:<b64 nonce>:<b64 ciphertext>`.
 `decrypt` recognises the prefix: envelopes are opened with `kms:Decrypt` of the
 data key under the same context, and anything else is a direct blob decrypted
-as before, so rows written before envelopes existed keep working. Only
-deployments that store large secrets need the `kms:GenerateDataKey`
-permission. A server without envelope support reads an envelope row as
-disconnected and leaves the stored bytes untouched, so upgrade every reader
-before relying on large secrets; rolling back hides them until you upgrade
-again.
+as before, so rows written before envelopes existed keep working.
+
+Envelope writes are behind the `kms_envelope_writes` feature, off by default.
+While it is off a large secret is rejected before any KMS request, exactly as
+before envelopes existed. While it is on, each oversized write makes one
+`kms:GenerateDataKey` request in place of the `kms:Encrypt` request a small
+secret makes, so only deployments that turn it on need that extra permission.
+The cipher asks the gate on every oversized write, and reads are never gated,
+so turning the feature off stops new envelopes without hiding stored ones. A
+server without envelope support reads an envelope row as disconnected and
+leaves the stored bytes untouched, so turn the feature on only after every
+server replica runs a release that reads envelopes; rolling back to an older
+release hides those rows until you upgrade again.
 
 `build_secret_cipher()` is the single seam where a deployment selects the
 backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,

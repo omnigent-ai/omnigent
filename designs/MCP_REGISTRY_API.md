@@ -191,11 +191,15 @@ in the agent bundle, not edited by this API. The runner refreshes selections on
 the next server-dispatched turn; a native client may still need a restart to
 refresh its own cached tool list.
 
-KMS-backed connections larger than 4096 bytes after JSON serialization and
-UTF-8 encoding, including both access and refresh tokens, are envelope-encrypted
-with a KMS data key (see `CREDENTIAL_STORE.md`), which needs the
-`kms:GenerateDataKey` permission; smaller ones keep the single `kms:Encrypt`
-call. On MySQL/MariaDB, every cipher's final envelope must also fit the existing
+KMS-backed connections must fit within 4096 bytes after JSON serialization and
+UTF-8 encoding, including both access and refresh tokens, unless the
+`kms_envelope_writes` feature is on. While it is off (the default), oversized
+credentials are rejected before encryption with an operator-facing message.
+While it is on, they are envelope-encrypted with a KMS data key (see
+`CREDENTIAL_STORE.md`), which also needs the `kms:GenerateDataKey` permission;
+smaller ones keep the single `kms:Encrypt` call. Turn the feature on only after
+every server replica runs a release that reads envelopes.
+On MySQL/MariaDB, every cipher's final envelope must also fit the existing
 TEXT limit of 65,535 bytes, checked before writing. Other databases retain their
 existing capacity. Failed updates retain the previous grant.
 OAuth connection failures return to the UI as sign-in errors, with the storage-limit
