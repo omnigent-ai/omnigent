@@ -2004,6 +2004,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             key={sessionUiKey}
             ref={composerRef}
             disabled={disabled}
+            agentsFailed={agentsError !== null}
             status={status}
             isWorking={isWorking}
             onSend={dockTarget ? sendFromDock : handleSend}
@@ -2179,6 +2180,8 @@ interface ComposerProps {
   /** Local stream OR cross-client `session.status: running`. */
   isWorking: boolean;
   disabled: boolean;
+  /** The agent list failed to load, so `disabled` won't clear without a reload. */
+  agentsFailed?: boolean;
   onSend: (
     text: string,
     files?: File[],
@@ -2599,6 +2602,7 @@ function ComposerImpl(
     showPollyCodexGoalControl = false,
     isNativeWrapper = false,
     unreachable = false,
+    agentsFailed = false,
     sendReconnectsArca = false,
     sandboxStarting = false,
     onShowReconnectHelp,
@@ -3171,6 +3175,11 @@ function ComposerImpl(
   // lists.
   const attachmentsRef = useRef({ restoreFiles, replaceFiles });
   attachmentsRef.current = { restoreFiles, replaceFiles };
+  // Opening a session focuses the composer once its agent resolves (below), so a
+  // panel the user opens while the session loads keeps focus.
+  const focusDeferred = disabled || isReadOnly || composerLockedByBtw;
+  const focusDeferredRef = useRef(focusDeferred);
+  focusDeferredRef.current = focusDeferred;
 
   useEffect(() => {
     const previousConversationId = draftConversationIdRef.current;
@@ -3194,7 +3203,9 @@ function ComposerImpl(
     setSettledConversationId(conversationId ?? null);
     draftConversationIdRef.current = conversationId ?? null;
     // The store binds a clicked session a moment later; keep focus in a rename started meanwhile.
-    if (!isMobileRef.current && !isInlineRenameFocused()) textareaRef.current?.focus();
+    if (!isMobileRef.current && !isInlineRenameFocused() && !focusDeferredRef.current) {
+      textareaRef.current?.focus();
+    }
 
     return () => {
       if (!conversationId || !dirtyRef.current) return;
@@ -3221,26 +3232,28 @@ function ComposerImpl(
     attachmentsRef.current.replaceFiles(rewindPrefill.files);
   }, [rewindPrefill, conversationId, settledConversationId, replaceText]);
 
-  // Locked for typing or for sending. An unreachable session only blocks sending, so
-  // its draft stays editable; a host that reconnects on send takes both.
+  // Locked for typing or for sending. A session that is unreachable or still resolving its
+  // agent only blocks sending, so its draft stays editable; a host that reconnects on send takes both.
   const composerLocked =
     ((disabled || (unreachable && !sendReconnectsArca)) && sendDisabledReason === null) ||
     isReadOnly ||
     composerLockedByBtw;
-  const inputDisabled =
-    (disabled && sendDisabledReason === null) || isReadOnly || composerLockedByBtw;
-  const sendBlockedOffline = composerLocked && !inputDisabled;
+  const inputDisabled = isReadOnly || composerLockedByBtw;
+  const waitingForAgent = disabled && sendDisabledReason === null && !inputDisabled;
+  const sendBlockedOffline = composerLocked && !inputDisabled && !waitingForAgent;
   const offlineSendReason = "The session is offline. Reconnect it to send.";
-  // A disabled textarea can't take focus, so the focus above is lost while the
-  // session starts. Focus it once it enables, unless the user focused something else.
-  const inputDisabledRef = useRef(inputDisabled);
+  let sendBlockedReason: string | null = null;
+  if (waitingForAgent && agentsFailed)
+    sendBlockedReason = "Agents failed to load. Reload the page to send.";
+  else if (waitingForAgent)
+    sendBlockedReason = "Waiting for the session's agent. Try sending again in a moment.";
+  else if (sendBlockedOffline) sendBlockedReason = offlineSendReason;
+  // Take the focus deferred above once the session is ready, unless the user focused something else.
   useEffect(() => {
-    const wasDisabled = inputDisabledRef.current;
-    inputDisabledRef.current = inputDisabled;
-    if (!wasDisabled || inputDisabled || isMobileRef.current) return;
+    if (focusDeferred || isMobileRef.current) return;
     if (document.activeElement !== null && document.activeElement !== document.body) return;
     textareaRef.current?.focus();
-  }, [inputDisabled]);
+  }, [focusDeferred]);
 
   // Publish edits as they happen so the open sidebar updates immediately,
   // rather than only learning about a draft when this composer unmounts.
@@ -4069,9 +4082,9 @@ function ComposerImpl(
     } else if (sendReconnectsArca) {
       completeMenuSelection(cmd);
       holdCommandForArca();
-    } else if (sendBlockedOffline) {
+    } else if (sendBlockedReason !== null) {
       completeMenuSelection(cmd);
-      toast.error(offlineSendReason);
+      toast.error(sendBlockedReason);
     } else {
       // Execute immediately — no argument needed.
       // /compact clears its draft only after the busy guard accepts it.
@@ -4364,8 +4377,7 @@ function ComposerImpl(
       return settledConversationId === conversationId && !composerLockedByBtw;
     },
     appendReplyQuote(text) {
-      const blocked = disabled || isReadOnly;
-      if (blocked || composerLockedByBtw || !text.trim()) return false;
+      if (inputDisabled || !text.trim()) return false;
       appendQuote(text);
       textareaRef.current = tailTextareaRef.current;
       dirtyRef.current = true;
@@ -4456,16 +4468,17 @@ function ComposerImpl(
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
-      disabled ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
       return;
-    // Offline drafting: Enter and Mod+Enter land here too, so nothing sends until reconnect.
-    if (sendBlockedOffline) {
-      toast.error(offlineSendReason);
+    // Drafting while blocked: Enter and Mod+Enter land here too, so nothing sends until unblocked.
+    if (sendBlockedReason !== null) {
+      toast.error(sendBlockedReason);
       return;
     }
+    // Never send without an agent, even when no reason above applies (a read-only composer).
+    if (disabled) return;
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -4776,8 +4789,8 @@ function ComposerImpl(
         return;
       }
       if (!mentionListingPending) submit();
-      // While unreachable the queue waits for the host, so nothing is steered.
-      if (!unreachable) steerAllQueuedMessages(conversationId);
+      // While unreachable or blocked from sending, the queue waits, so nothing is steered.
+      if (!unreachable && sendBlockedReason === null) steerAllQueuedMessages(conversationId);
       return;
     }
     // "@"-mention menu navigation (shared useMentionBrowser) — mutually
@@ -5237,7 +5250,7 @@ function ComposerImpl(
                 quotes={draft.quotes}
                 activeTextId={activeTextId}
                 keyboard={{ submitWithModEnter, preventsKeyboardSubmit }}
-                disabled={disabled || isReadOnly || composerLockedByBtw}
+                disabled={inputDisabled}
                 onGrowth={onViewportShrinkPinScroll}
                 onRemove={(id) => {
                   removeQuote(id);
@@ -5518,8 +5531,7 @@ function ComposerImpl(
                       title={
                         showInterruptButton
                           ? undefined
-                          : (sendDisabledReason ??
-                            (sendBlockedOffline ? offlineSendReason : undefined))
+                          : (sendDisabledReason ?? sendBlockedReason ?? undefined)
                       }
                       label={showInterruptButton ? "Interrupt" : "Send"}
                     />
