@@ -432,7 +432,13 @@ class SessionsNamespace:
         by the parent client.
     """
 
-    def __init__(self, http: httpx.AsyncClient, base_url: str) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        base_url: str,
+        *,
+        held_input_read_timeout_s: float | None = None,
+    ) -> None:
         """
         Initialize the namespace.
 
@@ -440,9 +446,13 @@ class SessionsNamespace:
             client.
         :param base_url: Server base URL, e.g.
             ``"http://localhost:8000"``.
+        :param held_input_read_timeout_s: Read timeout for :meth:`post_event`,
+            which the server can hold until the session's runner takes the
+            input, e.g. ``270.0``; ``None`` keeps the client's own timeout.
         """
         self._http = http
         self._base = base_url
+        self._held_input_read_timeout_s = held_input_read_timeout_s
 
     async def create(
         self,
@@ -1418,9 +1428,14 @@ class SessionsNamespace:
         :raises OmnigentError: If the server returns a non-2xx
             status (404 when the session does not exist).
         """
+        # The server can hold an input until the session's runner reconnects or is relaunched.
+        timeout = httpx.Timeout(self._http.timeout)
+        if self._held_input_read_timeout_s is not None and timeout.read is not None:
+            timeout.read = max(timeout.read, self._held_input_read_timeout_s)
         resp = await self._http.post(
             session_url(self._base, session_id, "events"),
             json=event,
+            timeout=timeout,
         )
         raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return require_json_object(resp, "POST /v1/sessions/{session_id}/events")
