@@ -5155,10 +5155,24 @@ function requeueRateLimited(
   insertRefused(requeued);
   if (next === null) {
     const { message: notice, code } = describeSendFailure(err);
+    // Tied to its message: a later give-up replaces it, and the message's delivery retracts it.
+    const stableId = message.stableId;
+    const sentText = setterForState(message.conversationId)?.isNativeTerminalSession
+      ? messageContentText(pendingMessageContent(message.text, message.files))
+      : "";
     setterFor(message.conversationId)((s) => ({
       blocks: [
-        ...s.blocks,
-        { ...makeClientErrorBlock(notice, code), level: "info", title: notice },
+        ...(stableId === undefined
+          ? s.blocks
+          : s.blocks.filter((b) => b.type !== "error" || b.unansweredSend?.stableId !== stableId)),
+        {
+          ...makeClientErrorBlock(notice, code),
+          level: "info",
+          title: notice,
+          ...(stableId === undefined
+            ? {}
+            : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
+        },
       ],
     }));
     return;

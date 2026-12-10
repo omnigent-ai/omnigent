@@ -1453,6 +1453,7 @@ describe("chatStore — send (first-send ordering)", () => {
       const posts = answerPosts([
         rateLimited,
         () => mockResponse({ queued: true, item_id: "item_a" }),
+        () => mockResponse({ queued: true, item_id: "item_c" }),
         () => mockResponse({ queued: true, item_id: "item_b" }),
       ]);
       const sentText = () =>
@@ -1472,10 +1473,14 @@ describe("chatStore — send (first-send ordering)", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       useChatStore.getState().maybeFlushQueuedHead();
       await vi.waitFor(() => expect(sentText()).toEqual(["A", "A"]));
+      // While A's turn runs, B is only an ordinary queued message: it holds back no new send.
+      await useChatStore.getState().send("C", "agent_xyz");
+      expect(sentText()).toEqual(["A", "A", "C"]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["B"]);
       // The turn A started ends; the queue's flush then sends B.
       useChatStore.setState({ status: "idle", sessionStatus: "idle" });
       useChatStore.getState().maybeFlushQueuedHead();
-      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A", "B"]));
+      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A", "C", "B"]));
       expect(useChatStore.getState().queuedMessages).toEqual([]);
     });
 
@@ -2017,6 +2022,48 @@ describe("chatStore — send (first-send ordering)", () => {
       state = useChatStore.getState();
       expect(state.queuedMessages[0]).toMatchObject({ text: "hi", stableId });
       expect(state.queuedMessages[0]?.requiresRetry).toBeFalsy();
+    });
+
+    it("takes back a message's not-sent notice once the user's Retry delivers it", async () => {
+      const stableId = "b".repeat(32);
+      idleSession([
+        {
+          queueId: "q_held",
+          text: "hi",
+          conversationId: "conv_existing",
+          agentId: "agent_xyz",
+          stableId,
+          rateLimit: {
+            retries: RATE_LIMITED_RETRIES_MAX,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
+        },
+      ]);
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: stableId }),
+      ]);
+      const notices = () => useChatStore.getState().blocks.filter((b) => b.type === "error");
+
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      expect(notices()).toEqual([expect.objectContaining({ level: "info", code: "rate_limited" })]);
+
+      useChatStore.getState().steerMessage(useChatStore.getState().queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: stableId,
+        itemType: "message",
+        data: { role: "user", content: [{ type: "input_text", text: "hi" }] },
+      });
+
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+      expect(notices()).toEqual([]);
     });
   });
 
