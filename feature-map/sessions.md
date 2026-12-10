@@ -1953,17 +1953,18 @@ feature overrides cannot enable unavailable ticket routes.
   and a message that waits for the host, not live SSH or the desktop's consent
   console.
 - **`reconnect`, asleep sandbox:**
-  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_opening_asleep_session_wakes_sandbox_in_status_dot`
+  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_reconnect_host_wakes_asleep_sandbox_in_status_dot`
   drives the real SPA and server with the session patched to an asleep Arclet
-  host. It checks that opening the session sends `retry_session` on its own,
-  spins the chip and menu dots with no toast, and turns them green once
-  `/health` reports the host online. Sibling tests cover a failed wake's error
-  toast and Reconnect host retry, a session opened mid-wake, and a wake whose
-  stage outlasts its limit. The open dwell, Files/Changes/Pull Requests picks, and the
-  one-wake-per-session sharing are covered by
+  host. It checks that opening the session leaves the sandbox asleep (does not
+  send `retry_session` on its own), and clicking Reconnect host sends
+  `retry_session`, spins the chip and menu dots with no toast, and turns them
+  green once `/health` reports the host online. Sibling tests cover a failed
+  wake's error toast and Reconnect host retry, a session opened mid-wake, and a
+  wake whose stage outlasts its limit. No passive open wake, Files/Changes/Pull
+  Requests picks, and the one-wake-per-session sharing are covered by
   `web/src/hooks/useSandboxAutoWake.test.ts` and
-  `web/src/hooks/useSessionReconnect.test.ts`. None
-  of them resume a live sandbox.
+  `web/src/hooks/useSessionReconnect.test.ts`. None of them resume a live
+  sandbox.
 - **`host-recovery`, host request, store ordering, and runner initialization:**
   `tests/server/test_host_session_recovery.py`,
   `tests/server/integration/test_host_tunnel_route.py::test_host_requests_recovery_without_blocking_tunnel`,

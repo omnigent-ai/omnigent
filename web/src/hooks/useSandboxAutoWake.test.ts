@@ -1,17 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import {
-  canAutoWakeSandbox,
-  requestSandboxWake,
-  SANDBOX_AUTO_WAKE_DWELL_MS,
-  useSandboxAutoWake,
-} from "./useSandboxAutoWake";
-
-function setVisibility(value: DocumentVisibilityState) {
-  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => value });
-  document.dispatchEvent(new Event("visibilitychange"));
-}
+import { canAutoWakeSandbox, requestSandboxWake, useSandboxAutoWake } from "./useSandboxAutoWake";
 
 interface Props {
   id: string;
@@ -28,7 +18,6 @@ function renderAutoWake(initial: Props) {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  setVisibility("visible");
 });
 
 afterEach(() => {
@@ -37,68 +26,14 @@ afterEach(() => {
 });
 
 describe("useSandboxAutoWake", () => {
-  it("wakes the opened session once it has stayed open for the dwell", () => {
-    const { wake } = renderAutoWake({ id: "a", canWake: true });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS - 1));
-    expect(wake).not.toHaveBeenCalled();
-    act(() => vi.advanceTimersByTime(1));
-    expect(wake).toHaveBeenCalledTimes(1);
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS * 10));
-    expect(wake).toHaveBeenCalledTimes(1);
-  });
-
-  it("wakes none of the sessions passed over", () => {
-    const { wake, rerender } = renderAutoWake({ id: "a", canWake: true });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS / 2));
+  it("does not wake the sandbox merely from opening or viewing the session", () => {
+    const { wake, rerender } = renderAutoWake({ id: "a", canWake: null });
+    act(() => vi.advanceTimersByTime(60_000));
+    rerender({ id: "a", canWake: true });
+    act(() => vi.advanceTimersByTime(60_000));
     rerender({ id: "b", canWake: true });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS / 2));
+    act(() => vi.advanceTimersByTime(60_000));
     expect(wake).not.toHaveBeenCalled();
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS / 2));
-    expect(wake).toHaveBeenCalledTimes(1);
-  });
-
-  it("decides when the session finishes loading after the dwell", () => {
-    const { wake, rerender } = renderAutoWake({ id: "a", canWake: null });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS));
-    expect(wake).not.toHaveBeenCalled();
-    rerender({ id: "a", canWake: true });
-    expect(wake).toHaveBeenCalledTimes(1);
-  });
-
-  it("waits for a tab hidden while the session loaded to be shown again", () => {
-    const { wake, rerender } = renderAutoWake({ id: "a", canWake: null });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS));
-    act(() => setVisibility("hidden"));
-    rerender({ id: "a", canWake: true });
-    expect(wake).not.toHaveBeenCalled();
-    act(() => setVisibility("visible"));
-    expect(wake).toHaveBeenCalledTimes(1);
-  });
-
-  it("leaves a session that couldn't wake on opening, even if it can later", () => {
-    const { wake, rerender } = renderAutoWake({ id: "a", canWake: false });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS));
-    // For example, the sandbox falls asleep while the session stays open.
-    rerender({ id: "a", canWake: true });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS * 10));
-    expect(wake).not.toHaveBeenCalled();
-  });
-
-  it("dwells from when a background tab is shown", () => {
-    setVisibility("hidden");
-    const { wake } = renderAutoWake({ id: "a", canWake: true });
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS * 5));
-    expect(wake).not.toHaveBeenCalled();
-    act(() => setVisibility("visible"));
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS));
-    expect(wake).toHaveBeenCalledTimes(1);
-  });
-
-  it("doesn't wake again after the dwell when a tab's wake already ran", () => {
-    const { wake } = renderAutoWake({ id: "a", canWake: true });
-    act(() => requestSandboxWake("a"));
-    act(() => vi.advanceTimersByTime(SANDBOX_AUTO_WAKE_DWELL_MS));
-    expect(wake).toHaveBeenCalledTimes(1);
   });
 
   it.each<[string, string, boolean | null, number]>([
