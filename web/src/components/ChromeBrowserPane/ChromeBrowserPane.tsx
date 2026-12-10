@@ -343,6 +343,8 @@ export function ChromeBrowserPane({
   const activeRef = useRef(active);
   activeRef.current = active;
   const railRef = useRef(newRailConnection());
+  // Set once the pane stops dialing for good, until the next attempt (Retry, or remounting).
+  const stoppedDialingRef = useRef(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const addressEditingRef = useRef(false);
@@ -415,6 +417,7 @@ export function ChromeBrowserPane({
    * dialing for good, the ones already sent can't be answered either, so the rail hears of it.
    */
   const dropNewTabs = useCallback((stoppedDialing = false) => {
+    if (stoppedDialing) stoppedDialingRef.current = true;
     const dropped = takeChromeBrowserNewTabs(sessionRef.current).length > 0;
     if (dropped || stoppedDialing) onNewTabsDroppedRef.current?.();
   }, []);
@@ -423,6 +426,11 @@ export function ChromeBrowserPane({
   const sendRailCommands = useCallback(() => {
     const state = browserRef.current;
     const rail = railRef.current;
+    // Nothing connects again until the next attempt, so a request made meanwhile can't go.
+    if (stoppedDialingRef.current) {
+      dropNewTabs();
+      return;
+    }
     if (!rail.ready || state === null || !onTabsChangeRef.current) return;
     if (!liveRef.current || !rail.tabControls) {
       dropNewTabs();
@@ -630,6 +638,7 @@ export function ChromeBrowserPane({
       drawnSequenceRef.current = 0;
       let ready = false;
       railRef.current = newRailConnection();
+      stoppedDialingRef.current = false;
       // Keep the host's setup message across the attaches made while setup runs.
       if (!setupSeenRef.current) setProfile({ status: "ready" });
 

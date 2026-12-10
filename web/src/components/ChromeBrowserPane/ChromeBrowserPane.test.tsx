@@ -2309,7 +2309,9 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     function Rail({ shown = true, id = "conv_1" }: { shown?: boolean; id?: string }) {
       rail = useChromeBrowserTab(id);
       return rail.open && shown ? (
+        // Keyed by session, as the workspace mounts it.
         <ChromeBrowserPane
+          key={id}
           conversationId={id}
           pickedTabId={rail.pickedTabId}
           onTabsChange={rail.applyReport}
@@ -2370,8 +2372,8 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     });
 
     it.each([
-      ["at once, as off screen", "hidden"],
-      ["once the host replaces it, as on screen", "shown"],
+      ["at once, when not waiting for the host", "hidden"],
+      ["once the host replaces it, when waiting for it on screen", "shown"],
     ])("closes the last tab on the host before the pane goes: %s", async (_case, where) => {
       writeSessionWorkspaceState("conv_1", {
         chromeBrowserOpen: true,
@@ -2568,6 +2570,19 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
         expect(results).toEqual([expected]);
       },
     );
+
+    it("turns down a new tab asked for once the pane has stopped dialing", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      act(() => socket().closed(4404));
+
+      const results: unknown[] = [];
+      act(() => rail?.openTab({}, (result) => results.push(result)));
+
+      expect(results).toEqual([{ ok: false, reason: "failed" }]);
+      expect(rail?.opening).toEqual([]);
+      expect(takeChromeBrowserNewTabs("conv_1")).toEqual([]);
+    });
 
     it("finishes a new tab asked for before switching sessions and back", async () => {
       writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });

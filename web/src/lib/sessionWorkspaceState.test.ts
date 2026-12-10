@@ -98,6 +98,10 @@ describe("sessionWorkspaceState", () => {
             url: "https://example.com/callback?code=synthetic",
           },
           { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
+          // An ordinary title with a colon, and a credential-bearing address as the title of a
+          // page whose own address is kept.
+          { id: "t8", title: "Re: meeting notes", url: "https://example.org/mail" },
+          { id: "t9", title: "example.com/cb?access_token=x", url: "https://example.org/safe" },
           // A scheme-less address as the title of a page whose address isn't kept.
           {
             id: "t7",
@@ -114,16 +118,22 @@ describe("sessionWorkspaceState", () => {
       });
 
       const tabs = readSessionWorkspaceState("conv_chrome_write")[field] ?? [];
-      expect(tabs.slice(0, 6).map((tab) => tab.url)).toEqual([
-        "https://example.com/docs",
-        "",
-        "",
-        "",
-        "https://example.org/plain",
-        "",
+      const saved = (id: string) => {
+        const tab = tabs.find((each) => each.id === id);
+        return tab && [tab.title, tab.url];
+      };
+      expect(["t1", "t2", "t3", "t5", "t6", "t7", "t4"].map(saved)).toEqual([
+        ["Docs", "https://example.com/docs"],
+        ["", ""],
+        ["", ""],
+        // Chrome titles an untitled page with its address; such a title is kept only if safe.
+        ["", ""],
+        ["https://example.org/plain", "https://example.org/plain"],
+        ["", ""],
+        ["", ""],
       ]);
-      // Chrome titles an untitled page with its address; such a title is kept only if safe.
-      expect(tabs.slice(3, 5).map((tab) => tab.title)).toEqual(["", "https://example.org/plain"]);
+      expect(saved("t8")).toEqual(["Re: meeting notes", "https://example.org/mail"]);
+      expect(saved("t9")).toEqual(["", "https://example.org/safe"]);
       expect(tabs).toHaveLength(100);
       const stored = localStorage.getItem(STORAGE_KEY) ?? "";
       // An unsafe address already in storage is dropped on read too.

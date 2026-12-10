@@ -293,6 +293,12 @@ function fileViewerContextWithGuard(guardFileNavigation: FileNavigationGuard) {
  * the spied callbacks the tests assert against (openFileViewer / onCloseFile /
  * onRightRailTabChange) alongside the render result.
  */
+/** Choose Open new > Chrome browser in the rail. */
+async function openNewChromeBrowser() {
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
+}
+
 function renderWorkspace(
   initialOverrides: {
     conversationId?: string;
@@ -1481,12 +1487,8 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
 
     // Asked again, twice, before the host has listed its tabs: one new tab, shown meanwhile.
-    const openNew = async () => {
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
-    };
-    await openNew();
-    await openNew();
+    await openNewChromeBrowser();
+    await openNewChromeBrowser();
     expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
     expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(1);
   });
@@ -1703,13 +1705,8 @@ describe('WorkspacePanel "+" new-tab menu', () => {
 
     it("shows a new Chrome tab from Open new in the rail until the host opens it", async () => {
       renderChromeTabs();
-      const openNew = async () => {
-        fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
-      };
-
-      await openNew();
-      await openNew();
+      await openNewChromeBrowser();
+      await openNewChromeBrowser();
 
       // Asked twice before the host answered: one new tab.
       expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
@@ -3716,8 +3713,10 @@ describe("WorkspacePanel desktop menu commands", () => {
 
       act(() => sendCommand({ command: "next-tab", browserViewId: null }));
       expect(chromePane.props?.pickedTabId).toBe("t2");
+      expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
       act(() => sendCommand({ command: "previous-tab", browserViewId: null }));
       expect(chromePane.props?.pickedTabId).toBe("t1");
+      expect(screen.getByRole("tab", { name: "Docs" })).toHaveAttribute("aria-selected", "true");
       act(() => sendCommand({ command: "next-tab", browserViewId: null }));
 
       fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));

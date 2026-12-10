@@ -83,8 +83,13 @@ const MAX_SAVED_CHROME_TABS = 100;
 /** A tab's title as saved: Chrome titles an untitled page with its address, kept only if safe. */
 function savedChromeTabTitle(title: string): string {
   const trimmed = title.trim();
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && URL.canParse(trimmed)) {
-    return isPersistableBrowserUrl(trimmed) ? trimmed : "";
+  // An address has no spaces, so "Re: meeting notes" stays a title; one with or without a
+  // scheme is kept only as Browser pages keep addresses.
+  if (trimmed !== "" && !/\s/.test(trimmed)) {
+    const address = /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || /[./?#;]/.test(trimmed)) {
+      if (URL.canParse(address) && !isPersistableBrowserUrl(address)) return "";
+    }
   }
   return title.slice(0, MAX_BROWSER_TITLE_LENGTH);
 }
