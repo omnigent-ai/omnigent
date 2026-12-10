@@ -18,6 +18,7 @@ injected by :mod:`omnigent.inner.antigravity_acp.harness`.
 from __future__ import annotations
 
 import dataclasses
+import os
 import shlex
 from collections.abc import Mapping
 
@@ -52,6 +53,10 @@ def configure_antigravity_acp(config: AcpAgentConfig) -> AcpAgentConfig:
     if credentials is None:
         return dataclasses.replace(config, spawn_env=env, auth_method_id=GOOGLE_SIGN_IN_METHOD)
     env.update(credentials.environment())
+    config_file = os.environ.get("DATABRICKS_CONFIG_FILE")
+    if credentials.profile is not None and config_file:
+        # The gateway resolves the profile again and must read the same profile file.
+        env["DATABRICKS_CONFIG_FILE"] = config_file
     argv = wrap_agy_gateway_launch(shlex.split(config.command), env)
     return dataclasses.replace(
         config,
