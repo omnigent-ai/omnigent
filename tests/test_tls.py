@@ -172,6 +172,9 @@ def test_client_ssl_context_trusts_ca_without_key_usage_under_strict_defaults(
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname is True
     _handshake(context, server_context)
+    strict_defaults = ssl.create_default_context().verify_flags
+    assert strict_defaults & ssl.VERIFY_X509_PARTIAL_CHAIN
+    assert context.verify_flags == strict_defaults & ~ssl.VERIFY_X509_STRICT
 
 
 @pytest.mark.usefixtures("python_313_default_verify_flags")
