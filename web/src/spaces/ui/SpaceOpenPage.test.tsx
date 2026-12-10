@@ -1,20 +1,19 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Link, Route, Routes, useLocation } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { useMemo } from "react";
+import type { QueryClient } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
-  type Space,
   SpaceApiError,
   getSpace,
   getSpaceContent,
+  getSpaceSession,
   getSpaceShelf,
+  linkSpaceToSession,
 } from "@/spaces/api/spaceApi";
-import {
-  knownSpaceSession,
-  openSpaceAtKnownSession,
-  openSpaceFullScreen,
-} from "@/spaces/host/spaceSession";
+import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import {
   rememberSpaceFullScreen,
@@ -23,7 +22,7 @@ import {
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
 import { SpaceOpenPage } from "./SpaceOpenPage";
-import { sessionSpacesKey } from "./spaceQueries";
+import { sessionSpacesKey, spaceKey } from "./spaceQueries";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -37,12 +36,12 @@ vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   getSpace: vi.fn(),
   getSpaceContent: vi.fn(() => neverAnswers()),
   getSpaceShelf: vi.fn(),
+  getSpaceSession: vi.fn(),
+  linkSpaceToSession: vi.fn(),
 }));
 vi.mock("@/spaces/host/spaceSession", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceSessionModule>()),
   openSpaceFullScreen: vi.fn(),
-  knownSpaceSession: vi.fn(() => null),
-  openSpaceAtKnownSession: vi.fn(),
 }));
 
 const BOARD = spaceFixture({ id: "board" });
@@ -66,7 +65,6 @@ function StateProbe() {
 
 afterEach(() => {
   vi.clearAllMocks();
-  vi.mocked(knownSpaceSession).mockReturnValue(null);
   vi.mocked(useIsMobileViewport).mockReturnValue(false);
   resetSpaceRailRequests();
 });
@@ -155,7 +153,13 @@ describe("a space's link", () => {
     });
   });
 
-  function PageInSidebar({ sidebar }: { sidebar: never }) {
+  // The sessions the sidebar has loaded, read as the page mounts.
+  let loadedSessions: string[] = [];
+  function PageInSidebar() {
+    const sidebar = useMemo(
+      () => ({ loadedRows: loadedSessions.map((id) => ({ id })) }) as never,
+      [],
+    );
     return (
       <SidebarDataContext.Provider value={sidebar}>
         <SpaceOpenPage />
@@ -163,64 +167,92 @@ describe("a space's link", () => {
     );
   }
 
-  /** The page with the sessions the sidebar has loaded, and the spaces a session shows. */
-  function openWithSidebar(loadedSessionIds: string[], shownBeside: Record<string, Space[]>) {
+  /**
+   * Opens the space from its link once, with the real session helpers over a stand-in server,
+   * and leaves a link back to it on the session's page.
+   */
+  async function openOnce() {
+    const real = await vi.importActual<typeof SpaceSessionModule>("@/spaces/host/spaceSession");
+    onTestFinished(() => real.forgetSpaceSessionStarts());
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(getSpaceSession).mockResolvedValue("conv_7");
+    vi.mocked(linkSpaceToSession).mockResolvedValue([BOARD]);
+    vi.mocked(openSpaceFullScreen).mockImplementation(real.openSpaceFullScreen);
+    loadedSessions = ["conv_7"];
     const view = renderWithSpaces(
-      <PageInSidebar sidebar={{ loadedRows: loadedSessionIds.map((id) => ({ id })) } as never} />,
-      {
-        path: { pathname: "/space/board", state: { keepSidebar: true } },
-        route: "/space/:spaceId",
-      },
+      <Routes>
+        <Route path="/space/:spaceId" element={<PageInSidebar />} />
+        <Route
+          path="*"
+          element={
+            <Link to="/space/board" state={{ keepSidebar: true }}>
+              Board
+            </Link>
+          }
+        />
+      </Routes>,
+      { path: { pathname: "/space/board", state: { keepSidebar: true } } },
     );
-    for (const [sessionId, spaces] of Object.entries(shownBeside)) {
-      view.queryClient.setQueryData(sessionSpacesKey(sessionId), spaces);
-    }
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
+    expect(linkSpaceToSession).toHaveBeenCalledTimes(1);
     return view;
   }
 
   it("goes at once to the session it last opened the space beside, asking the server afterwards", async () => {
-    vi.mocked(getSpace).mockResolvedValue(BOARD);
-    vi.mocked(knownSpaceSession).mockReturnValue("conv_7");
-    vi.mocked(openSpaceAtKnownSession).mockImplementation((_space, sessionId, navigate) =>
-      navigate(`/c/${sessionId}`),
+    await openOnce();
+    let answerLookup: (sessionId: string) => void = () => {};
+    vi.mocked(getSpaceSession).mockReturnValue(
+      new Promise((resolve) => {
+        answerLookup = resolve;
+      }),
     );
-    openWithSidebar(["conv_7"], { conv_7: [BOARD] });
 
-    await waitFor(() =>
-      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board"),
-    );
-    expect(openSpaceAtKnownSession).toHaveBeenCalledWith(BOARD, "conv_7", expect.any(Function), {
-      keepSidebar: true,
-      fullScreen: true,
-    });
-    // No lookup before the page moves.
-    expect(openSpaceFullScreen).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+
+    // The server is being asked, and the page is already on the session, nothing linked yet.
+    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledTimes(2));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board");
+    expect(openSpaceFullScreen).toHaveBeenCalledTimes(1);
+    expect(linkSpaceToSession).toHaveBeenCalledTimes(1);
+
+    // Still the space's session: the usual link follows.
+    await act(async () => answerLookup("conv_7"));
+    await waitFor(() => expect(linkSpaceToSession).toHaveBeenCalledTimes(2));
+    expect(linkSpaceToSession).toHaveBeenLastCalledWith("board", "conv_7", true, {});
   });
 
-  it.each([
-    ["the sidebar no longer lists that session", [], { conv_7: [BOARD] }, BOARD],
-    ["that session no longer shows the space", ["conv_7"], { conv_7: [] }, BOARD],
-    ["that session's spaces were never loaded", ["conv_7"], {}, BOARD],
+  const VIEWER = { ...BOARD, permissions: { ...BOARD.permissions, publish: false } };
+  it.each<[string, (queryClient: QueryClient) => void]>([
+    [
+      "the sidebar no longer lists that session",
+      () => {
+        loadedSessions = [];
+      },
+    ],
+    [
+      "that session no longer shows the space",
+      (queryClient) => queryClient.setQueryData(sessionSpacesKey("conv_7"), []),
+    ],
+    [
+      "that session's spaces are not loaded",
+      (queryClient) => queryClient.removeQueries({ queryKey: sessionSpacesKey("conv_7") }),
+    ],
     [
       "the viewer can no longer edit the space",
-      ["conv_7"],
-      { conv_7: [BOARD] },
-      { ...BOARD, permissions: { ...BOARD.permissions, publish: false } },
+      (queryClient) => {
+        vi.mocked(getSpace).mockResolvedValue(VIEWER);
+        queryClient.setQueryData(spaceKey("board"), VIEWER);
+      },
     ],
-  ])(
-    "looks the space's session up, as on a first open, when %s",
-    async (_label, loaded, shownBeside, space) => {
-      vi.mocked(getSpace).mockResolvedValue(space);
-      vi.mocked(knownSpaceSession).mockReturnValue("conv_7");
-      vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
-        navigate("/c/conv_9"),
-      );
-      openWithSidebar(loaded, shownBeside);
+  ])("looks the space's session up, as on a first open, when %s", async (_label, change) => {
+    const { queryClient } = await openOnce();
+    change(queryClient);
 
-      await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_9"));
-      expect(openSpaceAtKnownSession).not.toHaveBeenCalled();
-    },
-  );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+
+    // The open that looks the session up ran again, in place of going straight to conv_7.
+    await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalledTimes(2));
+  });
 
   it("leaves the sidebar as it was when opened from inside Omnigent", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);

@@ -117,8 +117,9 @@ export function onSpaceShownForActions(listener: SpaceShownForActionsListener): 
 }
 
 // The session each space's link last opened it beside, as the viewer's space session, in this
-// tab. The next open goes there at once (see `openSpaceAtKnownSession`).
-const lastOpenedBeside = new Map<string, string>();
+// tab. The next open goes there at once (see `openSpaceAtKnownSession`). An entry is replaced,
+// never changed, so a check begun for one can tell whether it still stands.
+const lastOpenedBeside = new Map<string, { sessionId: string }>();
 
 async function showSpaceInSession(
   appId: string,
@@ -129,7 +130,7 @@ async function showSpaceInSession(
   sessionSpacesListeners.forEach((listener) => listener(sessionId, apps));
   if (options.handlesActions !== false) {
     // Another session may be the space's now: its link looks the session up again.
-    if (lastOpenedBeside.get(appId) !== sessionId) lastOpenedBeside.delete(appId);
+    if (lastOpenedBeside.get(appId)?.sessionId !== sessionId) lastOpenedBeside.delete(appId);
     shownForActionsListeners.forEach((listener) => listener(appId, sessionId));
   }
 }
@@ -173,7 +174,7 @@ export async function openSpaceFullScreen(
         keepSidebar,
       });
       navigate(spaceSessionUrl(sessionId));
-      lastOpenedBeside.set(app.id, sessionId);
+      lastOpenedBeside.set(app.id, { sessionId });
       return;
     } catch (error) {
       if (!sessionGone(error)) {
@@ -195,7 +196,7 @@ export async function openSpaceFullScreen(
 
 /** The session this tab's link last opened the space beside as the viewer's space session. */
 export function knownSpaceSession(appId: string): string | null {
-  return lastOpenedBeside.get(appId) ?? null;
+  return lastOpenedBeside.get(appId)?.sessionId ?? null;
 }
 
 /**
@@ -209,18 +210,24 @@ export function openSpaceAtKnownSession(
   navigate: SpaceNavigate,
   { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
 ): void {
+  const remembered = lastOpenedBeside.get(app.id);
   requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen, keepSidebar });
   navigate(spaceSessionUrl(sessionId));
+  // The space is usable while the server is asked. If it was opened or shown elsewhere
+  // meanwhile, that is where it stands now, and this answer changes nothing.
+  const stillStands = () =>
+    remembered?.sessionId === sessionId && lastOpenedBeside.get(app.id) === remembered;
   void getSpaceSession(app.id)
-    .then((current) => {
-      if (current !== sessionId) {
+    .then((sessionNow) => {
+      if (!stillStands()) return undefined;
+      if (sessionNow !== sessionId) {
         lastOpenedBeside.delete(app.id);
         return undefined;
       }
       return showSpaceInSession(app.id, sessionId);
     })
     .catch(() => {
-      lastOpenedBeside.delete(app.id);
+      if (stillStands()) lastOpenedBeside.delete(app.id);
     });
 }
 

@@ -287,11 +287,59 @@ describe("space session", () => {
     expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
 
-    // Still the space's session: it gets the usual link, and stays known.
+    // Still the space's session: it gets the usual link, and stays known once that is done.
+    const linked = new Promise<void>((resolve) => {
+      const stop = onSessionSpacesChanged(() => {
+        stop();
+        resolve();
+      });
+    });
     answerSession({ status: 200, body: undefined });
-    await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_1`);
+    await linked;
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(1);
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(knownSpaceSession("app-1")).toBe("s_1");
+  });
+
+  it("links nothing for a reopen whose answer comes after another session took the space's actions", async () => {
+    let answerSession: () => void = () => {};
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    fakeServer.reset();
+    server.use(
+      // Read on the server while s_1 was still the space's session, and answered late.
+      rest.get(
+        `${API}/app-1/session`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+          }),
+      ),
+      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+    openSpaceAtKnownSession(EDITOR, "s_1", navigate);
+
+    // The viewer starts another session from the space meanwhile, which takes its actions.
+    await adoptStartedSpaceSession("app-1", "s_2");
+    expect(knownSpaceSession("app-1")).toBeNull();
+    answerSession();
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+
+    // The late answer does not put the space's actions back on the older session.
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(1);
+    expect(knownSpaceSession("app-1")).toBeNull();
   });
 
   it.each([
