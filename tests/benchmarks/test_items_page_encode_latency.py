@@ -10,7 +10,8 @@ while the page serializes takes as long as the stall, so the probe's worst laten
 page is the stall every other user of the server sees (``tests/_helpers/loop_responsiveness``).
 
 Budgets are constants, identical on every branch. Wall-clock asserts are noise-prone on shared
-CI runners, so the module runs only with ``OMNIGENT_LATENCY_BUDGETS=1``:
+CI runners, so the module runs only with ``OMNIGENT_LATENCY_BUDGETS=1``, set by hand on a quiet
+machine (no CI lane sets it):
 
     OMNIGENT_LATENCY_BUDGETS=1 .venv/bin/python -m pytest \
         tests/benchmarks/test_items_page_encode_latency.py -q -s
@@ -243,7 +244,8 @@ def test_page_is_complete_and_canonical_json(
 ) -> None:
     seeded, runs = measured
     for run in runs:
-        # Byte-identical to Starlette's JSONResponse rendering of the same JSON.
+        # For this corpus (no exponent-form floats), byte-identical to Starlette's JSONResponse
+        # rendering of the same JSON.
         canonical = json.dumps(
             json.loads(run.body),
             ensure_ascii=False,

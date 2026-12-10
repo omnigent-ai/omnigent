@@ -5402,7 +5402,7 @@ async def test_list_session_items_404_for_nonexistent(
 async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_aliases(
     client: httpx.AsyncClient,
 ) -> None:
-    """The items page serializes item values as stored, with aliased fields under their alias."""
+    """The items page returns item values as stored, with aliased fields under their alias."""
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
     content = [
@@ -5411,7 +5411,11 @@ async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_ali
             "type": "tool_use",
             "id": "toolu_1",
             "name": "Probe",
-            "input": {"nested": {"ünï": "ç", "values": [1, 2.5, 1e-07, -0.0, True, None, 2**40]}},
+            "input": {
+                "nested": {"ünï": "ç", "values": [1, 2.5, 1e-07, -0.0, True, None, 2**40]},
+                # Stored user JSON keeps keys jsonable_encoder's sqlalchemy_safe used to drop.
+                "_sa_note": "kept",
+            },
         },
     ]
     posted = await client.post(
