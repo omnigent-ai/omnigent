@@ -29,6 +29,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   type ChromeBrowserTabsReport,
   onChromeBrowserRailRequest,
+  takeChromeBrowserCloses,
   takeChromeBrowserNewTabs,
 } from "@/lib/chromeBrowserCommands";
 import { onChromeBrowserLinkQueued, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
@@ -458,7 +459,12 @@ export function ChromeBrowserPane({
         addressBarRef.current?.focus();
       }
     }
-    const closing = readSessionWorkspaceState(sessionRef.current).closingChromeBrowserTabs ?? [];
+    // Closes come straight from the rail, and from the session's state for ones a past
+    // connection didn't get to send.
+    const closing = new Set([
+      ...takeChromeBrowserCloses(sessionRef.current),
+      ...(readSessionWorkspaceState(sessionRef.current).closingChromeBrowserTabs ?? []),
+    ]);
     for (const id of closing) {
       if (rail.closesSent.has(id) || !listed(id)) continue;
       rail.closesSent.add(id);

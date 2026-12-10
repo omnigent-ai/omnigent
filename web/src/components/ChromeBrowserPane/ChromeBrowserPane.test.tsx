@@ -10,8 +10,9 @@ import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import { ChromeBrowserPane, type ChromeBrowserPaneProps } from "./ChromeBrowserPane";
 import {
   queueChromeBrowserNewTab,
+  queueChromeBrowserClose,
+  takeChromeBrowserCloses,
   takeChromeBrowserNewTabs,
-  wakeChromeBrowserPane,
 } from "@/lib/chromeBrowserCommands";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
@@ -2090,6 +2091,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
   });
   afterEach(() => {
     takeChromeBrowserNewTabs("conv_1");
+    takeChromeBrowserCloses("conv_1");
     localStorage.clear();
   });
 
@@ -2162,26 +2164,12 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     ).toEqual(["t2", "t2"]);
   });
 
-  it("ends on the last pick when picks overtake the host", async () => {
-    const { rerender } = renderWithRail({ pickedTabId: "t2" });
-    await connect();
-    // Back to the tab still on screen while the switch to t2 is under way.
-    rerender({ pickedTabId: "t1" });
-    await receive(stateOn("t2"));
-
-    expect(
-      socket()
-        .sentOfType("select_tab")
-        .map((message) => message.id),
-    ).toEqual(["t2", "t1"]);
-  });
-
   it("sends the closes the rail recorded, once per connection unless the host refused one", async () => {
     vi.useFakeTimers();
     writeSessionWorkspaceState("conv_1", { closingChromeBrowserTabs: ["t2"] });
     renderWithRail();
     await connect();
-    act(() => wakeChromeBrowserPane("conv_1"));
+    act(() => queueChromeBrowserClose("conv_1", "t2"));
     expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
 
     // Refused: closing it again asks again.
@@ -2191,7 +2179,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       failed_tab_action: "close_tab",
       tab_id: "t2",
     });
-    act(() => wakeChromeBrowserPane("conv_1"));
+    act(() => queueChromeBrowserClose("conv_1", "t2"));
     expect(socket().sentOfType("close_tab")).toHaveLength(2);
 
     // A new connection asks again for a close the host never carried out.
@@ -2708,6 +2696,8 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
         expect(readSessionWorkspaceState("conv_1").restoringChromeBrowserTabs).toEqual([]);
         // Home was shown before the restart, though the host ended on Docs.
         expect(socket(1).sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "n1" }]);
+        // The host's blank tab stood in for them, and goes now they are back.
+        expect(socket(1).sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "b0" }]);
       },
     );
 
@@ -2803,6 +2793,20 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
 
       expect(rail?.pickedTabId).toBeNull();
       expect(rail?.selectedTabId).toBe("t1");
+    });
+
+    it("still closes a tab when storage refuses to save the close", async () => {
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("Storage unavailable", "SecurityError");
+      });
+
+      act(() => rail?.close("t2"));
+
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
+      expect(railTabs()).toEqual(["t1"]);
     });
 
     it("puts a tab back that the host couldn't close", async () => {

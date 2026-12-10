@@ -58,6 +58,8 @@ export interface SessionWorkspaceState {
   restoringChromeBrowserTabs?: SavedChromeBrowserTab[];
   /** Which of those was shown, to show again. */
   restoringShownChromeBrowserTab?: string | null;
+  /** The host's blank tabs standing in for those pages, closed once one has reopened. */
+  replacingChromeBrowserTabs?: string[];
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -282,6 +284,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   }
   if (Array.isArray(record.closingChromeBrowserTabs)) {
     state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
+  }
+  if (Array.isArray(record.replacingChromeBrowserTabs)) {
+    state.replacingChromeBrowserTabs = uniqueIds(record.replacingChromeBrowserTabs);
   }
   const restoring = sanitizeSavedChromeBrowserTabs(record.restoringChromeBrowserTabs);
   if (restoring) state.restoringChromeBrowserTabs = restoring;

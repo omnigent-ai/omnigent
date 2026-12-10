@@ -14,6 +14,9 @@ export interface ChromeBrowserNewTab {
 }
 
 const newTabs = createSessionQueue<ChromeBrowserNewTab>();
+// Closes also persist in the session's workspace state, for a later connection; this queue
+// hands them to a live pane even when storage refuses the write.
+const closes = createSessionQueue<string>();
 
 /** Ask the session's pane for a new tab; it opens once the pane is live. */
 export function queueChromeBrowserNewTab(conversationId: string, url?: string): void {
@@ -25,9 +28,14 @@ export function takeChromeBrowserNewTabs(conversationId: string): ChromeBrowserN
   return newTabs.take(conversationId);
 }
 
-/** Tell the session's pane the rail recorded a close, so a live pane sends it now. */
-export function wakeChromeBrowserPane(conversationId: string): void {
-  newTabs.notify(conversationId);
+/** Ask the session's pane to close a tab; a live pane sends it now. */
+export function queueChromeBrowserClose(conversationId: string, id: string): void {
+  closes.push(conversationId, id);
+}
+
+/** The closes waiting for the session's pane, oldest first, removed from the queue. */
+export function takeChromeBrowserCloses(conversationId: string): string[] {
+  return closes.take(conversationId);
 }
 
 /** Hear the rail's requests for the session; returns an unsubscribe. */
@@ -35,7 +43,12 @@ export function onChromeBrowserRailRequest(
   conversationId: string,
   listener: () => void,
 ): () => void {
-  return newTabs.subscribe(conversationId, listener);
+  const unsubscribeNewTabs = newTabs.subscribe(conversationId, listener);
+  const unsubscribeCloses = closes.subscribe(conversationId, listener);
+  return () => {
+    unsubscribeNewTabs();
+    unsubscribeCloses();
+  };
 }
 
 /** What the pane learned of the session's tabs, for the rail. */

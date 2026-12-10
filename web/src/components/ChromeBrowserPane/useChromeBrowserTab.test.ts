@@ -127,4 +127,25 @@ describe("useChromeBrowserTab picks and restores", () => {
 
     expect(takeChromeBrowserNewTabs("conv_h")).toEqual([{ url: "https://example.org/" }]);
   });
+
+  it("reopens the second of two tabs at one address when one reopened before a drop", () => {
+    const same = { title: "Docs", url: "https://example.org/" };
+    writeSessionWorkspaceState("conv_h", {
+      chromeBrowserOpen: true,
+      chromeBrowserTabs: [
+        { id: "d1", ...same },
+        { id: "d2", ...same },
+      ],
+    });
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    // Lost on a restart; both are asked for, and the stream drops after one opened.
+    report(result.current, [blank("b0")], "b0", true);
+    expect(takeChromeBrowserNewTabs("conv_h")).toHaveLength(2);
+    act(() => result.current.markNewTabSent());
+    act(() => result.current.markNewTabSent());
+    report(result.current, [blank("b0"), { id: "n1", ...same }], "n1", true);
+
+    // The one tab answered one of them; the other is asked for again.
+    expect(takeChromeBrowserNewTabs("conv_h")).toEqual([{ url: "https://example.org/" }]);
+  });
 });

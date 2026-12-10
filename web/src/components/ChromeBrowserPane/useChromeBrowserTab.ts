@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from "react";
 import {
   type ChromeBrowserTabsReport,
   queueChromeBrowserNewTab,
-  wakeChromeBrowserPane,
+  queueChromeBrowserClose,
 } from "@/lib/chromeBrowserCommands";
 import {
   isPersistableBrowserUrl,
@@ -99,7 +99,8 @@ function readRailState(conversationId: string): RailState {
     opening: pendingBySession.get(conversationId)?.opening ?? [],
     restoring: saved.restoringChromeBrowserTabs ?? [],
     restoringShown: saved.restoringShownChromeBrowserTab ?? null,
-    replacing: pendingBySession.get(conversationId)?.replacing ?? [],
+    replacing:
+      pendingBySession.get(conversationId)?.replacing ?? saved.replacingChromeBrowserTabs ?? [],
     closingLast: pendingBySession.get(conversationId)?.closingLast ?? null,
   };
 }
@@ -195,6 +196,7 @@ export function useChromeBrowserTab(conversationId: string) {
         closingChromeBrowserTabs: next.closing,
         restoringChromeBrowserTabs: next.restoring,
         restoringShownChromeBrowserTab: next.restoringShown,
+        replacingChromeBrowserTabs: next.replacing,
       });
       pendingBySession.set(conversationId, {
         opening: next.opening,
@@ -343,8 +345,7 @@ export function useChromeBrowserTab(conversationId: string) {
           closingLast: waiting ? id : previous.closingLast,
         };
       });
-      // Recorded first, so a live pane reads the close from the session's state.
-      wakeChromeBrowserPane(conversationId);
+      queueChromeBrowserClose(conversationId, id);
       if (waiting) {
         setTimeout(
           () =>
@@ -397,6 +398,7 @@ export function useChromeBrowserTab(conversationId: string) {
       const results: [string, ChromeNewTabResult][] = [];
       const restore: string[] = [];
       let wake = false;
+      const closingBefore = latestRef.current.closing;
       if (report.failed?.action === "close_tab" && report.failed.tabId !== undefined) {
         const key = `${conversationId}\n${report.failed.tabId}`;
         const undo = closeRefusedHandlers.get(key);
@@ -478,7 +480,9 @@ export function useChromeBrowserTab(conversationId: string) {
           }
           // One the host has open at its page already, as when its answer was lost, is done;
           // each open tab answers for one remembered page, and the one shown before is shown.
-          const answering = new Set<string>();
+          // One ledger with the requests credited above: a host tab answers for one page only.
+          const answering = new Set<string>(credited);
+          let reopened = false;
           restoring = restoring.filter((item) => {
             const open = report.tabs.find(
               (tab) => !answering.has(tab.id) && sameAddress(tab.url, item.url),
@@ -486,8 +490,16 @@ export function useChromeBrowserTab(conversationId: string) {
             if (open === undefined) return true;
             answering.add(open.id);
             if (item.id === restoringShown) pick = open.id;
+            reopened = true;
             return false;
           });
+          // A page found reopened, as after a reload that lost the answer, stands in for the
+          // host's blank tab just as one reopened now does.
+          if (reopened && replacing.length > 0) {
+            closing = [...closing, ...replacing.filter((id) => !answering.has(id))];
+            wake = true;
+            replacing = [];
+          }
           if (restoring.length === 0) restoringShown = null;
           const underway = new Set(opening.map((tab) => tab.restoreId));
           const again = restoring.filter((tab) => !underway.has(tab.id));
@@ -587,7 +599,11 @@ export function useChromeBrowserTab(conversationId: string) {
         };
       });
       for (const url of restore) queueChromeBrowserNewTab(conversationId, url);
-      if (wake) wakeChromeBrowserPane(conversationId);
+      if (wake) {
+        for (const id of latestRef.current.closing) {
+          if (!closingBefore.includes(id)) queueChromeBrowserClose(conversationId, id);
+        }
+      }
       settle(results);
     },
     [conversationId, settle, update],
