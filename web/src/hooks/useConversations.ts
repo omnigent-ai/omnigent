@@ -1707,11 +1707,13 @@ export function useBulkArchiveConversations() {
       }
       reapplyLiveSessionTombstones(queryClient);
     },
-    onSuccess: (_data, { ids, archived }, context) => {
+    onSuccess: (data, { ids, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
-      for (const id of ids) settleOpenSessionRow(queryClient, id, { archived });
+      // A row an Undo superseded is the Undo's to settle; settling it here would undo the Undo.
+      const done = new Set(data.map((row) => row.id));
+      for (const id of ids) if (done.has(id)) settleOpenSessionRow(queryClient, id, { archived });
     },
     onSettled: (_data, _error, _variables, context) => {
       if (context?.snapshot.family) invalidateFamilyLists(queryClient);

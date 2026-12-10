@@ -2852,20 +2852,33 @@ describe("useBulkArchiveConversations", () => {
       );
     });
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const row = {
+      id: "conv_a",
+      object: "conversation",
+      title: "A",
+      created_at: 0,
+      updated_at: 10,
+      labels: {},
+      archived: false,
+    } as unknown as Conversation;
+    // The open session's row, outside the loaded list pages.
+    queryClient.setQueryData(["conversation-backfill", "conv_a"], row);
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
     const bulk = renderHook(() => useBulkArchiveConversations(), { wrapper });
-    const single = renderHook(() => useArchiveConversation(), { wrapper });
 
     bulk.result.current.mutate({ ids: ["conv_a"], archived: true });
     await waitFor(() => expect(writes).toEqual([true]));
-    // Undo the bulk archive of that row while it waits to retry.
-    single.result.current.mutate({ id: "conv_a", archived: false });
-    await waitFor(() => expect(single.result.current.isSuccess).toBe(true));
+    // The toast's Undo, while that row's archive waits to retry.
+    await act(() => undoArchiveConversations(queryClient, [row]));
     await waitFor(() => expect(bulk.result.current.isPending).toBe(false));
 
     expect(bulk.result.current.isError).toBe(false);
     expect(writes).toEqual([true, false]);
+    // The bulk archive's success leaves the Undo's row unarchived.
+    expect(
+      queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_a"])?.archived,
+    ).toBe(false);
   });
 
   function renderBulkArchiveHook() {
