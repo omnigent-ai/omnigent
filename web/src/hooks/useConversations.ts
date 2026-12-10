@@ -264,8 +264,7 @@ function limitConcurrency(limit: number): <T>(task: () => Promise<T>) => Promise
   };
 }
 
-// Archive and filing callers read only the row's id and timestamps, so skip the
-// spawn-tree usage roll-up the PATCH response would otherwise compute.
+// Callers never read usage from these PATCH responses, so skip the spawn-tree usage roll-up.
 const SKIP_USAGE_QUERY = "?include_usage=false";
 
 export class BulkConversationMutationError extends Error {
