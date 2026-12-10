@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import json
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harnesses.antigravity_native import credentials as credentials_module
-from omnigent.harnesses.antigravity_native.credentials import AntigravityCredentials
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.antigravity_acp import ANTIGRAVITY_ACP_EXTENSION, configure_antigravity_acp
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import ExecutorError, TextChunk, ToolCallRequest, TurnComplete
+from omnigent.onboarding import secrets
+from omnigent.onboarding.configure_models import build_gateway_provider_entry
 
 # Replays the frames `agy acp` 1.5.27 sends: auth-required session/new until
 # `authenticate`, the machine tool name in `name` beside display text in `title`,
@@ -129,6 +131,10 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
         r["params"]["prompt"][0]["text"] for r in requests if r.get("method") == "session/prompt"
     ]
     assert prompts == ["run it", "fail please"]
+    permission_replies = [r for r in requests if r.get("id") == "1" and "method" not in r]
+    assert [r.get("result") for r in permission_replies] == [
+        {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    ]
 
     tool_cards = [e for e in first if isinstance(e, ToolCallRequest)]
     assert [(e.name, e.args) for e in tool_cards] == [("run_command", {"CommandLine": "echo hi"})]
@@ -142,33 +148,53 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
     assert [e.message for e in errors] == ["⚠ agent executor error: Error 404, Message: no model"]
 
 
-def _configure(monkeypatch: pytest.MonkeyPatch, resolved: object) -> AcpAgentConfig:
-    def resolve() -> AntigravityCredentials | None:
-        if isinstance(resolved, Exception):
-            raise resolved
-        return resolved  # type: ignore[return-value]
+@pytest.fixture
+def isolated_setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """An empty Omnigent config home and HOME, with no ambient Gemini or Databricks selector."""
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    for key in ("GEMINI_API_KEY", "ANTIGRAVITY_API_KEY", "GOOGLE_GEMINI_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv(f"OMNIGENT_{key}", raising=False)
+    monkeypatch.delenv("DATABRICKS_CONFIG_FILE", raising=False)
+    return tmp_path
 
-    monkeypatch.setattr(credentials_module, "resolve_antigravity_credentials", resolve)
+
+def _save_providers(config_home: Path, providers: dict[str, object]) -> None:
+    (config_home / "config.yaml").write_text(yaml.safe_dump({"providers": providers}))
+
+
+def _save_gateway(config_home: Path, secret_ref: str) -> None:
+    entry = build_gateway_provider_entry(
+        "https://gateway.example/gemini/",
+        secret_ref,
+        families=["gemini"],
+        models={"gemini": "Gemini 3.1 Pro (High)"},
+    )
+    entry["default"] = ["gemini"]
+    _save_providers(config_home, {"gateway": entry})
+
+
+def _configure() -> AcpAgentConfig:
     return configure_antigravity_acp(AcpAgentConfig(command="/bin/agy acp"))
 
 
-def test_without_a_gemini_credential_agy_uses_its_google_sign_in(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = _configure(monkeypatch, None)
+def test_without_a_gemini_credential_agy_uses_its_google_sign_in(isolated_setup: Path) -> None:
+    config = _configure()
     assert config.command == "/bin/agy acp"
     assert config.auth_method_id == "oauth-personal"
     assert config.spawn_env == {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
 
 
-def test_a_gemini_api_key_reaches_agy_with_its_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
-    config = _configure(
-        monkeypatch,
-        AntigravityCredentials("key-1", "https://gateway.example/gemini", model="gemini-3.1-pro"),
-    )
+def test_a_gemini_api_key_reaches_agy_with_its_endpoint(isolated_setup: Path) -> None:
+    secrets.store_secret("gateway", "key-1")
+    _save_gateway(isolated_setup, "keychain:gateway")
+    config = _configure()
     assert config.command == "/bin/agy acp"
     assert config.auth_method_id == "gemini-api-key"
-    assert config.model == "gemini-3.1-pro"
+    assert config.model == "Gemini 3.1 Pro (High)"
     assert config.spawn_env == {
         "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
         "GEMINI_API_KEY": "key-1",
@@ -176,13 +202,30 @@ def test_a_gemini_api_key_reaches_agy_with_its_endpoint(monkeypatch: pytest.Monk
     }
 
 
-def test_a_databricks_profile_runs_agy_behind_the_unity_gateway_proxy(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_databricks_profile_keeps_its_profile_file_behind_the_gateway(
+    isolated_setup: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = _configure(
-        monkeypatch,
-        AntigravityCredentials("omnigent-adapter-pending", "https://ws.example", profile="work"),
+    """The gateway re-reads the profile, so it must see the selected profile file."""
+    (isolated_setup / "home" / ".databrickscfg").write_text(
+        "[work]\nhost = https://default.example\n"
     )
+    selected = isolated_setup / "selected.cfg"
+    selected.write_text("[work]\nhost = https://selected.example\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(selected))
+    _save_providers(
+        isolated_setup,
+        {
+            "agy": {
+                "kind": "databricks",
+                "profile": "work",
+                "native_gemini": True,
+                "default": ["gemini"],
+            }
+        },
+    )
+
+    config = _configure()
+
     assert shlex.split(config.command) == [
         sys.executable,
         "-P",
@@ -195,16 +238,26 @@ def test_a_databricks_profile_runs_agy_behind_the_unity_gateway_proxy(
         "acp",
     ]
     assert config.auth_method_id == "gemini-api-key"
-    assert "OMNIGENT_AGY_DATABRICKS_PROFILE" not in config.spawn_env
+    spawn_env = AcpExecutor(config)._build_spawn_env()
+    assert "OMNIGENT_AGY_DATABRICKS_PROFILE" not in spawn_env
+    gateway_view = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from omnigent.inner.databricks_executor import _read_databrickscfg_host as host;"
+            "print(host('work'))",
+        ],
+        env=spawn_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert gateway_view.stdout.strip() == "https://selected.example"
 
 
-def test_an_unusable_gemini_provider_points_at_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unusable_gemini_provider_points_at_setup(isolated_setup: Path) -> None:
+    _save_gateway(isolated_setup, "keychain:never-stored")
     with pytest.raises(OmnigentError) as caught:
-        _configure(
-            monkeypatch,
-            OmnigentError(
-                "The selected Gemini provider has no usable API key.", code=ErrorCode.INVALID_INPUT
-            ),
-        )
+        _configure()
     assert caught.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
     assert "omni setup" in caught.value.message

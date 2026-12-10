@@ -94,10 +94,7 @@ class AcpCliHarness:
 # Keyed by canonical harness id. Keep keys sorted; each row's registrations
 # derive from here (see the module docstring for the full list).
 ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
-    # Antigravity (Google's ``agy`` CLI) drives ``agy acp`` as a chat-only harness,
-    # beside the ``antigravity-native`` TUI. Its wrap
-    # (``omnigent.inner.antigravity_acp``) resolves the same Gemini setup as the
-    # native harness, and falls back to agy's own Google sign-in.
+    # Google's agy CLI via ``agy acp``; its wrap reuses the native Gemini setup.
     "antigravity-acp": AcpCliHarness(
         install=HarnessInstallSpec(
             "Antigravity ACP",
