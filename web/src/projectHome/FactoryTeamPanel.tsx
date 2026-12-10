@@ -8,8 +8,9 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
@@ -17,20 +18,18 @@ const ROW_ACTION_CLASS =
 
 export function FactoryTeamPanel({
   projectId,
-  owner,
-  reviewWorkflow,
+  reviewerSetupNeeded,
   focusOnOpen,
   onClose,
   onEditTeam,
 }: {
   projectId: string;
-  owner: boolean;
-  /** Whether the project hands tickets to a reviewer automatically, whose status shows here. */
-  reviewWorkflow: boolean;
+  /** Whether tickets enter review with no reviewer set, which the panel points to fixing. */
+  reviewerSetupNeeded: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
-  /** Opens the Team dialog, on *memberId* when given. */
+  /** Opens the Team dialog, on *memberId* or `TEAM_ROUTING` when given. */
   onEditTeam: (memberId?: string) => void;
 }) {
   const identities = useQuery({
@@ -74,6 +73,25 @@ export function FactoryTeamPanel({
         {identities.isPending && (
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading team" />
         )}
+        {reviewerSetupNeeded && (
+          <section
+            aria-label="Needs attention"
+            className="flex items-start gap-2 rounded-md border p-3 text-sm"
+          >
+            <AttentionDot className="mt-1.5" />
+            <div className="flex min-w-0 flex-col items-start gap-2">
+              <p>
+                <span className="font-medium">{reviewerEmptyStateText(true)}.</span>{" "}
+                <span className="text-muted-foreground">
+                  Reviews won’t be handed off until you pick a reviewer.
+                </span>
+              </p>
+              <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
+                Choose reviewer
+              </Button>
+            </div>
+          </section>
+        )}
         {identities.data !== undefined && (
           <ul aria-label="Team members" className="flex flex-col gap-1">
             {members.map((identity) => (
@@ -82,14 +100,6 @@ export function FactoryTeamPanel({
               </li>
             ))}
           </ul>
-        )}
-        {reviewWorkflow && identities.data !== undefined && (
-          <FactoryReviewerStatus
-            projectId={projectId}
-            owner={owner}
-            reviewWorkflow
-            label="Agent review"
-          />
         )}
       </div>
     </div>
