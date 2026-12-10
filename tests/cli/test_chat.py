@@ -4495,8 +4495,11 @@ def test_server_get_waits_out_a_rate_limit_only_when_asked(
             base_url=base_url, conversation_id="conv_1"
         ),
         lambda base_url: chat_module._discovery_get(base_url, "/v1/sessions/conv_1", {}),
+        lambda base_url: chat_module._attach_session_info(
+            base_url=base_url, conversation_id="conv_1"
+        ),
     ],
-    ids=["wrapper-probe", "session-lookup"],
+    ids=["wrapper-probe", "session-lookup", "attach-session-facts"],
 )
 def test_startup_lookup_stops_at_a_rejection_it_cannot_wait_out(
     monkeypatch: pytest.MonkeyPatch,
@@ -4508,7 +4511,8 @@ def test_startup_lookup_stops_at_a_rejection_it_cannot_wait_out(
 ) -> None:
     """A 429 that outlasts the retry budget, or a ban, ends the command after one request.
 
-    The wrapper probe stops too, rather than guessing the session is not a wrapper one.
+    The wrapper probe stops too, rather than guessing the session is not a wrapper one, and
+    the attach facts lookup, rather than reading as an offline host.
     """
     sent: list[str] = []
     sleeps: list[float] = []
