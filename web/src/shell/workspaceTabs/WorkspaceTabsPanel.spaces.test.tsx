@@ -165,6 +165,15 @@ function renderPanel(overrides: Partial<WorkspaceTabsPanelProps> = {}) {
   };
 }
 
+/** Lets the strip and the spaces code finish what they're doing. */
+const settle = () =>
+  act(
+    () =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, 100);
+      }),
+  );
+
 const workspaceTabs = () => screen.getByRole("tablist", { name: "Workspace tabs" });
 const spaceTabsInStore = () =>
   workspaceTabsSession(SESSION)
@@ -270,6 +279,126 @@ describe("space tabs in the tabs sidebar", () => {
     await waitFor(() => expect(onToggleMaximized).toHaveBeenCalled());
   });
 
+  it("keeps a link's space selected and full screen when it isn't the session's first", async () => {
+    shown = [BOARD, REPORT];
+    const onToggleMaximized = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps({ onToggleMaximized })} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=report`,
+    });
+    const tab = (name: RegExp) => within(workspaceTabs()).findByRole("tab", { name });
+    await waitFor(async () => expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(onToggleMaximized).toHaveBeenCalled());
+    // Once the strip and the spaces code have settled, the link's space is still the one shown.
+    await settle();
+    expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true");
+    expect(await tab(/Board/)).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=report`);
+    expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("report");
+  });
+
+  it("keeps the viewer's pick of another tab right after a link's space shows", async () => {
+    shown = [BOARD, REPORT];
+    const { store } = workspaceTabsSession(SESSION);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps()} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=report`,
+    });
+    const tab = (name: RegExp) => within(workspaceTabs()).findByRole("tab", { name });
+    await waitFor(async () => expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true"));
+    // The link's request is still live while its space shows; the viewer moves to a file.
+    expect(useSpaceRailRequest.getState().requested).not.toBeNull();
+    await act(() =>
+      store.open(
+        { place: { kind: "files", path: "notes.md" } },
+        { opener: "user", disposition: "background", position: "end" },
+      ),
+    );
+    const files = store.tabs().find((each) => "place" in each && each.place.kind === "files")!;
+    act(() => store.select(files.id));
+    await settle();
+    expect(store.selectedTabId()).toBe(files.id);
+  });
+
+  it("fills the window once for a link to a space beside tabs already open", async () => {
+    shown = [BOARD, REPORT];
+    const { store } = workspaceTabsSession(SESSION);
+    await store.open({ place: { kind: "files", path: "notes.md" } }, { opener: "user" });
+    const onToggleMaximized = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps({ onToggleMaximized })} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=report`,
+    });
+    const tab = (name: RegExp) => within(workspaceTabs()).findByRole("tab", { name });
+    await waitFor(async () => expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true"));
+    await settle();
+    // A second toggle would take the window back out of full screen.
+    expect(onToggleMaximized).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the viewer's pick over a link's space whose tab opens later", async () => {
+    const held = holdLinks();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps()} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=report`,
+    });
+    // The link shows the hidden Report first; meanwhile Board's tab took the New tab's place.
+    await waitFor(() => expect(held).toHaveLength(1));
+    const { store } = workspaceTabsSession(SESSION);
+    await act(() =>
+      store.open(
+        { place: { kind: "files", path: "notes.md" } },
+        { opener: "user", disposition: "background", position: "end" },
+      ),
+    );
+    const files = store.tabs().find((each) => "place" in each && each.place.kind === "files")!;
+    act(() => store.select(files.id));
+    await act(async () => held[0]!.answer());
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(2));
+    await settle();
+    expect(store.selectedTabId()).toBe(files.id);
+    expect(within(workspaceTabs()).getByRole("tab", { name: /Report/ })).toHaveAttribute(
+      "aria-selected",
+      "false",
+    );
+  });
+
+  it("lets later picks show their space after a request whose tab can't open", async () => {
+    const { store } = workspaceTabsSession(SESSION);
+    for (let index = 0; index < MAX_WORKSPACE_TABS - 1; index += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+      await store.open(
+        { place: { kind: "files", path: `f${index}.ts` } },
+        { opener: "user", disposition: "background", position: "end" },
+      );
+    }
+    const { queryClient, rerender } = renderPanel();
+    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    // Report is shown too, but the strip is full: its tab can't open, and a request for it waits.
+    shown = [BOARD, REPORT];
+    await act(() => queryClient.invalidateQueries());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Couldn't open a tab for Report. Close some workspace tabs to open more.",
+      ),
+    );
+    act(() => requestSpaceRailTab(SESSION, "space:report", { maximize: true }));
+    await settle();
+    const boardTab = store
+      .tabs()
+      .find((each) => "place" in each && spaceKeyOfTab(each) === "space:board")!;
+    act(() => store.select(boardTab.id));
+    rerender({ maximized: true, sidebarOpen: false, onOpenSidebar: vi.fn() });
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=board`),
+    );
+    expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board");
+  });
+
   it("hides a space from the session when its tab closes", async () => {
     renderPanel();
     const tab = await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
@@ -348,6 +477,33 @@ describe("space tabs in the tabs sidebar", () => {
       ]),
     );
     expect(linkSpaceToSession).not.toHaveBeenCalled();
+  });
+
+  it("shows a space picked after a saved selected tab's space is gone", async () => {
+    shown = [BOARD, TRACKER];
+    const { store } = workspaceTabsSession(SESSION);
+    for (const id of ["board", "tracker", "report"])
+      // oxlint-disable-next-line no-await-in-loop -- saved in strip order
+      await store.open({ place: { kind: "space", id } }, { opener: "user" });
+    const { rerender } = renderPanel();
+    await waitFor(() =>
+      expect(spaceTabsInStore().map((tab) => "place" in tab && tab.place)).toEqual([
+        { kind: "space", id: "board" },
+        { kind: "space", id: "tracker" },
+      ]),
+    );
+    // The strip moved to a surviving tab; the viewer picks the other one.
+    const landed = store.selectedTab();
+    const picked = landed && spaceKeyOfTab(landed) === "space:board" ? "tracker" : "board";
+    const pick = store
+      .tabs()
+      .find((each) => "place" in each && spaceKeyOfTab(each) === `space:${picked}`)!;
+    act(() => store.select(pick.id));
+    rerender({ maximized: true, sidebarOpen: false, onOpenSidebar: vi.fn() });
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=${picked}`),
+    );
+    expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe(picked);
   });
 
   it("offers New space and the session's spaces on the New tab page", async () => {
