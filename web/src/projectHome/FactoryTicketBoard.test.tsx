@@ -9515,16 +9515,16 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
   expect(within(card).queryByText("Lee Park")).toBeNull();
   expect(within(card).queryByText("5 agents")).toBeNull();
   const chips = within(card).getByTestId("factory-card-agents");
+  // Only the role's session has initials, in the role's color as everywhere else.
   expect(
     within(chips)
       .getAllByTestId("factory-avatar")
       .map((chip) => chip.textContent),
-  ).toEqual(["B", "CC"]);
-  // A role's chip takes the role's color, as its avatar does everywhere else.
+  ).toEqual(["B"]);
   expect(within(chips).getByText("B")).toHaveStyle({ backgroundColor: userColor(roleId) });
-  expect(within(chips).getByText("CC")).toHaveStyle({ backgroundColor: userColor("Claude Code") });
-  // It has no initials to show, so a neutral placeholder stands in.
-  expect(within(chips).getByTestId("factory-untitled-session")).toBeInTheDocument();
+  // A session without a role, named or not, gets a neutral placeholder, not made-up initials.
+  expect(within(chips).getAllByTestId("factory-session-placeholder")).toHaveLength(2);
+  expect(card).toHaveAccessibleName(/Claude Code: idle/);
   expect(card).toHaveAccessibleName(/Untitled session: idle/);
   const hover = async (target: HTMLElement, text: string) => {
     fireEvent.pointerMove(target, { pointerType: "mouse" });
