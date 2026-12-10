@@ -114,13 +114,17 @@ operation in one database transaction:
 1. take the conversation's row lock (`_lock_conversation`: `SELECT … FOR UPDATE`, or the write lock
    on SQLite). `append()` takes the same lock for every Omnigent write, so the check below can't
    race another server replica or a turn added in Omnigent;
-2. answer 409 `stale` unless `after` equals both stored labels, so the caller reloads and retries;
-3. answer 409 `diverged` unless the conversation's latest item is still
+2. answer 400 unless the cursor values are well formed: non-negative positions, a new
+   `source_end` greater than `after.source_end`, and digests of 64 hex characters. The create
+   checks its pair the same way. The advance isn't tied to the batch length, since a batch can
+   be trimmed;
+3. answer 409 `stale` unless `after` equals both stored labels, so the caller reloads and retries;
+4. answer 409 `diverged` unless the conversation's latest item is still
    `omnigent.import.last_item_id`, which means it has turns added in Omnigent. This is one indexed
    lookup of the highest position, limit one;
-4. insert the items. A compaction first in the batch is anchored to the stored last item, where
+5. insert the items. A compaction first in the batch is anchored to the stored last item, where
    `_anchor_compactions` would otherwise anchor it to itself;
-5. write the three labels, commit, and return `{session_id, item_count, source_end}`.
+6. write the three labels, commit, and return `{session_id, item_count, source_end}`.
 
 Any failure rolls back the items and the labels together. `_serialize_source_import` still avoids
 duplicate work within one process, but correctness doesn't depend on it.
@@ -157,8 +161,9 @@ keeps its current 409 contract.
 
 `omnigent import --harness <h> --session <id> --update`:
 
-1. loads the untrimmed item list, since it sends only new items. For Claude that is what the
-   proposed `--full-history` option returns (#16853);
+1. loads the item list before every trim and cap, the list positions and digests are taken from
+   (section 4.1), whatever it then uploads. For Claude that is the proposed `--full-history`
+   (#16853) list before its cap;
 2. reads the state. With `session_id: null`, it imports the session normally;
 3. stops when the import has no cursor labels, or when `diverged` is set. Both checks come before
    any other, so a session continued in Omnigent with nothing new in the source isn't reported as
@@ -243,7 +248,10 @@ This is worth doing only where such caps are common, so it can ship separately.
 ## 8. Tests
 
 - **Server** (`tests/server/routes/test_imports.py` and the conversation store tests):
-  - append after the recorded end;
+  - append after the recorded end, keeping the session's id, title, project, pins, shares,
+    archive state and host binding;
+  - malformed cursor values on the create and the append: a negative position, an end that
+    doesn't advance, a digest that isn't 64 hex characters;
   - the `stale` and `diverged` conflicts;
   - two appends racing with the same `after`: one wins, the other gets `stale`;
   - an Omnigent turn and an append under the shared lock: when the turn commits first, the append
@@ -252,8 +260,9 @@ This is worth doing only where such caps are common, so it can ship separately.
     transaction, never a false `diverged` (conversation store test);
   - a failed insert leaves the items and the labels unchanged;
   - a create with the new fields stores its items and labels together, and echoes `source_end`;
-  - the sessions API refuses the three cursor labels, and still accepts the
-    `omnigent.import.source` seed (`tests/host/test_cli_session_import.py`);
+  - the sessions API route refuses the three cursor labels on create and PATCH, and still
+    accepts the `omnigent.import.source` seed; the existing seeding check in
+    `tests/host/test_cli_session_import.py` stays as it is;
   - the session scope and owner checks, on the append and the state read; on the append, no
     access, too little access and a scope refusal all answer `import_not_found`;
   - the state read for an import the caller can't access answers like no import;
