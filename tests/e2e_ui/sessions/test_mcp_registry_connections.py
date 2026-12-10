@@ -302,6 +302,8 @@ async def _check_session_management(page, session_id: str, width: int, info: dic
     for enabled in (True, False):
         info["enabled_connections"] = ["mcp"] if enabled else []
         await page.reload()
+        # Agent info opens once the conversation has loaded and the composer is shown.
+        await async_expect(page.get_by_role("textbox", name="Message the agent")).to_be_visible()
         if width < 1181:
             await page.get_by_role("button", name="Conversation actions", exact=True).click()
             await page.get_by_role("menuitem", name="Agent info", exact=True).click()

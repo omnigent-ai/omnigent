@@ -56,7 +56,7 @@ import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
 import { agentRootName } from "@/lib/forkHarness";
 import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { copyText } from "@/lib/clipboard";
-import { useChatStore } from "@/store/chatStore";
+import { isConversationLoading, useChatStore } from "@/store/chatStore";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useSessionHostVersion } from "@/hooks/RunnerHealthProvider";
@@ -1543,6 +1543,10 @@ export const AgentInfoButton = memo(function AgentInfoButton({
   const [open, setOpen] = useState(false);
   const [mcpDirty, setMcpDirty] = useState(false);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
+  // The panel shows the session's own data, so it opens once the conversation has loaded.
+  const conversationLoading = useChatStore(
+    (s) => sessionId != null && isConversationLoading(s, sessionId),
+  );
   const subdialogOpenRef = useRef(false);
   // Tracks whether the current open came from hover, so we can suppress Radix's
   // focus move into the panel on hover-open (which would steal focus and could
@@ -1592,7 +1596,7 @@ export const AgentInfoButton = memo(function AgentInfoButton({
   // lets touch fall through to Radix's native tap-to-open (and keeps the hover
   // bridge from auto-closing a tap-opened panel).
   function openOnHover(e: React.PointerEvent) {
-    if (e.pointerType !== "mouse") return;
+    if (e.pointerType !== "mouse" || conversationLoading) return;
     cancelClose();
     openedByHoverRef.current = true;
     hoverOpenedAtRef.current = performance.now();
@@ -1613,6 +1617,7 @@ export const AgentInfoButton = memo(function AgentInfoButton({
     <Popover
       open={open}
       onOpenChange={(next) => {
+        if (next && conversationLoading) return;
         // A mouse click's own pointer-arrival hover-opens the panel; if that
         // open commits before the click's Radix toggle runs, the toggle sees
         // open=true and asks to close within the same gesture. Swallow that
@@ -1644,6 +1649,7 @@ export const AgentInfoButton = memo(function AgentInfoButton({
               variant="ghost"
               size="icon-xs"
               aria-label="Agent tools and policies"
+              aria-disabled={conversationLoading || undefined}
               data-testid="agent-info-trigger"
               className="hidden text-muted-foreground hover:text-foreground md:inline-flex border-none"
               onPointerEnter={openOnHover}

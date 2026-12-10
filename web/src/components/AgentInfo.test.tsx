@@ -111,6 +111,7 @@ afterEach(() => {
   ownerData.current = null;
   viewerData.current = null;
   grantsData.current = undefined;
+  useChatStore.setState({ conversationId: null, loadingConversation: false });
 });
 
 function renderButton(agent: Agent | undefined) {
@@ -122,16 +123,17 @@ function renderButton(agent: Agent | undefined) {
 }
 
 /**
- * Render the info button bound to a session. A sessionId pulls in the
- * policies section (react-query), so wrap in a QueryClientProvider with
- * retries off — the policy fetch failing in jsdom is irrelevant to the
- * cost row under test and must not crash the render.
+ * Render the info button bound to a session whose conversation has loaded. A
+ * sessionId pulls in the policies section (react-query), so wrap in a
+ * QueryClientProvider with retries off — the policy fetch failing in jsdom is
+ * irrelevant to the cost row under test and must not crash the render.
  */
 function renderButtonWithSession(
   agent: Agent | undefined,
   sessionId: string,
   permissionLevel: number | null = LEVEL_OWNER,
 ) {
+  useChatStore.setState({ conversationId: sessionId, loadingConversation: false });
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -537,6 +539,43 @@ describe("AgentInfoButton session id row", () => {
     expect(copyTextMock).toHaveBeenCalledTimes(1);
     expect(copyTextMock).toHaveBeenCalledWith("conv_info123");
     expect(await screen.findByRole("button", { name: "Copied session ID" })).toBeInTheDocument();
+  });
+});
+
+describe("AgentInfoButton while its conversation loads", () => {
+  it("opens on neither hover nor click until the transcript has loaded", () => {
+    renderButtonWithSession(AGENT_WITH_BOTH, "conv_loading");
+    act(() => useChatStore.setState({ loadingConversation: true }));
+    const trigger = screen.getByTestId("agent-info-trigger");
+    const loadingLook = trigger.className;
+
+    mousePointerEnter(trigger);
+    expect(screen.queryByTestId("agent-info-panel")).toBeNull();
+    mousePointerLeave(trigger);
+    fireEvent.click(trigger);
+    expect(screen.queryByTestId("agent-info-panel")).toBeNull();
+    // Still focusable and unchanged on screen; assistive tech hears that it's unavailable.
+    expect(trigger).toBeEnabled();
+    expect(trigger).toHaveAttribute("aria-disabled", "true");
+
+    act(() => useChatStore.setState({ loadingConversation: false }));
+    expect(trigger).not.toHaveAttribute("aria-disabled");
+    expect(trigger.className).toBe(loadingLook);
+    mousePointerEnter(trigger);
+    expect(screen.getByTestId("agent-info-panel")).toBeInTheDocument();
+  });
+
+  it("opens on click only once the chat has switched to its conversation", () => {
+    renderButtonWithSession(AGENT_WITH_BOTH, "conv_next");
+    act(() => useChatStore.setState({ conversationId: "conv_previous" }));
+    const trigger = screen.getByTestId("agent-info-trigger");
+
+    fireEvent.click(trigger);
+    expect(screen.queryByTestId("agent-info-panel")).toBeNull();
+
+    act(() => useChatStore.setState({ conversationId: "conv_next" }));
+    fireEvent.click(trigger);
+    expect(screen.getByTestId("agent-info-panel")).toBeInTheDocument();
   });
 });
 

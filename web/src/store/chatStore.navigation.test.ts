@@ -14,6 +14,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
   handleSessionEvent,
+  isConversationLoading,
   isStaleTempConvId,
   isTempConvId,
   releaseConversation,
@@ -77,6 +78,38 @@ describe("isTempConvId", () => {
     // Real ids and empties are never stale-temp.
     expect(isStaleTempConvId("conv_real")).toBe(false);
     expect(isStaleTempConvId(null)).toBe(false);
+  });
+});
+
+describe("isConversationLoading", () => {
+  const loaded = {
+    conversationId: "conv_open",
+    loadingConversation: false,
+    pendingUserMessages: [],
+  };
+
+  it("is loading until the chat has switched to the conversation and its transcript arrived", () => {
+    expect(isConversationLoading({ ...loaded, conversationId: null }, "conv_open")).toBe(true);
+    expect(isConversationLoading({ ...loaded, conversationId: "conv_other" }, "conv_open")).toBe(
+      true,
+    );
+    expect(isConversationLoading({ ...loaded, loadingConversation: true }, "conv_open")).toBe(true);
+    expect(isConversationLoading(loaded, "conv_open")).toBe(false);
+  });
+
+  it("is not loading while a held first message stays on screen", () => {
+    const held = {
+      ...loaded,
+      loadingConversation: true,
+      pendingUserMessages: [
+        { initialDraft: { text: "Hello", files: [] } } as unknown as PendingUserMessage,
+      ],
+    };
+    expect(isConversationLoading(held, "conv_open")).toBe(false);
+  });
+
+  it("is not loading while a new session's temporary id gives way to its real one", () => {
+    expect(isConversationLoading(loaded, "temp:0a1b2c3d")).toBe(false);
   });
 });
 

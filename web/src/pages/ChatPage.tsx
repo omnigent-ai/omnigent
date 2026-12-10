@@ -115,6 +115,7 @@ import {
   consumePendingInitialPrompt,
   holdsInitialDraft,
   isRateLimitHeld,
+  isConversationLoading,
   isStaleTempConvId,
   onPendingInitialPrompt,
   returnPendingInitialPrompt,
@@ -604,6 +605,9 @@ export function ChatPage() {
   const sessionStatus = useChatStore((s) => s.sessionStatus);
   const backgroundTaskCount = useChatStore((s) => s.backgroundTaskCount);
   const loadingConversation = useChatStore((s) => s.loadingConversation);
+  const showsLoadingConversation = useChatStore(
+    (s) => effectiveConvId !== undefined && isConversationLoading(s, effectiveConvId),
+  );
   const conversationLoadError = useChatStore((s) => s.conversationLoadError);
   const boundAgentId = useChatStore((s) => s.boundAgentId);
   const boundAgentName = useChatStore((s) => s.boundAgentName);
@@ -1232,16 +1236,7 @@ export function ChatPage() {
   // Loading + error gates for `/c/:id` hydration. Placed after all hooks so the
   // early return can't change the hook order between renders.
   if (effectiveConvId) {
-    const promotingTempConversation =
-      isTempConvId(effectiveConvId) &&
-      activeConversationId !== null &&
-      !isTempConvId(activeConversationId);
-    // A first message held on screen, such as a handed-off launch's, stays up through the load.
-    if (
-      (loadingConversation && !hasPendingInitialMessage) ||
-      (activeConversationId !== effectiveConvId && !promotingTempConversation)
-    )
-      return <HydratingPlaceholder />;
+    if (showsLoadingConversation) return <HydratingPlaceholder />;
     if (conversationLoadError) {
       return (
         <ConversationLoadError conversationId={effectiveConvId} error={conversationLoadError} />
