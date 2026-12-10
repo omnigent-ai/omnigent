@@ -39,7 +39,8 @@ from fastapi import (
     Request,
 )
 from fastapi.responses import Response
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from pydantic_core import PydanticSerializationError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from starlette.datastructures import UploadFile
 
@@ -1349,6 +1350,38 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
     :returns: A formatted SSE message string ending in two newlines.
     """
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+def _format_sse_json(event_type: str, payload_json: str) -> str:
+    """
+    Format an SSE event string from an already-serialized JSON payload.
+
+    Sibling of :func:`_format_sse` for hot paths that serialize a typed
+    model straight to JSON, skipping the intermediate dict.
+
+    :param event_type: SSE event name, e.g.
+        ``"response.output_text.delta"``.
+    :param payload_json: A JSON object document, e.g. from
+        ``model.model_dump_json()``. It must not contain raw newlines.
+    :returns: A formatted SSE message string ending in two newlines.
+    """
+    return f"event: {event_type}\ndata: {payload_json}\n\n"
+
+
+def _serialize_stream_event_json(validated: BaseModel) -> str:
+    """
+    Serialize a validated stream event to its JSON wire payload.
+
+    Uses Pydantic's Rust serializer. That rejects lone surrogates, which
+    ``json.dumps`` escapes instead, so those fall back to the dict path.
+
+    :param validated: A typed ``ServerStreamEvent`` variant.
+    :returns: A compact JSON object document.
+    """
+    try:
+        return validated.model_dump_json()
+    except PydanticSerializationError:
+        return json.dumps(validated.model_dump())
 
 
 def _permission_level_from_grants(
@@ -11119,7 +11152,7 @@ async def _stream_live_events(
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                yield _format_sse(event_type, validated.model_dump())
+                yield _format_sse_json(event_type, _serialize_stream_event_json(validated))
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",
@@ -13906,6 +13939,7 @@ __all__ = [
     "_find_subagent_child_by_title",
     "_flush_relay_text",
     "_format_sse",
+    "_format_sse_json",
     "_forward_approval_to_runner",
     "_forward_session_change_to_runner",
     "_get_runner_client",

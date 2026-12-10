@@ -413,6 +413,7 @@ from omnigent.server.routes._sessions.helpers import (
     _find_subagent_child_by_title as _find_subagent_child_by_title,
     _flush_relay_text as _flush_relay_text,
     _format_sse as _format_sse,
+    _format_sse_json as _format_sse_json,
     _forward_approval_to_runner as _forward_approval_to_runner,
     _handle_advise_models_mcp as _handle_advise_models_mcp,
     _handle_external_session_todos as _handle_external_session_todos,
