@@ -8811,6 +8811,147 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
+  /**
+   * Bind `id` with `state` behind a pumped stream whose first open connects and whose reopens
+   * hang, answering status snapshots as running on `snapshotResponseId`. Each interrupt is
+   * refused with a 429, or, with `hangStops`, left unanswered.
+   */
+  async function pumpRefusedStop(
+    id: string,
+    state: Parameters<typeof bindConversationForTest>[1],
+    snapshotResponseId: string | null,
+    { hangStops = false } = {},
+  ) {
+    seedSession(id, []);
+    const sinks: StreamSink[] = [];
+    const seen = { interrupts: 0 };
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === `/v1/sessions/${id}/stream`) {
+        if (sinks.length > 0) {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          });
+        }
+        const sink = pushableStream();
+        sinks.push(sink);
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === `/v1/sessions/${id}/events` && init?.method === "POST") {
+        seen.interrupts += 1;
+        if (hangStops) return new Promise<Response>(() => {});
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      if (url.startsWith(`/v1/sessions/${id}?`) && (init?.method ?? "GET") === "GET") {
+        return (async () => {
+          const snapshot = await (await defaultFetchHandler(input, init)).json();
+          return mockResponse({
+            ...snapshot,
+            status: "running",
+            active_response_id: snapshotResponseId,
+          });
+        })();
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest(id, { abortController: controller, ...state });
+    const loop = startStreamPump(id, controller, bound.set, bound.get);
+    await drainAsync();
+    const noticed = vi.spyOn(toast, "info");
+    onTestFinished(() => noticed.mockRestore());
+    const finish = async () => {
+      controller.abort();
+      sinks[0]?.error(new DOMException("aborted", "AbortError"));
+      await drainAsync(2);
+      await loop;
+    };
+    return { bound, sinks, seen, noticed, finish };
+  }
+
+  const UNCONFIRMED_STOP =
+    "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.";
+
+  it("drops a waiting stop, saying so, once its stream drops", async () => {
+    const { bound, sinks, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_drop",
+      {
+        sessionStatus: "running",
+        status: "streaming",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      },
+      "resp_1",
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The stream drops and can't reopen before the stop's resend is due.
+    sinks[0]!.close();
+    await drainAsync(2);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(seen.interrupts).toBe(1);
+    expect(bound.get().stopRequested).toBe(false);
+    expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+    await finish();
+  });
+
+  it("drops a known turn's waiting stop when a reconcile names no running turn", async () => {
+    const { bound, sinks, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_unnamed",
+      {
+        sessionStatus: "running",
+        status: "streaming",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+      },
+      null,
+      { hangStops: true },
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The snapshot says running but names no turn, so it can't confirm the stop's.
+    await advanceWithHeartbeats(sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+
+    expect(bound.get().stopRequested).toBe(false);
+    expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+    await finish();
+  });
+
+  it("ties a stop pressed before its turn's id to the id its response start names", async () => {
+    const { bound, sinks, seen, noticed, finish } = await pumpRefusedStop(
+      "conv_stop_sdk",
+      // Just sent: no response id yet.
+      { sessionStatus: "idle", status: "streaming", activeResponse: null },
+      "resp_sdk",
+      { hangStops: true },
+    );
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(seen.interrupts).toBe(1);
+    // The turn's id arrives with its response, not a status edge.
+    sinks[0]!.push(sse("response.created", { id: "resp_sdk", status: "in_progress", output: [] }));
+    await drainAsync();
+    // A reconcile naming that same turn keeps the stop.
+    await advanceWithHeartbeats(sinks[0]!, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+
+    expect(bound.get().stopRequested).toBe(true);
+    expect(noticed).not.toHaveBeenCalled();
+    await finish();
+  });
+
   it("drops a waiting stop when its conversation is disposed", async () => {
     let interrupts = 0;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
@@ -14804,10 +14945,13 @@ describe("chatStore — client-side message queue", () => {
           if (body.includes('"interrupt"')) {
             interrupts += 1;
             return Promise.resolve(
-              new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
-                status: 429,
-                headers: { "Content-Type": "application/json", "Retry-After": "1" },
-              }),
+              new Response(
+                JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }),
+                {
+                  status: 429,
+                  headers: { "Content-Type": "application/json", "Retry-After": "1" },
+                },
+              ),
             );
           }
           posted.push(

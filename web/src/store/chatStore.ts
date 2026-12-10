@@ -1759,9 +1759,26 @@ function adoptPendingStopTurn(conversationId: string, responseId: string | null 
   }
 }
 
-/** Whether a waiting stop's turn is unknown, so a snapshot can't tell it from a later one. */
-function pendingStopTurnUnknown(conversationId: string): boolean {
-  return pendingInterrupts.get(conversationId)?.responseId === null;
+/**
+ * Whether a snapshot can't tie a waiting stop to the turn it shows running: the stop's turn
+ * is unknown, or the snapshot names none.
+ */
+function pendingStopTurnUnknown(
+  conversationId: string,
+  runningResponseId: string | null | undefined,
+): boolean {
+  const pending = pendingInterrupts.get(conversationId);
+  return pending !== undefined && (pending.responseId === null || !runningResponseId);
+}
+
+/** Drop a waiting stop whose turn can't be confirmed any more: it may never have landed. */
+function dropUnconfirmedStop(conversationId: string, set: Setter): void {
+  if (!pendingInterrupts.has(conversationId)) return;
+  cancelPendingInterrupt(conversationId);
+  set({ stopRequested: false });
+  toast.info(
+    "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
+  );
 }
 
 /**
@@ -7061,7 +7078,9 @@ function reconnectStatusPatch(
   const superseded =
     session.status === "running" && supersedesPendingStop(session.id, session.activeResponseId);
   const stopTurnUnknown =
-    session.status === "running" && !superseded && pendingStopTurnUnknown(session.id);
+    session.status === "running" &&
+    !superseded &&
+    pendingStopTurnUnknown(session.id, session.activeResponseId);
   if (endsTurn(session.status) || stopTurnUnknown || superseded) {
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
@@ -8123,6 +8142,8 @@ export async function startStreamPump(
   /* eslint-disable no-await-in-loop */
   try {
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
+      // Once the stream drops, a stop still waiting can't tell if its turn ended meanwhile.
+      if (hasConnected) dropUnconfirmedStop(id, set);
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
       // failedOpens at 0, so it reconnects instantly with no delay, unless
@@ -9256,6 +9277,12 @@ export async function pumpStreamEvents(
         // agent_run start. This is the live turn edge — a revive reopens the
         // turn via `set()` and emits no `response_start`, so it never double-opens.
         onResponseStart(id, block.responseId);
+        if (supersedesPendingStop(id, block.responseId)) {
+          cancelPendingInterrupt(id);
+          set({ stopRequested: false });
+        } else {
+          adoptPendingStopTurn(id, block.responseId);
+        }
         flush(block, {
           activeResponse: { responseId: block.responseId, state: "streaming", error: null },
           status: "streaming",
