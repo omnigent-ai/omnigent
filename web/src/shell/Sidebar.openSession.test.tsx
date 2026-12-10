@@ -11,8 +11,10 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import * as identity from "@/lib/identity";
 import { writeSessionFilter } from "@/lib/sessionFilterPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
+import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 
 const mocks = vi.hoisted(() => ({
   archive: { mutate: vi.fn() },
@@ -156,23 +158,48 @@ describe("Sidebar open session reveal", () => {
     expect(mocks.archive.mutate).toHaveBeenCalledWith({ id: "conv_archived", archived: false });
   });
 
-  it("lists an archived filed session under Sessions, not its project folder", async () => {
-    mocks.projects = [{ id: "proj_1", name: "Customer X" }];
-    const archived = conversation("conv_archived", {
-      title: "Archived filed work",
-      archived: true,
-      owner: "me",
-      project_id: "proj_1",
-    });
-    renderOpenSession("conv_archived", LOADED, archived);
+  it.each([
+    { expanded: false, pinned: false },
+    { expanded: true, pinned: false },
+    // Archiving drops only the archiver's pin, so a session another user archived keeps the owner's.
+    { expanded: false, pinned: true },
+  ])(
+    "lists an archived filed session under its project folder (expanded: $expanded, pinned: $pinned)",
+    async ({ expanded, pinned }) => {
+      mocks.projects = [{ id: "proj_1", name: "Customer X" }];
+      if (expanded)
+        localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Customer X"]));
+      const live = conversation("conv_filed", {
+        title: "Live filed work",
+        owner: "me",
+        project_id: "proj_1",
+      });
+      const archived = conversation("conv_archived", {
+        title: "Archived filed work",
+        archived: true,
+        owner: "me",
+        project_id: "proj_1",
+        labels: pinned ? { [PINNED_LABEL_KEY]: "1" } : {},
+      });
+      renderOpenSession("conv_archived", [...LOADED, live], archived);
 
-    const row = await findOpenRow(/Archived filed work/);
-    expect(sessionsSection()).toContainElement(row);
-    expect(screen.getByRole("button", { name: /^Customer X/ })).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
-  });
+      const row = await findOpenRow(/Archived filed work/);
+      const header = screen.getByRole("button", { name: /^Customer X/ });
+      expect(header).toHaveAttribute("aria-expanded", String(expanded));
+      const folder = header.closest("section")!;
+      expect(folder).toContainElement(row);
+      expect(sessionsSection()).not.toContainElement(row);
+      // A collapsed folder holds only the open session; an expanded one lists its live rows too.
+      expect(within(folder).queryByRole("link", { name: /Live filed work/ }) !== null).toBe(
+        expanded,
+      );
+
+      fireEvent.click(
+        within(row.closest("li")!).getByRole("button", { name: "Unarchive conversation" }),
+      );
+      expect(mocks.archive.mutate).toHaveBeenCalledWith({ id: "conv_archived", archived: false });
+    },
+  );
 
   it("does not list other archived sessions on the default view", async () => {
     const other = conversation("conv_other", { title: "Other archived", archived: true });
