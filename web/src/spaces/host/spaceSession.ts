@@ -199,10 +199,9 @@ export function knownSpaceSession(appId: string): string | null {
 }
 
 /**
- * Opens the space beside `sessionId`, the session `knownSpaceSession` names, without asking the
- * server first. For a caller that knows the session still exists and shows the space. The server
- * is asked afterwards: a session that is still the space's gets the usual link; otherwise the
- * session is forgotten, and the space's next open looks it up again.
+ * Opens the space beside `sessionId` at once, for a caller that knows the session exists and
+ * shows the space. The server is asked before linking; a session that is no longer the space's
+ * is forgotten, without moving the viewer again.
  */
 export function openSpaceAtKnownSession(
   app: SpaceInfo,

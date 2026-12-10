@@ -316,7 +316,9 @@ describe("space session", () => {
 
     // The viewer stays where the open put them; the next open looks the session up again.
     await waitFor(() => expect(knownSpaceSession("app-1")).toBeNull());
+    // Neither the session it knew nor the one that is the space's now is linked.
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(0);
     expect(navigate).toHaveBeenCalledTimes(2);
   });
 
