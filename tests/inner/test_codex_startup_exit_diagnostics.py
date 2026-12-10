@@ -202,24 +202,30 @@ def test_contained_workers_get_no_out_of_sandbox_config_check(
     assert check is None
 
 
-def _write_launcher(tmp_path: Path, target: Path) -> Path:
-    """Write a ``codex`` launcher that runs *target* as a child, as npm's does."""
+def _write_launcher(tmp_path: Path, target: Path, *, waits: bool) -> Path:
+    """Write a ``codex`` launcher that runs *target* as a child, as npm's does.
+
+    A launcher that does not wait exits while its child still holds stderr.
+    """
     launcher = tmp_path / "codex-launcher"
     launcher.write_text(
         f"#!{sys.executable}\nimport subprocess, sys\n"
-        f"raise SystemExit(subprocess.call([{str(target)!r}, *sys.argv[1:]]))\n",
+        f"child = subprocess.Popen([{str(target)!r}, *sys.argv[1:]])\n"
+        f"raise SystemExit(child.wait() if {waits!r} else 0)\n",
         encoding="utf-8",
     )
     launcher.chmod(0o755)
     return launcher
 
 
-def _check(tmp_path: Path, mode: str, *, launcher: bool = False):
+def _check(tmp_path: Path, mode: str, *, launcher: str | None = None):
     codex = _write_scripted_codex(tmp_path, mode=mode)
+    if launcher is not None:
+        codex = _write_launcher(tmp_path, codex, waits=launcher == "waiting")
     check = _startup_config_check(
         sandboxed=False,
         signer_backed=False,
-        codex_path=str(_write_launcher(tmp_path, codex) if launcher else codex),
+        codex_path=str(codex),
         config_overrides=[],
         env={"PATH": os.environ.get("PATH", "")},
         cwd=str(tmp_path),
@@ -241,23 +247,24 @@ def _check_inputs():
 
 async def _check_pid(tmp_path: Path) -> int:
     pid_file = tmp_path / "check.pid"
-    for _ in range(200):
-        if pid_file.exists() and pid_file.read_text():
-            return int(pid_file.read_text())
-        await asyncio.sleep(0.05)
-    pytest.fail("config check never started")
+    await poll_until_async(lambda: pid_file.exists() and pid_file.read_text(), timeout_s=10)
+    return int(pid_file.read_text())
 
 
 async def _assert_exits(pid: int) -> None:
     await poll_until_async(lambda: not _proc.process_alive(pid), timeout_s=5)
 
 
-_LAUNCHES = pytest.mark.parametrize("launcher", [False, True], ids=["direct", "launcher"])
+_LAUNCHES = pytest.mark.parametrize(
+    "launcher",
+    [None, "waiting", "exiting"],
+    ids=["direct", "waiting-launcher", "exiting-launcher"],
+)
 
 
 @_LAUNCHES
 @pytest.mark.timeout(60)
-async def test_config_check_timeout_kills_the_check(tmp_path: Path, launcher: bool) -> None:
+async def test_config_check_timeout_kills_the_check(tmp_path: Path, launcher: str | None) -> None:
     check = _check(tmp_path, "check_hangs", launcher=launcher)
     task = asyncio.create_task(_codex_config_check_error(check, timeout=3.0))
     pid = await _check_pid(tmp_path)
@@ -269,7 +276,7 @@ async def test_config_check_timeout_kills_the_check(tmp_path: Path, launcher: bo
 @_LAUNCHES
 @pytest.mark.timeout(60)
 async def test_cancelled_config_check_kills_the_check_and_propagates(
-    tmp_path: Path, launcher: bool
+    tmp_path: Path, launcher: str | None
 ) -> None:
     check = _check(tmp_path, "check_hangs", launcher=launcher)
     task = asyncio.create_task(_codex_config_check_error(check, timeout=30))
@@ -355,6 +362,11 @@ async def test_failed_config_check_keeps_the_stderr_and_replay_safety(
             id="last-five",
         ),
         pytest.param(["Error: " + "x" * 600], ["Error: " + "x" * 493], id="truncated"),
+        pytest.param(
+            [_LEAKING_ERROR, "Error: " + "x" * _STDERR_CHUNK_LIMIT + "...[truncated]"],
+            [_REDACTED_ERROR, "[oversized stderr line omitted]"],
+            id="redacted-and-cut",
+        ),
     ],
 )
 def test_startup_exit_stderr_tail(lines: list[str], expected: list[str]) -> None:
@@ -364,7 +376,7 @@ def test_startup_exit_stderr_tail(lines: list[str], expected: list[str]) -> None
 @_LAUNCHES
 @pytest.mark.timeout(60)
 async def test_closing_the_session_kills_a_running_config_check(
-    tmp_path: Path, launcher: bool
+    tmp_path: Path, launcher: str | None
 ) -> None:
     session, stream = _session()
     session._explain_startup_exit = True
@@ -383,15 +395,6 @@ async def test_closing_the_session_kills_a_running_config_check(
 @pytest.mark.timeout(60)
 async def test_config_check_error_is_redacted(tmp_path: Path) -> None:
     assert await _codex_config_check_error(_check(tmp_path, "check_leaks")) == _REDACTED_ERROR
-
-
-def test_worker_stderr_is_redacted_and_cut_lines_are_omitted() -> None:
-    cut = "Error: " + "x" * _STDERR_CHUNK_LIMIT + "...[truncated]"
-
-    assert _startup_exit_stderr_tail([_LEAKING_ERROR, cut]) == [
-        _REDACTED_ERROR,
-        "[oversized stderr line omitted]",
-    ]
 
 
 async def _first_error_line_of(data: bytes) -> str | None:

@@ -709,12 +709,13 @@ async def _codex_config_check_error(
         the check passes, prints no error line, or cannot run.
     :raises asyncio.CancelledError: When cancelled; the check is killed first.
     """
-    argv = [check.codex_path, "debug", "models"]
+    args = ["debug", "models"]
     for override in check.config_overrides:
-        argv.extend(["-c", override])
+        args.extend(["-c", override])
     try:
         proc = await _create_subprocess_exec(
-            *argv,
+            # A launcher such as npm's ``codex`` may exit while its native child holds stderr.
+            *_proc.pipe_supervised_command(check.codex_path, *args),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
@@ -731,7 +732,6 @@ async def _codex_config_check_error(
             error_line = await _first_error_line(proc.stderr)
             await proc.wait()
     except BaseException as exc:
-        # A launcher such as npm's ``codex`` cannot forward SIGKILL to its native child.
         _kill_process_tree(proc)
         with suppress(Exception):
             await asyncio.wait_for(proc.wait(), timeout=1)
