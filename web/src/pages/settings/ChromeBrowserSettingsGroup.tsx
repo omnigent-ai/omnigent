@@ -407,7 +407,11 @@ function HostChromeSetting({
       <div className="mt-4 flex flex-col gap-3">
         {machinePicker}
         {state === null && loadError === null && (
-          <p className="text-muted-foreground text-sm">Loading…</p>
+          <p className="text-muted-foreground text-sm">
+            {offline
+              ? "This host is offline. Its Chrome browser setting shows once it's back."
+              : "Loading…"}
+          </p>
         )}
         {loadError !== null && (
           <p role="alert" className="text-destructive text-sm">

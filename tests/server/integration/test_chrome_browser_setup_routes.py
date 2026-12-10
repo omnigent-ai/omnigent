@@ -557,6 +557,18 @@ async def test_the_hosts_owner_turns_its_chrome_on_and_off(db_uri: str) -> None:
             "Browser setup is running.",
         )
 
+        turn_off = asyncio.create_task(
+            client.put(_HOST_CHROME_PATH, json={"enabled": False}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeBrowserConfigFrame)
+        assert (sent.save, sent.enabled) == (True, False)
+        await _reply(
+            host,
+            HostChromeBrowserConfigResultFrame(request_id=sent.request_id, status="ok"),
+        )
+        off = await turn_off
+        assert (off.status_code, off.json()["enabled"], off.json()["saved"]) == (200, False, False)
+
         # The host's own refusals and failures keep their meaning over HTTP.
         for status, http_status in (("unavailable", 409), ("failed", 502)):
             change = asyncio.create_task(

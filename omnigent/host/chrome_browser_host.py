@@ -473,6 +473,9 @@ class ChromeBrowserHost:
         # Serializes launching and stopping the process.
         self._process_lock = asyncio.Lock()
         self._launched = asyncio.Event()
+        # Set once the first launch has started Chrome or failed, with its error if it failed.
+        self._first_launch_done = asyncio.Event()
+        self._first_launch_error: str | None = None
         # The supervisor's loop, so a stop signal's thread can wake it.
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ready_pid: int | None = None
@@ -564,6 +567,15 @@ class ChromeBrowserHost:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._launched.wait(), timeout=timeout)
         return self._launched.is_set()
+
+    async def first_launch_error(self, timeout: float) -> str | None:
+        """Why the first launch failed, waiting up to *timeout* for it to finish.
+
+        ``None`` once Chrome has started, or when it is still starting at *timeout*.
+        """
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._first_launch_done.wait(), timeout=timeout)
+        return self._first_launch_error
 
     async def stop(self) -> None:
         """Stop Chrome and its supervisor; used when the host stops."""
@@ -697,6 +709,11 @@ class ChromeBrowserHost:
                         closed.add(target_id)
         return closed
 
+    def _note_first_launch(self, error: str | None) -> None:
+        if not self._first_launch_done.is_set():
+            self._first_launch_error = error
+            self._first_launch_done.set()
+
     def _set_mode(self, mode: ChromeBrowserMode) -> None:
         self._mode = mode
         self._mode_changed.set()
@@ -719,15 +736,18 @@ class ChromeBrowserHost:
                 _logger.error("Chrome browser could not start: %s", str(exc).partition("\n")[0])
                 _logger.debug("Chrome browser launch failure: %s", exc)
                 await asyncio.to_thread(self._record_launch_error, str(exc))
+                self._note_first_launch(str(exc))
                 process = None
             except Exception as exc:
                 _logger.exception("Chrome browser could not start")
                 await asyncio.to_thread(
                     self._record_launch_error, f"Chrome could not start: {exc}"
                 )
+                self._note_first_launch(f"Chrome could not start: {exc}")
                 process = None
             if process is not None:
                 self._launched.set()
+                self._note_first_launch(None)
                 returncode = await self._wait_for_exit_or_mode_change(process)
                 if returncode is None or self._mode is not ChromeBrowserMode.RUNNING:
                     continue

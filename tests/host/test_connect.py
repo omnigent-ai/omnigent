@@ -1753,6 +1753,30 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         raise OSError("No space left on device")
 
     try:
+        # A real launch failure: another program listens on Chrome's saved port.
+        import socket
+
+        from omnigent.runner.chrome_browser_state import ChromeBrowserState, write_state
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as squatter:
+            squatter.bind(("127.0.0.1", 0))
+            squatter.listen()
+            write_state(
+                tmp_path / "data" / "chrome-browser" / "state.json",
+                ChromeBrowserState(port=squatter.getsockname()[1]),
+            )
+            port_taken = await host._handle_chrome_browser_config(
+                HostChromeBrowserConfigFrame(request_id="r0", save=True, enabled=True)
+            )
+        assert (port_taken.status, port_taken.enabled, port_taken.saved) == (
+            "unavailable",
+            False,
+            False,
+        )
+        assert port_taken.error is not None and "in use by another program" in port_taken.error
+        assert host._chrome_browser is None and await launched_cdp_url() is None
+        assert not config_file.exists() or "chrome_browser:" not in config_file.read_text()
+
         with patch.object(ChromeProfileSetup, "recover_interrupted", broken_recovery):
             failed = await host._handle_chrome_browser_config(
                 HostChromeBrowserConfigFrame(request_id="r1", save=True, enabled=True)

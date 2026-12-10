@@ -1412,6 +1412,8 @@ class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
 
+# How long the Settings switch waits for Chrome's first launch; within the server's 30 s.
+_CHROME_BROWSER_FIRST_LAUNCH_S = 15.0
 _CHROME_BROWSER_EXTERNAL = (
     "This host uses the Chrome that OMNIGENT_CHROME_BROWSER_CDP_URL names, so it doesn't "
     "start its own."
@@ -4101,12 +4103,17 @@ class HostProcess:
         self._attach_chrome_browser(chrome_browser)
         try:
             await self._run_chrome_browser()
+            # Chrome starts in the background; a first launch that fails is a failed turn-on.
+            # A slower one keeps going, and the tab shows how it ends.
+            launch_error = await chrome_browser.first_launch_error(_CHROME_BROWSER_FIRST_LAUNCH_S)
         except Exception as exc:
             _logger.exception("Could not start the host-owned Chrome")
+            launch_error = f"The host couldn't start its Chrome: {exc}"
+        if launch_error is not None:
             # The start's own failure is what the owner needs to see, whatever the rollback does.
             with contextlib.suppress(Exception):
                 await self._turn_chrome_browser_off()
-            return f"The host couldn't start its Chrome: {exc}"
+            return launch_error
         _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser.cdp_url}")
         return None
 
