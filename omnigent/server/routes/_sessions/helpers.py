@@ -6213,7 +6213,7 @@ def _invalidate_runner_backed_snapshot_state(
     if drop_model_options:
         _model_options_cache.pop(session_id, None)
         _model_options_stale.discard(session_id)
-        _acp_dynamic_options_probed.discard(session_id)
+        _acp_dynamic_options_probed.pop(session_id, None)
     else:
         _model_options_stale.add(session_id)
     if cancel_inflight:
@@ -13528,6 +13528,7 @@ async def _load_model_options(
     fallback_path: str | None = None,
     *,
     acp: bool = False,
+    curated_options: list[dict[str, Any]] | None = None,
     on_cold: Callable[[], Awaitable[None]] | None = None,
     timeout_s: float = 5.0,
 ) -> None:
@@ -13591,11 +13592,21 @@ async def _load_model_options(
                 extra={"session_id": session_id},
             )
             return
+        if curated_options:
+            efforts = {
+                row["id"]: {
+                    key: row[key]
+                    for key in ("supportedReasoningEfforts", "defaultReasoningEffort")
+                    if key in row
+                }
+                for row in options
+            }
+            options = [{**row, **efforts.get(row["id"], {})} for row in curated_options]
         if not options:
             if acp:
                 _model_options_cache[session_id] = []
                 _model_options_stale.discard(session_id)
-                _acp_dynamic_options_probed.add(session_id)
+                _acp_dynamic_options_probed[session_id] = None
                 return
             # Older runners returned 200 + [] for the same not-ready window.
             # Do not cache that empty catalog; retry, then leave the cache
@@ -13607,7 +13618,7 @@ async def _load_model_options(
         _model_options_cache[session_id] = options
         _model_options_stale.discard(session_id)
         if acp:
-            _acp_dynamic_options_probed.add(session_id)
+            _acp_dynamic_options_probed[session_id] = curated_options
         _publish_model_options(session_id)
         return
 
@@ -13870,7 +13881,7 @@ async def _load_model_options_from_host(
     from omnigent.harness_aliases import is_acp_harness
 
     if is_acp_harness(harness):
-        _acp_dynamic_options_probed.add(session_id)
+        _acp_dynamic_options_probed[session_id] = None
     _publish_model_options(session_id)
 
 

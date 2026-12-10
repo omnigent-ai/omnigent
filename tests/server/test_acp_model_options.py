@@ -184,18 +184,22 @@ async def test_load_acp_model_options_caches_and_serves() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("curated", [(), ("only-model",)])
-async def test_load_acp_model_options_caches_empty_catalog(curated: tuple[str, ...]) -> None:
+async def test_load_acp_model_options_caches_empty_or_single_catalog(
+    curated: tuple[str, ...],
+) -> None:
     """An uncurated session does not reread configuration on every snapshot."""
     conv = _conv()
 
     with (
         patch.object(orch, "_load_agent_spec_for_session", return_value=MagicMock()) as mock_load,
         patch("omnigent.models.model_catalog.acp_curated_models", return_value=curated) as resolve,
+        patch("omnigent.models.model_catalog._acp_launch_model", return_value="only-model"),
         patch.object(orch, "_publish_model_options"),
     ):
-        assert await orch._load_acp_model_options("conv_acp", conv, MagicMock()) == []
-        assert await orch._load_acp_model_options("conv_acp", conv, MagicMock()) == []
-        assert orch._model_options_cache["conv_acp"] == []
+        for _ in range(2):
+            options = await orch._load_acp_model_options("conv_acp", conv, MagicMock())
+            assert [row["id"] for row in options] == list(curated)
+        assert orch._model_options_cache["conv_acp"] == options
         mock_load.assert_called_once()
         resolve.assert_called_once()
 
@@ -452,8 +456,12 @@ def test_load_agent_spec_for_session_reuses_only_the_bound_agent(
 
 
 @pytest.mark.asyncio
-async def test_fetch_model_options_probes_runner_for_uncurated_acp_and_caches_empty() -> None:
-    """Uncurated ACP sessions probe ``/v1/sessions/{id}/model-options`` once and cache."""
+@pytest.mark.parametrize(
+    "curated", [[], [{"id": "ag-pro", "displayName": "Configured", "isDefault": False}]]
+)
+async def test_explicit_acp_list_preserves_curated_rows_across_refresh(
+    curated: list[dict],
+) -> None:
 
     runner_calls: list[str] = []
 
@@ -472,7 +480,8 @@ async def test_fetch_model_options_probes_runner_for_uncurated_acp_and_caches_em
                         {"reasoningEffort": "high"},
                     ],
                     "defaultReasoningEffort": "low",
-                }
+                },
+                {"id": "other"},
             ]
         }
         return resp
@@ -480,15 +489,16 @@ async def test_fetch_model_options_probes_runner_for_uncurated_acp_and_caches_em
     runner_client = MagicMock()
     runner_client.get = fake_get
 
+    orch._model_options_cache["conv_dyn"] = curated
     with (
-        patch.object(orch, "_load_acp_model_options", return_value=[]),
+        patch.object(orch, "_load_acp_model_options", return_value=curated),
         patch.object(orch, "_publish_model_options"),
     ):
         assert (
             await orch._fetch_model_options(
                 runner_client, "conv_dyn", _conv(id="conv_dyn"), MagicMock(), harness="acp"
             )
-            == []
+            == curated
         )
         assert "conv_dyn" not in orch._model_options_inflight
         assert not runner_calls
@@ -501,7 +511,7 @@ async def test_fetch_model_options_probes_runner_for_uncurated_acp_and_caches_em
             harness="acp",
             list_acp_models=True,
         )
-        assert opts1 == []
+        assert opts1 == curated
         task = orch._model_options_inflight.get("conv_dyn")
         if task is not None:
             await asyncio.gather(task)
@@ -515,7 +525,9 @@ async def test_fetch_model_options_probes_runner_for_uncurated_acp_and_caches_em
             harness="acp",
             list_acp_models=True,
         )
-        assert [o["id"] for o in opts2] == ["ag-pro"]
+        assert [o["id"] for o in opts2] == (["ag-pro"] if curated else ["ag-pro", "other"])
+        if curated:
+            assert opts2[0]["displayName"] == "Configured" and opts2[0]["isDefault"] is False
         assert opts2[0]["supportedReasoningEfforts"] == [
             {"reasoningEffort": "low"},
             {"reasoningEffort": "high"},
@@ -546,7 +558,7 @@ async def test_fetch_model_options_probes_runner_for_uncurated_acp_and_caches_em
         task2 = orch._model_options_inflight.get("conv_dyn")
         if task2 is not None:
             await asyncio.gather(task2)
-        assert orch._model_options_cache["conv_dyn"] == []
+        assert orch._model_options_cache["conv_dyn"] == curated
         assert "conv_dyn" in orch._acp_dynamic_options_probed
         assert "conv_dyn" not in orch._model_options_stale
 

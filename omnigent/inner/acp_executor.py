@@ -2243,6 +2243,8 @@ class AcpExecutor(Executor):
             )
             return
         self._record_model_switch(model)
+        if not self._prompt_in_flight:
+            await self._drain_stale_queue()
         logger.info(
             "acp[%s] model set to %s via %s (transcript kept)",
             self._config.name,

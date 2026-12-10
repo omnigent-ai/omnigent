@@ -15632,11 +15632,12 @@ async def _fetch_model_options(
             else is_acp_harness(harness)
         )
         if is_acp:
+            curated = _acp_dynamic_options_probed.get(session_id)
             if session_id not in _acp_dynamic_options_probed:
                 curated = await _load_acp_model_options(
                     session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
                 )
-                if curated:
+                if curated and (not list_acp_models or runner_client is None):
                     return curated
             cached = _model_options_cache.get(session_id)
             if not list_acp_models:
@@ -15678,7 +15679,8 @@ async def _fetch_model_options(
                         session_id,
                         f"/v1/sessions/{session_id}/model-options",
                         acp=True,
-                        on_cold=load_cold_catalog,
+                        curated_options=curated or None,
+                        on_cold=None if curated else load_cold_catalog,
                         timeout_s=20.0,
                     )
                 )
@@ -15829,8 +15831,6 @@ async def _load_acp_model_options(
     session sleeps without needing a runner round trip. Spec and provider
     configuration reads run off the event loop.
 
-    Fewer than two curated models returns ``[]`` so the picker does not render.
-
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param conv: Conversation row the options are resolved for.
     :param agent_store: Store for the bound-agent spec load; ``None`` falls
@@ -15870,7 +15870,7 @@ async def _load_acp_model_options(
         if conv.sub_agent_name:
             resolved_spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
         curated = acp_curated_models(resolved_spec)
-        if len(curated) < 2:
+        if not curated:
             return []
         default_model = _acp_launch_model(resolved_spec)
         return [

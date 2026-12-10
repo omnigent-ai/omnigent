@@ -1692,13 +1692,41 @@ async def test_model_override_uses_set_model_when_catalog_advertised() -> None:
 
     async def fake_rpc(method, params, timeout=30.0):
         calls.append((method, params))
+        if method == "session/set_model":
+            ex._queue.put_nowait(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": [
+                                {
+                                    "id": "thinking",
+                                    "category": "thought_level",
+                                    "currentValue": "low",
+                                    "options": [{"value": "low"}, {"value": "high"}],
+                                }
+                            ],
+                        }
+                    },
+                }
+            )
         return {"result": {}}
 
     ex._rpc = fake_rpc  # type: ignore[assignment]
-    await ex._apply_model_override("s1", "sub/cheap-flash")
+    ex._session_id = "s1"
+    result = await ex.apply_live_settings(
+        model="sub/cheap-flash", effort="high", apply_model=True, apply_effort=True
+    )
 
-    assert calls == [("session/set_model", {"sessionId": "s1", "modelId": "sub/cheap-flash"})]
-    assert ex._active_model == "sub/cheap-flash"
+    assert calls == [
+        ("session/set_model", {"sessionId": "s1", "modelId": "sub/cheap-flash"}),
+        (
+            "session/set_config_option",
+            {"sessionId": "s1", "configId": "thinking", "value": "high"},
+        ),
+    ]
+    assert result == {"active_model": "sub/cheap-flash", "active_effort": "high", "applied": True}
 
 
 @pytest.mark.asyncio

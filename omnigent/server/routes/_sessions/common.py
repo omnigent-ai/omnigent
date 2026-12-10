@@ -798,7 +798,9 @@ _model_options_inflight: WorkspaceScopedCache[str, asyncio.Task[None]] = Workspa
 _model_options_stale: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
 
-_acp_dynamic_options_probed: WorkspaceScopedSet[str] = WorkspaceScopedSet()
+_acp_dynamic_options_probed: WorkspaceScopedCache[str, list[dict[str, Any]] | None] = (
+    WorkspaceScopedCache()
+)
 
 
 _MODEL_OPTIONS_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 2.0)
