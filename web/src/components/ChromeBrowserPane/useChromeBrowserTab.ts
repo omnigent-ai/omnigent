@@ -64,7 +64,10 @@ interface RailState {
 const CLOSE_LAST_WAIT_MS = 10_000;
 
 /** A session's new tabs still opening, kept while another session is shown. */
-const pendingBySession = new Map<string, Pick<RailState, "opening" | "replacing">>();
+const pendingBySession = new Map<
+  string,
+  Pick<RailState, "opening" | "replacing" | "closingLast">
+>();
 /** Who waits on each requested new tab, by opening key. */
 const newTabWaiters = new Map<string, ((result: ChromeNewTabResult) => void)[]>();
 
@@ -87,7 +90,7 @@ function readRailState(conversationId: string): RailState {
     restoring: saved.restoringChromeBrowserTabs ?? [],
     restoringShown: saved.restoringShownChromeBrowserTab ?? null,
     replacing: pendingBySession.get(conversationId)?.replacing ?? [],
-    closingLast: null,
+    closingLast: pendingBySession.get(conversationId)?.closingLast ?? null,
   };
 }
 
@@ -167,7 +170,11 @@ export function useChromeBrowserTab(conversationId: string) {
         restoringChromeBrowserTabs: next.restoring,
         restoringShownChromeBrowserTab: next.restoringShown,
       });
-      pendingBySession.set(conversationId, { opening: next.opening, replacing: next.replacing });
+      pendingBySession.set(conversationId, {
+        opening: next.opening,
+        replacing: next.replacing,
+        closingLast: next.closingLast,
+      });
       setState(next);
     },
     [conversationId],
@@ -401,7 +408,8 @@ export function useChromeBrowserTab(conversationId: string) {
           // them at their pages, as Browser pages restore, with any still being reopened. They
           // stay remembered until each reopens, even across a reload.
           const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
-          if (saved.length > 0 && !saved.some((tab) => listed.has(tab.id))) {
+          const lostAll = saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
+          if (lostAll) {
             const lost = saved.filter(
               (tab) =>
                 isPersistableBrowserUrl(tab.url) && !restoring.some((each) => each.id === tab.id),
@@ -432,8 +440,13 @@ export function useChromeBrowserTab(conversationId: string) {
               })),
             ];
             restore.push(...again.map((tab) => tab.url));
-            // The host's blank tab stands in for them until one has reopened.
-            replacing = report.tabs.filter((tab) => tab.url === "about:blank").map((tab) => tab.id);
+            // The host's blank tab stood in for the lost ones; a blank tab the user opened, met
+            // while retrying a page the host refused before, stays.
+            if (lostAll) {
+              replacing = report.tabs
+                .filter((tab) => tab.url === "about:blank")
+                .map((tab) => tab.id);
+            }
           }
         }
         const answered = opening.find((tab) => tab.sent);
@@ -473,7 +486,10 @@ export function useChromeBrowserTab(conversationId: string) {
         // A pick is done once the host shows it, unless new tabs would still take its place.
         if (
           pick !== null &&
-          (!listed.has(pick) || (pick === report.shownTabId && opening.length === 0))
+          (!listed.has(pick) ||
+            (pick === report.shownTabId &&
+              // Refused or cancelled new tabs won't take its place.
+              !opening.some((tab) => !tab.failed && !tab.cancelled)))
         ) {
           pick = null;
         }

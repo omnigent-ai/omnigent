@@ -84,67 +84,70 @@ describe("sessionWorkspaceState", () => {
     });
   });
 
-  it("keeps no Chrome tab address that may carry a credential, on write as on read", () => {
-    writeSessionWorkspaceState("conv_chrome_write", {
-      chromeBrowserTabs: [
-        { id: "t1", title: "Docs", url: "https://example.com/docs" },
-        { id: "t2", title: "Signed in", url: "https://example.com/callback?access_token=x" },
-        { id: "t3", title: "Session", url: "https://example.com/app;jsessionid=abc" },
-        {
-          id: "t5",
-          title: "https://example.com/callback?code=synthetic",
-          url: "https://example.com/callback?code=synthetic",
-        },
-        { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
-        // A scheme-less address as the title of a page whose address isn't kept.
-        {
-          id: "t7",
-          title: "example.com/cb?access_token=x",
-          url: "https://example.com/cb?access_token=x",
-        },
-        { id: "t4", title: "about:blank", url: "about:blank" },
-        ...Array.from({ length: 120 }, (_, index) => ({
-          id: `extra-${index}`,
-          title: "",
-          url: "https://example.org/",
-        })),
-      ],
-    });
-
-    const tabs = readSessionWorkspaceState("conv_chrome_write").chromeBrowserTabs ?? [];
-    expect(tabs.slice(0, 6).map((tab) => tab.url)).toEqual([
-      "https://example.com/docs",
-      "",
-      "",
-      "",
-      "https://example.org/plain",
-      "",
-    ]);
-    // Chrome titles an untitled page with its address; such a title is kept only if safe.
-    expect(tabs.slice(3, 5).map((tab) => tab.title)).toEqual(["", "https://example.org/plain"]);
-    expect(tabs).toHaveLength(100);
-    const stored = localStorage.getItem(STORAGE_KEY) ?? "";
-    // An unsafe address already in storage is dropped on read too.
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify([
-        {
-          id: "conv_chrome_seeded",
-          state: {
-            chromeBrowserTabs: [
-              { id: "s1", title: "Callback", url: "https://example.com/cb?access_token=x" },
-            ],
+  it.each(["chromeBrowserTabs", "restoringChromeBrowserTabs"] as const)(
+    "keeps no Chrome tab address that may carry a credential in %s, on write as on read",
+    (field) => {
+      writeSessionWorkspaceState("conv_chrome_write", {
+        [field]: [
+          { id: "t1", title: "Docs", url: "https://example.com/docs" },
+          { id: "t2", title: "Signed in", url: "https://example.com/callback?access_token=x" },
+          { id: "t3", title: "Session", url: "https://example.com/app;jsessionid=abc" },
+          {
+            id: "t5",
+            title: "https://example.com/callback?code=synthetic",
+            url: "https://example.com/callback?code=synthetic",
           },
-        },
-      ]),
-    );
-    expect(readSessionWorkspaceState("conv_chrome_seeded").chromeBrowserTabs).toEqual([
-      { id: "s1", title: "", url: "" },
-    ]);
-    expect(stored).not.toContain("access_token");
-    expect(stored).not.toContain("jsessionid");
-    expect(stored).not.toContain("code=synthetic");
-  });
+          { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
+          // A scheme-less address as the title of a page whose address isn't kept.
+          {
+            id: "t7",
+            title: "example.com/cb?access_token=x",
+            url: "https://example.com/cb?access_token=x",
+          },
+          { id: "t4", title: "about:blank", url: "about:blank" },
+          ...Array.from({ length: 120 }, (_, index) => ({
+            id: `extra-${index}`,
+            title: "",
+            url: "https://example.org/",
+          })),
+        ],
+      });
+
+      const tabs = readSessionWorkspaceState("conv_chrome_write")[field] ?? [];
+      expect(tabs.slice(0, 6).map((tab) => tab.url)).toEqual([
+        "https://example.com/docs",
+        "",
+        "",
+        "",
+        "https://example.org/plain",
+        "",
+      ]);
+      // Chrome titles an untitled page with its address; such a title is kept only if safe.
+      expect(tabs.slice(3, 5).map((tab) => tab.title)).toEqual(["", "https://example.org/plain"]);
+      expect(tabs).toHaveLength(100);
+      const stored = localStorage.getItem(STORAGE_KEY) ?? "";
+      // An unsafe address already in storage is dropped on read too.
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify([
+          {
+            id: "conv_chrome_seeded",
+            state: {
+              [field]: [
+                { id: "s1", title: "Callback", url: "https://example.com/cb?access_token=x" },
+              ],
+            },
+          },
+        ]),
+      );
+      expect(readSessionWorkspaceState("conv_chrome_seeded")[field]).toEqual([
+        { id: "s1", title: "", url: "" },
+      ]);
+      expect(stored).not.toContain("access_token");
+      expect(stored).not.toContain("jsessionid");
+      expect(stored).not.toContain("code=synthetic");
+    },
+  );
 
   it("remembers a selected GitHub tab", () => {
     writeSessionWorkspaceState("conv_github", { rightRailTab: "github" });

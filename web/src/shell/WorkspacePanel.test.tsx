@@ -1590,6 +1590,15 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       expect(railTab("New tab")).toHaveAttribute("aria-selected", "false");
       expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
       expect(chromePane.props?.pickedTabId).toBeNull();
+
+      // Listed in another order, as after a reconnect, they keep their place; a new one goes last.
+      report([{ id: "t4", title: "Notes", url: "https://example.net/" }, ...TABS].reverse(), "t1");
+      expect(
+        screen
+          .getAllByRole("tab")
+          .map((tab) => tab.getAttribute("aria-label"))
+          .filter((label) => ["Docs", "docs.example.org", "New tab", "Notes"].includes(label!)),
+      ).toEqual(["Docs", "docs.example.org", "New tab", "Notes"]);
     });
 
     it("asks the pane for the Chrome tab picked in the rail, until the host shows it", () => {
@@ -1617,19 +1626,6 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       report(TABS, "t1", { tabControls: false });
       expect(screen.getByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
       expect(screen.queryByRole("tab", { name: "Docs" })).toBeNull();
-    });
-
-    it("keeps Chrome tabs in place when the host lists them in another order", () => {
-      renderChromeTabs();
-
-      report([{ id: "t4", title: "Notes", url: "https://example.net/" }, ...TABS].reverse(), "t1");
-
-      expect(
-        screen
-          .getAllByRole("tab")
-          .map((tab) => tab.getAttribute("aria-label"))
-          .filter((label) => ["Docs", "docs.example.org", "New tab", "Notes"].includes(label!)),
-      ).toEqual(["Docs", "docs.example.org", "New tab", "Notes"]);
     });
 
     it("closes a Chrome tab on the host and shows the one before it, as Browser pages do", () => {
@@ -3350,6 +3346,8 @@ describe("WorkspacePanel desktop menu commands", () => {
   });
 
   it("opens the Chrome browser tab for New Browser Tab when it is the default browser", () => {
+    resetChromeBrowserTabsForTests();
+    takeChromeBrowserNewTabs("conv_ws");
     writeDefaultBrowser("chrome");
     offerChromeBrowserToLinks();
     try {
@@ -3357,9 +3355,17 @@ describe("WorkspacePanel desktop menu commands", () => {
         showBrowserTab: true,
         showChromeBrowser: true,
       });
-      sendCommand({ command: "new-browser-tab", browserViewId: null });
+      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
       expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
       expect(onRightRailTabChange).not.toHaveBeenCalledWith("browser");
+      // The first opens the Chrome browser on the host's own tabs.
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
+
+      // Pressed twice more before the host answered: one new tab, shown in the rail meanwhile.
+      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
     } finally {
       cachedInfo.value = null;
       localStorage.clear();
@@ -3693,23 +3699,6 @@ describe("WorkspacePanel desktop menu commands", () => {
       writeDefaultBrowser("system");
     });
     const closing = () => readSessionWorkspaceState("conv_ws").closingChromeBrowserTabs ?? [];
-
-    it("opens a new Chrome tab for New Browser Tab with Chrome as the default browser", () => {
-      offerChromeBrowserToLinks();
-      writeDefaultBrowser("chrome");
-      const { onRightRailTabChange } = renderWorkspace({
-        showBrowserTab: true,
-        showChromeBrowser: true,
-      });
-
-      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
-      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
-
-      // Pressed twice before the host answered: one new tab, shown in the rail meanwhile.
-      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{}]);
-      expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
-      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
-    });
 
     it("closes the Chrome tab on screen for Close", () => {
       renderWorkspace({ showChromeBrowser: true, rightRailTab: "chrome-browser" });
