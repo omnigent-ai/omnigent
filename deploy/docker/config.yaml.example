@@ -61,3 +61,13 @@ allowed_domains:
 #     loading: loading.webp      # working indicator (falls back to main)
 #     favicon: favicon.png       # browser-tab icon
 #   powered_by: true             # "Powered by Omnigent" credit (only when branded); false to hide
+
+# Long-term memory backend (requires OMNIGENT_FEATURES=memory). Defaults to
+# `sqlalchemy` on the server database; `hindsight` enables `memory_search` and
+# needs the Docker server image built with `--build-arg OMNIGENT_EXTRAS=hindsight`
+# (and `HINDSIGHT_API_KEY` set in the environment).
+# memory:
+#   backend: hindsight
+#   hindsight:
+#     api_url: https://api.hindsight.vectorize.io   # optional; defaults to Hindsight Cloud
+#     api_key: env:HINDSIGHT_API_KEY

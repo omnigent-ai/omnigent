@@ -92,7 +92,7 @@ backend.
 | Backend | Selected by | Notes |
 | --- | --- | --- |
 | SQLAlchemy | Default | Stores memory in the server database (`--database-uri`). Lists in path order. No search, so agents don't get `memory_search` |
-| Hindsight | `--memory-backend hindsight`, or `memory.backend: hindsight` in the config file (the only way for `omnigent server --background`, which rejects the flag) | Needs `pip install 'omnigent[hindsight]'` with `hindsight-client` 0.5.0 or later. One Hindsight bank per user and one document per path; lists most recently updated first; search uses Hindsight's recall |
+| Hindsight | `--memory-backend hindsight`, or `memory.backend: hindsight` in the config file (used by `omnigent server --background`, Docker, and Databricks Apps) | Needs `pip install 'omnigent[hindsight]'` (or `--build-arg OMNIGENT_EXTRAS=hindsight` for the Docker server image) with `hindsight-client` 0.5.0 or later. One Hindsight bank per user and one document per path; lists most recently updated first; search uses Hindsight's recall |
 
 Hindsight is configured in the server config file. The API key is a secret
 reference resolved on the server, never written into agent specs:

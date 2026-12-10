@@ -21,8 +21,11 @@ import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
 
+from omnigent.errors import OmnigentError
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.artifact_store.s3 import S3ArtifactStore
+from omnigent.stores.memory_store.hindsight_store import HindsightMemoryStore
+from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
 from tests._helpers.providers import isolate_provider_resolution
 
 _ENTRYPOINT_MODULE = "deploy.docker.entrypoint"
@@ -336,3 +339,88 @@ def test_build_app_mounts_mcp_registry_from_env(
 
     assert list(app.state.mcp_registry.services) == ["tracker"]
     assert "/v1/mcp-registry/services" in {route.path for route in app.routes}
+
+
+# ── memory store wiring ──────────────────────────────────────────────────
+# build_app must honor `memory:` in config.yaml rather than hardcoding
+# SqlAlchemyMemoryStore, and must fail startup loud on invalid config.
+
+
+def test_build_app_defaults_memory_store_to_sqlalchemy(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.server import app as server_app
+
+    create_app_kwargs: dict[str, object] = {}
+    real_create_app = server_app.create_app
+
+    def _recording_create_app(**kwargs: object) -> FastAPI:
+        create_app_kwargs.update(kwargs)
+        return real_create_app(**kwargs)
+
+    monkeypatch.setattr(server_app, "create_app", _recording_create_app)
+
+    _build_app_from_config(monkeypatch, tmp_path, "{}\n")
+
+    assert isinstance(create_app_kwargs["memory_store"], SqlAlchemyMemoryStore)
+
+
+def test_build_app_wires_hindsight_memory_store(
+    _entrypoint_env: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.server import app as server_app
+
+    created: list[tuple[str | None, str]] = []
+    monkeypatch.setenv("HINDSIGHT_API_KEY", "key-from-env")
+    monkeypatch.setattr(
+        "omnigent.stores.memory_store.hindsight_store.create_hindsight_client",
+        lambda api_url, api_key: created.append((api_url, api_key)) or object(),
+    )
+
+    create_app_kwargs: dict[str, object] = {}
+    real_create_app = server_app.create_app
+
+    def _recording_create_app(**kwargs: object) -> FastAPI:
+        create_app_kwargs.update(kwargs)
+        return real_create_app(**kwargs)
+
+    monkeypatch.setattr(server_app, "create_app", _recording_create_app)
+
+    _build_app_from_config(
+        monkeypatch,
+        tmp_path,
+        "memory:\n"
+        "  backend: hindsight\n"
+        "  hindsight:\n"
+        "    api_url: https://hs.example.com\n"
+        "    api_key: env:HINDSIGHT_API_KEY\n",
+    )
+
+    assert isinstance(create_app_kwargs["memory_store"], HindsightMemoryStore)
+    assert created == [("https://hs.example.com", "key-from-env")]
+
+
+@pytest.mark.parametrize(
+    ("config_yaml", "expected_error", "match"),
+    [
+        ("memory:\n  backend: redis\n", ValueError, "Unknown memory backend"),
+        ("memory:\n  backend: hindsight\n", ValueError, r"memory\.hindsight\.api_key"),
+        ("memory: hindsight\n", ValueError, "Invalid 'memory' section"),
+        (
+            "memory:\n  backend: hindsight\n  hindsight:\n    api_key: env:HINDSIGHT_API_KEY\n",
+            OmnigentError,
+            "HINDSIGHT_API_KEY",
+        ),
+    ],
+)
+def test_build_app_fails_loud_on_invalid_memory_config(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config_yaml: str,
+    expected_error: type[Exception],
+    match: str,
+) -> None:
+    monkeypatch.delenv("HINDSIGHT_API_KEY", raising=False)
+    with pytest.raises(expected_error, match=match):
+        _build_app_from_config(monkeypatch, tmp_path, config_yaml)
