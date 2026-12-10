@@ -1472,6 +1472,52 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(x?.rateLimit).toMatchObject({ retries: 4, order: 1 });
     });
 
+    it("keeps a refused message's retries and place when its resend finds the host offline", async () => {
+      idleSession([released("q_a", "A", 1), released("q_b", "B", 2)]);
+      answerPosts([
+        () =>
+          mockResponse(
+            { error: { code: "host_offline", message: "The host for this session is offline." } },
+            { ok: false, status: 503 },
+          ),
+      ]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.waitingForHost).toBe(true),
+      );
+      const queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["A", "B"]);
+      expect(queued[0]).toMatchObject({
+        stableId: released("q_a", "A", 1).stableId,
+        rateLimit: { retries: 1, order: 1, resendAt: null },
+      });
+    });
+
+    it("lets a send that owns its failures post past a rate-limit hold instead of queueing it", async () => {
+      idleSession([
+        {
+          ...released("q_held", "held", 1),
+          requiresRetry: true,
+          rateLimit: {
+            retries: RATE_LIMITED_RETRIES_MAX,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
+        },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_side" })]);
+      const onError = vi.fn();
+
+      await useChatStore.getState().send("side question", "agent_xyz", undefined, { onError });
+
+      expect(posts).toHaveLength(1);
+      expect(onError).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["held"]);
+    });
+
     it("keeps sends waiting their turn in order behind a message held for its host", async () => {
       idleSession();
       const hostOffline = () =>

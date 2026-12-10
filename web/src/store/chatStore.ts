@@ -3358,6 +3358,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // refused for a rate limit while this one waited its turn: wait behind it.
       if (
         !opts?.external &&
+        (opts?.onError === undefined || opts?.rateLimitRetries !== undefined) &&
         rateLimitHoldsQueue(get().queuedMessages, sessionId, opts?.rateLimitRetries?.order)
       ) {
         throw new QueueHeldError();
@@ -3606,8 +3607,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         err instanceof ApiError &&
         err.code === HOST_OFFLINE_CODE &&
         holdTarget !== null;
+      // A send refused before keeps its retries so far and its place among the refused.
+      const prior = opts?.rateLimitRetries;
+      const priorRateLimit =
+        prior?.order !== undefined
+          ? { rateLimit: { ...prior, order: prior.order, resendAt: null } }
+          : {};
       if (heldForHost) {
         holdSendForHost(holdTarget, message, {
+          ...priorRateLimit,
           text,
           stableId,
           ...(agentId ? { agentId } : {}),
@@ -3648,16 +3656,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const waitsBehindHold = err instanceof QueueHeldError && holdTarget !== null;
       if (waitsBehindHold) {
         queueSeq += 1;
-        const prior = opts?.rateLimitRetries;
         queueBehindHold({
+          ...priorRateLimit,
           queueId: `q_${queueSeq}`,
           conversationId: holdTarget,
           text,
           stableId,
-          // Refused before: it keeps its retries so far and its place among the refused.
-          ...(prior?.order !== undefined
-            ? { rateLimit: { ...prior, order: prior.order, resendAt: null } }
-            : {}),
           ...(opts?.command ? { command: opts.command } : {}),
           ...(agentId ? { agentId } : {}),
           ...(files && files.length > 0 ? { files } : {}),
