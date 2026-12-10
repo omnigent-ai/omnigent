@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import * as sessionsApi from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -48,7 +49,7 @@ function renderOpenSessionPicker(paletteSettingsSource?: string) {
   return render(openSessionPicker(paletteSettingsSource));
 }
 
-function openSessionPicker(paletteSettingsSource?: string) {
+function openSessionPicker(paletteSettingsSource?: string, kind: "claude" | "acp" = "claude") {
   return (
     <CapabilitiesProvider
       info={{ ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: true } }}
@@ -63,7 +64,7 @@ function openSessionPicker(paletteSettingsSource?: string) {
           showModels
           showEffort
           effortLevels={["low", "high"]}
-          modelPickerKind="claude"
+          modelPickerKind={kind}
           supportsModelReset={false}
           codexModelOptions={OPTIONS}
           modelLabelOptions={OPTIONS}
@@ -80,6 +81,28 @@ function openSessionPicker(paletteSettingsSource?: string) {
 
 /** Markup without React's generated ids, which count every `useId` call in the tree. */
 const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+
+it("makes one best-effort ACP catalog request per settings open", async () => {
+  useChatStore.setState({ conversationId: "active" });
+  const lookup = vi.spyOn(sessionsApi, "getSessionSlim").mockRejectedValue(new Error("offline"));
+  const { rerender } = render(openSessionPicker(undefined, "acp"));
+  fireEvent.keyDown(screen.getByTestId("composer-config-gear"), { key: "ArrowDown" });
+  expect(lookup).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByTestId("composer-agent-edit"));
+  await waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
+  expect(lookup).toHaveBeenCalledWith("active", {
+    listAcpModels: true,
+    signal: expect.any(AbortSignal),
+  });
+  rerender(openSessionPicker(undefined, "acp"));
+  fireEvent.focus(window);
+  window.dispatchEvent(new Event("online"));
+  expect(lookup).toHaveBeenCalledTimes(1);
+  act(() => useChatStore.setState({ sessionModelOverride: "sonnet" }));
+  expect(lookup).toHaveBeenCalledTimes(1);
+  act(() => useChatStore.setState({ llmModel: "sonnet" }));
+  await waitFor(() => expect(lookup).toHaveBeenCalledTimes(2));
+});
 
 it("without a ⌘K source, mounts none of the settings and renders the same picker", () => {
   useChatStore.setState({ conversationId: "active", llmModel: "opus" });

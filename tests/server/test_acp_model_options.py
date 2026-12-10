@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,7 @@ def _clear_model_options_caches() -> None:
     orch._model_options_stale.clear()
     orch._model_options_inflight.clear()
     orch._pushed_model_options_cache.clear()
+    orch._acp_dynamic_options_probed.clear()
 
 
 def _conv(**overrides: object) -> Conversation:
@@ -40,6 +42,33 @@ def _conv(**overrides: object) -> Conversation:
     }
     defaults.update(overrides)
     return Conversation(**defaults)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("harness", ["grok", "jcode"])
+async def test_acp_cli_reset_restores_vendor_model(harness: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+    env = _build_spawn_env_from_spec(spec, harness, model_override="override")
+    assert env is not None
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="test",
+            model=env["HARNESS_ACP_MODEL"],
+            default_model=env["HARNESS_ACP_DEFAULT_MODEL"],
+        )
+    )
+    executor._initial_model = "vendor-default"
+    executor._active_model = "override"
+    executor._rpc = AsyncMock(return_value={"result": {}})
+    await executor._apply_model_override("session", None, explicit=True)
+    assert executor._active_model == "vendor-default"
 
 
 def test_resolve_harness_is_acp_detects_canonical_acp() -> None:
@@ -155,18 +184,22 @@ async def test_load_acp_model_options_caches_and_serves() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("curated", [(), ("only-model",)])
-async def test_load_acp_model_options_caches_empty_catalog(curated: tuple[str, ...]) -> None:
+async def test_load_acp_model_options_caches_empty_or_single_catalog(
+    curated: tuple[str, ...],
+) -> None:
     """An uncurated session does not reread configuration on every snapshot."""
     conv = _conv()
 
     with (
         patch.object(orch, "_load_agent_spec_for_session", return_value=MagicMock()) as mock_load,
         patch("omnigent.models.model_catalog.acp_curated_models", return_value=curated) as resolve,
+        patch("omnigent.models.model_catalog._acp_launch_model", return_value="only-model"),
         patch.object(orch, "_publish_model_options"),
     ):
-        assert await orch._load_acp_model_options("conv_acp", conv, MagicMock()) == []
-        assert await orch._load_acp_model_options("conv_acp", conv, MagicMock()) == []
-        assert orch._model_options_cache["conv_acp"] == []
+        for _ in range(2):
+            options = await orch._load_acp_model_options("conv_acp", conv, MagicMock())
+            assert [row["id"] for row in options] == list(curated)
+        assert orch._model_options_cache["conv_acp"] == options
         mock_load.assert_called_once()
         resolve.assert_called_once()
 
@@ -420,3 +453,304 @@ def test_load_agent_spec_for_session_reuses_only_the_bound_agent(
     assert spec is cache.load.return_value.spec
     assert store.get.call_count == store_reads
     assert cache.load.call_args.args[:2] == ("agent_1", "b://acp")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "curated", [[], [{"id": "ag-pro", "displayName": "Configured", "isDefault": False}]]
+)
+async def test_explicit_acp_list_preserves_curated_rows_across_refresh(
+    curated: list[dict],
+) -> None:
+
+    runner_calls: list[str] = []
+
+    async def fake_get(path: str, **_kwargs):
+        runner_calls.append(f"GET {path}")
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "models": [
+                {
+                    "id": "ag-pro",
+                    "displayName": "AG Pro",
+                    "isDefault": True,
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "high"},
+                    ],
+                    "defaultReasoningEffort": "low",
+                },
+                {"id": "other"},
+            ]
+        }
+        return resp
+
+    runner_client = MagicMock()
+    runner_client.get = fake_get
+
+    orch._model_options_cache["conv_dyn"] = curated
+    with (
+        patch.object(orch, "_load_acp_model_options", return_value=curated),
+        patch("omnigent.server.routes._sessions.helpers._publish_model_options") as publish,
+    ):
+        assert (
+            await orch._fetch_model_options(
+                runner_client, "conv_dyn", _conv(id="conv_dyn"), MagicMock(), harness="acp"
+            )
+            == curated
+        )
+        assert "conv_dyn" not in orch._model_options_inflight
+        assert not runner_calls
+        # The first explicit read serves existing choices while refreshing.
+        opts1 = await orch._fetch_model_options(
+            runner_client,
+            "conv_dyn",
+            _conv(id="conv_dyn"),
+            MagicMock(),
+            harness="acp",
+            list_acp_models=True,
+        )
+        assert opts1 == curated
+        task = orch._model_options_inflight.get("conv_dyn")
+        if task is not None:
+            await asyncio.gather(task)
+
+        # Second call returns the probed options without spawning another runner call.
+        opts2 = await orch._fetch_model_options(
+            runner_client,
+            "conv_dyn",
+            _conv(id="conv_dyn"),
+            MagicMock(),
+            harness="acp",
+            list_acp_models=True,
+        )
+        assert [o["id"] for o in opts2] == (["ag-pro"] if curated else ["ag-pro", "other"])
+        if curated:
+            assert opts2[0]["displayName"] == "Configured" and opts2[0]["isDefault"] is False
+        assert opts2[0]["supportedReasoningEfforts"] == [
+            {"reasoningEffort": "low"},
+            {"reasoningEffort": "high"},
+        ]
+        assert runner_calls == ["GET /v1/sessions/conv_dyn/model-options"]
+
+        # Marking stale triggers a re-probe; empty response is authoritative for ACP.
+        orch._invalidate_runner_backed_snapshot_state(
+            "conv_dyn", cancel_inflight=False, drop_model_options=False
+        )
+
+        async def empty_get(path: str, **_kwargs):
+            runner_calls.append(f"GET {path}")
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"models": []}
+            return resp
+
+        runner_client.get = empty_get
+        publish.reset_mock()
+        await orch._fetch_model_options(
+            runner_client,
+            "conv_dyn",
+            _conv(id="conv_dyn"),
+            MagicMock(),
+            harness="acp",
+            list_acp_models=True,
+        )
+        task2 = orch._model_options_inflight.get("conv_dyn")
+        if task2 is not None:
+            await asyncio.gather(task2)
+        assert orch._model_options_cache["conv_dyn"] == curated
+        publish.assert_called_once_with("conv_dyn")
+        assert "conv_dyn" in orch._acp_dynamic_options_probed
+        assert "conv_dyn" not in orch._model_options_stale
+
+
+@pytest.mark.asyncio
+async def test_persist_relay_reported_model_reads_reported_model_fallback() -> None:
+    """When terminal response omits usage.model, top-level reported_model is persisted."""
+    store = MagicMock()
+    conv = _conv(id="conv_rep")
+    conv.reported_model = None
+    store.get_conversation.return_value = conv
+
+    with patch.object(orch.session_stream, "publish") as pub_mock:
+        await orch._persist_relay_reported_model(
+            {"id": "resp_1", "status": "completed", "reported_model": "gemini-3-pro"},
+            "conv_rep",
+            store,
+        )
+
+    store.update_conversation.assert_called_once_with("conv_rep", reported_model="gemini-3-pro")
+    pub_mock.assert_called_once()
+    assert pub_mock.call_args.args[1]["model"] == "gemini-3-pro"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "transport", 502, 503, 504, "malformed"])
+async def test_acp_lookup_failure_is_single_attempt(failure: str | int) -> None:
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from omnigent.server.routes._sessions import helpers
+
+    request = AsyncMock()
+    if failure == "timeout":
+        request.side_effect = httpx.ReadTimeout("timed out")
+    elif failure == "transport":
+        request.side_effect = httpx.ConnectError("disconnected")
+    else:
+        request.return_value = httpx.Response(
+            failure if isinstance(failure, int) else 200, json=[]
+        )
+    cold_probe = AsyncMock()
+    await helpers._load_model_options(
+        MagicMock(get=request), "conv_fail", "/model-options", acp=True, on_cold=cold_probe
+    )
+    request.assert_awaited_once()
+    cold_probe.assert_not_awaited()
+    assert "conv_fail" not in orch._acp_dynamic_options_probed
+    assert "conv_fail" not in orch._model_options_cache
+    if failure in ("transport", "timeout"):
+        request.reset_mock()
+        await helpers._load_model_options(MagicMock(get=request), "conv_native", "/model-options")
+        request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("embedded", [True, False])
+async def test_sleeping_acp_session_falls_back_to_host_probe_with_raw_slug(
+    bound: bool, embedded: bool
+) -> None:
+    """Cold sessions use their routing host only for a host-defined launch."""
+
+    from omnigent.server.routes._sessions import helpers
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="antigravity",
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={
+                "harness": "acp:antigravity",
+                **(
+                    {"acp_agent": {"name": "Embedded", "command": "other-agent"}}
+                    if embedded
+                    else {}
+                ),
+            },
+        ),
+    )
+    store = MagicMock()
+    store.get.return_value = _agent_row("agent_1")
+    cache = MagicMock()
+    cache.load_spec.return_value = spec
+    cache.load.return_value.spec = spec
+    from unittest.mock import AsyncMock
+
+    runner = MagicMock(get=AsyncMock(return_value=MagicMock(status_code=204))) if bound else None
+    conv = _conv(id="conv_sleep", kind="sub_agent", parent_conversation_id="parent")
+    conversations = MagicMock()
+    conversations.get_conversation.return_value = _conv(id="parent", host_id="host_1")
+
+    host_calls: list[tuple[str, str, str]] = []
+
+    async def fake_host_load(
+        session_id: str, host_id: str, harness: str = "claude-native"
+    ) -> None:
+        host_calls.append((session_id, host_id, harness))
+
+    with (
+        patch.object(helpers, "get_agent_cache", return_value=cache),
+        patch.object(orch, "_load_acp_model_options", return_value=[]),
+        patch.object(orch, "_load_model_options_from_host", side_effect=fake_host_load),
+    ):
+        options = await orch._fetch_model_options(
+            runner,
+            "conv_sleep",
+            conv,
+            store,
+            harness="acp",
+            agent_cache=cache,
+            list_acp_models=True,
+            conversation_store=conversations,
+        )
+        assert options == []
+        task = orch._model_options_inflight.get("conv_sleep")
+        assert task is not None
+        await asyncio.gather(task)
+
+    assert host_calls == ([] if embedded else [("conv_sleep", "host_1", "acp:antigravity")])
+
+
+@pytest.mark.asyncio
+async def test_host_model_options_route_preserves_acp_slug() -> None:
+    """The host model options route keeps ``acp:<slug>``."""
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.server.routes.hosts import create_hosts_router
+
+    proxied: list[str] = []
+
+    async def fake_proxy(
+        *, host_registry: object, host_conn: object, harness: str
+    ) -> dict[str, object]:
+        proxied.append(harness)
+        return {
+            "status": "ok",
+            "models": [{"id": "ag-pro", "displayName": "AG Pro"}],
+            "routable_models": ["ag-pro"],
+        }
+
+    host_id = "host_0123456789abcdef0123456789abcdef"
+    host_store = MagicMock()
+    host_store.get_host.return_value = SimpleNamespace(host_id=host_id, user_id=None)
+    host_registry = MagicMock()
+    host_registry.get.return_value = SimpleNamespace(
+        hello=SimpleNamespace(version="0.99.0"),
+        capabilities=["harness-setup"],
+    )
+
+    agent_store = MagicMock()
+    agent_store.get.return_value = _agent_row("agent")
+    agent_cache = _acp_cache()
+    agent_cache.load_spec.return_value.executor.config["harness"] = "acp:antigravity"
+    app = FastAPI()
+    app.include_router(
+        create_hosts_router(
+            host_store=host_store,
+            host_registry=host_registry,
+            conversation_store=MagicMock(),
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        ),
+        prefix="/v1",
+    )
+
+    with patch("omnigent.server.routes.hosts._proxy_model_options", side_effect=fake_proxy):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get(f"/v1/hosts/{host_id}/harnesses/acp:antigravity/model-options")
+            scoped = f"/v1/hosts/{host_id}/agents/agent/harnesses"
+            mismatch = await client.get(f"{scoped}/acp:other/model-options")
+            assert mismatch.status_code == 409
+            with (
+                patch(
+                    "omnigent.models.model_catalog.acp_curated_models",
+                    return_value=("second", "first"),
+                ),
+                patch("omnigent.models.model_catalog._acp_launch_model", return_value="second"),
+            ):
+                restricted = await client.get(f"{scoped}/acp:antigravity/model-options")
+            assert restricted.json()["models"] == [
+                {"id": "second", "displayName": "second", "isDefault": True},
+                {"id": "first", "displayName": "first", "isDefault": False},
+            ]
+
+    assert resp.status_code == 200, resp.text
+    assert proxied == ["acp:antigravity"]
+    assert resp.json()["models"] == [{"id": "ag-pro", "displayName": "AG Pro"}]

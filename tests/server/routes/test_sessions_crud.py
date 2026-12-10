@@ -1915,3 +1915,106 @@ async def test_patch_rejects_forged_server_owned_labels(
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conv is not None
     assert label_key not in conv.labels
+
+
+@pytest.mark.parametrize(
+    "reject_effort,runner_status", [(False, 400), (True, 400), (False, 502), (False, 504)]
+)
+async def test_patch_acp_model_change_rolls_back_on_runner_rejection(
+    client: httpx.AsyncClient, db_uri: str, reject_effort: bool, runner_status: int
+) -> None:
+    """A rejected live ACP change restores the unapplied preference without a success note."""
+    import json
+
+    from omnigent.server.routes._sessions import helpers, orchestration
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    agent_id = generate_agent_id()
+    agent_store.create(agent_id, name="acp-reject-agent", bundle_location="test:///bundle")
+    conv = conv_store.create_conversation(agent_id=agent_id)
+    conv_store.replace_runner_id(conv.id, "runner-1")
+    conv_store.update_conversation(
+        conv.id,
+        harness_override="acp",
+        model_override="good-model",
+    )
+
+    acp_spec = AgentSpec(
+        spec_version=1,
+        name="acp-reject-agent",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "acp"}),
+    )
+    rejected = helpers._RunnerForwardResult(
+        status_code=runner_status,
+        body=json.dumps({"error": "session_settings_rejected", "detail": "model rejected by ACP"})
+        if runner_status == 400
+        else "",
+    )
+    with (
+        patch.object(orchestration, "_load_agent_spec_for_session", return_value=acp_spec),
+        patch.object(routes_core, "_persist_model_change_note") as persist_note,
+        patch.object(
+            routes_core,
+            "_forward_session_change_to_runner",
+            new=AsyncMock(
+                side_effect=(
+                    [helpers._RunnerForwardResult(status_code=204, body=""), rejected]
+                    if reject_effort
+                    else [rejected]
+                )
+            ),
+        ) as forward,
+    ):
+        response = await client.patch(
+            f"/v1/sessions/{conv.id}",
+            json={
+                "model_override": "new-model",
+                **({"reasoning_effort": "high"} if runner_status == 400 else {}),
+            },
+        )
+
+    assert response.status_code == (400 if runner_status == 400 else 503), response.text
+    assert (
+        "model rejected by ACP" if runner_status == 400 else "did not confirm"
+    ) in response.text
+    persist_note.assert_not_called()
+    after = conv_store.get_conversation(conv.id)
+    assert after is not None
+    assert [call.args[2]["type"] for call in forward.await_args_list] == (
+        ["model_change", "effort_change"] if reject_effort else ["model_change"]
+    )
+    assert after.model_override == ("new-model" if reject_effort else "good-model")
+    assert after.reasoning_effort is None
+
+    if reject_effort:
+        conv_store.update_conversation(conv.id, reasoning_effort="high")
+        with (
+            patch.object(
+                routes_core,
+                "_forward_session_change_to_runner",
+                new=AsyncMock(
+                    side_effect=[
+                        helpers._RunnerForwardResult(status_code=504, body=""),
+                        helpers._RunnerForwardResult(
+                            status_code=200, body=json.dumps({"acp_active_effort": "low"})
+                        ),
+                    ]
+                ),
+            ) as reset,
+            patch.object(orchestration, "_load_agent_spec_for_session", return_value=acp_spec),
+        ):
+            url = f"/v1/sessions/{conv.id}"
+            failed = await client.patch(url, json={"reasoning_effort": "default"})
+            assert failed.status_code == 503
+            after_failure = conv_store.get_conversation(conv.id)
+            assert after_failure is not None and after_failure.reasoning_effort == "high"
+            confirmed = await client.patch(url, json={"reasoning_effort": "default"})
+            assert confirmed.is_success
+            after_reset = conv_store.get_conversation(conv.id)
+            assert after_reset is not None and after_reset.reasoning_effort is None
+            assert [call.args[2] for call in reset.await_args_list] == [
+                {"type": "effort_change", "effort": None}
+            ] * 2

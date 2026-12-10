@@ -5505,6 +5505,7 @@ describe("chatStore — session configuration scope", () => {
   );
 
   interface SnapshotOverrides {
+    harness?: string;
     labels?: Record<string, string>;
     reasoning_effort?: string | null;
     model_override?: string | null;
@@ -5526,6 +5527,7 @@ describe("chatStore — session configuration scope", () => {
           created_at: 0,
           items: [],
           labels: overrides.labels ?? {},
+          harness: overrides.harness,
           reasoning_effort: overrides.reasoning_effort ?? null,
           model_override: overrides.model_override ?? null,
           cost_control_mode_override: overrides.cost_control_mode_override ?? null,
@@ -6090,6 +6092,40 @@ describe("chatStore — session configuration scope", () => {
 
     expect(patchCallsFor("conv_custom")).toEqual([]);
     expect(useChatStore.getState().sessionReasoningEffort).toBeNull();
+  });
+
+  it("shows the effort acknowledged by an ACP agent", async () => {
+    seedSession("conv_acp_clamp", []);
+    withSnapshot("conv_acp_clamp", { harness: "acp" });
+    await useChatStore.getState().switchTo("conv_acp_clamp");
+    const serve = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) =>
+      init?.method === "PATCH"
+        ? mockResponse({ id: "conv_acp_clamp", reasoning_effort: "medium" })
+        : serve(input, init),
+    );
+    await useChatStore.getState().setEffort("high");
+    expect(patchCallsFor("conv_acp_clamp")).toEqual([{ reasoning_effort: "high" }]);
+    expect(useChatStore.getState().sessionReasoningEffort).toBe("medium");
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let patches = 0;
+    fetchMock.mockImplementation(async (input, init) => {
+      if (init?.method !== "PATCH") return serve(input, init);
+      if (++patches === 1) {
+        await gate;
+        return mockResponse({ id: "conv_acp_clamp", reasoning_effort: "medium" });
+      }
+      return mockResponse({ id: "conv_acp_clamp", reasoning_effort: "high" });
+    });
+    const older = useChatStore.getState().setEffort("high");
+    await vi.waitFor(() => expect(patches).toBe(1));
+    await useChatStore.getState().setEffort("high");
+    release();
+    await older;
+    expect(useChatStore.getState().sessionReasoningEffort).toBe("high");
   });
 
   it("PATCHes effort on an active claude-native session", async () => {
