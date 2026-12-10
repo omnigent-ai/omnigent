@@ -13,6 +13,7 @@
 
 import { useEffect, useRef } from "react";
 
+import { COMPOSER_INPUT_ATTRIBUTE } from "@/components/composer/engine/composerInput";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { isNativeShell } from "@/lib/nativeBridge";
 import { matchesShortcut } from "@/lib/shortcuts/registry";
@@ -24,8 +25,8 @@ export interface SidebarToggleHandlers {
   onToggleRight?: () => void;
 }
 
-// Rich-text editors keep ⌘B for Bold.
-const RICH_TEXT_SELECTOR = "[contenteditable]:not([contenteditable='false'])";
+// Rich-text editors keep ⌘B for Bold; the chat composer's input is plain text and binds none.
+const RICH_TEXT_SELECTOR = `[contenteditable]:not([contenteditable='false']):not([${COMPOSER_INPUT_ATTRIBUTE}])`;
 
 /** The sidebar a keydown toggles, or null when it isn't a sidebar chord here. */
 export function sidebarToggleSide(
