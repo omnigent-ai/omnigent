@@ -19,6 +19,8 @@ import { isEndStage } from "@/lib/factoryStages";
 import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
+import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
+import { FactorySessionDefaults } from "./FactorySessionDefaults";
 
 export type RulesSectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
 
@@ -462,7 +464,7 @@ export function FactoryRulesOverview({
             <div className="min-w-0 flex-1">
               <h4 className="font-medium">Session defaults</h4>
               <p className="text-muted-foreground">
-                Host, working directory, worktree and agent for new sessions.
+                Host, working directory, worktree, agent, model and effort for new sessions.
               </p>
             </div>
             {onSettings && (
@@ -471,10 +473,31 @@ export function FactoryRulesOverview({
               </Button>
             )}
           </div>
-          {!onSettings && (
+          {!onSettings && manage && selected === "advanced" && (
+            <FactorySessionDefaults projectId={projectId} enabled={active} />
+          )}
+          {!onSettings && !manage && (
             <p className="text-muted-foreground">
-              Only the project owner can edit session defaults.
+              Session defaults are read-only. Managers can change model and effort; only the owner
+              can change where and what runs as them.
             </p>
+          )}
+          {settings.max_concurrent_helpers !== undefined && (
+            <div className="space-y-3 border-t border-border/60 pt-3">
+              <h4 className="font-medium">Helpers per role</h4>
+              {manage ? (
+                <FactoryHelperLimitField
+                  key={settings.max_concurrent_helpers}
+                  projectId={projectId}
+                  limit={settings.max_concurrent_helpers}
+                />
+              ) : (
+                <p className="text-muted-foreground">
+                  Roles are asked to run at most {settings.max_concurrent_helpers} helper sessions
+                  at once. Managers can change this.
+                </p>
+              )}
+            </div>
           )}
         </Section>
       </div>

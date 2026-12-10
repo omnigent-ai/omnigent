@@ -572,6 +572,7 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_session_list",
         "sys_session_get_history",
         "sys_session_get_info",
+        "sys_session_compact",
         "sys_session_rename",
         "sys_session_message",
         "sys_project_list",
@@ -1016,6 +1017,7 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
         app = create_runner_app(
             resource_registry=_StubResourceRegistry(tmp_path),
             server_client=_FakeApClient(),  # type: ignore[arg-type]  # duck-typed for test
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
@@ -1065,6 +1067,62 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
         )
         # The Omnigent response's text content must be parsed back to a dict.
         assert result == {"items": []}, f"Expected parsed Omnigent response dict, got {result!r}."
+
+        # A native request retains its cancellation generation through policy approval.
+        entered, finish_policy = asyncio.Event(), asyncio.Event()
+
+        class PausedPolicyProxy:
+            def __init__(self, *_args: Any, compaction_admission_guard: Any, **_kwargs: Any):
+                self.guard = compaction_admission_guard
+
+            async def call_tool(self, *_args: Any) -> str:
+                entered.set()
+                await finish_policy.wait()
+                return json.dumps({"origin_valid": self.guard()})
+
+        monkeypatch.setattr("omnigent.runner.app.ProxyMcpManager", PausedPolicyProxy)
+        from fastapi.responses import Response
+
+        monkeypatch.setattr(
+            "omnigent.runner.app.NativeInterruptRunner.interrupt",
+            AsyncMock(return_value=Response(status_code=204)),
+        )
+        old_call = asyncio.create_task(executor("sys_session_compact", {}))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+                stopped = await c.post(
+                    f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+                )
+                assert stopped.status_code == 204, stopped.text
+            finish_policy.set()
+            assert await asyncio.wait_for(old_call, timeout=2) == {"origin_valid": False}
+            # Policy replies from the stopped turn stay invalid after new input binds.
+            app.state.interrupted_sessions.add(session_id)
+            assert await executor("sys_session_compact", {}) == {"origin_valid": False}
+            entered.clear()
+            finish_policy.clear()
+            stopping_call = asyncio.create_task(executor("sys_session_compact", {}))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
+                    followed = await c.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "message",
+                            "content": [{"type": "input_text", "text": "next turn"}],
+                        },
+                    )
+                    assert followed.status_code == 202, followed.text
+                finish_policy.set()
+                assert await asyncio.wait_for(stopping_call, timeout=2) == {"origin_valid": False}
+                assert await executor("sys_session_compact", {}) == {"origin_valid": True}
+            finally:
+                finish_policy.set()
+                await asyncio.gather(stopping_call, return_exceptions=True)
+        finally:
+            finish_policy.set()
+            await asyncio.gather(old_call, return_exceptions=True)
     finally:
         shutil.rmtree(bridge_dir, ignore_errors=True)
 

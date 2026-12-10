@@ -162,6 +162,7 @@ import { useListStackNesting } from "./useListStackNesting";
 import { type PullRequestEntryOwners, useRegisterListedEntries } from "./pullRequestEntryOwners";
 import { usePullRequestListPageView } from "./usePullRequestListPageView";
 import { useListGroupsTop } from "./useListGroupsTop";
+import { usePullRequestRowReadAhead } from "./usePullRequestRowReadAhead";
 import { SUB_AGENT_LIST_CAP } from "@/hooks/useSessionDescendants";
 import {
   useIncludeSubAgentPullRequests,
@@ -545,6 +546,34 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
       shownAncestor(anchorUrl, navigable, placementOf) !== undefined;
     if (anchorFolded) setAnchorUrl(activeRow);
   }, [activeRow, activeUrl, anchorUrl, navigable, placementOf]);
+  // Resting on a row, by pointer or keyboard, reads its Changes ahead, so opening it shows them.
+  const rowReadAhead = usePullRequestRowReadAhead({
+    conversationId,
+    entryFor: (url) => entriesByUrl.get(url),
+    ownRow: (url) => !props.sessionSources?.get(url)?.session,
+    hostAvailable: active && !props.hostOffline && !sandboxAsleep,
+  });
+  const pointerRow = useRef<string | null>(null);
+  const restPointerOn = (url: string | null) => {
+    const before = pointerRow.current;
+    if (before === url) return;
+    pointerRow.current = url;
+    if (before) rowReadAhead?.pointerLeave(before);
+    if (url) rowReadAhead?.pointerEnter(url);
+  };
+  // Read-ahead coming back, e.g. the host reconnecting, picks up a pointer still on its row.
+  useEffect(() => {
+    if (rowReadAhead && pointerRow.current) rowReadAhead.pointerEnter(pointerRow.current);
+  }, [rowReadAhead]);
+  // The keyboard rests on the active row only while the list has focus.
+  const keyboardRestOn = useCallback(
+    (url: string | undefined) => {
+      const list = listRef.current;
+      rowReadAhead?.focus(list && list.contains(document.activeElement) ? (url ?? null) : null);
+    },
+    [rowReadAhead],
+  );
+  useEffect(() => keyboardRestOn(activeRow), [activeRow, keyboardRestOn]);
   const idBase = useId();
   const rowDomId = useCallback(
     (url: string) => `${idBase}-row-${urls.indexOf(url)}`,
@@ -1792,7 +1821,13 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
             }
             tabIndex={0}
             style={{ "--pr-list-number-chars": numberChars } as CSSProperties}
+            onBlur={(event) => {
+              if (!listRef.current?.contains(event.relatedTarget as Node | null)) {
+                rowReadAhead?.focus(null);
+              }
+            }}
             onFocus={(event) => {
+              keyboardRestOn(activeRow);
               const requested = requestedActive.current;
               requestedActive.current = null;
               if (event.target === listRef.current && !activeRow && !requested && navigable[0]) {
@@ -1837,7 +1872,15 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
                 </button>
               </div>
             )}
-            <div ref={groupsRef}>
+            <div
+              ref={groupsRef}
+              onPointerOver={(event) => {
+                if (event.pointerType === "touch") return;
+                const row = (event.target as Element).closest?.("[data-pull-request-row]");
+                restPointerOn(row?.getAttribute("data-pull-request-row") ?? null);
+              }}
+              onPointerLeave={() => restPointerOn(null)}
+            >
               {windowed && windowed.before > 0 && <ListSpacer height={windowed.before} />}
               {groupFacts.map(({ group, isCollapsed, removable, actions, header, ...removal }) => {
                 // A windowed list draws only the groups near the viewport, and only their rows there.

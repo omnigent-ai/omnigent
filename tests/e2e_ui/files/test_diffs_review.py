@@ -30,6 +30,7 @@ from tests.e2e_ui.files._diffs_review import (
 )
 from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
+    _pick_comparison,
     git_session,  # noqa: F401 — shared real-host fixture
 )
 
@@ -323,8 +324,9 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
     tmp_path: Path,
 ) -> None:
-    """A file header copies its path, marks the file viewed across reloads, as the ring that
-    leads the toolbar counts, and its collapsed context opens in place."""
+    """A file header copies its path, marks the file viewed across reloads, as the ring after
+    the toolbar's filters counts, its collapsed context opens in place, and the filter menu
+    hides the viewed file."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), _MODULES)
     page.context.grant_permissions(["clipboard-read", "clipboard-write"])
@@ -335,9 +337,12 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     expect(page.get_by_text("Copied path")).to_be_visible()
     assert page.evaluate("navigator.clipboard.readText()").endswith("src/mod1.py")
 
-    # The toolbar's first item, its file count, is a ring of the files marked viewed.
+    # The toolbar leads with its filters; the file count after them is a ring of the files viewed.
     toolbar = review.get_by_role("toolbar", name="Diff review")
-    expect(toolbar.locator(":scope > :first-child")).to_have_attribute(
+    expect(toolbar.locator(":scope > :first-child")).to_have_accessible_name(
+        "Filter changed files"
+    )
+    expect(toolbar.locator('[data-slot="separator"] + *')).to_have_attribute(
         "data-testid", "diff-review-file-count"
     )
     viewed_count = toolbar.get_by_test_id("diff-review-file-count").get_by_role("progressbar")
@@ -364,6 +369,17 @@ def test_file_headers_copy_the_path_mark_it_viewed_and_expand_context(
     expect(review.get_by_text("old 0 0", exact=True)).to_have_count(0)
     review.get_by_text(re.compile(r"^\d+ unmodified lines$")).first.click()
     expect(review.get_by_text("old 0 0", exact=True)).to_be_visible()
+
+    # Show viewed files, on by default, hides the viewed file once turned off.
+    toolbar.get_by_role("button", name="Filter changed files").click()
+    show_viewed = page.get_by_role("menuitemcheckbox", name=re.compile(r"^Show viewed files"))
+    expect(show_viewed).to_be_checked()
+    show_viewed.click()
+    page.keyboard.press("Escape")
+    expect(file_header(review, "src/mod1.py")).to_have_count(0)
+    expect(review.get_by_test_id("diff-review-file-count")).to_contain_text(
+        f"1 / {len(_MODULES)} viewed · {len(_MODULES) - 1} shown"
+    )
 
 
 def test_the_review_follows_the_file_a_person_is_looking_at(
@@ -530,11 +546,15 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
         _expect_fits(header)
     assert reached[0] == "tabs" and reached[-1] == "picker", reached
 
-    # At the narrowest, the toolbar's view options are in its menu.
+    # At the narrowest, the toolbar's view toggles are in its menu, its settings in Diff options.
     toolbar.get_by_role("button", name="More view options").click()
     menu = page.get_by_role("menu")
-    for label in ("Skip test files", "Hide whitespace changes", "Collapse all files"):
+    for label in ("Skip test files", "Collapse all files"):
         expect(menu.get_by_role("menuitem", name=label)).to_be_visible()
+    page.keyboard.press("Escape")
+    toolbar.get_by_role("button", name="Diff options").click()
+    options = page.get_by_role("dialog", name="Diff options")
+    expect(options.get_by_role("switch", name="Hide whitespace changes")).to_be_visible()
     page.keyboard.press("Escape")
 
     # The review's commands go from ⌘K while the rail is hidden, and come back with it.
@@ -605,6 +625,49 @@ def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
     expect(review.get_by_text("export const value0_5000 = 'large';")).to_be_in_viewport(
         timeout=30_000
     )
+
+
+# Enough files that loading every one ahead of the last takes tens of seconds on a real host.
+_SCROLLED_FILE_COUNT = 1_500
+
+
+def _scrolled_file(index: int) -> str:
+    return f"src/scroll/File{index:04}.ts"
+
+
+def test_files_scrolled_to_in_a_large_review_load_before_the_ones_above_them(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Wheeling quickly to the end of 1,500 changed files shows the files on screen within
+    seconds, though most files above them haven't loaded yet."""
+    base_url, session_id = git_session
+    files = {
+        _scrolled_file(index): ("", f"export const value{index} = 'scrolled';\n")
+        for index in range(_SCROLLED_FILE_COUNT)
+    }
+    commit_then_edit(_repository(tmp_path), files)
+    sidebar, review = open_diffs(page, base_url, session_id)
+    _pick_comparison(page, sidebar, "All branch changes")
+    last = _SCROLLED_FILE_COUNT - 1
+    last_header = file_header(review, _scrolled_file(last))
+    expect(file_header(review, _scrolled_file(0))).to_be_visible(timeout=60_000)
+
+    scroller = review.locator(".diff-review-scroll")
+    scroller.hover()
+    for _ in range(200):
+        if _in_view(last_header, scroller):
+            break
+        page.mouse.wheel(0, 4_000)
+        page.wait_for_timeout(20)
+    expect(last_header).to_be_in_viewport()
+
+    # The files on screen load next: long before every file above them could.
+    for index in (last, last - 3):
+        expect(review.get_by_text(f"export const value{index} = 'scrolled';")).to_be_visible(
+            timeout=10_000
+        )
 
 
 # The rich diff's look, read from the rendered page: an added section's bar and tint, a changed

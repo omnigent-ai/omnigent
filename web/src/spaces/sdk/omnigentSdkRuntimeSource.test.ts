@@ -781,6 +781,48 @@ describe("omnigent SDK runtime", () => {
       await expect(replaced).rejects.toMatchObject({ code: "CANCELLED" });
     });
 
+    it.each([
+      { label: "no page", page: undefined },
+      { label: "an empty page", page: {} },
+      { label: "an undefined cursor", page: { cursor: undefined } },
+      { label: "a null cursor", page: { cursor: null } },
+    ])("loads the first page when list gets $label", async ({ page }) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      const cards = client.data.collection("cards");
+
+      // The call is cancelled and awaited, so it does not outlive the test.
+      const controller = new AbortController();
+      const listed = cards.list(page, { signal: controller.signal });
+      const sent = lastFrameMessage(hostPort) as {
+        method?: unknown;
+        params?: Record<string, unknown>;
+      };
+      expect(sent.method).toBe("data.v1.list");
+      expect(sent.params).toMatchObject({ collection: "cards" });
+      expect(Object.hasOwn(sent.params ?? {}, "cursor")).toBe(false);
+      controller.abort();
+      await expect(listed).rejects.toMatchObject({ code: "CANCELLED" });
+    });
+
+    it.each([
+      { label: "an empty string", cursor: "" },
+      { label: "a number", cursor: 7 },
+      { label: "a cursor longer than 4096 characters", cursor: "c".repeat(4097) },
+    ])("rejects $label as the cursor before sending", async ({ cursor }) => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      const cards = client.data.collection("cards");
+      const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+      // The invalid value does not typecheck; uploaded apps call the SDK untyped anyway.
+      await expect(callUntyped(cards.list, cards, [{ cursor }])).rejects.toMatchObject({
+        code: "INVALID_ARGUMENT",
+        message: "cursor must be a non-empty string of at most 4096 characters",
+      });
+      expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+    });
+
     describe("with fake timers", () => {
       beforeEach(() => {
         vi.useFakeTimers();
@@ -1366,6 +1408,96 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1);
         expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(2);
+      });
+
+      it("sends no poll while Omnigent keeps the page off screen, and polls at once when it shows", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Long past the change check, the safety read and every backoff.
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        // Waiting is not failing: the watch still shows what it last read.
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsOn(hostPort, sentBefore).map(methodOf)).toContain("data.v1.changes");
+        // The feed carries on from there at its usual pace.
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: true,
+          result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+      });
+
+      it("checks at once when the page shows again after a short time off screen", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const item = { id: "a1", status: "pending", reason: null, action: "run", params: {} };
+        const progress = client.agent.watch(() => undefined, { intervalMs: 30_000 });
+        respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [item] } });
+        await vi.advanceTimersByTimeAsync(0);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        // Off screen for a second: the next change check and progress read are still to come.
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Both ask now, rather than waiting out the times they were set before the page left.
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).sort()).toEqual([
+          "agent.v1.progress",
+          "data.v1.changes",
+        ]);
+        progress.dispose();
+      });
+
+      it("asks again, without failing, for a poll Omnigent turned away as the page left the screen", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // The next change check is on its way when the page is taken off screen.
+        await vi.advanceTimersByTimeAsync(3_000);
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "This space is not on screen." },
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks);
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+        expect(seen.at(-1)?.status).toBe("live");
+      });
+
+      it("drops a waiting poll whose watch was disposed while the page was off screen", async () => {
+        const watch = client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const sentBefore = requestsOn(hostPort, 0).length;
+        watch.dispose();
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).filter(Boolean)).toEqual([]);
       });
     });
 

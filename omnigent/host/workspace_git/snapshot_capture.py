@@ -87,6 +87,8 @@ class WorkingCopySnapshot:
     :param index_state: The checkout's index state when the capture started.
     :param nested_repositories: Untracked repositories inside the checkout, relative to its
         top level; a listing of a folder holding one refuses, as the live listing does.
+    :param skipped_paths: Those files' paths from the top level, up to
+        :data:`MAX_SKIPPED_PATHS` of them.
     """
 
     head: str
@@ -95,6 +97,17 @@ class WorkingCopySnapshot:
     skipped_files: int
     index_state: tuple[int, ...] | None
     nested_repositories: tuple[str, ...] = ()
+    skipped_paths: tuple[str, ...] = ()
+
+    def skipped_under(self, prefix: str) -> int:
+        """The files left out under ``prefix``, a folder ending in ``/``, or ``""`` for all.
+
+        A file whose path wasn't kept could be anywhere, so it counts for every folder.
+        """
+        if not prefix:
+            return self.skipped_files
+        unnamed = self.skipped_files - len(self.skipped_paths)
+        return unnamed + sum(path.startswith(prefix) for path in self.skipped_paths)
 
 
 @dataclass(frozen=True)
@@ -104,12 +117,14 @@ class CapturePaths:
     :param added: Paths on disk as a file, symlink or repository, to record.
     :param removed: Every other listed path, whose entry HEAD may have.
     :param skipped: Changed files the limits left out, or that couldn't be read.
+    :param skipped_paths: Their paths, up to :data:`MAX_SKIPPED_PATHS`.
     """
 
     added: list[bytes]
     removed: list[bytes]
     skipped: int
     nested_repositories: tuple[str, ...] = ()
+    skipped_paths: list[bytes] = field(default_factory=list)
 
 
 def capture_paths(
@@ -131,6 +146,7 @@ def capture_paths(
     max_capture_paths = MAX_CAPTURE_PATHS
     added: list[bytes] = []
     removed: list[bytes] = []
+    skipped_paths: list[bytes] = []
     skipped = 0
     total = 0
     records = status_output.split(b"\0")
@@ -146,6 +162,7 @@ def capture_paths(
             continue
         if len(added) + len(removed) >= max_capture_paths:
             skipped += 1
+            _keep_skipped(skipped_paths, path)
             continue
         relative = os.fsdecode(path)
         found = lstat_beneath(top_level, relative)
@@ -166,10 +183,22 @@ def capture_paths(
             or not os.access(top_level / relative, os.R_OK)
         ):
             skipped += 1  # over a limit, or unreadable, which would fail the whole add
+            _keep_skipped(skipped_paths, path)
         else:
             total += found.st_size
             added.append(path)
-    return CapturePaths(added, removed, skipped, tuple(nested))
+    return CapturePaths(
+        added, removed, skipped, nested_repositories=tuple(nested), skipped_paths=skipped_paths
+    )
+
+
+# Paths a capture names among those it left out; past this they're only counted.
+MAX_SKIPPED_PATHS = 10_000
+
+
+def _keep_skipped(kept: list[bytes], path: bytes) -> None:
+    if len(kept) < MAX_SKIPPED_PATHS:
+        kept.append(path)
 
 
 def _index_state(git_directory: Path) -> tuple[int, ...] | None:
@@ -267,7 +296,8 @@ async def _write_index(
     await _update_index(store, ["--add", "--remove", "--replace"], paths.added, refused, deadline)
     if refused:
         _logger.info("Git refused %d paths of a working-copy capture", len(refused))
-    return dataclasses.replace(paths, skipped=paths.skipped + len(refused))
+    kept = paths.skipped_paths + refused[: max(MAX_SKIPPED_PATHS - len(paths.skipped_paths), 0)]
+    return dataclasses.replace(paths, skipped=paths.skipped + len(refused), skipped_paths=kept)
 
 
 class HeadMoved(Exception):
@@ -373,6 +403,7 @@ async def capture(
         commit=commit,
         captured_at=time.time(),
         skipped_files=paths.skipped + (1 if status.overflowed else 0),
+        skipped_paths=tuple(os.fsdecode(path) for path in paths.skipped_paths),
         index_state=index_state,
         nested_repositories=paths.nested_repositories,
     )

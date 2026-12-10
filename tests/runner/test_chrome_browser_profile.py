@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -108,8 +109,10 @@ def test_an_empty_or_missing_setting_turns_the_feature_off(raw: str | None) -> N
     ],
 )
 def test_an_invalid_setting_turns_the_feature_off_with_one_warning(
-    raw: str, caplog: pytest.LogCaptureFixture
+    raw: str, caplog: pytest.LogCaptureFixture, restore_recursion_limit: None
 ) -> None:
+    # CEL raises the process-wide limit; the nested regex needs Python's default limit.
+    sys.setrecursionlimit(1000)
     with caplog.at_level(logging.WARNING, logger="omnigent.runner.chrome_browser_profile"):
         assert parse_profile_setup(raw) is None
         assert parse_profile_setup(raw) is None

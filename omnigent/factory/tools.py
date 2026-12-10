@@ -37,6 +37,7 @@ from omnigent.factory import file_comments, file_folders, files, identities, tic
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
+from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
@@ -308,6 +309,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         "project_id": project.id,
         "name": project.name,
         "mandate": mandate if isinstance(mandate, str) else "",
+        MAX_CONCURRENT_HELPERS_SETTING: max_concurrent_helpers(settings),
         "stages": project_stages(settings).view(),
         "identity": (
             {
@@ -481,8 +483,8 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "project_get",
         "Read this project's mandate, its ordered stages with the end stages (done or "
-        "cancelled) last, and the identity this session works as with its "
-        "project-specific instructions. Re-read it when they may have "
+        "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
+        "works as with its project-specific instructions. Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,

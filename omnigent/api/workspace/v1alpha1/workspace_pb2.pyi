@@ -75,6 +75,26 @@ class ComparisonField(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     COMPARISON_FIELD_HEAD: _ClassVar[ComparisonField]
     COMPARISON_FIELD_BOTH: _ClassVar[ComparisonField]
 
+class CapturePhase(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CAPTURE_PHASE_UNSPECIFIED: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_QUEUED: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_READING_HEAD: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_SCANNING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_RECORDING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_PUBLISHING: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_DONE: _ClassVar[CapturePhase]
+    CAPTURE_PHASE_FAILED: _ClassVar[CapturePhase]
+
+class CaptureProblem(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    CAPTURE_PROBLEM_UNSPECIFIED: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_UNAVAILABLE: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_TIMED_OUT: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_GIT_FAILED: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_NOT_A_REPOSITORY: _ClassVar[CaptureProblem]
+    CAPTURE_PROBLEM_BUSY: _ClassVar[CaptureProblem]
+
 class ChangeStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     CHANGE_STATUS_UNSPECIFIED: _ClassVar[ChangeStatus]
@@ -165,6 +185,20 @@ COMPARISON_FIELD_UNSPECIFIED: ComparisonField
 COMPARISON_FIELD_BASE: ComparisonField
 COMPARISON_FIELD_HEAD: ComparisonField
 COMPARISON_FIELD_BOTH: ComparisonField
+CAPTURE_PHASE_UNSPECIFIED: CapturePhase
+CAPTURE_PHASE_QUEUED: CapturePhase
+CAPTURE_PHASE_READING_HEAD: CapturePhase
+CAPTURE_PHASE_SCANNING: CapturePhase
+CAPTURE_PHASE_RECORDING: CapturePhase
+CAPTURE_PHASE_PUBLISHING: CapturePhase
+CAPTURE_PHASE_DONE: CapturePhase
+CAPTURE_PHASE_FAILED: CapturePhase
+CAPTURE_PROBLEM_UNSPECIFIED: CaptureProblem
+CAPTURE_PROBLEM_UNAVAILABLE: CaptureProblem
+CAPTURE_PROBLEM_TIMED_OUT: CaptureProblem
+CAPTURE_PROBLEM_GIT_FAILED: CaptureProblem
+CAPTURE_PROBLEM_NOT_A_REPOSITORY: CaptureProblem
+CAPTURE_PROBLEM_BUSY: CaptureProblem
 CHANGE_STATUS_UNSPECIFIED: ChangeStatus
 CHANGE_STATUS_ADDED: ChangeStatus
 CHANGE_STATUS_MODIFIED: ChangeStatus
@@ -463,6 +497,34 @@ class WorkingCopySnapshot(_message.Message):
     capturing: bool
     skipped_files: int
     def __init__(self, commit: _Optional[str] = ..., captured_at_unix: _Optional[int] = ..., capturing: _Optional[bool] = ..., skipped_files: _Optional[int] = ...) -> None: ...
+
+class CaptureWorkingCopyRequest(_message.Message):
+    __slots__ = ("repository",)
+    REPOSITORY_FIELD_NUMBER: _ClassVar[int]
+    repository: str
+    def __init__(self, repository: _Optional[str] = ...) -> None: ...
+
+class CaptureWorkingCopyResponse(_message.Message):
+    __slots__ = ("capture_id", "phase", "joined", "started_at", "snapshot", "problem", "reused", "still_running", "retry_at")
+    CAPTURE_ID_FIELD_NUMBER: _ClassVar[int]
+    PHASE_FIELD_NUMBER: _ClassVar[int]
+    JOINED_FIELD_NUMBER: _ClassVar[int]
+    STARTED_AT_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    PROBLEM_FIELD_NUMBER: _ClassVar[int]
+    REUSED_FIELD_NUMBER: _ClassVar[int]
+    STILL_RUNNING_FIELD_NUMBER: _ClassVar[int]
+    RETRY_AT_FIELD_NUMBER: _ClassVar[int]
+    capture_id: str
+    phase: CapturePhase
+    joined: bool
+    started_at: _timestamp_pb2.Timestamp
+    snapshot: WorkingCopySnapshot
+    problem: CaptureProblem
+    reused: bool
+    still_running: bool
+    retry_at: _timestamp_pb2.Timestamp
+    def __init__(self, capture_id: _Optional[str] = ..., phase: _Optional[_Union[CapturePhase, str]] = ..., joined: _Optional[bool] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., snapshot: _Optional[_Union[WorkingCopySnapshot, _Mapping]] = ..., problem: _Optional[_Union[CaptureProblem, str]] = ..., reused: _Optional[bool] = ..., still_running: _Optional[bool] = ..., retry_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ResolveWorkingCopyBaseRequest(_message.Message):
     __slots__ = ("comparison", "repository")
