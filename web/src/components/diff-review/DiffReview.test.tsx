@@ -1007,8 +1007,17 @@ describe("DiffReview source layer", () => {
     const hovered = () => ({ lineNumber: 4, side: "deletions" });
     recorded().renderGutterUtility!(hovered, diffItem());
     expect(renderGutterUtility).toHaveBeenCalledWith(hovered, PATH);
-    render(<TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>);
-    expect(screen.getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    // The extras end the title, before the library's line counts, so those line up across files.
+    const header = render(
+      <TooltipProvider>{recorded().renderHeaderFilenameSuffix!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(header.container).getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    header.unmount();
+    const metadata = render(
+      <TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(metadata.container).queryByText(`extras for ${PATH}`)).toBeNull();
+    metadata.unmount();
     expect(screen.getByRole("button", { name: "Next conversation" })).toBeInTheDocument();
     expect(screen.getByText("Earlier conversations")).toBeInTheDocument();
     // The source's footer comes before the end space, so it stays reachable.
