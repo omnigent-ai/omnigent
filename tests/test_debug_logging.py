@@ -209,7 +209,7 @@ class _RecordingMintClient:
     def __init__(self) -> None:
         self.auth: list[object] = []
 
-    def post(self, _url: str, **kwargs: object) -> httpx.Response:
+    def post(self, url: str, **kwargs: object) -> httpx.Response:
         self.auth.append(kwargs["auth"])
         return httpx.Response(200, json={"access_token": "token", "expires_in": 3600})
 
