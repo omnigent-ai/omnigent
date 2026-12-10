@@ -1,6 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import type { Element as HastElement, Root as HastRoot } from "hast";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -367,14 +368,30 @@ describe("MessageResponse", () => {
       "def5678",
     ],
     ["a code block", "```\nrun abc1234\n```", "```\nrun def5678\n```", "abc1234", "def5678"],
-  ])("renders the new text of %s edited in place", (_case, before, after, stale, fresh) => {
+  ])("renders the new text of %s edited in place", async (_case, before, after, stale, fresh) => {
     const { container, rerender } = render(<MessageResponse>{before}</MessageResponse>);
-    expect(container).toHaveTextContent(stale);
+    await waitFor(() => expect(container).toHaveTextContent(stale));
 
     rerender(<MessageResponse>{after}</MessageResponse>);
 
-    expect(container).toHaveTextContent(fresh);
+    await waitFor(() => expect(container).toHaveTextContent(fresh));
+    await act(async () => {});
     expect(container).not.toHaveTextContent(stale);
+  });
+
+  it("renders the new start line of a code fence whose metadata is edited in place", async () => {
+    const { container, rerender } = render(
+      <MessageResponse>{"```js startLine=10\nrun abc1234\n```"}</MessageResponse>,
+    );
+    await waitFor(() =>
+      expect(container.querySelector("code")).toHaveStyle("counter-reset: line 9"),
+    );
+
+    rerender(<MessageResponse>{"```js startLine=20\nrun abc1234\n```"}</MessageResponse>);
+
+    await waitFor(() =>
+      expect(container.querySelector("code")).toHaveStyle("counter-reset: line 19"),
+    );
   });
 
   it("explains an invalid mermaid fence instead of dumping the parser error", async () => {
