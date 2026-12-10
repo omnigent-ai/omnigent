@@ -8781,6 +8781,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     const loop = startStreamPump("conv_stop_unknown", controller, bound.set, bound.get);
     await drainAsync();
 
+    const noticed = vi.spyOn(toast, "info");
+    onTestFinished(() => noticed.mockRestore());
     useChatStore.getState().stop();
     await drainAsync();
     expect(interrupts).toBe(1);
@@ -8791,6 +8793,10 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       stopRequested: false,
       activeResponse: { responseId: "resp_2", state: "streaming" },
     });
+    // It gives the turn back, saying the stop may not have landed rather than that it failed.
+    expect(noticed).toHaveBeenCalledWith(
+      "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
+    );
     // The old interrupt's late answer leaves the newer turn alone.
     answerInterrupt(mockResponse({ queued: false }));
     await drainAsync();

@@ -7049,14 +7049,20 @@ function reconnectStatusPatch(
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
   // A turn settled while the stream was away, or replaced by a later one, ends the stop.
+  // A stop this snapshot can't tie to its turn ends too, but it may never have landed.
+  const stopTurnUnknown = session.status === "running" && pendingStopTurnUnknown(session.id);
   if (
     endsTurn(session.status) ||
-    (session.status === "running" &&
-      (supersedesPendingStop(session.id, session.activeResponseId) ||
-        pendingStopTurnUnknown(session.id)))
+    stopTurnUnknown ||
+    (session.status === "running" && supersedesPendingStop(session.id, session.activeResponseId))
   ) {
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
+    if (stopTurnUnknown) {
+      toast.info(
+        "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
+      );
+    }
   }
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must
