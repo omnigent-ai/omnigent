@@ -24,6 +24,7 @@ import type { ActiveSelection } from "./codeViewerHelpers";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { useSessionActive } from "@/hooks/useWorkspaceChangedFiles";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { writeClipboardText } from "@/lib/clipboard";
 import { useFileViewer } from "./FileViewerContext";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import { ToolbarPlugin } from "./MarkdownEditorToolbar";
@@ -260,8 +261,7 @@ function MarkdownRichTextViewerInner({
 
   const handleCopyContent = useCallback(() => {
     if (!navigator?.clipboard?.writeText) return;
-    navigator.clipboard
-      .writeText(content)
+    writeClipboardText(content)
       .then(() => {
         setIsCopied(true);
         window.clearTimeout(copyTimeoutRef.current);

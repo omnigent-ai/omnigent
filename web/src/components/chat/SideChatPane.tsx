@@ -103,6 +103,7 @@ import type { Session } from "@/lib/types";
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { useMentionListings } from "@/hooks/useMentionListings";
+import { useFindSessionMention } from "@/hooks/useSessionMentionEntries";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { useSkills } from "@/hooks/useSkills";
 import { useTypeToComposer } from "@/hooks/useTypeToComposer";
@@ -1256,6 +1257,7 @@ function SideChatComposer({
       ? typedMention
       : null;
   const { children: cellChildren } = useChildSessions(gridCell ? childId : null);
+  const findSession = useFindSessionMention(childId, cellChildren);
   const fileMentionsEnabled =
     gridCell && harnessSupportsFileMentions(harness, fileMentionHarnesses);
   // A cell's root listing waits on the workspace environment, as the all-files query does.
@@ -1280,6 +1282,7 @@ function SideChatComposer({
     handleKeyDown: handleMentionKeyDown,
     handleTokenBackspace,
     dismiss: dismissMention,
+    mentionCopy,
   } = useMentionBrowser({
     mention,
     setMention: setTypedMention,
@@ -1299,6 +1302,9 @@ function SideChatComposer({
             ),
         }
       : undefined,
+    fileMentionsEnabled,
+    findSession: gridCell ? findSession : undefined,
+    hasReplyQuotes: quotes.length > 0,
   });
   const mentionMenuOpen = mentionOpen || mentionListingPending;
   const {
@@ -1620,6 +1626,7 @@ function SideChatComposer({
         input={{
           ref: bindTailTextarea,
           value: text,
+          mentionCopy,
           onChange: (event) => {
             if (commandNotice !== null) setCommandNotice(null);
             slashCompletion.onSelectionChange(event.currentTarget);

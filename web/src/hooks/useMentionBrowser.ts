@@ -4,27 +4,39 @@ import {
   type ComposerInputEvent,
   type ComposerKeyboardEvent,
   type ComposerTextTarget,
+  type MentionCopyCapability,
 } from "@/components/composer/engine/composerInput";
 import { insertComposerText } from "@/lib/composerText";
 import { attachmentFilename } from "@/lib/attachments";
+import { matchMentionCopy, rememberMentionCopy } from "@/lib/mentionCopy";
+import { largePasteAsFile } from "@/lib/pastedAttachments";
 
 import {
+  composerInlineMentions,
   detectMentionAt,
   fileMentionToken,
   findMentionTokens,
+  mentionItemPath,
+  mentionMarkerFor,
   mentionTokenAtCaret,
+  matchesMentionToken,
+  mergeTaggedDrafts,
   newFileMentionToken,
   NO_SESSION_MENTIONS,
+  recallFileMentions,
+  recallSessionMentions,
   SESSION_MENTION_CAP,
   type MentionItem,
   type MentionState,
   type PastedAttachment,
   type SessionMention,
+  sessionMentionMarker,
   sessionMentionToken,
   type LiveMentions,
   type TaggedMentions,
   nameAttachmentFile,
   tagTokensOf,
+  withSessionMentionHint,
 } from "@/lib/composerMentions";
 import { composerAttachmentKey } from "@/store/chatStore";
 import type { WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
@@ -79,6 +91,24 @@ function mergeTags(tags: LiveMentions, added: LiveMentions): Required<LiveMentio
   };
 }
 
+/** The file or session a copy record's chip marker stands for, recalled as sent messages are. */
+function recalledTag(marker: string): { file?: MentionItem; session?: SessionMention } {
+  const session = recallSessionMentions(withSessionMentionHint(marker, true)).sessions[0];
+  if (session && sessionMentionMarker(session) === marker) return { session };
+  const file = recallFileMentions(marker).files[0];
+  if (!file) return {};
+  const path = mentionItemPath(file);
+  if (
+    path.startsWith("~") ||
+    path.startsWith("\\") ||
+    /^[A-Za-z]:/.test(path) ||
+    /(^|[\\/])\.\.([\\/]|$)/.test(file.path)
+  )
+    return {};
+  // The readers scan text, so require the entire marker to name this file.
+  return mentionMarkerFor(null, path) === marker ? { file } : {};
+}
+
 /**
  * Inputs the host composer supplies. The data source (workspace API vs. host
  * filesystem) and the mention-token state live in the composer — only the
@@ -119,6 +149,12 @@ export interface MentionBrowserParams {
     /** Applies ``update`` to the latest stored tags, not the rendered ones. */
     updateMentions: (update: (current: TaggedMentions) => TaggedMentions) => void;
   };
+  /** The harness takes file mentions here; gates paste restore only, not the picker. */
+  fileMentionsEnabled?: boolean;
+  /** Resolve a session against the destination's loaded picker rows. */
+  findSession?: (id: string) => SessionMention | undefined;
+  /** Quote drafts neither record nor restore copies, since their copied text is rewritten. */
+  hasReplyQuotes?: boolean;
 }
 
 function resolveUpdate<T>(update: React.SetStateAction<T>, current: T): T {
@@ -193,6 +229,8 @@ export interface MentionBrowser {
   handleKeyDown: (e: ComposerKeyboardEvent) => boolean;
   /** Dismiss the menu (e.g. on blur). */
   dismiss: () => void;
+  /** Mention chips across copy and paste, for the composer input; see MentionCopyCapability. */
+  mentionCopy: MentionCopyCapability;
 }
 
 /**
@@ -214,6 +252,9 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     initialMentions,
     segments,
     tags,
+    fileMentionsEnabled = false,
+    findSession,
+    hasReplyQuotes = false,
   } = params;
   const [mentionIndex, setMentionIndex] = useState(-1);
   const [localItems, setLocalItems] = useState<MentionItem[]>(() => initialMentions?.files ?? []);
@@ -563,6 +604,143 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     else setMentionedSessions((prev) => [...prev, { ...session, token }]);
   };
 
+  const recordCopy = (draft: string, range: { from: number; to: number } | null) => {
+    if (!range || hasReplyQuotes || (!fileMentionsEnabled && !findSession)) return;
+    const live = activeRef.current;
+    const markers = new Map(
+      composerInlineMentions({ files: live.files, sessions: live.sessions }, null).map((inline) => [
+        inline.token,
+        inline.marker,
+      ]),
+    );
+    // Include attachment tokens so @Plan cannot match inside @Plan.png.
+    const chips = findMentionTokens(draft, tagTokensOf(live)).flatMap(({ start, end, token }) =>
+      markers.has(token) && start >= range.from && end <= range.to
+        ? [{ start: start - range.from, end: end - range.from, marker: markers.get(token)! }]
+        : [],
+    );
+    const selected = draft.slice(range.from, range.to);
+    if (chips.length > 0) rememberMentionCopy({ copiedText: selected, text: selected, chips });
+  };
+
+  // Restores a matching copy's chips. Eligible chips become tags at their own token, and the rest keep
+  // their copied label. The paste stays plain unless every placed chip reads back as its own token.
+  const restorePaste = (clipboardData: DataTransfer, target: ComposerTextTarget): boolean => {
+    if (
+      hasReplyQuotes ||
+      (clipboardData.files?.length ?? 0) > 0 ||
+      Array.from(clipboardData.items ?? []).some((item) => item.kind === "file")
+    )
+      return false;
+    // Large text never restores chips; the main composer turns it into a file.
+    if (largePasteAsFile(clipboardData) !== null) return false;
+    const record = matchMentionCopy(clipboardData.getData("text/plain"));
+    if (!record) return false;
+    const live = activeRef.current;
+    const chipTags = record.chips.map((chip) => {
+      const { file, session: copiedSession } = recalledTag(chip.marker);
+      const label = record.text.slice(chip.start, chip.end);
+      const session = copiedSession && findSession?.(copiedSession.id);
+      const existing = session && live.sessions.find((item) => item.id === session.id);
+      return {
+        file:
+          fileMentionsEnabled && file && matchesMentionToken(file, label)
+            ? { ...file, token: label }
+            : undefined,
+        session:
+          session &&
+          matchesMentionToken(session, label) &&
+          (!existing || sessionTagToken(existing) === label)
+            ? (existing ?? { ...session, token: label })
+            : undefined,
+      };
+    });
+    const incoming: TaggedMentions = {
+      files: chipTags.flatMap(({ file }) => (file ? [file] : [])),
+      sessions: chipTags.flatMap(({ session }) => (session ? [session] : [])),
+    };
+    if (incoming.files.length === 0 && incoming.sessions.length === 0) return false;
+    const released = releasedRef.current;
+    const settled = mergeTaggedDrafts(
+      {
+        files: [...live.files, ...released.files],
+        // A reclaimed tag uses the current destination row but keeps its reserved token.
+        sessions: [
+          ...live.sessions,
+          ...released.sessions.map((item) => {
+            const session = incoming.sessions.find((candidate) => candidate.id === item.id);
+            return session ? { ...session, token: sessionTagToken(item) } : item;
+          }),
+        ],
+      },
+      { text: "", mentions: incoming },
+      ownedChipTokens(),
+    ).mentions!;
+    const settledFiles = new Map(settled.files.map((item) => [composerAttachmentKey(item), item]));
+    const settledSessions = new Map(settled.sessions.map((session) => [session.id, session]));
+    const finalToken = ({ file, session }: (typeof chipTags)[number]): string | undefined => {
+      if (session) return sessionTagToken(settledSessions.get(session.id)!);
+      if (file) return fileMentionToken(settledFiles.get(composerAttachmentKey(file))!);
+      return undefined;
+    };
+    const tokens = chipTags.map(finalToken);
+    let restoredText = "";
+    let cursor = 0;
+    const placed: { at: number; token: string }[] = [];
+    record.chips.forEach((chip, index) => {
+      restoredText += record.text.slice(cursor, chip.start);
+      const token = tokens[index];
+      if (token === undefined) {
+        // A plain label can still match an existing tag, just like typed text.
+        restoredText += record.text.slice(chip.start, chip.end);
+      } else {
+        placed.push({ at: restoredText.length, token });
+        restoredText += token;
+      }
+      cursor = chip.end;
+    });
+    restoredText += record.text.slice(cursor);
+    // Read back the text the draft will hold: each placed chip must be its own token where it lands.
+    const current = liveText(target);
+    // A selection past the text's end is clamped, as the input clamps it when it inserts.
+    const start = Math.min(target.selectionStart, current.length);
+    const end = Math.min(target.selectionEnd, current.length);
+    const next = current.slice(0, start) + restoredText + current.slice(end);
+    const read = findMentionTokens(next, [
+      ...ownedMentionTokens(),
+      ...placed.map(({ token }) => token),
+    ]);
+    const readsBack = placed.every(({ at, token }) =>
+      read.some((range) => range.start === start + at && range.token === token),
+    );
+    if (!readsBack || !insertComposerText(target, restoredText)) return false;
+    setMention(null);
+    setMentionIndex(-1);
+    // Live tags already hold their token; only released or new ones are added.
+    const usedFiles = new Set(incoming.files.map(composerAttachmentKey));
+    const usedSessions = new Set(incoming.sessions.map((session) => session.id));
+    const liveFiles = new Set(live.files.map(composerAttachmentKey));
+    const liveSessions = new Set(live.sessions.map((session) => session.id));
+    const restored = {
+      files: settled.files.filter(
+        (item) =>
+          usedFiles.has(composerAttachmentKey(item)) && !liveFiles.has(composerAttachmentKey(item)),
+      ),
+      sessions: settled.sessions.filter(
+        (session) => usedSessions.has(session.id) && !liveSessions.has(session.id),
+      ),
+    };
+    reclaim(restored);
+    // As attachPastedFiles does, the ref takes the tags now, so a second restore this tick sees them.
+    activeRef.current = {
+      ...activeRef.current,
+      files: [...activeRef.current.files, ...restored.files],
+      sessions: [...activeRef.current.sessions, ...restored.sessions],
+    };
+    return true;
+  };
+  const mentionCopy: MentionCopyCapability = { recordCopy, restorePaste };
+
   const handleTokenBackspace = (e: ComposerKeyboardEvent): boolean => {
     if (e.key !== "Backspace" || e.altKey || e.metaKey || e.ctrlKey) return false;
     const ta = e.currentTarget;
@@ -737,5 +915,6 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     handleTokenBackspace,
     handleKeyDown,
     dismiss,
+    mentionCopy,
   };
 }

@@ -84,6 +84,7 @@ import {
   usePublishedComposerCommands,
 } from "@/components/composer/composerHighlight";
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
+import { recordTranscriptMentionCopy } from "@/lib/mentionCopy";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
 import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
@@ -1438,6 +1439,10 @@ function UserBubble({
               <MessageContent
                 data-testid="user-message-content"
                 className={flashing ? "animate-message-highlight" : undefined}
+                // Agent-sent messages don't record; pasted session chips must match the destination's @ menu.
+                onCopy={
+                  origin ? undefined : (event) => recordTranscriptMentionCopy(event.currentTarget)
+                }
                 // Another contributor's bubble takes their avatar color at low
                 // alpha instead of the default bg-muted.
                 style={

@@ -131,7 +131,7 @@ import {
   WORKSPACE_SIDEBAR_LAYOUT,
   WORKSPACE_TOOLBAR_CLASS,
 } from "./workspaceTabs/WorkspaceSidebarLayout";
-import { copyText } from "@/lib/clipboard";
+import { copyText, writeClipboardText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -785,9 +785,9 @@ function FileViewerBody({
         url.searchParams.set("file", path);
       }
       url.searchParams.set("comment", commentId);
-      navigator.clipboard
-        .writeText(url.toString())
-        .then(undefined, (err) => console.warn("Failed to copy comment link", err));
+      writeClipboardText(url.toString()).then(undefined, (err) =>
+        console.warn("Failed to copy comment link", err),
+      );
     },
     [syncUrl, rebasePath, conversationId, path],
   );

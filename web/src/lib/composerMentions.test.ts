@@ -10,6 +10,7 @@ import {
   findMentionTokens,
   harnessSupportsFileMentions,
   mentionTokenAtCaret,
+  matchesMentionToken,
   newFileMentionToken,
   presentMentions,
   presentTaggedMentions,
@@ -136,6 +137,27 @@ describe("unique tokens across files and sessions", () => {
     [...expandMentionTokens(text, mentions).matchAll(/id=(\w+)|Attached: ([^\]]+)/g)].map(
       (m) => m[1] ?? `file:${m[2]}`,
     );
+
+  it.each([
+    [readmeFile, "@README.md", true],
+    [readmeFile, "@README.md (file)", true],
+    [readmeFile, "@README.md (2)", true],
+    [readmeFile, "@README.md (files)", false],
+    [readmeFile, "@README.md (02)", false],
+    [{ ...readmeSession, id: "session_123456789" }, "@README.md (sessio)", true],
+    [{ ...readmeSession, id: "session_123456789" }, "@README.md (session_1234)", true],
+    [{ ...readmeSession, id: "session_123456789" }, "@README.md (session_123456789)", true],
+    [{ ...readmeSession, id: "session_123456789" }, "@README.md (7)", true],
+    [{ ...readmeSession, id: "session_123456789" }, "@README.md (session_12345)", false],
+    [{ ...readmeSession, id: "session_123456789" }, "@README.md (file)", false],
+    [{ ...readmeSession, id: "session_123456789" }, "@README.md (1)", false],
+    [{ ...readmeSession, id: "sess_fix", title: "Fix CI" }, "@Fix CI (sess_wrong)", false],
+    [{ ...readmeSession, title: "Plan  review" }, "@Plan review", true],
+    [{ ...readmeSession, title: "  Plan review  " }, "@Plan review", true],
+    [{ ...readmeSession, title: 'Plan "review"' }, "@Plan review", true],
+  ])("matches only tokens the allocator can produce for %o", (mention, token, expected) => {
+    expect(matchesMentionToken(mention, token)).toBe(expected);
+  });
 
   it("suffixes the file when a session already owns the plain token", () => {
     const sessionToken = sessionMentionToken(readmeSession, []);

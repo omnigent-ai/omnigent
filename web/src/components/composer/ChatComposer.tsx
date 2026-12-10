@@ -552,6 +552,7 @@ export function ComposerEngineInput({
     mentionTokens,
     commandToken,
     replyQuotes,
+    mentionCopy,
     autoFocus,
     ...rest
   } = input;
@@ -579,6 +580,7 @@ export function ComposerEngineInput({
         mentionTokens={mentionTokens}
         commandToken={commandToken}
         replyQuotes={replyQuotes}
+        mentionCopy={mentionCopy}
         autoFocus={autoFocusOnMount}
         onKeyDown={handleKeyDown}
       />
