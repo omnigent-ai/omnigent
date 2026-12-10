@@ -56,6 +56,11 @@ _KMS_DIRECT_ENCRYPT_LIMIT = 4096
 #: never contains ``:``, so the two formats can't be confused on decrypt.
 _ENVELOPE_PREFIX = "kms-envelope-v1:"
 
+#: Reserved encryption-context entry carried only by envelope data keys. No
+#: :data:`SecretContext` field uses this name.
+_DATA_KEY_PURPOSE_KEY = "omnigent_kms_purpose"
+_DATA_KEY_PURPOSE = "envelope-data-key-v1"
+
 #: AES-GCM nonce length (bytes), as recommended for GCM.
 _ENVELOPE_NONCE_BYTES = 12
 
@@ -164,6 +169,15 @@ def _kms_context(context: SecretContext) -> dict[str, str]:
     named account is used) still uniquely identify the row.
     """
     return {k: v for k, v in context.items() if v != ""}
+
+
+def _data_key_context(context: SecretContext) -> dict[str, str]:
+    """Encryption context for an envelope's data key, never for a direct secret.
+
+    The reserved entry keeps KMS from releasing a directly encrypted secret of
+    the same row as a data key, whatever its length.
+    """
+    return {**_kms_context(context), _DATA_KEY_PURPOSE_KEY: _DATA_KEY_PURPOSE}
 
 
 def _envelope_aad(context: SecretContext) -> bytes:
@@ -292,7 +306,7 @@ class KmsSecretCipher:
         response = self._kms.generate_data_key(
             KeyId=self._key_id,
             KeySpec="AES_256",
-            EncryptionContext=_kms_context(context),
+            EncryptionContext=_data_key_context(context),
         )
         nonce = os.urandom(_ENVELOPE_NONCE_BYTES)
         sealed = AESGCM(response["Plaintext"]).encrypt(nonce, encoded, _envelope_aad(context))
@@ -330,7 +344,7 @@ class KmsSecretCipher:
         try:
             response = self._kms.decrypt(
                 CiphertextBlob=data_key_blob,
-                EncryptionContext=_kms_context(context),
+                EncryptionContext=_data_key_context(context),
                 KeyId=self._key_id,
             )
         except ClientError as exc:
@@ -344,7 +358,7 @@ class KmsSecretCipher:
                 )
                 return None
             raise
-        # KMS also releases a direct ciphertext for this row; only AES-256 keys are ours.
+        # Only checks that the released key fits AES-256; its origin is the KMS context's job.
         if len(response["Plaintext"]) != 32:
             _logger.warning(
                 "secretbox: stored KMS envelope is malformed (data key is not 32 bytes), "

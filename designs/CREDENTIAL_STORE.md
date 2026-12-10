@@ -88,7 +88,11 @@ as associated data, and the row stores
 `kms-envelope-v1:<b64 encrypted data key>:<b64 nonce>:<b64 ciphertext>`.
 `decrypt` recognises the prefix: envelopes are opened with `kms:Decrypt` of the
 data key under the same context, and anything else is a direct blob decrypted
-as before, so rows written before envelopes existed keep working.
+as before, so rows written before envelopes existed keep working. The data
+key's KMS encryption context carries one extra reserved entry,
+`omnigent_kms_purpose=envelope-data-key-v1`, that direct secrets never carry,
+so KMS refuses to release a directly encrypted secret of the same row as a data
+key and a known stored credential cannot be used to forge an envelope.
 
 Envelope writes are behind the `kms_envelope_writes` feature, off by default.
 While it is off a large secret is rejected before any KMS request, exactly as

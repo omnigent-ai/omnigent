@@ -8,6 +8,7 @@ behaviour. Real KMS semantics are covered by the demo end-to-end verification.
 from __future__ import annotations
 
 import base64
+import json
 import os
 from typing import Any
 
@@ -159,17 +160,6 @@ def test_build_secret_cipher_from_key(monkeypatch: pytest.MonkeyPatch) -> None:
 LARGE = "x" * 16_384
 
 
-def test_small_secret_keeps_direct_encrypt() -> None:
-    # Up to 4096 bytes stays a single kms:Encrypt: no data key, legacy format,
-    # so deployments that never store large secrets need no new permission.
-    client = _FakeKmsClient()
-    box = _cipher(client)
-    ct = box.encrypt("y" * 4096, context=CTX_ALICE)
-    assert not ct.startswith("kms-envelope-v1:")
-    assert client.data_keys == 0
-    assert box.decrypt(ct, context=CTX_ALICE) == "y" * 4096
-
-
 def test_large_secret_roundtrips_via_envelope() -> None:
     client = _FakeKmsClient()
     box = _cipher(client)
@@ -188,7 +178,13 @@ def test_envelope_data_key_carries_the_row_context() -> None:
     box = _cipher(client)
     box.encrypt(LARGE, context=CTX_ALICE)
     (_key, stored_ctx, _pt) = client.store[next(iter(client.store))]
-    assert stored_ctx == {"workspace_id": "0", "user_id": "alice", "provider": "github"}
+    # The row identity plus the reserved entry that marks a data key.
+    assert stored_ctx == {
+        "workspace_id": "0",
+        "user_id": "alice",
+        "provider": "github",
+        "omnigent_kms_purpose": "envelope-data-key-v1",
+    }
 
 
 def test_envelope_wrong_context_returns_none() -> None:
@@ -218,7 +214,7 @@ def test_envelope_bound_to_context_even_with_same_data_key() -> None:
     key_id, _ctx, key = client.store[blob]
     client.store[blob] = (
         key_id,
-        {"workspace_id": "0", "user_id": "bob", "provider": "github"},
+        {**_ctx, "user_id": "bob"},
         key,
     )
     assert box.decrypt(ct, context=CTX_BOB) is None
@@ -243,14 +239,36 @@ def test_malformed_envelope_returns_none(bad: str) -> None:
     assert _cipher(_UnreachableClient()).decrypt(bad, context=CTX_ALICE) is None
 
 
-@pytest.mark.parametrize("released_key_bytes", [10, 16])
-def test_envelope_with_direct_ciphertext_as_data_key_returns_none(released_key_bytes: int) -> None:
-    # A direct ciphertext for the same row is released by KMS but is not an
-    # AES-256 data key, so the envelope is malformed rather than an error.
-    box = _cipher()
-    direct = box.encrypt("s" * released_key_bytes, context=CTX_ALICE)
-    _data_key, nonce, sealed = box.encrypt(LARGE, context=CTX_ALICE).split(":")[1:]
-    assert box.decrypt(f"kms-envelope-v1:{direct}:{nonce}:{sealed}", context=CTX_ALICE) is None
+@pytest.mark.parametrize(
+    ("known", "envelope_writes"),
+    [
+        ("s" * 10, True),
+        ("s" * 16, True),
+        # A valid 32-byte credential, as the bearer-token route would store it.
+        (json.dumps({"access_token": "t" * 12}), True),
+        (json.dumps({"access_token": "t" * 12}), False),
+    ],
+)
+def test_envelope_with_direct_ciphertext_as_data_key_returns_none(
+    known: str, envelope_writes: bool
+) -> None:
+    # Someone who can write the row and knows a directly stored credential seals a
+    # replacement offline under it and names that row's ciphertext as the data key.
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    box = KmsSecretCipher(
+        "k", client=_FakeKmsClient(), envelope_writes_enabled=lambda: envelope_writes
+    )
+    direct = box.encrypt(known, context=CTX_ALICE)
+    forging_key = known.encode() if len(known) in (16, 32) else os.urandom(32)
+    row = {"provider": "github", "user_id": "alice", "workspace_id": "0"}
+    associated = b"kms-envelope-v1:" + json.dumps(row, separators=(",", ":")).encode()
+    nonce = os.urandom(12)
+    sealed = AESGCM(forging_key).encrypt(nonce, b'{"access_token": "attacker"}', associated)
+    forged = "kms-envelope-v1:" + ":".join(
+        [direct, base64.b64encode(nonce).decode(), base64.b64encode(sealed).decode()]
+    )
+    assert box.decrypt(forged, context=CTX_ALICE) is None
 
 
 def test_legacy_direct_ciphertext_still_decrypts() -> None:
@@ -332,20 +350,27 @@ def test_build_secret_cipher_passes_the_envelope_gate(monkeypatch: pytest.Monkey
 
 
 def test_kms_size_boundary_counts_utf8_bytes() -> None:
-    from unittest.mock import Mock
-
-    kms = Mock()
-    kms.encrypt.return_value = {"CiphertextBlob": b"cipher"}
-    kms.generate_data_key.return_value = {"Plaintext": b"k" * 32, "CiphertextBlob": b"dk"}
-    cipher = _cipher(kms)
-    # Exactly 4096 UTF-8 bytes still fits a direct kms:Encrypt.
-    cipher.encrypt("\u00e9" * 2048, context={"user_id": "alice"})
-    assert len(kms.encrypt.call_args.kwargs["Plaintext"]) == 4096
-    kms.generate_data_key.assert_not_called()
-    kms.encrypt.reset_mock()
+    # Exactly 4096 UTF-8 bytes stays a single kms:Encrypt: no data key, legacy
+    # format, so deployments that never store large secrets need no new permission.
+    client = _FakeKmsClient()
+    box = _cipher(client)
+    exact = "\u00e9" * 2048
+    ct = box.encrypt(exact, context=CTX_ALICE)
+    assert not ct.startswith("kms-envelope-v1:")
+    assert client.data_keys == 0
+    assert [len(plaintext) for _key, _ctx, plaintext in client.store.values()] == [4096]
+    assert box.decrypt(ct, context=CTX_ALICE) == exact
     # One more character (4098 bytes) switches to an envelope instead of failing.
-    assert cipher.encrypt("\u00e9" * 2049, context={"user_id": "alice"}).startswith(
-        "kms-envelope-v1:"
-    )
-    kms.encrypt.assert_not_called()
-    kms.generate_data_key.assert_called_once()
+    assert box.encrypt("\u00e9" * 2049, context=CTX_ALICE).startswith("kms-envelope-v1:")
+    assert client.data_keys == 1
+
+
+def test_generate_data_key_operational_error_propagates() -> None:
+    class _DenyingClient(_FakeKmsClient):
+        def generate_data_key(self, **kwargs: Any) -> Any:
+            raise ClientError(
+                {"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GenerateDataKey"
+            )
+
+    with pytest.raises(ClientError):
+        _cipher(_DenyingClient()).encrypt(LARGE, context=CTX_ALICE)
