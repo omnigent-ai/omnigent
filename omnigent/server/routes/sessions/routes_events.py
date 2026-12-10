@@ -10,7 +10,7 @@ import itertools
 import secrets
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
 
@@ -479,6 +479,16 @@ def _event_body_too_large() -> HTTPException:
         status_code=400,
         detail="session event request exceeds the 10 MiB limit",
     )
+
+
+class _SessionStreamResponse(StreamingResponse):
+    """Close the session generator even when streaming ends during a send."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await cast(AsyncGenerator[str, None], self.body_iterator).aclose()
 
 
 class _SessionEventBodyLimitRoute(APIRoute):
@@ -4676,7 +4686,7 @@ def register_events_routes(
             events.append(presence.snapshot(conv.root_conversation_id, session_id))
             return events
 
-        return StreamingResponse(
+        return _SessionStreamResponse(
             _stream_live_events(
                 request,
                 session_id,
