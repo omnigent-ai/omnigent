@@ -1442,6 +1442,37 @@ describe("chatStore — send (first-send ordering)", () => {
       await vi.waitFor(() => expect(posts).toHaveLength(2));
     });
 
+    it("queues a rate-limited /compact for its resend instead of retrying the request too", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      const posts = answerPosts([rateLimited, () => mockResponse({ queued: false })]);
+
+      const sending = useChatStore.getState().send("/compact", "agent_xyz");
+      await vi.advanceTimersByTimeAsync(0);
+
+      // One POST so far: the queue owns the retry, so the request isn't sent again under it.
+      expect(posts).toEqual([{ type: "compact", data: {} }]);
+      expect(useChatStore.getState().queuedMessages).toEqual([
+        expect.objectContaining({
+          text: "/compact",
+          rateLimit: expect.objectContaining({ retries: 1, resendAt: expect.any(Number) }),
+        }),
+      ]);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect(posts[1]).toEqual({ type: "compact", data: {} });
+      await vi.waitFor(() => expect(useChatStore.getState().queuedMessages).toEqual([]));
+      await sending;
+    });
+
     it("keeps a send that was waiting its turn behind the refused one", async () => {
       vi.useFakeTimers();
       onTestFinished(() => {

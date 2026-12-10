@@ -12,6 +12,7 @@ import {
   isSessionPinned,
   sessionFamilyGroups,
 } from "@/lib/sessionFamilies";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import {
   forkSourceRegistrations,
@@ -2419,6 +2420,9 @@ function ProjectFolder({
         return;
       }
       setPendingName(null);
+      // A newer rename of this project, say from its menu, replaced this one while it waited out
+      // a 429; that rename owns the outcome.
+      if (isSupersededWrite(error)) return;
       const message = error instanceof Error ? error.message : String(error);
       showToast(`Couldn't rename the project: ${message}`);
     }

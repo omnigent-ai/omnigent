@@ -376,6 +376,32 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       return acknowledge;
     }
 
+    it.each(["clear", "compact"] as const)(
+      "doesn't resend a refused %s, since a late one could act on newer work",
+      async (type) => {
+        useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+        const posts: string[] = [];
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === "/v1/sessions/conv_old/events" && init?.method === "POST") {
+            posts.push(String(init.body));
+            return new Response(
+              JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+              { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "1" } },
+            );
+          }
+          return defaultFetchHandler(input, init);
+        });
+
+        const action =
+          type === "clear"
+            ? useChatStore.getState().clearContext()
+            : useChatStore.getState().compact();
+        await expect(action).rejects.toMatchObject({ status: 429 });
+
+        expect(posts).toEqual([JSON.stringify({ type, data: {} })]);
+      },
+    );
+
     it("follows the new session when the live redirect was missed", async () => {
       useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
       answerClear({ queued: false, session_id: "conv_new" })();

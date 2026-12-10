@@ -4,10 +4,9 @@
 import { queryRetryDelay } from "./queryRetry";
 import type { ApiError } from "./sessionsApi";
 
-/** Most automatic retries of one rate-limited action. */
-export const RATE_LIMITED_RETRIES_MAX = 4;
-/** Longest a rate-limited action waits, from its first refusal, before it gives up. */
-export const RATE_LIMITED_WAIT_MAX_MS = 60_000;
+import { RATE_LIMITED_RETRIES_MAX, RATE_LIMITED_WAIT_MAX_MS } from "./throttleWindow";
+
+export { RATE_LIMITED_RETRIES_MAX, RATE_LIMITED_WAIT_MAX_MS };
 
 /** A rate-limited action's automatic retries so far, and when its first refusal came. */
 export interface RateLimitedRetries {

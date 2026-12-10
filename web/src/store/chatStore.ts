@@ -2181,6 +2181,8 @@ export interface UploadBatchGuard {
   reuse?: Map<File, UploadedFileBlock>;
   /** Keep the batch's uploads out of the shared cache; the caller publishes them once posted. */
   deferPublish?: boolean;
+  /** Off where the caller resends a rate-limited batch itself. */
+  retryRateLimited?: boolean;
 }
 
 /** Keep new uploads private to their batch until every file succeeds. */
@@ -2200,6 +2202,7 @@ async function uploadFileBlock(
   const uploaded = await uploadFile(sessionId, file, {
     signal: guard.signal,
     onUploadProgress: onProgress && ((loaded, total) => onProgress(file, loaded, total)),
+    retryRateLimited: guard.retryRateLimited,
   });
   const block: UploadedFileBlock = file.type.startsWith("image/")
     ? { type: "input_image", file_id: uploaded.id, filename: uploaded.filename }
@@ -3062,17 +3065,24 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         // Reuse prior successful uploads so cooldown-paced retries do not
         // orphan blobs that already landed.
-        const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? []);
+        // A 429 from either request requeues the message below, so neither retries on its own.
+        const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? [], {
+          retryRateLimited: false,
+        });
         // The uploads may have outlasted that budget too.
         if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         const content: ContentBlock[] = [
           ...fileBlocks,
           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
         ];
-        await postEvent(conversationId, {
-          type: "message",
-          data: { role: "user", content, stable_id: head.stableId },
-        });
+        await postEvent(
+          conversationId,
+          {
+            type: "message",
+            data: { role: "user", content, stable_id: head.stableId },
+          },
+          { retryRateLimited: false },
+        );
       })()
         .catch((err: unknown) => {
           if (err instanceof QueueHeldError) {
@@ -3461,7 +3471,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           initialDispatched = true;
         }
         posting = true;
-        await postEvent(sessionId, { type: "compact", data: {} });
+        // Like a message, a 429 requeues the compact, which resends on its own.
+        await postEvent(sessionId, { type: "compact", data: {} }, { retryRateLimited: false });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
         return;
       }
@@ -3565,7 +3576,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               stable_id: stableId,
             },
           },
-          { holdWhenHostOffline: true },
+          // A 429 requeues the message, which resends on its own (`requeueRateLimited`).
+          { holdWhenHostOffline: true, retryRateLimited: false },
         );
         // Given up on while out, it may still be accepted: the caller hears of that.
         post.then(
@@ -4513,12 +4525,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   compact: async () => {
     const { conversationId } = get();
     if (!conversationId) return;
-    await postEvent(conversationId, { type: "compact", data: {} });
+    // A control event names no turn: replayed after a rate limit, it could act on newer work.
+    await postEvent(conversationId, { type: "compact", data: {} }, { retryRateLimited: false });
   },
   clearContext: async () => {
     const { conversationId } = get();
     if (!conversationId) return;
-    const { sessionId } = await postEvent(conversationId, { type: "clear", data: {} });
+    // Replayed after a rate limit, a clear could wipe context the user has added since.
+    const { sessionId } = await postEvent(
+      conversationId,
+      { type: "clear", data: {} },
+      { retryRateLimited: false },
+    );
     // A claude-sdk clear names its new session; follow it if the live
     // `session.superseded` redirect was missed, unless the user moved on or a
     // redirect is already pending. A native clear names none.
