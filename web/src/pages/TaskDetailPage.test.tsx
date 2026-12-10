@@ -951,13 +951,13 @@ describe("header actions", () => {
     setTask(task({ state: state as "active" }));
     const mutate = mutation === "update" ? updateMutate : deleteMutate;
     mutate.mockImplementation((_vars: unknown, opts?: { onError?: (err: unknown) => void }) =>
-      opts?.onError?.(new Response(null, { status: 429 })),
+      opts?.onError?.(new ScheduledTaskApiError("Too many requests", 429, "rate_limited")),
     );
     renderPage();
     fireEvent.click(
       screen.getByTestId(mutation === "update" ? "task-detail-pause-toggle" : "task-detail-delete"),
     );
-    expect(showToast).toHaveBeenCalledWith(message);
+    expect(showToast).toHaveBeenCalledWith(message, expect.anything());
   });
 
   // An automation that starts from a session deletes right away, like any other.

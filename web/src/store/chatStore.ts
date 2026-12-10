@@ -3471,7 +3471,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           initialDispatched = true;
         }
         posting = true;
-        await postEvent(sessionId, { type: "compact", data: {} });
+        // Like a message, a 429 requeues the compact, which resends on its own.
+        await postEvent(sessionId, { type: "compact", data: {} }, { retryRateLimited: false });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
         return;
       }

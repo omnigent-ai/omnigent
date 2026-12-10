@@ -21,11 +21,13 @@ export function actionFailedMessage(action: string, error: unknown): string {
 }
 
 /**
- * Tell the user `action` didn't go through.
+ * Tell the user `action` didn't go through. Repeats of one message, as from a
+ * bulk mark-read that runs into a rate limit, share one toast.
  *
  * @param action - What failed, completing "Couldn't …".
  * @param error - The failure, so a rate limit can be named.
  */
 export function showActionFailed(action: string, error: unknown): void {
-  showToast(actionFailedMessage(action, error));
+  const message = actionFailedMessage(action, error);
+  showToast(message, { id: `action-failed:${message}` });
 }
