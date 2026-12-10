@@ -134,6 +134,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
+from omnigent.util.tunnel_limits import TUNNEL_AUTH_RETRY_BASE_ENV_VAR
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
 from tests.budgets import budget
@@ -8664,6 +8665,7 @@ async def test_connected_host_retries_auth_rejection_indefinitely(
     retrying past the fresh-host fatal threshold instead.
     """
     monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, "0.001")
     rejection = _invalid_status(status)
     # Accepted upgrade first (None), then several rejections (more than the
     # fresh-host login-redirect fatal threshold of 3 to prove there is no
@@ -8686,15 +8688,16 @@ async def test_connected_host_auth_rejection_prints_notice_once(
     capsys: pytest.CaptureFixture[str],
     status: int,
 ) -> None:
-    """The first auth rejection of an outage warns on stderr, exactly once.
+    """The first auth rejection of an outage warns on stderr once; backed-off ones say why.
 
     ``_logger.warning`` goes to the CLI log file, so a foreground
     ``omnigent host`` would sit silent while it retried a dropped VPN. The
     terminal notice must name the cause and mention VPN/network, and must
-    print only once per outage (not on every retry) so it doesn't spam
-    stderr while connectivity is down.
+    print only once per outage (not on every retry). Each later refusal waits
+    the auth backoff and says a new sign-in is needed and when it retries.
     """
     monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, "0.001")
     rejection = _invalid_status(status)
     spy = _ConnectSpy([None, rejection, rejection, rejection, asyncio.CancelledError()])
     _patch_connect(monkeypatch, spy)
@@ -8706,9 +8709,11 @@ async def test_connected_host_auth_rejection_prints_notice_once(
     # The cause reached the terminal, naming the transient network hint.
     assert f"HTTP {status}" in err
     assert "VPN" in err
-    # Printed once for the whole outage, not once per retry — three
-    # consecutive rejections must yield a single notice line.
-    assert err.count(f"HTTP {status}") == 1
+    # The network notice printed once for the whole outage, not once per retry.
+    assert err.count("network dropped") == 1
+    # The two backed-off refusals each name the remedy and the next retry.
+    assert err.count("Sign-in required: the server has refused the host tunnel") == 2
+    assert err.count("Retrying in 0s, backing off to about every 5 minutes") == 2
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -11749,38 +11754,75 @@ async def test_run_reconnects_promptly_after_suspend(
     assert host._woke_from_suspend is False
 
 
-def test_post_connect_auth_rejection_escalates_without_going_fatal(
+def test_post_connect_auth_rejections_stay_retryable(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A 401/403 AFTER the host has connected retries forever (never fatal),
-    but a sustained streak escalates the operator message from a transient-
-    network hint to a re-auth prompt that names ``omnigent login`` — so a
-    permanently-rejected credential surfaces instead of looping silently.
-    """
-    from omnigent.host.connect import _AUTH_REJECT_ESCALATE_ATTEMPTS
+    """A 401/403 AFTER the host has connected stays retryable, however long it lasts.
 
+    The first refusal prints a one-time network notice. The reconnect loop paces the
+    rest on the auth backoff and says a new sign-in is needed, so the host reconnects
+    on its own once the server accepts it instead of exiting.
+    """
     host = _make_host_process()
     host._ever_connected = True
 
-    # First rejection: retryable (None), framed as a transient network blip.
     assert host._classify_http_status(403) is None
-    first = capsys.readouterr().err
-    assert "network dropped" in first
-    assert "omnigent login" not in first
-
-    # Streak climbs toward — but not to — the escalation threshold: stays quiet
-    # so a brief VPN outage never raises a false re-auth alarm.
-    for _ in range(2, _AUTH_REJECT_ESCALATE_ATTEMPTS):
+    assert "network dropped" in capsys.readouterr().err
+    for _ in range(200):
         assert host._classify_http_status(403) is None
-    assert "omnigent login" not in capsys.readouterr().err
+    assert capsys.readouterr().err == ""
+    assert host._auth_retry_streak == 201
 
-    # Crossing the threshold escalates — names the real remedy — and is STILL
-    # retryable (no fatal error, so a recoverable daemon is never killed).
-    assert host._classify_http_status(403) is None
-    escalated = capsys.readouterr().err
-    assert "omnigent login http://localhost:8000" in escalated
-    assert "no longer a transient network blip" in escalated
-    assert host._auth_retry_streak == _AUTH_REJECT_ESCALATE_ATTEMPTS
+
+async def test_connected_host_backoff_grows_through_rate_limits_until_it_connects(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Refused upgrades after the first wait the auth backoff; only a connection resets it.
+
+    Rate-limited upgrades and network failures in between keep the streak, so the
+    waits keep growing through the mix. Each backed-off refusal says a new sign-in is
+    needed, and a connection starts the streak over.
+    """
+    from omnigent.host import connect as connect_module
+
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.001)
+    # The real policy, on a millisecond base so the test doesn't wait out its seconds.
+    monkeypatch.setenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, "0.001")
+    real_wait = connect_module.tunnel_auth_retry_delay_s
+    waits: list[tuple[int, float | None]] = []
+
+    def _auth_wait(refusals: int) -> float | None:
+        waits.append((refusals, real_wait(refusals)))
+        return waits[-1][1]
+
+    monkeypatch.setattr(connect_module, "tunnel_auth_retry_delay_s", _auth_wait)
+    refused, limited = _invalid_status(401), _invalid_status(429)
+    script: list[BaseException | int | None] = [
+        *[refused, refused, limited, refused, OSError("network unreachable"), refused],
+        None,
+        refused,
+        asyncio.CancelledError(),
+    ]
+    spy = _ConnectSpy(script)
+    _patch_connect(monkeypatch, spy)
+    host = _host("https://omnigent.example.com")
+    host._ever_connected = True
+
+    # Returns normally: no number of refusals ends a connected host.
+    await host.run()
+
+    assert spy.call_count == len(script)
+    # The 429 and the network failure kept the count, so the backoff kept growing; the
+    # connection reset it.
+    assert [refusals for refusals, _ in waits] == [1, 2, 3, 4, 1]
+    first, second, third, fourth, after_reconnect = (wait for _, wait in waits)
+    assert first is None and after_reconnect is None
+    assert second is not None and third is not None and fourth is not None
+    assert second < third < fourth
+    notices = capsys.readouterr().err
+    assert notices.count("Sign-in required") == 3
+    assert "omnigent login https://omnigent.example.com" in notices
 
 
 async def test_launch_harness_probe_runs_off_the_event_loop(
