@@ -484,6 +484,15 @@ class _Tab:
             self.settle()
 
 
+def _wait_for_stream(tab: _Tab, proxy: _StreamProxy, prefix: str, timeout_s: float = 30.0) -> None:
+    """Step page time until at least one connection serves ``prefix``."""
+    deadline = time.monotonic() + timeout_s
+    while proxy.live_streams(prefix) < 1:
+        assert time.monotonic() < deadline, f"no connection served {prefix} within {timeout_s} s"
+        tab.page.clock.run_for(250)
+        time.sleep(0.1)
+
+
 def _open_two_live_streams(browser: Browser, stack: _Stack) -> tuple[_Tab, Callable[[], None]]:
     """Show the warm conversation, then switch to the viewed one; both streams stay live."""
     context = browser.new_context(viewport={"width": 1280, "height": 900})
@@ -774,10 +783,11 @@ def test_a_dropped_stream_backfills_what_it_missed(recycle_stack: _Stack, tab: _
     """A connection reset mid-stream reconnects and backfills an item committed in the gap."""
     stack = recycle_stack
     prefix = f"/v1/sessions/{stack.viewed}/stream"
-    # Right after setup the stream can sit between an abort and its reopen, a page timer.
-    tab.run_until(lambda: stack.proxy.live_streams(prefix) == 1)
+    # Right after setup the stream can sit between an abort and its reopen (a page timer) or
+    # overlap a replacement; reset whatever serves it once something does.
+    _wait_for_stream(tab, stack.proxy, prefix)
     before = tab.opens.count(stack.viewed)
-    assert stack.proxy.drop(prefix, hold_s=2.0) == 1
+    assert stack.proxy.drop(prefix, hold_s=2.0) >= 1
     text = f"Committed while the stream was down {uuid.uuid4().hex[:6]}"
     _publish_item(stack.base_url, stack.viewed, text)
     tab.run_until(lambda: tab.opens.count(stack.viewed) > before)
@@ -791,8 +801,8 @@ def test_a_stream_that_stops_delivering_is_backfilled_at_its_recycle(
     stack = recycle_stack
     prefix = f"/v1/sessions/{stack.viewed}/stream"
     tab.advance(tab.due[stack.viewed] - 3_000 - tab.now())
-    tab.run_until(lambda: stack.proxy.live_streams(prefix) == 1)
-    assert stack.proxy.freeze(prefix) == 1
+    _wait_for_stream(tab, stack.proxy, prefix)
+    assert stack.proxy.freeze(prefix) >= 1
     text = f"Sent into a stalled connection {uuid.uuid4().hex[:6]}"
     _publish_item(stack.base_url, stack.viewed, text)
     time.sleep(0.5)
