@@ -1410,6 +1410,38 @@ describe("PullRequestPanel", () => {
     assertColors();
   });
 
+  it("shows a github.com commenter's picture, and initials elsewhere or for a bot", () => {
+    // jsdom never loads images; a finished one lets the avatar swap its initial for it.
+    vi.stubGlobal(
+      "Image",
+      class {
+        complete = true;
+        naturalWidth = 64;
+        addEventListener() {}
+        removeEventListener() {}
+      },
+    );
+    state.info!.data!.pr!.url = "https://github.com/acme/app/pull/6000";
+    state.info!.data!.pr!.comments = [
+      { author: "octocat", body: "Looks good", created_at: null, url: null },
+      { author: "renovate[bot]", body: "Rebased", created_at: null, url: null },
+    ];
+    const card = (author: string) => screen.getByText(author).closest("li")!;
+    const view = renderComments();
+    expect(card("octocat").querySelector("img")).toHaveAttribute(
+      "src",
+      "https://avatars.githubusercontent.com/octocat?s=64",
+    );
+    expect(card("renovate[bot]").querySelector("img")).toBeNull();
+    expect(within(card("renovate[bot]")).getByText("R")).toBeInTheDocument();
+    view.unmount();
+
+    state.info!.data!.pr!.url = "https://gitlab.example.com/acme/app/-/merge_requests/6000";
+    renderComments();
+    expect(card("octocat").querySelector("img")).toBeNull();
+    expect(within(card("octocat")).getByText("O")).toBeInTheDocument();
+  });
+
   it("interleaves commits and force pushes with comments without inflating their count", () => {
     const keyWarnings = watchKeyWarnings();
     state.info!.data!.pr!.comments = [
