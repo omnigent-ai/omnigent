@@ -1918,12 +1918,15 @@ class HostChromeProfileSetupConfigResultFrame:
 
     :param status: ``"ok"``, ``"invalid"`` (the setting to save was rejected) or ``"failed"``.
     :param profile_setup: The saved setting, or ``None`` when there is none.
+    :param environment: The setting from the host's own environment variable, which
+        applies when nothing is saved, or ``None``.
     """
 
     request_id: str
     status: str
     profile_setup: _JsonObject | None = None
     error: str | None = None
+    environment: _JsonObject | None = None
 
 
 HostFrame = (
@@ -2928,6 +2931,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "profile_setup": frame.profile_setup,
                 "error": frame.error,
+                "environment": frame.environment,
             }
         )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
@@ -3500,6 +3504,7 @@ def _decode_known_host_frame(
                 status=_required_str(msg, "status"),
                 profile_setup=_optional_profile_setup(msg),
                 error=_optional_nullable_str(msg, "error"),
+                environment=_optional_profile_setup(msg, "environment"),
             )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
@@ -4502,14 +4507,14 @@ def _optional_bool(msg: _JsonObject, key: str) -> bool:
     return val
 
 
-def _optional_profile_setup(msg: _JsonObject) -> _JsonObject | None:
-    """Extract an optional ``profile_setup`` object.
+def _optional_profile_setup(msg: _JsonObject, key: str = "profile_setup") -> _JsonObject | None:
+    """Extract an optional profile setup object, ``profile_setup`` by default.
 
     :raises ValueError: If the field is present and not an object.
     """
-    value = msg.get("profile_setup")
+    value = msg.get(key)
     if value is not None and not isinstance(value, dict):
-        raise ValueError("'profile_setup' must be an object")
+        raise ValueError(f"{key!r} must be an object")
     return value
 
 

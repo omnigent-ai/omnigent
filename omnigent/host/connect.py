@@ -37,6 +37,7 @@ import click
 import httpx
 import psutil
 import websockets.asyncio.client
+import yaml
 from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed, InvalidStatus, InvalidURI
 
@@ -1477,6 +1478,7 @@ class HostProcess:
         from omnigent.host.chrome_browser_host import saved_profile_setup
 
         self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
+        self._chrome_profile_setup_save_lock = asyncio.Lock()
         from omnigent.onboarding.provider_config import load_config
 
         host_config = load_config().get("host", {})
@@ -4022,21 +4024,25 @@ class HostProcess:
                     status="invalid",
                     error=profile_setup_error(exc),
                 )
-            try:
-                await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
-            except OSError:
-                _logger.warning("Could not save the Chrome browser profile setup setting")
-                return HostChromeProfileSetupConfigResultFrame(
-                    request_id=frame.request_id,
-                    status="failed",
-                    error="The host couldn't save its config.yaml.",
-                )
-            self._saved_chrome_profile_setup = setting
+            # One save at a time, so the file and the value runners get always agree.
+            async with self._chrome_profile_setup_save_lock:
+                try:
+                    await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser profile setup setting")
+                    return HostChromeProfileSetupConfigResultFrame(
+                        request_id=frame.request_id,
+                        status="failed",
+                        error="The host couldn't read or save its config.yaml.",
+                    )
+                self._saved_chrome_profile_setup = setting
         saved = self._saved_chrome_profile_setup
+        environment = configured_profile_setup()
         return HostChromeProfileSetupConfigResultFrame(
             request_id=frame.request_id,
             status="ok",
             profile_setup=saved.to_json_object() if saved is not None else None,
+            environment=environment.to_json_object() if environment is not None else None,
         )
 
     async def _report_chrome_profile_setup(self, outcome: SetupOutcome) -> None:

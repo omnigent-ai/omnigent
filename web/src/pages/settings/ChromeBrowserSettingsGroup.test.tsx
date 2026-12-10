@@ -1,3 +1,4 @@
+// Guards the Chrome browser group in Settings: a host's own profile setup, read, edited and saved.
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -55,11 +56,13 @@ describe("ChromeBrowserSettingsGroup", () => {
     vi.mocked(getHostProfileSetup).mockResolvedValue({
       status: "ok",
       deployment: null,
+      environment: null,
       saved: SAVED,
     });
     vi.mocked(saveHostProfileSetup).mockImplementation(async (_host, setting) => ({
       status: "ok",
       deployment: null,
+      environment: null,
       saved: setting,
     }));
     const user = userEvent.setup();
@@ -70,7 +73,7 @@ describe("ChromeBrowserSettingsGroup", () => {
     expect(screen.getByRole("textbox", { name: "Sign-in start page" })).toHaveValue(
       "https://sso.example.com/start",
     );
-    // A field saved without a match mode is a regex, as the setting's JSON has always been.
+    // A field without a `*_match` mode defaults to regex.
     expect(
       screen.getByRole("checkbox", { name: "Signed-in page is a regular expression" }),
     ).toBeChecked();
@@ -95,6 +98,7 @@ describe("ChromeBrowserSettingsGroup", () => {
       setup_done_match: "prefix",
       needs_setup_patterns: ["https://sso.example.com/signin", "https://sso.example.com/mfa"],
       needs_setup_match: "prefix",
+      first_setup_match: "regex",
     });
     expect(
       await screen.findByText("Saved. Sessions started from now on use it."),
@@ -105,6 +109,7 @@ describe("ChromeBrowserSettingsGroup", () => {
     vi.mocked(getHostProfileSetup).mockResolvedValue({
       status: "ok",
       deployment: { setup_start_url: "https://sso.example.com/deployment" },
+      environment: null,
       saved: SAVED,
     });
     renderGroup();
@@ -123,11 +128,13 @@ describe("ChromeBrowserSettingsGroup", () => {
     vi.mocked(getHostProfileSetup).mockResolvedValue({
       status: "ok",
       deployment: null,
+      environment: null,
       saved: SAVED,
     });
     vi.mocked(saveHostProfileSetup).mockResolvedValue({
       status: "ok",
       deployment: null,
+      environment: null,
       saved: null,
     });
     const user = userEvent.setup();
@@ -141,6 +148,10 @@ describe("ChromeBrowserSettingsGroup", () => {
 
     await user.clear(screen.getByRole("textbox", { name: "Signed in when this page loads" }));
     await user.clear(screen.getByRole("textbox", { name: "Needs sign-in" }));
+    // The first-sign-in addresses are a field of their own, so clearing them is visible too.
+    await user.clear(
+      screen.getByRole("textbox", { name: "Needs sign-in until the first sign-in" }),
+    );
     await user.click(screen.getByRole("button", { name: "Save profile setup" }));
 
     expect(saveHostProfileSetup).toHaveBeenCalledWith("h1", null);
@@ -151,6 +162,7 @@ describe("ChromeBrowserSettingsGroup", () => {
     vi.mocked(getHostProfileSetup).mockResolvedValueOnce({
       status: "not_supported",
       deployment: null,
+      environment: null,
       saved: null,
       error: "This host is too old to save a profile setup setting. Update it.",
     });
@@ -161,11 +173,13 @@ describe("ChromeBrowserSettingsGroup", () => {
     vi.mocked(getHostProfileSetup).mockResolvedValue({
       status: "ok",
       deployment: null,
+      environment: null,
       saved: null,
     });
     vi.mocked(saveHostProfileSetup).mockResolvedValue({
       status: "invalid",
       deployment: null,
+      environment: null,
       saved: null,
       error: "setup_done_pattern: setup_done_pattern isn't a valid regular expression",
     });
@@ -181,7 +195,145 @@ describe("ChromeBrowserSettingsGroup", () => {
     );
   });
 
+  it("shows and saves the first-sign-in addresses with their own regex box", async () => {
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: null,
+      environment: null,
+      saved: SAVED,
+    });
+    vi.mocked(saveHostProfileSetup).mockImplementation(async (_host, setting) => ({
+      status: "ok",
+      deployment: null,
+      environment: null,
+      saved: setting,
+    }));
+    const user = userEvent.setup();
+    renderGroup();
+
+    const first = await screen.findByRole("textbox", {
+      name: "Needs sign-in until the first sign-in",
+    });
+    expect(first).toHaveValue("https://idp\\.example\\.com/.*");
+    const firstRegex = screen.getByRole("checkbox", {
+      name: "Needs sign-in until the first sign-in addresses are regular expressions",
+    });
+    expect(firstRegex).toBeChecked();
+
+    await user.clear(first);
+    await user.type(first, "https://idp.example.com/");
+    await user.click(firstRegex);
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+
+    expect(vi.mocked(saveHostProfileSetup).mock.calls[0][1]).toMatchObject({
+      first_setup_patterns: ["https://idp.example.com/"],
+      first_setup_match: "prefix",
+    });
+  });
+
+  it("starts from the host's environment value and keeps its first-sign-in rules", async () => {
+    const environment = {
+      setup_start_url: "https://sso.example.com/env",
+      first_setup_patterns: ["https://idp\\.example\\.com/.*"],
+    };
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: null,
+      saved: null,
+      environment,
+    });
+    vi.mocked(saveHostProfileSetup)
+      .mockImplementationOnce(async (_host, setting) => ({
+        status: "ok",
+        deployment: null,
+        saved: setting,
+        environment,
+      }))
+      .mockResolvedValue({ status: "ok", deployment: null, saved: null, environment });
+    const user = userEvent.setup();
+    renderGroup();
+
+    expect(await screen.findByText(/From this host's environment/)).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Sign-in start page" })).toHaveValue(
+      "https://sso.example.com/env",
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Needs sign-in" }),
+      "https://sso.example.com/signin",
+    );
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+
+    expect(vi.mocked(saveHostProfileSetup).mock.calls[0][1]).toMatchObject({
+      setup_start_url: "https://sso.example.com/env",
+      first_setup_patterns: ["https://idp\\.example\\.com/.*"],
+      needs_setup_patterns: ["https://sso.example.com/signin"],
+    });
+    expect(
+      await screen.findByText("Saved. Sessions started from now on use it."),
+    ).toBeInTheDocument();
+
+    // Removing the saved value falls back to the environment's, and says so.
+    await user.clear(screen.getByRole("textbox", { name: "Sign-in start page" }));
+    await user.clear(screen.getByRole("textbox", { name: "Needs sign-in" }));
+    await user.clear(
+      screen.getByRole("textbox", { name: "Needs sign-in until the first sign-in" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+    expect(
+      await screen.findByText(
+        "Removed. Sessions started from now on use this host's environment value.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Sign-in start page" })).toHaveValue(
+      "https://sso.example.com/env",
+    );
+  });
+
+  it("clears an error once a field changes, and locks the fields while saving", async () => {
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: null,
+      saved: null,
+      environment: null,
+    });
+    let answer: (value: Awaited<ReturnType<typeof saveHostProfileSetup>>) => void = () => {};
+    vi.mocked(saveHostProfileSetup).mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const user = userEvent.setup();
+    renderGroup();
+    const needs = await screen.findByRole("textbox", { name: "Needs sign-in" });
+
+    await user.type(needs, "https://sso.example.com/signin");
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Add a sign-in start page");
+    const start = screen.getByRole("textbox", { name: "Sign-in start page" });
+    await user.type(start, "https://sso.example.com/");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+    expect(start).toHaveAttribute("readonly");
+    answer({ status: "ok", deployment: null, saved: null, environment: null });
+    await waitFor(() => expect(start).not.toHaveAttribute("readonly"));
+  });
+
   it("offers only online hosts, and says to connect one when none is", async () => {
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: null,
+      saved: null,
+      environment: null,
+    });
+    const user = userEvent.setup();
+    const { unmount } = renderGroup();
+    await user.click(await screen.findByRole("combobox", { name: "Machine" }));
+    expect(screen.getByRole("option", { name: "laptop" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "build-box" })).toBeNull();
+    unmount();
+    vi.mocked(getHostProfileSetup).mockClear();
+
     hosts.list = [{ host_id: "h2", name: "build-box", status: "offline" }];
     renderGroup();
 
@@ -193,7 +345,12 @@ describe("ChromeBrowserSettingsGroup", () => {
 describe("profile setup form conversion", () => {
   it("keeps fields it doesn't edit and treats an empty form as no setup", () => {
     const form = formFromSetting(SAVED);
-    expect(settingFromForm(form, SAVED)).toEqual({ ...SAVED, setup_done_match: "regex" });
+    expect(settingFromForm(form, { ...SAVED, future_key: 1 })).toEqual({
+      ...SAVED,
+      future_key: 1,
+      setup_done_match: "regex",
+      first_setup_match: "regex",
+    });
     expect(settingFromForm(formFromSetting(null), null)).toBeNull();
   });
 });

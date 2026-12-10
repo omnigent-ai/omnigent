@@ -3350,6 +3350,9 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
             status="ok",
             profile_setup={"setup_start_url": "https://a.example.com/"},
         ),
+        lambda frames: frames.HostChromeProfileSetupConfigResultFrame(
+            request_id="r1", status="ok", environment={"setup_start_url": "https://h.example.com/"}
+        ),
     ],
 )
 def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:

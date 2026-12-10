@@ -3,7 +3,7 @@
  * Chrome browser tab where a guided sign-in starts and which pages need a signed-in profile.
  */
 
-import { useEffect, useId, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
 import { SettingsGroup } from "@/components/SettingsGroup";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -38,6 +38,8 @@ interface ProfileSetupForm {
   doneRegex: boolean;
   needsPages: string;
   needsRegex: boolean;
+  firstPages: string;
+  firstRegex: boolean;
 }
 
 const EMPTY_FORM: ProfileSetupForm = {
@@ -46,9 +48,11 @@ const EMPTY_FORM: ProfileSetupForm = {
   doneRegex: false,
   needsPages: "",
   needsRegex: false,
+  firstPages: "",
+  firstRegex: false,
 };
 
-/** A saved setting as the form shows it; a field without its `*_match` is a regex, as before. */
+/** A setting as the form shows it; a field without its `*_match` defaults to regex. */
 export function formFromSetting(setting: ChromeBrowserProfileSetupValue | null): ProfileSetupForm {
   if (setting === null) return EMPTY_FORM;
   return {
@@ -57,32 +61,83 @@ export function formFromSetting(setting: ChromeBrowserProfileSetupValue | null):
     doneRegex: setting.setup_done_match !== "prefix",
     needsPages: (setting.needs_setup_patterns ?? []).join("\n"),
     needsRegex: setting.needs_setup_match !== "prefix",
+    firstPages: (setting.first_setup_patterns ?? []).join("\n"),
+    firstRegex: setting.first_setup_match !== "prefix",
   };
 }
 
-/**
- * The setting to save from *form*, keeping the fields this page doesn't edit; null when every
- * field is empty, which removes it.
- */
-export function settingFromForm(
-  form: ProfileSetupForm,
-  saved: ChromeBrowserProfileSetupValue | null,
-): ChromeBrowserProfileSetupValue | null {
-  const needs = form.needsPages
+function lines(text: string): string[] {
+  return text
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
+}
+
+/**
+ * The setting to save from *form*, keeping keys this page doesn't edit from *base*; null when
+ * every field is empty, which removes it.
+ */
+export function settingFromForm(
+  form: ProfileSetupForm,
+  base: ChromeBrowserProfileSetupValue | null,
+): ChromeBrowserProfileSetupValue | null {
+  const needs = lines(form.needsPages);
+  const first = lines(form.firstPages);
   const startUrl = form.startUrl.trim();
   const donePage = form.donePage.trim();
-  if (!startUrl && !donePage && needs.length === 0) return null;
+  if (!startUrl && !donePage && needs.length === 0 && first.length === 0) return null;
   return {
-    ...saved,
+    ...base,
     setup_start_url: startUrl,
     setup_done_pattern: donePage || null,
     setup_done_match: form.doneRegex ? "regex" : "prefix",
     needs_setup_patterns: needs,
     needs_setup_match: form.needsRegex ? "regex" : "prefix",
+    first_setup_patterns: first,
+    first_setup_match: form.firstRegex ? "regex" : "prefix",
   };
+}
+
+/** The hint under an address list, for plain prefixes or regexes. */
+function listHint(regex: boolean, when: string): string {
+  return regex
+    ? `One pattern per line. The tab offers sign-in on any page whose whole address matches one${when}.`
+    : `One address per line. The tab offers sign-in on any page that starts with one${when}.`;
+}
+
+/** A labeled address field with its regular-expression box; the controls come from the caller. */
+function PatternField({
+  label,
+  fieldId,
+  regexId,
+  regexLabel,
+  hint,
+  field,
+  regexBox,
+}: {
+  label: string;
+  fieldId: string;
+  regexId: string;
+  regexLabel: string;
+  hint: string;
+  field: ReactNode;
+  regexBox: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      <label htmlFor={fieldId} className="font-medium text-sm">
+        {label}
+      </label>
+      {field}
+      <div className="flex items-center gap-2">
+        {regexBox}
+        <label htmlFor={regexId} className="text-muted-foreground text-xs">
+          {regexLabel}
+        </label>
+      </div>
+      <p className="text-muted-foreground text-xs">{hint}</p>
+    </div>
+  );
 }
 
 export function ChromeBrowserSettingsGroup() {
@@ -142,8 +197,10 @@ function HostProfileSetupForm({ hostId }: { hostId: string }) {
   const startId = useId();
   const doneId = useId();
   const needsId = useId();
+  const firstId = useId();
   const doneRegexId = useId();
   const needsRegexId = useId();
+  const firstRegexId = useId();
   const [loaded, setLoaded] = useState<HostProfileSetupResult | null>(null);
   const [form, setForm] = useState<ProfileSetupForm>(EMPTY_FORM);
   const [busy, setBusy] = useState(false);
@@ -155,7 +212,7 @@ function HostProfileSetupForm({ hostId }: { hostId: string }) {
     void getHostProfileSetup(hostId).then((result) => {
       if (!current) return;
       setLoaded(result);
-      setForm(formFromSetting(result.deployment ?? result.saved));
+      setForm(formFromSetting(result.deployment ?? result.saved ?? result.environment));
     });
     return () => {
       current = false;
@@ -173,13 +230,18 @@ function HostProfileSetupForm({ hostId }: { hostId: string }) {
     );
   }
   const readOnly = loaded.deployment !== null;
+  // Fields don't change while a save is in flight, so its answer never overwrites typing.
+  const locked = readOnly || busy;
+  const fromEnvironment = !readOnly && loaded.saved === null && loaded.environment !== null;
   const edit = (change: Partial<ProfileSetupForm>) => {
     setForm((previous) => ({ ...previous, ...change }));
     setNotice(null);
+    setError(null);
   };
 
   const save = async () => {
-    const setting = settingFromForm(form, loaded.saved);
+    // Unedited keys come from what applies now: the saved value, else the environment's.
+    const setting = settingFromForm(form, loaded.saved ?? loaded.environment);
     if (setting !== null && !setting.setup_start_url) {
       setError("Add a sign-in start page, or clear every field to remove the setup.");
       return;
@@ -193,12 +255,13 @@ function HostProfileSetupForm({ hostId }: { hostId: string }) {
       return;
     }
     setLoaded(result);
-    setForm(formFromSetting(result.saved));
-    setNotice(
-      result.saved === null
-        ? "Removed. Sessions started from now on don't use a profile setup from this host."
-        : "Saved. Sessions started from now on use it.",
-    );
+    setForm(formFromSetting(result.saved ?? result.environment));
+    if (result.saved !== null) setNotice("Saved. Sessions started from now on use it.");
+    else if (result.environment !== null) {
+      setNotice("Removed. Sessions started from now on use this host's environment value.");
+    } else {
+      setNotice("Removed. Sessions started from now on don't use a profile setup from this host.");
+    }
   };
 
   return (
@@ -206,6 +269,12 @@ function HostProfileSetupForm({ hostId }: { hostId: string }) {
       {readOnly && (
         <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
           Set by your deployment. It applies to every host, so it can&apos;t change here.
+        </p>
+      )}
+      {fromEnvironment && (
+        <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
+          From this host&apos;s environment (OMNIGENT_CHROME_BROWSER_PROFILE_SETUP). Saving stores
+          it on the host, where it replaces that value.
         </p>
       )}
       <div className="flex flex-col gap-1.5">
@@ -216,73 +285,98 @@ function HostProfileSetupForm({ hostId }: { hostId: string }) {
           id={startId}
           {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "startUrl")}
           value={form.startUrl}
-          readOnly={readOnly}
+          readOnly={locked}
           placeholder="https://sso.example.com/start"
           spellCheck={false}
           onChange={(event) => edit({ startUrl: event.currentTarget.value })}
         />
       </div>
-      <div className="flex flex-col gap-1.5">
-        <label htmlFor={doneId} className="font-medium text-sm">
-          Signed in when this page loads
-        </label>
-        <Input
-          id={doneId}
-          {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "donePage")}
-          value={form.donePage}
-          readOnly={readOnly}
-          placeholder="https://app.example.com/home"
-          spellCheck={false}
-          onChange={(event) => edit({ donePage: event.currentTarget.value })}
-        />
-        <div className="flex items-center gap-2">
+      <PatternField
+        label="Signed in when this page loads"
+        fieldId={doneId}
+        regexId={doneRegexId}
+        regexLabel="Regular expression (matches the whole address)"
+        hint="Optional. Without it, setup finishes when the sign-in window closes signed in."
+        field={
+          <Input
+            id={doneId}
+            {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "donePage")}
+            value={form.donePage}
+            readOnly={locked}
+            placeholder="https://app.example.com/home"
+            spellCheck={false}
+            onChange={(event) => edit({ donePage: event.currentTarget.value })}
+          />
+        }
+        regexBox={
           <Checkbox
             id={doneRegexId}
             {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "doneRegex")}
             checked={form.doneRegex}
-            disabled={readOnly}
+            disabled={locked}
             onCheckedChange={(value) => edit({ doneRegex: value === true })}
           />
-          <label htmlFor={doneRegexId} className="text-muted-foreground text-xs">
-            Regular expression (matches the whole address)
-          </label>
-        </div>
-        <p className="text-muted-foreground text-xs">
-          Optional. Without it, setup finishes when the sign-in window closes signed in.
-        </p>
-      </div>
-      <div className="flex flex-col gap-1.5">
-        <label htmlFor={needsId} className="font-medium text-sm">
-          Needs sign-in
-        </label>
-        <Textarea
-          id={needsId}
-          {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "needsPages")}
-          value={form.needsPages}
-          readOnly={readOnly}
-          rows={3}
-          placeholder={"https://sso.example.com/signin\nhttps://sso.example.com/remediate"}
-          spellCheck={false}
-          onChange={(event) => edit({ needsPages: event.currentTarget.value })}
-        />
-        <div className="flex items-center gap-2">
+        }
+      />
+      <PatternField
+        label="Needs sign-in"
+        fieldId={needsId}
+        regexId={needsRegexId}
+        regexLabel="Regular expressions (each matches the whole address)"
+        hint={listHint(form.needsRegex, "")}
+        field={
+          <Textarea
+            id={needsId}
+            {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "needsPages")}
+            value={form.needsPages}
+            readOnly={locked}
+            rows={3}
+            placeholder={"https://sso.example.com/signin\nhttps://sso.example.com/remediate"}
+            spellCheck={false}
+            onChange={(event) => edit({ needsPages: event.currentTarget.value })}
+          />
+        }
+        regexBox={
           <Checkbox
             id={needsRegexId}
             {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "needsRegex")}
             checked={form.needsRegex}
-            disabled={readOnly}
+            disabled={locked}
             onCheckedChange={(value) => edit({ needsRegex: value === true })}
           />
-          <label htmlFor={needsRegexId} className="text-muted-foreground text-xs">
-            Regular expressions (each matches the whole address)
-          </label>
-        </div>
-        <p className="text-muted-foreground text-xs">
-          {form.needsRegex
-            ? "One pattern per line. The tab offers sign-in on any page whose whole address matches one."
-            : "One address per line. The tab offers sign-in on any page that starts with one."}
-        </p>
-      </div>
+        }
+      />
+      <PatternField
+        label="Needs sign-in until the first sign-in"
+        fieldId={firstId}
+        regexId={firstRegexId}
+        regexLabel="Regular expressions (each matches the whole address)"
+        hint={listHint(
+          form.firstRegex,
+          ", until the browser has been signed in once, such as an identity provider's page",
+        )}
+        field={
+          <Textarea
+            id={firstId}
+            {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "firstPages")}
+            value={form.firstPages}
+            readOnly={locked}
+            rows={2}
+            placeholder="https://idp.example.com/"
+            spellCheck={false}
+            onChange={(event) => edit({ firstPages: event.currentTarget.value })}
+          />
+        }
+        regexBox={
+          <Checkbox
+            id={firstRegexId}
+            {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "firstRegex")}
+            checked={form.firstRegex}
+            disabled={locked}
+            onCheckedChange={(value) => edit({ firstRegex: value === true })}
+          />
+        }
+      />
       {!readOnly && (
         <div className="flex items-center gap-3">
           <Button

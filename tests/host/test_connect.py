@@ -1485,6 +1485,55 @@ async def test_a_saved_chrome_profile_setup_reaches_later_runners_between_server
         _cleanup_host(host)
 
 
+async def test_concurrent_profile_setup_saves_agree_and_a_broken_config_fails_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saves are serialized, report the host's env value, and a broken file answers at once."""
+    from omnigent.host.chrome_browser_host import saved_profile_setup
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_dir))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", _HOST_PROFILE_SETUP)
+    host = _make_host_process()
+    try:
+        results = await asyncio.gather(
+            *(
+                host._handle_chrome_profile_setup_config(
+                    HostChromeProfileSetupConfigFrame(
+                        request_id=f"r{index}",
+                        save=True,
+                        profile_setup={"setup_start_url": f"https://s{index}.example.com/"},
+                    )
+                )
+                for index in range(8)
+            )
+        )
+
+        assert [result.status for result in results] == ["ok"] * 8
+        # What runners get, what the file holds and what the last save answered agree.
+        on_disk = saved_profile_setup(config_dir / "config.yaml")
+        assert on_disk is not None and on_disk == host._current_chrome_profile_setup()
+        assert results[-1].profile_setup == on_disk.to_json_object()
+        assert results[-1].environment is not None
+        assert results[-1].environment["setup_start_url"] == "https://host.example.com/start"
+        assert not list(config_dir.glob("config.yaml.*.tmp"))
+
+        (config_dir / "config.yaml").write_text("host: [unclosed\n", encoding="utf-8")
+        broken = await asyncio.wait_for(
+            host._handle_chrome_profile_setup_config(
+                HostChromeProfileSetupConfigFrame(request_id="r9", save=True, profile_setup=None)
+            ),
+            timeout=5,
+        )
+        assert (broken.status, broken.error) == (
+            "failed",
+            "The host couldn't read or save its config.yaml.",
+        )
+        assert host._current_chrome_profile_setup() == on_disk
+    finally:
+        _cleanup_host(host)
+
+
 @_FORWARDS_SESSION_ENV
 async def test_cli_launch_forwards_named_shell_env_to_only_that_sessions_runner(
     tmp_path: Path,

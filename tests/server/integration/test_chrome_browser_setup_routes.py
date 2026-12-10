@@ -427,7 +427,12 @@ async def test_the_hosts_owner_reads_and_saves_its_profile_setup(db_uri: str) ->
                 request_id=sent.request_id, status="ok", profile_setup=normalized
             ),
         )
-        assert (await save).json() == {"status": "ok", "deployment": None, "saved": normalized}
+        assert (await save).json() == {
+            "status": "ok",
+            "deployment": None,
+            "saved": normalized,
+            "environment": None,
+        }
 
         read = asyncio.create_task(client.get(_PROFILE_SETUP_PATH, headers=_OWNER))
         asked = await _next_frame(host, HostChromeProfileSetupConfigFrame)
@@ -451,13 +456,18 @@ async def test_a_deployment_setting_is_read_only_and_old_hosts_are_not_supported
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         read = asyncio.create_task(client.get(_PROFILE_SETUP_PATH, headers=_OWNER))
         asked = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        environment = {"setup_start_url": "https://sso.example.com/host"}
         await _reply(
-            host, HostChromeProfileSetupConfigResultFrame(request_id=asked.request_id, status="ok")
+            host,
+            HostChromeProfileSetupConfigResultFrame(
+                request_id=asked.request_id, status="ok", environment=environment
+            ),
         )
         assert (await read).json() == {
             "status": "ok",
             "deployment": deployment.to_json_object(),
             "saved": None,
+            "environment": environment,
         }
         refused = await client.put(
             _PROFILE_SETUP_PATH, json={"profile_setup": None}, headers=_OWNER

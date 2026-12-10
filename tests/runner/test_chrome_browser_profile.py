@@ -118,12 +118,21 @@ def test_each_pattern_field_can_hold_plain_address_prefixes_instead_of_regexes()
 def test_a_bad_regex_is_rejected_only_where_the_field_is_a_regex() -> None:
     with pytest.raises(ValidationError, match="setup_done_pattern isn't a valid regular"):
         ChromeBrowserProfileSetup(setup_start_url="https://a.example.com/", setup_done_pattern="(")
-    with pytest.raises(ValidationError, match="empty address"):
-        ChromeBrowserProfileSetup(
-            setup_start_url="https://a.example.com/",
-            needs_setup_patterns=[" "],
-            needs_setup_match="prefix",
-        )
+    # A prefix that would match every page, or none, is refused.
+    for bad in (
+        " ",
+        "h",
+        "https://",
+        "sso.example.com",
+        "ftp://files.example.com",
+        "https://[::1",
+    ):
+        with pytest.raises(ValidationError, match="needs http:// or https:// addresses"):
+            ChromeBrowserProfileSetup(
+                setup_start_url="https://a.example.com/",
+                needs_setup_patterns=[bad],
+                needs_setup_match="prefix",
+            )
     with pytest.raises(ValidationError):
         ChromeBrowserProfileSetup(
             setup_start_url="https://a.example.com/", needs_setup_match="glob"
@@ -372,3 +381,53 @@ def test_state_reader_reads_a_file_that_isnt_utf8_as_empty(tmp_path: Path) -> No
 
 def test_state_reader_without_a_file_reads_as_empty() -> None:
     assert ProfileStateReader(None).read() == (ChromeBrowserState(), False)
+
+
+def test_prefix_addresses_are_stored_with_a_lower_case_scheme_and_host() -> None:
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://a.example.com/",
+        setup_done_pattern=" HTTPS://App.Example.com/Home ",
+        setup_done_match="prefix",
+        needs_setup_patterns=["https://user@SSO.example.com/SignIn"],
+        needs_setup_match="prefix",
+    )
+
+    # Chrome shows hosts in lower case; paths keep their case.
+    assert setting.setup_done_pattern == "https://app.example.com/Home"
+    assert setting.needs_setup_patterns == ["https://user@sso.example.com/SignIn"]
+    assert setting.is_done_page("https://app.example.com/Home?x=1")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://sso.example.com",
+        "https://sso.example.com/",
+        "https://sso.example.com?x=1",
+        "https://sso.example.com.evil.test/",
+        "https://sso.example.com:8443/",
+        "https://ssoXexampleYcom/signin",
+        "https://sso.example.com/signin",
+        "https://sso.example.com/signin?next=%2F",
+        "https://sso.example.com/signin(1)",
+        "https://sso.example.com/other",
+    ],
+)
+def test_the_regex_form_for_older_hosts_matches_what_the_prefix_does(url: str) -> None:
+    prefixed = ChromeBrowserProfileSetup(
+        setup_start_url="https://a.example.com/",
+        setup_done_pattern="https://sso.example.com",
+        setup_done_match="prefix",
+        needs_setup_patterns=["https://sso.example.com/signin", "https://sso.example.com/signin("],
+        needs_setup_match="prefix",
+    )
+    legacy = prefixed.regex_only()
+
+    assert "needs_setup_match" not in legacy.to_json_object()
+    # An older host ignores `*_match` and full-matches every pattern as a regex.
+    old_reader = ChromeBrowserProfileSetup.model_validate(legacy.to_json_object())
+    assert old_reader.is_done_page(url) is prefixed.is_done_page(url)
+    for completed in (False, True):
+        assert old_reader.needs_setup(url, setup_completed=completed) is prefixed.needs_setup(
+            url, setup_completed=completed
+        )

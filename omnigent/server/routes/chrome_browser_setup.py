@@ -287,7 +287,7 @@ def create_chrome_browser_setup_router(
         )
         return _response(str(result.get("status")), error=result.get("error"))
 
-    async def own_host(request: Request, host_id: str) -> HostConnection | JSONResponse:
+    async def owned_host_by_id(request: Request, host_id: str) -> HostConnection | JSONResponse:
         user_id = require_user(request, auth_provider)
         if host_store is None:
             return _response("not_found", error="This server has no hosts.")
@@ -308,7 +308,7 @@ def create_chrome_browser_setup_router(
             )
         return conn
 
-    async def host_config(
+    async def request_profile_setup_config(
         conn: HostConnection, *, save: bool = False, profile_setup: dict[str, Any] | None = None
     ) -> JSONResponse:
         request_id = secrets.token_hex(8)
@@ -330,7 +330,12 @@ def create_chrome_browser_setup_router(
                 status, 502 if status == "failed" else None, error=result.get("error")
             )
         return JSONResponse(
-            {"status": "ok", "deployment": deployment, "saved": result.get("profile_setup")}
+            {
+                "status": "ok",
+                "deployment": deployment,
+                "saved": result.get("profile_setup"),
+                "environment": result.get("environment"),
+            }
         )
 
     @router.get("/hosts/{host_id}/chrome_browser/profile_setup")
@@ -338,17 +343,17 @@ def create_chrome_browser_setup_router(
         request: Request, host_id: str
     ) -> JSONResponse:
         """The host's saved profile setup setting, and the server's, which wins when set."""
-        conn = await own_host(request, host_id)
+        conn = await owned_host_by_id(request, host_id)
         if isinstance(conn, JSONResponse):
             return conn
-        return await host_config(conn)
+        return await request_profile_setup_config(conn)
 
     @router.put("/hosts/{host_id}/chrome_browser/profile_setup")
     async def save_host_chrome_browser_profile_setup(
         request: Request, host_id: str, body: ChromeBrowserProfileSetupSaveRequest
     ) -> JSONResponse:
         """Save the host's own profile setup setting, for sessions started afterwards."""
-        conn = await own_host(request, host_id)
+        conn = await owned_host_by_id(request, host_id)
         if isinstance(conn, JSONResponse):
             return conn
         if deployment is not None:
@@ -364,6 +369,6 @@ def create_chrome_browser_setup_router(
                 ).to_json_object()
             except ValidationError as exc:
                 return _response("invalid", error=profile_setup_error(exc))
-        return await host_config(conn, save=True, profile_setup=profile_setup)
+        return await request_profile_setup_config(conn, save=True, profile_setup=profile_setup)
 
     return router

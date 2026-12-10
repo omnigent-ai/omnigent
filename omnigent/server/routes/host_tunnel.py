@@ -37,6 +37,7 @@ from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase
 from omnigent.host.frames import (
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
@@ -514,10 +515,16 @@ def create_host_tunnel_router(
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
             if chrome_profile_setup is not None and CAP_CHROME_PROFILE_SETUP in frame.capabilities:
                 # Queued ahead of any launch, so every runner the host spawns gets it.
+                # A host that predates `*_match` reads every pattern as a regex.
+                sent_setup = (
+                    chrome_profile_setup
+                    if CAP_CHROME_PROFILE_SETUP_CONFIG in frame.capabilities
+                    else chrome_profile_setup.regex_only()
+                )
                 conn.enqueue(
                     encode_host_frame(
                         HostChromeProfileSetupSettingsFrame(
-                            profile_setup=chrome_profile_setup.to_json_object()
+                            profile_setup=sent_setup.to_json_object()
                         )
                     )
                 )

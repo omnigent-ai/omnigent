@@ -31,13 +31,13 @@ export interface ChromeBrowserSetupResult {
   closeWhenDone?: boolean;
 }
 
-const UNREACHABLE = "Couldn't reach the server. Try again.";
+export const UNREACHABLE = "Couldn't reach the server. Try again.";
 const OWNER_ONLY = "Only the session owner can set up or reset this browser.";
 const WRONG_REPLICA =
   "This session's host is connected to another server replica right now. Try again in a moment.";
 
 /** Text for a failed call: the route's own reason, or one for the server's error object. */
-function errorText(fields: Record<string, unknown>, httpStatus: number): string {
+export function errorText(fields: Record<string, unknown>, httpStatus: number): string {
   if (typeof fields.error === "string" && fields.error) return fields.error;
   const nested =
     typeof fields.error === "object" && fields.error !== null

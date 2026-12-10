@@ -1,5 +1,6 @@
 /** Calls to read and save a host's own Chrome browser profile setup; `chrome_browser_setup.py` is their other end. */
 
+import { errorText, UNREACHABLE } from "@/components/ChromeBrowserPane/chromeBrowserSetupApi";
 import { authenticatedFetch } from "@/lib/identity";
 
 /** How a pattern field matches: a full-match regex, or a plain address prefix. */
@@ -12,6 +13,8 @@ export interface ChromeBrowserProfileSetupValue {
   setup_done_match?: PatternSyntax;
   needs_setup_patterns?: string[];
   needs_setup_match?: PatternSyntax;
+  first_setup_patterns?: string[];
+  first_setup_match?: PatternSyntax;
   /** Fields this page doesn't edit, such as `first_setup_patterns`, are kept as they were. */
   [key: string]: unknown;
 }
@@ -23,10 +26,11 @@ export interface HostProfileSetupResult {
   deployment: ChromeBrowserProfileSetupValue | null;
   /** The host's own saved setting. */
   saved: ChromeBrowserProfileSetupValue | null;
+  /** The host's environment variable's setting, which applies while nothing is saved. */
+  environment: ChromeBrowserProfileSetupValue | null;
   error?: string;
 }
 
-const UNREACHABLE = "Couldn't reach the server. Try again.";
 const NOT_OWNER = "Only this host's owner can change its profile setup.";
 
 function profileSetupPath(hostId: string): string {
@@ -44,7 +48,13 @@ async function call(hostId: string, init: RequestInit): Promise<HostProfileSetup
   try {
     response = await authenticatedFetch(profileSetupPath(hostId), init);
   } catch {
-    return { status: "error", deployment: null, saved: null, error: UNREACHABLE };
+    return {
+      status: "error",
+      deployment: null,
+      saved: null,
+      environment: null,
+      error: UNREACHABLE,
+    };
   }
   const body: unknown = await response.json().catch(() => null);
   const fields = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
@@ -52,14 +62,14 @@ async function call(hostId: string, init: RequestInit): Promise<HostProfileSetup
     status: typeof fields.status === "string" ? fields.status : "error",
     deployment: settingOrNull(fields.deployment),
     saved: settingOrNull(fields.saved),
+    environment: settingOrNull(fields.environment),
   };
   if (response.status === 403) {
+    // The host's owner, not the session's: errorText's own 403 text names sessions.
     result.status = "forbidden";
     result.error = NOT_OWNER;
-  } else if (typeof fields.error === "string" && fields.error) {
-    result.error = fields.error;
   } else if (result.status !== "ok") {
-    result.error = `The server answered ${response.status}.`;
+    result.error = errorText(fields, response.status);
   }
   return result;
 }

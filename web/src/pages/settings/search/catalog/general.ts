@@ -120,6 +120,8 @@ export const CHROME_BROWSER_PROFILE_SETUP_ENTRY = settingsEntry({
     doneRegex: "Signed-in page is a regular expression",
     needsPages: "Needs sign-in",
     needsRegex: "Needs sign-in addresses are regular expressions",
+    firstPages: "Needs sign-in until the first sign-in",
+    firstRegex: "Needs sign-in until the first sign-in addresses are regular expressions",
     save: "Save profile setup",
   },
   // The host picker lists the user's online hosts by name.

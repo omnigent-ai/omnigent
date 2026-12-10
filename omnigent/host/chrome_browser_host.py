@@ -149,10 +149,17 @@ def saved_profile_setup(config_path: Path) -> ChromeBrowserProfileSetup | None:
 
 
 def save_profile_setup(config_path: Path, setting: ChromeBrowserProfileSetup | None) -> None:
-    """Save *setting* under ``host:`` in *config_path*, or remove it when ``None``."""
+    """Save *setting* under ``host:`` in *config_path*, or remove it when ``None``.
+
+    :raises yaml.YAMLError: The file isn't valid YAML.
+    :raises ValueError: The file isn't a mapping.
+    """
     from omnigent.config import load_global_config, save_global_config
 
-    host_section = load_global_config(config_path).get("host")
+    config = load_global_config(config_path)
+    if not isinstance(config, Mapping):
+        raise ValueError("config.yaml isn't a mapping")
+    host_section = config.get("host")
     updated = dict(host_section) if isinstance(host_section, Mapping) else {}
     if setting is None:
         updated.pop(CHROME_BROWSER_PROFILE_SETUP_KEY, None)
