@@ -1019,11 +1019,14 @@ def test_multi_repo_changes_expand_a_new_directory_inside_a_repository(tmp_path:
     assert commands == ["status", "ls-files", "diff"]
 
 
-def _new_directories_repo(repo: Path) -> None:
+def _new_directories_repo(repo: Path, *, skip_dir_edit: bool) -> bool:
     """Give *repo* brand-new directories that exercise ignore rules and unusual names.
 
     Ignore rules come from all three standard sources: a ``.gitignore`` inside a
     new directory, ``.git/info/exclude`` and the repository's ``core.excludesFile``.
+
+    :param skip_dir_edit: Also change the tracked files in skip directories.
+    :returns: Whether the filesystem accepted a file name that is not UTF-8.
     """
     env = _git_env()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, env=env)
@@ -1049,8 +1052,9 @@ def _new_directories_repo(repo: Path) -> None:
         capture_output=True,
         env=env,
     )
-    (repo / "sub" / "node_modules" / "tracked.js").write_text("b\n")
-    (repo / "node_modules" / "tracked.js").write_text("b\n")
+    if skip_dir_edit:
+        (repo / "sub" / "node_modules" / "tracked.js").write_text("b\n")
+        (repo / "node_modules" / "tracked.js").write_text("b\n")
     (repo / "sub" / "node_modules" / "added.js").write_text("line\n")
     files = [
         "fresh/.gitignore",
@@ -1074,23 +1078,42 @@ def _new_directories_repo(repo: Path) -> None:
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text("line\n")
     (repo / "fresh" / ".gitignore").write_text("*.log\nbuild/\n")
+    try:
+        with open(os.path.join(os.fsencode(repo), b"fresh", b"bad\xfe.md"), "w") as f:
+            f.write("line\n")
+    except OSError:
+        return False
+    return True
 
 
+@pytest.mark.parametrize("skip_dir_edit", [False, True], ids=["expanded", "skip-dir-edit"])
 @pytest.mark.parametrize("workspace", ["", "sub"], ids=["repository-root", "tracked-subdir"])
 def test_git_changes_keep_ignore_rules_and_unusual_names_in_new_directories(
-    tmp_path: Path, workspace: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workspace: str, skip_dir_edit: bool
 ) -> None:
     """Files in brand-new directories are listed as git status ``-uall`` lists them.
 
-    Ignore rules from every standard source still hide files, unusual names
-    round-trip without matching a sibling directory as a glob, and a root skip
-    directory of the workspace stays out of the listing even for tracked files
-    changed inside it.
+    Ignore rules from every standard source still hide files, unusual and
+    undecodable names round-trip without matching a sibling directory as a glob,
+    and a root skip directory of the workspace stays out of the listing even for
+    tracked files changed inside it. Without skip-dir edits, the new directories
+    are listed by their own read rather than the whole-workspace pass.
     """
-    _new_directories_repo(tmp_path)
-    watch = tmp_path / workspace if workspace else tmp_path
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
 
-    changes = GitFilesystemRegistry(watch, tmp_path).list_changed_files("any-conv", limit=100)
+    undecodable = _new_directories_repo(tmp_path, skip_dir_edit=skip_dir_edit)
+    watch = tmp_path / workspace if workspace else tmp_path
+    registry = GitFilesystemRegistry(watch, tmp_path)
+    subcommands: list[str] = []
+    run_git = registry._run_git
+
+    def record(argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        subcommands.append(argv[1])
+        return run_git(argv)
+
+    monkeypatch.setattr(registry, "_run_git", record)
+
+    changes = registry.list_changed_files("any-conv", limit=100)
 
     expected = {
         "fresh/.gitignore": ("created", None, 2),
@@ -1105,8 +1128,11 @@ def test_git_changes_keep_ignore_rules_and_unusual_names_in_new_directories(
         "glob*x/new.md": ("created", None, 1),
         "sub/new/inner/f.md": ("created", None, 1),
         "sub/node_modules/added.js": ("created", None, 1),
-        "sub/node_modules/tracked.js": ("modified", 1, None),
     }
+    if skip_dir_edit:
+        expected["sub/node_modules/tracked.js"] = ("modified", 1, None)
+    if undecodable:
+        expected["fresh/bad\ufffd.md"] = ("created", None, None)
     if workspace:
         prefix = f"{workspace}/"
         expected = {
@@ -1119,6 +1145,9 @@ def test_git_changes_keep_ignore_rules_and_unusual_names_in_new_directories(
     }
     assert listed == expected
     assert len(changes) == len(listed), "a path was listed twice"
+    if hasattr(filesystem_registry_mod, "_MAX_EXPANDED_UNTRACKED_DIRECTORIES"):
+        # Where new directories get their own read, keep this matrix exercising it.
+        assert ("ls-files" in subcommands) is not skip_dir_edit, subcommands
 
 
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────
