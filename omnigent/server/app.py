@@ -1,6 +1,7 @@
 """FastAPI application — main entry point for the omnigent server."""
 
 import asyncio
+import gc
 import hashlib
 import json
 import logging
@@ -119,6 +120,7 @@ from omnigent.server.auth import (
     SharingMode,
     auth_mode,
     authentication_requires_identity,
+    env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -2047,6 +2049,32 @@ def _ensure_default_polly_agent(
     return owned
 
 
+_SERVER_GC_FREEZE_ENV = "OMNIGENT_SERVER_GC_FREEZE"
+
+
+def _freeze_startup_heap() -> bool:
+    """Move the heap built during startup out of the cyclic GC's tracked set.
+
+    Imports, routes, schemas, stores and caches built at startup live as long as the
+    server, yet every full (generation-2) collection walks them again; while replies
+    stream, that makes GC a large share of server CPU. After one last collection,
+    ``gc.freeze()`` leaves later collections walking only what the server allocates
+    afterwards, as the runner does after its own startup. Runtime garbage is collected
+    as before; frozen objects are still freed by reference counting, and cyclic garbage
+    among them waits for the unfreeze at shutdown.
+
+    ``OMNIGENT_SERVER_GC_FREEZE=0`` skips this, for a deployment that manages GC
+    freezing itself.
+
+    :returns: Whether it froze, so shutdown undoes only its own freeze.
+    """
+    if not env_var_is_truthy(_SERVER_GC_FREEZE_ENV, default=True):
+        return False
+    gc.collect()
+    gc.freeze()
+    return True
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -2913,10 +2941,15 @@ def create_app(
         if stuck_tool_calls is not None and conversation_store is not None:
             conversation_store.stuck_tool_call_cleanup_enabled = factory_background_open
             stuck_tool_calls.start()
+        # Startup is done; uvicorn starts serving once this lifespan yields.
+        froze_startup_heap = _freeze_startup_heap()
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if froze_startup_heap:
+                # Lets a process that outlives this server (tests, embedders) collect it.
+                gc.unfreeze()
             if stuck_tool_calls is not None:
                 if conversation_store is not None:
                     conversation_store.stuck_tool_call_cleanup_enabled = None
