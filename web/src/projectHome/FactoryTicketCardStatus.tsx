@@ -188,11 +188,18 @@ function sessionName(row: { name?: string | null; redacted?: boolean }): string 
   return row.name || (row.redacted === false ? "Untitled session" : null);
 }
 
-/** A linked session that isn't a role's: a neutral bot, not initials its title would make up. */
+/**
+ * A linked session that isn't a role's: a neutral bot, not initials its title would make up.
+ * The filled, opaque disc still reads as an avatar when the stack half-covers it.
+ */
 function SessionPlaceholderAvatar() {
   return (
-    <Avatar aria-hidden data-testid="factory-session-placeholder" className="size-5 after:hidden">
-      <AvatarFallback className="border border-border bg-card-solid text-muted-foreground">
+    <Avatar
+      aria-hidden
+      data-testid="factory-session-placeholder"
+      className="size-5 bg-card-solid after:hidden"
+    >
+      <AvatarFallback className="bg-muted-foreground/15 text-muted-foreground">
         <BotIcon aria-hidden className="size-3" />
       </AvatarFallback>
     </Avatar>

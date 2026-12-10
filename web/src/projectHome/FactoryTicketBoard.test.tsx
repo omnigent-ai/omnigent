@@ -9495,10 +9495,12 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
         agents: [
           agent("role", "Builder", roleId),
           agent("named", "Claude Code"),
+          // An older server's row leaves out the role, so its initials stand.
+          { ...agent("legacy", "Pat Lee"), identity_id: undefined },
           // A session the viewer can read that has no title, agent or role name.
           { ...agent("untitled", null), redacted: false },
         ],
-        agents_total: 5,
+        agents_total: 6,
         agents_total_capped: false,
       };
       const open = url.searchParams.get("stage_id") === "open";
@@ -9511,19 +9513,20 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
   // The owner, not the requester, is the card's one person.
   expect(card).toHaveAccessibleName(/Owner: Lee Park/);
   expect(card).not.toHaveAccessibleName(/Requested by/);
-  expect(card).toHaveAccessibleName(/5 agents/);
+  expect(card).toHaveAccessibleName(/6 agents/);
   expect(within(card).queryByText("Lee Park")).toBeNull();
-  expect(within(card).queryByText("5 agents")).toBeNull();
+  expect(within(card).queryByText("6 agents")).toBeNull();
   const chips = within(card).getByTestId("factory-card-agents");
   // Only the role's session has initials, in the role's color as everywhere else.
   expect(
     within(chips)
       .getAllByTestId("factory-avatar")
       .map((chip) => chip.textContent),
-  ).toEqual(["B"]);
+  ).toEqual(["B", "PL"]);
   expect(within(chips).getByText("B")).toHaveStyle({ backgroundColor: userColor(roleId) });
-  // A session without a role, named or not, gets a neutral placeholder, not made-up initials.
-  expect(within(chips).getAllByTestId("factory-session-placeholder")).toHaveLength(2);
+  expect(within(chips).getByText("PL")).toHaveStyle({ backgroundColor: userColor("Pat Lee") });
+  // A session without a role gets a neutral placeholder, not initials made up from its name.
+  expect(within(chips).getAllByTestId("factory-session-placeholder")).toHaveLength(1);
   expect(card).toHaveAccessibleName(/Claude Code: idle/);
   expect(card).toHaveAccessibleName(/Untitled session: idle/);
   const hover = async (target: HTMLElement, text: string) => {
@@ -9533,19 +9536,19 @@ it("draws the owner and linked agents as small avatars named in tooltips", async
     );
     fireEvent.pointerLeave(target, { pointerType: "mouse" });
   };
-  expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+2");
+  expect(within(chips).getByTestId("factory-card-agents-more")).toHaveTextContent("+3");
   // One tooltip names the whole group: the card's names at once, then every readable one.
   const tooltips = () => screen.queryAllByRole("tooltip").map((tooltip) => tooltip.textContent);
   expect(releaseNames).toBeUndefined();
   fireEvent.pointerMove(chips, { pointerType: "mouse" });
   await waitFor(() =>
-    expect(tooltips()).toContain("5 agentsBuilderClaude CodeUntitled session2 more"),
+    expect(tooltips()).toContain("6 agentsBuilderClaude CodePat LeeUntitled session2 more"),
   );
   await waitFor(() => expect(releaseNames).toBeDefined());
   await act(async () => releaseNames!());
   await waitFor(() =>
     expect(tooltips()).toContain(
-      "5 agentsBuilderClaude CodeUntitled sessionReviewer1 more you can't open",
+      "6 agentsBuilderClaude CodePat LeeUntitled sessionReviewer1 more you can't open",
     ),
   );
   fireEvent.pointerLeave(chips, { pointerType: "mouse" });
