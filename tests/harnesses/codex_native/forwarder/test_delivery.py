@@ -836,7 +836,7 @@ async def test_a_shutting_down_forwarder_does_not_wait_out_a_rate_limit(
     )
     coalescer = fwd._SessionUsageCoalescer(client, "conv_x", model="gpt-5.5")
     coalescer.record(_usage_event("thread_123", (10, 0, 5), (10, 0, 5))["params"])
-    fwd._CLOSING_CLIENTS.add(client)
+    fwd._mark_closing(client)
     token = fwd._dead_letter_dir.set(tmp_path)
     try:
         async with client:
@@ -848,5 +848,38 @@ async def test_a_shutting_down_forwarder_does_not_wait_out_a_rate_limit(
     assert posted == ["external_session_usage"]
     # Not even the server's 120 s hint holds up shutdown.
     assert slept == []
+    dead_letters = (tmp_path / "dead_letter.jsonl").read_text().splitlines()
+    assert [json.loads(line)["event_type"] for line in dead_letters] == ["external_session_usage"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_wakes_a_post_already_waiting_out_a_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A usage flush waiting at the gate when shutdown begins leaves the usage for replay."""
+    client, posted, _slept = _rate_limited_client(
+        monkeypatch, [429] * 10, headers={"Retry-After": "120"}
+    )
+    waiting = asyncio.Event()
+
+    async def _wait_until_cancelled(delay: float) -> None:
+        waiting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fwd, "_sleep", _wait_until_cancelled)
+    coalescer = fwd._SessionUsageCoalescer(client, "conv_x", model="gpt-5.5")
+    coalescer.record(_usage_event("thread_123", (10, 0, 5), (10, 0, 5))["params"])
+    token = fwd._dead_letter_dir.set(tmp_path)
+    try:
+        async with client:
+            flush = asyncio.create_task(coalescer.close())
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            fwd._mark_closing(client)
+            await asyncio.wait_for(flush, timeout=5)
+    finally:
+        fwd._dead_letter_dir.reset(token)
+        fwd._reset_forward_health()
+
+    assert posted == ["external_session_usage"]
     dead_letters = (tmp_path / "dead_letter.jsonl").read_text().splitlines()
     assert [json.loads(line)["event_type"] for line in dead_letters] == ["external_session_usage"]

@@ -3110,7 +3110,7 @@ async def supervise_forwarder(
                 and not isinstance(result, asyncio.CancelledError)
             ]
             # A rate limit can't hold up shutdown; undelivered durable events are dead-lettered.
-            _CLOSING_CLIENTS.add(ap_client)
+            _mark_closing(ap_client)
             # Child lanes run first: their queued handlers use the shared tracker.
             for close in (
                 forwarder_state.close_child_streams,
@@ -10781,7 +10781,7 @@ async def _post_session_event_inner(
                 # A one-shot post (a streaming delta, a replay) or a shutdown flush doesn't
                 # wait; an undelivered durable event goes to the dead letters.
                 return _PostResult(response=None)
-            await _sleep(rate_limit_wait)
+            await _wait_at_gate(client, rate_limit_wait)
         attempt += 1
         try:
             if timeout is None:
@@ -10850,13 +10850,42 @@ async def _post_session_event_inner(
 _RATE_LIMIT_GATES: weakref.WeakKeyDictionary[httpx.AsyncClient, RateLimitGate] = (
     weakref.WeakKeyDictionary()
 )
-# Clients whose forwarder is shutting down: their posts no longer wait out a rate limit.
-_CLOSING_CLIENTS: weakref.WeakSet[httpx.AsyncClient] = weakref.WeakSet()
+# Set once a client's forwarder is shutting down: its posts no longer wait out a rate limit.
+_CLOSING_CLIENTS: weakref.WeakKeyDictionary[httpx.AsyncClient, asyncio.Event] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _closing_event(client: httpx.AsyncClient) -> asyncio.Event:
+    """Return the event set when *client*'s forwarder starts shutting down."""
+    closing = _CLOSING_CLIENTS.get(client)
+    if closing is None:
+        closing = _CLOSING_CLIENTS[client] = asyncio.Event()
+    return closing
+
+
+def _mark_closing(client: httpx.AsyncClient) -> None:
+    """Stop *client*'s posts waiting out a rate limit, waking any that are waiting now."""
+    _closing_event(client).set()
 
 
 def _waits_out_rate_limits(client: httpx.AsyncClient, max_attempts: int | None) -> bool:
     """Whether a post waits at the rate-limit gate rather than giving up while it is closed."""
-    return max_attempts != 1 and client not in _CLOSING_CLIENTS
+    closing = _CLOSING_CLIENTS.get(client)
+    return max_attempts != 1 and (closing is None or not closing.is_set())
+
+
+async def _wait_at_gate(client: httpx.AsyncClient, seconds: float) -> None:
+    """Wait out a rate limit, returning early when the forwarder starts shutting down."""
+    waits = [
+        asyncio.ensure_future(_sleep(seconds)),
+        asyncio.ensure_future(_closing_event(client).wait()),
+    ]
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for wait in waits:
+            wait.cancel()
 
 
 def _rate_limit_gate(client: httpx.AsyncClient) -> RateLimitGate:

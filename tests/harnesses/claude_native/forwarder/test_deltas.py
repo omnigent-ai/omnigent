@@ -397,6 +397,7 @@ async def test_a_rate_limited_session_drops_previews_instead_of_posting_them(
 ) -> None:
     """A 429 closes the session's gate, and later previews are dropped until it opens."""
     monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: 100.0)
     bridge_dir = prepare_bridge_dir("conv_x", bridge_id="b1", workspace=tmp_path)
     gate = RateLimitGate()
     captured: list[_CapturedDeltaPost] = []

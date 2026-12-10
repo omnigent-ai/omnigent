@@ -785,15 +785,16 @@ class _SubagentStatusCapability:
 
     supported: bool = True
 
-    async def post_idle(self, client: httpx.AsyncClient, *, session_id: str) -> None:
+    async def post_idle(self, client: httpx.AsyncClient, *, session_id: str) -> bool:
         """Post an idle observation, or skip it once an old server rejects the type.
 
         :param client: Omnigent HTTP client.
         :param session_id: Child session receiving the observation.
+        :returns: Whether the server accepted the observation.
         :raises httpx.HTTPError: For failures other than an unknown event type.
         """
         if not self.supported:
-            return
+            return False
         resp = await client.post(
             f"/v1/sessions/{session_id}/events",
             json={"type": "subagent.status", "data": {"idle": True}},
@@ -816,8 +817,9 @@ class _SubagentStatusCapability:
                         "skipping idle observations until the forwarder restarts"
                     )
                 self.supported = False
-                return
+                return False
         resp.raise_for_status()
+        return True
 
 
 class _SubagentStateCheckpoint:
@@ -2785,8 +2787,11 @@ async def _forward_one_subagent(
     if status_retry_tracker.retry_delay_s(retry_key) is not None:
         return
     try:
+        delivered = True
         if desired_status == "idle":
-            await status_capability.post_idle(client, session_id=entry.child_conversation_id)
+            delivered = await status_capability.post_idle(
+                client, session_id=entry.child_conversation_id
+            )
         else:
             await post_external_session_status(
                 client,
@@ -2813,7 +2818,8 @@ async def _forward_one_subagent(
         if decision.exhausted and _is_subagent_delivery_not_confirmed(exc):
             await checkpoint.put(replace(new_entry, last_status=desired_status))
         return
-    status_retry_tracker.clear(retry_key)
+    # An idle observation an old server skipped isn't a delivery, so it keeps the backoff.
+    status_retry_tracker.clear(retry_key, delivered=delivered)
     await checkpoint.put(replace(new_entry, last_status=desired_status))
 
 
@@ -3201,6 +3207,9 @@ async def _forward_available_subagents(
                         made_progress = True
                     continue
                 immediate_parent_session_id = parent_entry.child_conversation_id
+            if start_retry_tracker.retry_delay_s(retry_key) is not None:
+                # Rate limited since this poll began: it registers on a later poll.
+                continue
             try:
                 child_id = await _post_external_subagent_start(
                     client,
