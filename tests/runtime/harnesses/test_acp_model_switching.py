@@ -228,18 +228,24 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
     sys.platform == "win32", reason="the fake agy launcher is a POSIX shell script"
 )
 @pytest.mark.parametrize(
-    "turns",
+    ("turns", "restarts"),
     [
         pytest.param(
-            [("model-b", None, "model-b"), ("model-c", None, "model-c")], id="edit-agent"
+            [("model-b", None, "model-b"), ("model-c", None, "model-c")], True, id="edit-agent"
         ),
-        pytest.param([(None, "model-b", "model-b"), (None, None, "model-a")], id="reset-pick"),
+        pytest.param(
+            [(None, "model-b", "model-b"), (None, None, "model-a")], False, id="reset-pick"
+        ),
+        pytest.param(
+            [(None, "model-b", "model-b"), (None, "model-c", "model-c")], False, id="pick-again"
+        ),
     ],
 )
 async def test_antigravity_acp_turns_run_on_the_selected_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     turns: list[tuple[str | None, str | None, str]],
+    restarts: bool,
 ) -> None:
     """Each turn of one session runs on the agent's model, a pick, or after reset agy's own."""
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
@@ -268,12 +274,14 @@ async def test_antigravity_acp_turns_run_on_the_selected_model(
     with tempfile.TemporaryDirectory(prefix="agy-pm-", dir="/tmp") as socket_root:
         manager = HarnessProcessManager(tmp_parent=Path(socket_root))
         await manager.start(sweep_orphans=False)
+        pids: list[int] = []
         try:
             for spec_model, override, expected in turns:
                 env = _build_spawn_env_from_spec(
                     spec(spec_model), "antigravity-acp", model_override=override
                 )
                 client = await manager.get_client("conv_agy_model", "antigravity-acp", env=env)
+                pids.append(manager._entries["conv_agy_model"].process.pid)
                 response = await client.post(
                     "/v1/sessions/conv_agy_model/events",
                     json={
@@ -289,3 +297,5 @@ async def test_antigravity_acp_turns_run_on_the_selected_model(
                 assert f"model={expected}" in response.text
         finally:
             await manager.shutdown()
+    # A pick or reset switches agy in place; editing the agent's model restarts it.
+    assert (len(set(pids)) > 1) is restarts
