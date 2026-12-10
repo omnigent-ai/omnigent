@@ -446,16 +446,16 @@ async def test_retired_identities_start_no_sessions_and_the_router_has_a_default
     assert pages.json()["next_cursor"] and pages.json()["router_identity_id"] == LEAD
 
 
-async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
+async def test_an_owner_or_manager_in_person_chooses_the_reviewer(board: Any, db_uri: str) -> None:
     client, _app, project_id = board
     url = f"/v1/projects/{project_id}/factory/reviewer"
     checker = await _create(client, project_id, "Checker")
     other = await _create(client, project_id, "Other")
     _share(db_uri, project_id, LEVEL_MANAGE)
-    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+    for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
         refused = await client.put(url, json={"identity_id": checker}, headers=headers)
         assert refused.status_code == 403, refused.text
-    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_ALICE)
+    chosen = await client.put(url, json={"identity_id": checker}, headers=AS_BOB)
     assert chosen.status_code == 200
     assert chosen.json() == {
         "object": "project.reviewer",
