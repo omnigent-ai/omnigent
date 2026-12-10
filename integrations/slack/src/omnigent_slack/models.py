@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from omnigent_slack.events import HostType
+
+# The stored thread_ts of a code channel's session: the whole channel is one session.
+CODE_CHANNEL_THREAD_TS = "code-channel"
 
 
 def event_is_dm(event: dict[str, object]) -> bool:
@@ -25,12 +28,29 @@ class ThreadKey:
     # and a threaded reply reuses it. (A DM is treated exactly like a channel here,
     # NOT as one standing session per channel.)
     thread_ts: str
+    # Code channel only (see ``for_code_channel``): the thread the current message
+    # was posted in, or ``None`` for a top-level one. Not part of the session key.
+    reply_thread: str | None = field(default=None, compare=False)
+    code_channel: bool = field(default=False, compare=False)
 
     @classmethod
     def from_event(cls, team_id: str, event: dict[str, object]) -> ThreadKey:
         channel_id = str(event["channel"])
         thread_ts = str(event.get("thread_ts") or event["ts"])
         return cls(team_id=team_id, channel_id=channel_id, thread_ts=thread_ts)
+
+    @classmethod
+    def for_code_channel(
+        cls, team_id: str, channel_id: str, reply_thread: str | None = None
+    ) -> ThreadKey:
+        """The key of a Slack code channel's one session, replying into *reply_thread*."""
+        return cls(
+            team_id=team_id,
+            channel_id=channel_id,
+            thread_ts=CODE_CHANNEL_THREAD_TS,
+            reply_thread=reply_thread,
+            code_channel=True,
+        )
 
     @property
     def is_dm(self) -> bool:
@@ -43,13 +63,15 @@ class ThreadKey:
         return self.channel_id.startswith("D")
 
     @property
-    def reply_ts(self) -> str:
-        """The ``thread_ts`` to post replies under — always a real message ts.
+    def reply_ts(self) -> str | None:
+        """The ``thread_ts`` to post replies under.
 
-        Both channels and DMs key on the thread root ts now, so replies thread
-        under it in either case (a top-level message's own ts starts a new thread).
+        Both channels and DMs key on the thread root ts, so replies thread under it
+        in either case (a top-level message's own ts starts a new thread). In a code
+        channel a reply goes where the message was: top-level (``None``, which
+        slack_sdk drops) or into the message's thread.
         """
-        return self.thread_ts
+        return self.reply_thread if self.code_channel else self.thread_ts
 
     def display(self) -> str:
         return f"{self.team_id}:{self.channel_id}:{self.thread_ts}"

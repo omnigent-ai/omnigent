@@ -359,6 +359,31 @@ ownership, and error handling — see **[docs/CUJS.md](docs/CUJS.md)**. The
 under-the-hood details (streaming, turn-end detection, elicitation handling,
 concurrency, ordering) live in the module docstrings and inline comments.
 
+### Slack code channels (opt-in)
+
+A [Slack code channel](https://docs.slack.dev/ai/slack-code) is a channel for one
+agent session, started from **Agents & tools → Agent sessions**. With
+`OMNIGENT_SLACK_CODE_CHANNELS=true` the bot serves them:
+
+- The whole channel is one Omnigent session, shared by everyone in it. Every
+  message is a turn, with or without an @-mention, and reaches the agent as
+  `<@author>: text`. The reply goes where the message was: top-level or into its
+  thread.
+- The session belongs to the user who started the Slack agent session: every turn
+  runs with their Omnigent login, so they need to have run `/omnigent` once.
+  Anyone the owner lets into the channel can steer the session, so invite people
+  you'd trust with your Omnigent identity.
+- Slack shows the session as working during a turn and idle after it. **Stop**
+  interrupts the turn, as the web UI's stop button does.
+- A message sent while a turn runs gets a private note to send it again later.
+
+Add the code-channel scopes and events from the end of
+[`deploy/slack-app-manifest.yaml`](deploy/slack-app-manifest.yaml) to the app.
+A channel counts as a code channel when `conversations.info` reports it as one;
+without `channels:read` / `groups:read` the bot treats it as an ordinary channel.
+Threads, ordinary channels and DMs keep the behaviour above. With the setting off,
+the bot makes no code-channel calls at all.
+
 ## Development
 
 This integration is a **separate package** (`omnigent-slack`) with heavy deps
