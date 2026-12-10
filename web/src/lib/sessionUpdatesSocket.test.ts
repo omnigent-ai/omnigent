@@ -850,7 +850,7 @@ describe("sessionUpdatesSocket after many opens that never connect", () => {
     vi.useRealTimers();
   });
 
-  it("slows its redials, and a request that gets through after failed ones brings it back", async () => {
+  it("slows its redials, and only a success after a 429 brings it back sooner", async () => {
     const answer = (status: number, type = "application/json") =>
       observeServerResponse(() =>
         Promise.resolve(new Response("{}", { status, headers: { "content-type": type } })),
@@ -878,10 +878,17 @@ describe("sessionUpdatesSocket after many opens that never connect", () => {
     vi.advanceTimersByTime(RECONNECT_MAX_MS);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
 
-    // A request fails (a restart's gateway error), then one gets through: redial now.
+    // A gateway error on one route, then a success on another, leaves the wait alone.
     await answer(502, "text/html");
     await answer(200);
-    vi.advanceTimersByTime(0);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A 429, then a request that gets through: the limit may have lifted, so the wait
+    // goes back to the usual cap, after the page's rate-limit window.
+    await answer(429);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
     expect(FakeWebSocket.instances.length).toBe(dials + 2);
   });
 });

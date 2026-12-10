@@ -398,8 +398,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   };
 
   /**
-   * A request got through after failed ones, so a limit or an outage may be over:
-   * a wait the stretched cap made longer than usual goes back to the usual cap.
+   * A request got through after refused ones, so the limit may have lifted: a wait the
+   * stretched cap made longer than usual goes back to the usual cap.
    */
   private readonly onServerRecovered = (): void => {
     if (this.reconnectTimer === null || this.hiddenRetryPending || this.redialDeferred) return;
