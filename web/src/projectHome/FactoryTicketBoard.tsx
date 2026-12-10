@@ -995,12 +995,13 @@ export function FactoryTicketBoard({
   const [chosenOwner, setChosenOwner] = useState<{
     projectId: string;
     viewerId: string | null | undefined;
-    id: string;
+    ids: string[];
   } | null>(null);
   const ownerSupported = groupings.includes("owner");
   const ownerScopeMatches =
     chosenOwner?.projectId === projectId && chosenOwner?.viewerId === viewerId;
-  const ownerAllowed = chosenOwner?.id === viewerId || ownerCandidatesAvailable;
+  const ownerAllowed =
+    chosenOwner?.ids.every((id) => id === viewerId || id === "") || ownerCandidatesAvailable;
   if (
     chosenOwner &&
     (!ownerScopeMatches || !ownerAllowed || (!ownerSupported && groupingsReported))
@@ -1011,7 +1012,7 @@ export function FactoryTicketBoard({
   const actions: TicketActions = actionsAvailable
     ? {
         ...chosenActions,
-        owner: ownerSupported && ownerScopeMatches && ownerAllowed ? chosenOwner?.id : undefined,
+        owner: ownerSupported && ownerScopeMatches && ownerAllowed ? chosenOwner?.ids : undefined,
       }
     : {};
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
@@ -1144,8 +1145,10 @@ export function FactoryTicketBoard({
               viewerId={viewerId}
               needs={actions.needs}
               onNeedsChange={(needs) => setChosenActions((current) => ({ ...current, needs }))}
-              ownerId={actions.owner}
-              onOwnerChange={(id) => setChosenOwner(id ? { projectId, viewerId, id } : null)}
+              ownerIds={typeof actions.owner === "string" ? [actions.owner] : (actions.owner ?? [])}
+              onOwnerChange={(ids) =>
+                setChosenOwner(ids.length ? { projectId, viewerId, ids } : null)
+              }
               ownerAvailable={ownerSupported}
               ownerCandidatesAvailable={ownerCandidatesAvailable}
             />

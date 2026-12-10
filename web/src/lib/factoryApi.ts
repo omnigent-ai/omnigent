@@ -520,7 +520,7 @@ export interface StageCount extends TicketCount {
 
 export interface TicketActions {
   needs?: "you" | "input";
-  owner?: string;
+  owner?: string | readonly string[];
 }
 
 function actionParams(actions: TicketActions) {
@@ -1063,16 +1063,16 @@ export async function listCellTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
-  // An Owner lane and Yours intersect only when their exact owner ids match.
-  if (filter.group === "owner" && actions.owner !== undefined && filter.value !== actions.owner) {
+  const owners = typeof actions.owner === "string" ? [actions.owner] : actions.owner;
+  if (filter.group === "owner" && owners?.length && !owners.includes(filter.value)) {
     return { data: [], next_cursor: null };
   }
   const params = {
+    ...actionParams(actions),
     stage_id: stageId,
     [filter.group]: filter.value,
     after,
     limit: CELL_PAGE,
-    ...actionParams(actions),
   };
   const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
   if (filter.group === "kind") {

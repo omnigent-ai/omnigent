@@ -28,6 +28,7 @@ from sqlalchemy import (
     insert,
     inspect,
     literal,
+    or_,
     select,
     text,
     tuple_,
@@ -248,6 +249,9 @@ class TicketNumberBackfillProgress:
     next_cursor: str | None
 
 
+OwnerSelection = str | tuple[str, ...] | None
+
+
 @dataclass(frozen=True)
 class TicketFilter:
     """One indexed filter: a field of :data:`FILTER_FIELDS` and its stored value, or
@@ -255,6 +259,7 @@ class TicketFilter:
 
     field: str
     value: str | None
+    values: tuple[str | None, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -270,7 +275,7 @@ class FilterLanes:
     has_more: bool
 
 
-def ticket_filter(*, owner: str | None = None, kind: str | None = None) -> TicketFilter | None:
+def ticket_filter(*, owner: OwnerSelection = None, kind: str | None = None) -> TicketFilter | None:
     """One indexed filter in its stored form; an empty value selects SQL NULL."""
     if owner is not None and kind is not None:
         raise TicketStoreError("give one indexed ticket filter")
@@ -282,6 +287,19 @@ def ticket_filter(*, owner: str | None = None, kind: str | None = None) -> Ticke
         return TicketFilter("kind", kind)
     if owner is None:
         return None
+    if isinstance(owner, tuple):
+        if not owner:
+            return None
+        values = tuple(
+            selected.value
+            for value in sorted(set(owner))
+            if (selected := ticket_filter(owner=value)) is not None
+        )
+        return (
+            TicketFilter("owner", values[0])
+            if len(values) == 1
+            else TicketFilter("owner", None, values)
+        )
     if owner == FILTER_NULL:
         return TicketFilter("owner", None)
     # The writer's own projection, so a filter follows it exactly.
@@ -1220,7 +1238,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
-        owner: str | None = None,
+        owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
@@ -1445,7 +1463,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
-        owner: str | None = None,
+        owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
@@ -1468,7 +1486,7 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         *,
         stage_id: str | None = None,
-        owner: str | None = None,
+        owner: OwnerSelection = None,
         kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
@@ -1494,6 +1512,10 @@ class SqlAlchemyProjectTicketStore:
         if after is not None:
             created_at, last_id = _split_cursor(after, 2)
             cursor = (_cursor_int(created_at), _require_id(last_id, "cursor"))
+        if lane is not None and lane.values is not None and stage_id is not None:
+            return self._list_across_stages(
+                project_id, lane, [stage_id], cursor, limit, include_roles=include_roles
+            )
         if lane is not None and stage_id is None:
             stages = list(dict.fromkeys(stage_ids))
             if not stages or len(stages) > STAGES_MAX:
@@ -1560,26 +1582,37 @@ class SqlAlchemyProjectTicketStore:
         """One filter's page across *stages*: each stage's next keys from the filter's
         index, read in one statement so a ticket moving between stages is seen once, merged
         newest first, then only the rows the page returns, by primary key."""
+        lanes = (
+            [lane]
+            if lane.values is None
+            else [TicketFilter(lane.field, value) for value in lane.values]
+        )
         ranges = [
             select(
                 _cell(
                     select(SqlProjectTicket.created_at, SqlProjectTicket.id),
                     project_id,
-                    lane,
+                    selected,
                     stage,
                 )
                 .where(*self._newest_after(cursor))
-                .order_by(*_newest_in_cell(lane, self._dialect))
+                .order_by(*_newest_in_cell(selected, self._dialect))
                 .limit(limit + 1)
                 .subquery()
             )
             for stage in stages
+            for selected in lanes
         ]
+        statement = (
+            (union_all(*ranges) if len(ranges) > 1 else ranges[0])
+            if lane.values is None
+            else _merge_key_ranges(ranges, limit)
+        )
         rows: list[SqlProjectTicket] = []
         names: dict[str, str | EnvelopeDecodeError] = {}
         numbers_ready = self._ticket_numbers_ready()
         with self._session("list_filtered_tickets") as session:
-            keys = session.execute(union_all(*ranges) if len(ranges) > 1 else ranges[0])
+            keys = session.execute(statement)
             newest = sorted({(created_at, ticket_id) for created_at, ticket_id in keys})
             newest = newest[::-1][: limit + 1]
             chosen = [ticket_id for _created_at, ticket_id in newest[:limit]]
@@ -3182,7 +3215,28 @@ def _newest_in_cell(lane: TicketFilter, dialect: str) -> tuple[Any, ...]:
 
 def _matches(lane: TicketFilter) -> Any:
     column, _index = _filter_index(lane.field)
+    if lane.values is not None:
+        return or_(
+            *(column.is_(None) if value is None else column == value for value in lane.values)
+        )
     return column.is_(None) if lane.value is None else column == lane.value
+
+
+def _merge_key_ranges(ranges: list[Any], limit: int) -> Any:
+    while True:
+        merged: list[Any] = []
+        for offset in range(0, len(ranges), 100):
+            branches = ranges[offset : offset + 100]
+            combined = (union_all(*branches) if len(branches) > 1 else branches[0]).subquery()
+            statement = (
+                select(combined.c.created_at, combined.c.id)
+                .order_by(combined.c.created_at.desc(), combined.c.id.desc())
+                .limit(limit + 1)
+            )
+            merged.append(statement)
+        if len(merged) == 1:
+            return merged[0]
+        ranges = [select(statement.subquery()) for statement in merged]
 
 
 def _cell(stmt: Any, project_id: str, lane: TicketFilter, stage_id: str) -> Any:

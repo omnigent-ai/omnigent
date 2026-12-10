@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
@@ -47,6 +47,7 @@ _CURSOR_MAX_CHARS = 200
 #: each encode to at most 1,366 characters, plus the cursor's group prefix.
 _LANE_CURSOR_MAX_CHARS = 1_400
 _QUERY_MAX_CHARS = 500
+OWNER_FILTER_MAX = 100
 _AUDIENCE = (
     "Who it's for. Left out, a person's comment is for the human and an agent's for "
     "agents; a final update is always for the human."
@@ -176,12 +177,21 @@ StageFilter = Annotated[str | None, Query(max_length=_ID_MAX_CHARS)]
 NeedsFilter = Literal["you", "input"]
 _EMPTY_HINT = "; present but empty for tickets without one."
 OwnerFilter = Annotated[
-    str | None,
+    list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]] | None,
     Query(
-        max_length=OWNER_ID_MAX_CHARS,
-        description="The exact user id responsible for the ticket" + _EMPTY_HINT,
+        description="Exact user ids responsible for tickets; repeated values match any owner"
+        + _EMPTY_HINT,
     ),
 ]
+
+
+def _owners(values: list[str] | None) -> str | tuple[str, ...] | None:
+    selected = sorted(set(values or []))
+    if len(selected) > OWNER_FILTER_MAX:
+        raise HTTPException(400, f"Select at most {OWNER_FILTER_MAX} distinct owners")
+    return selected[0] if len(selected) == 1 else tuple(selected) if selected else None
+
+
 Group = Literal["owner", "kind"]
 LaneValues = Annotated[
     list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]],
@@ -296,7 +306,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             caller,
             tickets.list_tickets,
             stage_id=stage_id,
-            owner=owner,
+            owner=_owners(owner),
             kind=kind,
             after=after,
             limit=limit,
@@ -340,7 +350,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             tickets.search_tickets,
             q,
             needs=needs,
-            owner=owner,
+            owner=_owners(owner),
             stage_id=stage_id,
             after=after,
             limit=limit,
@@ -364,7 +374,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         Unfiltered summaries retain their existing 500 cap per stage.
         """
         return await run(
-            request, caller, tickets.ticket_summary, needs=needs, owner=owner, query=q
+            request, caller, tickets.ticket_summary, needs=needs, owner=_owners(owner), query=q
         )
 
     @router.get(tickets_path + "/lanes")
@@ -411,7 +421,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             group,
             values,
             needs=needs,
-            owner=owner,
+            owner=_owners(owner),
             query=q,
         )
 
