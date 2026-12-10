@@ -1399,9 +1399,15 @@ class SessionsNamespace:
         :raises OmnigentError: If the server returns a non-2xx
             status (404 when the session does not exist).
         """
+        # The server holds an input until the session's runner reconnects, or it
+        # relaunches the runner on the session's host, so wait as long as a launch.
+        timeout = httpx.Timeout(self._http.timeout)
+        if timeout.read is not None:
+            timeout.read = max(timeout.read, _HOST_LAUNCH_READ_TIMEOUT_S)
         resp = await self._http.post(
             session_url(self._base, session_id, "events"),
             json=event,
+            timeout=timeout,
         )
         raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return require_json_object(resp, "POST /v1/sessions/{session_id}/events")

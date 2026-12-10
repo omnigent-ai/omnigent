@@ -531,6 +531,39 @@ async def test_post_event_posts_body_to_events_url() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read_timeout", [5.0, None])
+async def test_post_event_waits_as_long_as_the_server_can_hold_it(
+    read_timeout: float | None,
+) -> None:
+    """The server holds an input while the session's runner reconnects or is relaunched."""
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["timeout"] = request.extensions["timeout"]
+        return httpx.Response(202, json={"queued": True, "item_id": "ci_123"})
+
+    ns, client = _make_namespace(handler)
+    client.timeout = httpx.Timeout(connect=2, read=read_timeout, write=3, pool=4)
+    event = {"type": "message", "data": {"role": "user", "content": []}}
+    try:
+        await ns.post_event("conv_abc", event)
+    finally:
+        await client.aclose()
+
+    timeout = captured["timeout"]
+    assert {key: timeout[key] for key in ("connect", "write", "pool")} == {
+        "connect": 2,
+        "write": 3,
+        "pool": 4,
+    }
+    if read_timeout is None:
+        assert timeout["read"] is None
+    else:
+        assert timeout["read"] > _MAX_LAUNCH_TIMEOUT_S
+    assert client.timeout.read == read_timeout
+
+
+@pytest.mark.asyncio
 async def test_resolve_elicitation_posts_result_to_resolve_url() -> None:
     """
     ``resolve_elicitation`` POSTs the bare MCP ``ElicitationResult``
