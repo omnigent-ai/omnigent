@@ -12,12 +12,14 @@ event signals remain owed.
 
 This boots a real server and runner, holds two conversations live in one Chromium
 tab over HTTP/1.1 (one on screen, one warm; the third stream slot is free for an
-overlap) and drives the age-cap recycle with the page clock. The server's stream
-heartbeat runs every second instead of every 15 s, patched in the server process
-the way the e2e suite patches ``_LEAVE_GRACE_S``, so the page clock can advance in
-25 s steps without a silent stream tripping the 45 s stall guard. The browser
-reaches the server through a small TCP proxy that can drop or freeze one stream's
-connection.
+overlap) and drives the age-cap recycle with the page clock. Two server constants are
+patched in the server process, the way the e2e suite patches ``_LEAVE_GRACE_S``: the
+stream heartbeat runs every second instead of every 15 s, so the page clock can
+advance in 25 s steps without a silent stream tripping the 45 s stall guard; and the
+session-updates socket's 4 s rescan of its watched sessions is stretched past the
+test's span, so the rounds count the recycles and the page's own reads, not that
+unrelated (and separately changing) periodic work. The browser reaches the server
+through a small TCP proxy that can drop or freeze one stream's connection.
 
 The budget is the median, over rounds, of the instructions every server thread
 retires over one round (60 s of page time holding both conversations' recycles and
@@ -77,9 +79,15 @@ pytestmark = [
 
 # Server heartbeat, patched from 15 s so each 25 s clock step sees fresh bytes.
 _HEARTBEAT_S = 1.0
+# The session-updates socket rescans every watched session every 4 s: server work unrelated
+# to stream recycles, and changing under T-1909. Stretched past the test's span so no round
+# counts it.
+_UPDATES_RESCAN_S = 3600.0
 _BOOTSTRAP = (
     "import omnigent.server.routes._sessions.helpers as _helpers\n"
+    "import omnigent.server.routes.sessions as _sessions\n"
     f"_helpers._SESSION_STREAM_HEARTBEAT_INTERVAL_S = {_HEARTBEAT_S}\n"
+    f"_sessions._SESSION_UPDATES_RESCAN_INTERVAL_S = {_UPDATES_RESCAN_S}\n"
     "from omnigent.cli import main\n"
     "main()\n"
 )
@@ -91,9 +99,8 @@ _STEP_MS = 25_000
 # both recycles, the old reconnect re-reads at 3, 8 and 20 s after them, and exactly one tick
 # of the on-screen conversation's 60 s status check, whatever that tick's phase.
 _ROUND_MS = 60_000
-# Real time each measured round's count spans. The server's own periodic work (stream
-# heartbeats, the page's updates socket rescanning its watched sessions every 4 s) then
-# lands the same number of times in every round, however long the page steps take.
+# Real time each measured round's count spans, so the server's own periodic work (stream
+# heartbeats) lands the same number of times in every round, however long the steps take.
 _ROUND_WALL_S = 12.0
 _IDLE_SAMPLE_S = 4.0
 _REAL_STEP_WAIT_S = 1.5
