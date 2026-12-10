@@ -7,10 +7,10 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from cachetools import LRUCache
 
@@ -420,7 +420,7 @@ FireStagger = Callable[[], float]
 BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
 # Given a due trigger automation and the time, whether nothing new arrived since its last check,
 # so the poll can be skipped. Asked only for trigger automations while TriggerCheckEnabled is on.
-TriggerCheck = Callable[[ScheduledTask, int], Awaitable[bool]]
+TriggerCheck = Callable[[ScheduledTask, int], Coroutine[Any, Any, bool]]
 # Read at each due trigger poll, so turning the trigger check on or off takes effect at once.
 TriggerCheckEnabled = Callable[[], bool]
 # Whether the session an automation continues is still busy with an earlier prompt. Asked
@@ -577,7 +577,7 @@ class PersistentTaskScheduler:
         if loop is not None:
             loop.cancel()
             await asyncio.gather(loop, return_exceptions=True)
-        startups = list(self._startups.values())
+        startups: list[asyncio.Task[Any]] = list(self._startups.values())
         startups.extend(run.check for run in self._trigger_checks.values())
         if self._recovery is not None:
             startups.append(self._recovery)

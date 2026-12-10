@@ -75,7 +75,6 @@ def _jira_config(event: str = "created", scope: str = "ES, OPS", **extra):
             "repo:owner/repo repo:other/repo2 is:issue created:>=2030-01-01T12:00:00Z",
         ),
         ("pr", "repo:owner/repo repo:other/repo2 is:pr created:>=2030-01-01T12:00:00Z"),
-        ("any", "repo:owner/repo repo:other/repo2 created:>=2030-01-01T12:00:00Z"),
         (
             "review",
             "repo:owner/repo repo:other/repo2 is:pr updated:>=2030-01-01T12:00:00Z",
@@ -120,6 +119,7 @@ def test_github_requests_no_page_size_the_schema_does_not_have() -> None:
             id="unfillable-required-argument",
         ),
         pytest.param(_github_tools(), _github_config("unknown-event"), id="unknown-event"),
+        pytest.param(_github_tools(), _github_config("any"), id="any-is-polled-normally"),
         pytest.param(_github_tools(), _github_config(scope="acme"), id="org-scope-not-owner-repo"),
         pytest.param(_github_tools(), _github_config(scope=" , "), id="empty-scope"),
         pytest.param(
@@ -169,6 +169,12 @@ def _issue(number: int) -> dict[str, Any]:
             id="no-count-short-page",
         ),
         pytest.param(
+            json.dumps({"total_count": 1, "incomplete_results": True, "items": [_issue(1)]}),
+            PAGE,
+            CheckResult((_issue(1)["html_url"],), False),
+            id="incomplete-results-flag",
+        ),
+        pytest.param(
             json.dumps({"items": [{"node_id": "N1"}]}),
             None,
             CheckResult(("N1",), False),
@@ -200,6 +206,48 @@ def _issue(number: int) -> dict[str, Any]:
 )
 def test_github_items_read_keys_and_completeness(output, page_size, expected) -> None:
     assert GithubSearchAdapter().items(output, SINCE, page_size) == expected
+
+
+def _github_pulls_tool(properties=("query", "perPage"), required=("query",)) -> dict:
+    return _tool("github__search_pull_requests", list(properties), list(required))
+
+
+@pytest.mark.parametrize("event", ["pr", "review"])
+def test_pull_request_events_use_the_pull_request_tool_when_listed(event) -> None:
+    tools = [*_github_tools(), _github_pulls_tool()]
+
+    planned = GithubSearchAdapter().plan(_github_config(event), tools, SINCE, NOW)
+
+    assert planned is not None
+    assert planned.tool_name == "github__search_pull_requests"
+    assert "is:pr" in planned.arguments["query"]
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param(_github_tools(), id="pull-request-tool-not-listed"),
+        pytest.param(
+            [*_github_tools(), _github_pulls_tool(properties=("q",), required=())],
+            id="pull-request-tool-without-query",
+        ),
+    ],
+)
+@pytest.mark.parametrize("event", ["pr", "review"])
+def test_pull_request_events_fall_back_to_the_issue_tool_with_is_pr(tools, event) -> None:
+    planned = GithubSearchAdapter().plan(_github_config(event), tools, SINCE, NOW)
+
+    assert planned is not None and planned.tool_name == GITHUB_TOOL
+    assert "is:pr" in planned.arguments["query"]
+
+
+def test_issue_events_never_use_the_pull_request_tool() -> None:
+    tools = [*_github_tools(), _github_pulls_tool()]
+
+    planned = GithubSearchAdapter().plan(_github_config("issue"), tools, SINCE, NOW)
+
+    assert planned is not None and planned.tool_name == GITHUB_TOOL
+    assert "is:issue" in planned.arguments["query"]
 
 
 # Jira planning

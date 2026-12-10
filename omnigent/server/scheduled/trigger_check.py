@@ -75,6 +75,7 @@ class TriggerCheckAdapter(Protocol):
         tools: Sequence[Mapping[str, Any]],
         since: datetime,
         now: datetime,
+        /,
     ) -> PlannedCall | None:
         """Return the call that checks for items after ``since``, or ``None`` to poll normally.
 
@@ -83,7 +84,7 @@ class TriggerCheckAdapter(Protocol):
         """
         ...
 
-    def items(self, output: Any, since: datetime, page_size: int | None) -> CheckResult | None:
+    def items(self, output: Any, since: datetime, page_size: int | None, /) -> CheckResult | None:
         """The items in ``output``, or ``None`` when it cannot tell.
 
         ``page_size`` is the page the call requested, or ``None`` when it requested none.
@@ -91,6 +92,7 @@ class TriggerCheckAdapter(Protocol):
         ...
 
 
+# custom-lint: disable-next=workspace-scoped-cache -- deployment code keyed by source name
 _ADAPTERS: dict[str, TriggerCheckAdapter] = {}
 
 

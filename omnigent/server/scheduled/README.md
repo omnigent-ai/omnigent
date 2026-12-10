@@ -416,7 +416,9 @@ With the `trigger_mcp_check` feature on, a due trigger poll first asks its manag
 session's runner for one coarse search of the source. The built-in GitHub and Jira
 adapters (`trigger_check_adapters.py`) search the trigger's scope and a time window
 and ignore its conditions; a deployment can register its own adapter with
-`register_trigger_check_adapter`. The poll is skipped only when the search result is
+`register_trigger_check_adapter`. The GitHub adapter checks the issue, pull request and
+review-request events; the `any` event is polled normally, since one search cannot cover
+both issues and pull requests. The poll is skipped only when the search result is
 complete and every item in it was already reported by a poll sent before this check
 began. New items, an incomplete result, an item without a key, no adapter for the source,
 no live runner (the check never wakes one), a missing tool, an error, or no answer within

@@ -27,17 +27,20 @@ from omnigent.server.scheduled.trigger_check import (
 GITHUB_SOURCE = "github"
 JIRA_SOURCE = "jira"
 
-# The GitHub search tool of the official GitHub MCP server, by its bare name.
+# The GitHub search tools of the official GitHub MCP server, by their bare names. The
+# issue tool returns only issues for a query without an is: qualifier, so pull requests
+# use the pull request tool when the server lists it.
 _GITHUB_SEARCH_TOOL = "search_issues"
+_GITHUB_PULLS_TOOL = "search_pull_requests"
 # The JQL search tool of the Jira vendor's MCP server, by its bare name.
 _JQL_SEARCH_TOOL = "searchJiraIssuesUsingJql"
 
 # GitHub events → (qualifier the prompt's search adds, qualifier-by-time field). Review
-# requests are found by update time, since a request does not create anything.
-_GITHUB_EVENTS: dict[str, tuple[str | None, str]] = {
+# requests are found by update time, since a request does not create anything. "any" has
+# no entry: one search cannot cover both issues and pull requests, so it is polled normally.
+_GITHUB_EVENTS: dict[str, tuple[str, str]] = {
     "issue": ("is:issue", "created"),
     "pr": ("is:pr", "created"),
-    "any": (None, "created"),
     "review": ("is:pr", "updated"),
 }
 # Jira events → the JQL time field. Assignments are found by update time.
@@ -121,10 +124,8 @@ class GithubSearchAdapter:
         tools: Sequence[Mapping[str, Any]],
         since: datetime,
         _now: datetime,
+        /,
     ) -> PlannedCall | None:
-        shape = tool_shape(tools, _GITHUB_SEARCH_TOOL)
-        if shape is None or "query" not in shape.properties:
-            return None
         event = _event(config, _GITHUB_EVENTS)
         repos = _scope_entries(config)
         if event is None or repos is None or config.get("scopeOperator") not in _GITHUB_OPERATORS:
@@ -132,6 +133,13 @@ class GithubSearchAdapter:
         if not all(_GITHUB_REPO.match(repo) for repo in repos):
             return None
         kind, time_field = event
+        pulls = tool_shape(tools, _GITHUB_PULLS_TOOL) if kind == "is:pr" else None
+        if pulls is not None and "query" in pulls.properties:
+            shape = pulls
+        else:
+            shape = tool_shape(tools, _GITHUB_SEARCH_TOOL)
+        if shape is None or "query" not in shape.properties:
+            return None
         parts = [f"repo:{repo}" for repo in repos]
         if kind is not None:
             parts.append(kind)
@@ -147,7 +155,7 @@ class GithubSearchAdapter:
             return None
         return PlannedCall(shape.name, arguments, page_size)
 
-    def items(self, output: Any, _since: datetime, page_size: int | None) -> CheckResult | None:
+    def items(self, output: Any, _since: datetime, page_size: int | None, /) -> CheckResult | None:
         parsed = _parse_output(output)
         if isinstance(parsed, list):
             raw, total = parsed, None
@@ -165,6 +173,8 @@ class GithubSearchAdapter:
             complete = total == len(raw)
         else:
             complete = page_size is not None and len(raw) < page_size
+        if isinstance(parsed, dict) and parsed.get("incomplete_results") is True:
+            complete = False
         return CheckResult(tuple(key for key in keys if key is not None), complete)
 
 
@@ -203,7 +213,7 @@ class JiraSearchAdapter:
             return None
         return PlannedCall(shape.name, arguments, page_size)
 
-    def items(self, output: Any, _since: datetime, page_size: int | None) -> CheckResult | None:
+    def items(self, output: Any, _since: datetime, page_size: int | None, /) -> CheckResult | None:
         parsed = _parse_output(output)
         if not isinstance(parsed, dict):
             return None
