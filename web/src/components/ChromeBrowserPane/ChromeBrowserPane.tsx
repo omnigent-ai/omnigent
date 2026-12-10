@@ -33,7 +33,7 @@ import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { getSessionHost, isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 import { cn } from "@/lib/utils";
-import { userBlocked } from "@/lib/throttleWindow";
+import { subscribeUserBlocked, userBlocked } from "@/lib/throttleWindow";
 import {
   ChromeBrowserSetupCard,
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
@@ -531,7 +531,10 @@ export function ChromeBrowserPane({
 
     setStatus("connecting");
     connect();
+    // A ban confirmed while the socket is open closes it; connect() then won't redial.
+    const stopOnBlock = subscribeUserBlocked(() => socketRef.current?.close(1000));
     return () => {
+      stopOnBlock();
       disposed = true;
       liveRef.current = false;
       if (retryTimer !== null) clearTimeout(retryTimer);

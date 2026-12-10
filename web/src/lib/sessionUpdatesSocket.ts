@@ -27,6 +27,7 @@ import {
   noteRateLimited,
   noteUserBlocked,
   rateLimitWaitMs,
+  subscribeUserBlocked,
   USER_BLOCKED_CLOSE_CODE,
   USER_BLOCKED_DETAIL,
   userBlocked,
@@ -147,6 +148,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private serverWatched: ReadonlySet<string> = new Set();
 
   private readonly path: string;
+  private stopOnBlock: (() => void) | null = null;
 
   constructor(path = "/v1/sessions/updates") {
     this.path = path;
@@ -161,12 +163,16 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
+    // A ban confirmed while connected closes the socket, so nothing more is sent.
+    this.stopOnBlock = subscribeUserBlocked(() => this.stop());
     this.connect();
   }
 
   /** Close the connection and stop reconnecting. */
   stop(): void {
     this.started = false;
+    this.stopOnBlock?.();
+    this.stopOnBlock = null;
     // A later start() ramps from the base again instead of inheriting a
     // saturated delay from an outage that may be long over.
     this.failedAttempts = 0;

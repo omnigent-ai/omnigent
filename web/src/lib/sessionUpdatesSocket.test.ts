@@ -9,6 +9,7 @@ import {
 import {
   RATE_LIMIT_WAIT_JITTER,
   noteRateLimited,
+  noteUserBlocked,
   resetRateLimitWindowForTests,
   userBlocked,
 } from "./throttleWindow";
@@ -543,6 +544,20 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
 
     expect(FakeWebSocket.instances.length).toBe(dials);
     expect(userBlocked()).toBe("Execution is temporarily disabled by an administrator.");
+    resetRateLimitWindowForTests();
+  });
+
+  it("closes an open socket once the page is blocked, and stays disconnected", () => {
+    resetRateLimitWindowForTests();
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    const dials = FakeWebSocket.instances.length;
+
+    noteUserBlocked("Execution is temporarily disabled by an administrator.");
+    // Closed at once, by the client, not later by the silence watchdog.
+    expect(latestWs().closeCount).toBe(1);
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(FakeWebSocket.instances.length).toBe(dials);
     resetRateLimitWindowForTests();
   });
 

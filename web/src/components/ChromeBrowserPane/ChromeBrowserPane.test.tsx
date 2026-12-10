@@ -444,6 +444,20 @@ describe("ChromeBrowserPane", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it("closes its open socket once an administrator blocks the user", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    act(() => noteUserBlocked("Execution is temporarily disabled by an administrator."));
+    // Closed at once, by the client.
+    expect(socket().readyState).toBe(3);
+    act(() => {
+      vi.advanceTimersByTime(10 * 60_000);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
   it("dials again at once on Retry while the session isn't running", async () => {
     vi.useFakeTimers();
     render(<ChromeBrowserPane conversationId="conv_1" />);
