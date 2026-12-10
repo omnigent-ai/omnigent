@@ -80,7 +80,8 @@ export const SPACE_SESSION_METHODS = [
  */
 export const SPACE_TICKET_METHODS = ["tickets.v1.summary", "tickets.v1.list"] as const;
 /** The characters and length a space may use to name a Factory project. */
-export const SPACE_PROJECT_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+// `.` and `..` would be path segments in the project route, so they are never IDs.
+export const SPACE_PROJECT_ID_PATTERN = /^(?!\.\.?$)[A-Za-z0-9_.:-]{1,128}$/;
 /**
  * Open an Omnigent page. They need no capability: the page is one the viewer could open by
  * URL, nothing starts until the viewer acts on it, and the host opens it only right after a

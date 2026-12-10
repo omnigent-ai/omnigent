@@ -120,8 +120,8 @@ export async function listProjects(): Promise<Project[]> {
 export const projectByIdKey = (id: string | null | undefined) => ["projects", "by-id", id] as const;
 
 /** Fetch a single project (including its `config`) by id. 404s if not owned. */
-export async function getProject(id: string): Promise<Project> {
-  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`);
+export async function getProject(id: string, signal?: AbortSignal): Promise<Project> {
+  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, { signal });
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Project;
 }

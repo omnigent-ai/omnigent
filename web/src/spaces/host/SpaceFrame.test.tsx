@@ -2454,7 +2454,12 @@ describe("ticket read consent", () => {
             message as { kind: string; id: string; ok?: boolean; error?: { code: string } },
         )
         .find((message) => message.kind === "response" && message.id === id);
-    return { view, list, responseFor, showHome, park };
+    // The frame gives up on a call, as the SDK does when its caller aborts.
+    const cancel = (id: string) =>
+      act(() => {
+        onMessage(new MessageEvent("message", { data: { v: 1, kind: "cancel", id } }));
+      });
+    return { view, list, cancel, responseFor, showHome, park };
   }
 
   it("asks before the first ticket read even when the viewer manages the space, and Allow lasts for the page load", async () => {
@@ -2680,7 +2685,7 @@ describe("ticket read consent", () => {
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
 
     await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
-    expect(projectsApi.getProject).toHaveBeenCalledWith("project-2");
+    expect(projectsApi.getProject).toHaveBeenCalledWith("project-2", expect.any(AbortSignal));
     expect(ticketRead).toHaveBeenCalledWith(
       { projectId: "project-2", viewerId: "viewer@example.com" },
       { kind: "list", limit: 20, projectId: "project-2" },
@@ -2832,13 +2837,16 @@ describe("ticket read consent", () => {
     );
     expect(screen.queryByText(PROMPT)).toBeNull();
     // The limit comes before the lookup: the host never asked the server about the sixth.
-    expect(projectsApi.getProject).not.toHaveBeenCalledWith(names[5]);
+    expect(projectsApi.getProject).not.toHaveBeenCalledWith(names[5], expect.anything());
 
     list("remembered", { projectId: "project-remembered" });
     await waitFor(() => expect(responseFor("remembered")).toMatchObject({ ok: true }));
     expect(screen.queryByText(PROMPT)).toBeNull();
     // A remembered Allow needs no prompt, so no name is looked up for it.
-    expect(projectsApi.getProject).not.toHaveBeenCalledWith("project-remembered");
+    expect(projectsApi.getProject).not.toHaveBeenCalledWith(
+      "project-remembered",
+      expect.anything(),
+    );
   });
 
   /** Project lookups that finish only when the test says, in the order it chooses. */
@@ -2882,6 +2890,23 @@ describe("ticket read consent", () => {
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
   });
 
+  it("lets the next question show when the call ahead of it gives up while its lookup stalls", async () => {
+    const finishLookup = deferProjects();
+    const { list, cancel, responseFor } = connectTickets({ project: null });
+
+    list("t1", { projectId: "project-2" });
+    list("t2", { projectId: "project-3" });
+    await finishLookup("project-3");
+    expect(screen.queryByText(PROMPT)).toBeNull();
+
+    // The first lookup never answers; its caller gives up, and the second question shows.
+    cancel("t1");
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Billing");
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
   it("asks nothing when a project's name arrives after the page stopped", async () => {
     const finishLookup = deferProjects();
     const { list } = connectTickets({ project: null });
@@ -2905,7 +2930,9 @@ describe("ticket read consent", () => {
     const { list, responseFor } = connectTickets({ project: null });
 
     list("t1", { projectId: "project-2" });
-    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: false }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } }),
+    );
     expect(screen.queryByText(PROMPT)).toBeNull();
 
     list("t2", { projectId: "project-2" });

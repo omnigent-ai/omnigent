@@ -3830,7 +3830,7 @@ describe("omnigent SDK tickets", () => {
     expect(withoutCapability.client.tickets.canReadProjects).toBe(false);
   });
 
-  it.each(["", "project 2", "project/2", "x".repeat(129), 7, null])(
+  it.each(["", "project 2", "project/2", ".", "..", "x".repeat(129), 7, null])(
     "refuses the project ID %j locally, without sending a call",
     async (projectId) => {
       const runtime = loadRuntime();

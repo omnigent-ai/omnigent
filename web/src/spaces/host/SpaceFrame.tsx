@@ -376,7 +376,13 @@ interface PendingTicketsAccess extends PendingConfirmation {
   projectId: string;
   /** Null while a named project's name is being looked up; the question shows once it is set. */
   projectName: string | null;
+  /** Calls waiting on the question; when the last one ends before it shows, it leaves the line. */
+  waiters: number;
+  reject: (error: unknown) => void;
 }
+
+/** How long a named project's lookup may take before its read fails and the line moves on. */
+const TICKET_PROJECT_LOOKUP_TIMEOUT_MS = 10_000;
 
 /** Named projects (not the Home project) a page load may ask about before it refuses the rest. */
 const MAX_NAMED_TICKET_PROJECTS = 5;
@@ -825,17 +831,13 @@ export function SpaceFrame({
   }, [consentScopeFor, setConsentWaiting]);
 
   // Queues a question about a project's tickets; the first one in line is the one shown.
-  // Shows the first question in line once its project's name is known. Questions keep the order
-  // their reads arrived in, whichever name lookup finishes first; calls wait only on a question
-  // that can show.
+  // Keep questions in request order, whichever lookup finishes first. Calls wait only while
+  // the first one can show.
   const showNextTicketsAccess = useCallback(() => {
-    const queue = ticketsQueueRef.current;
-    const head = queue[0];
-    setTicketsAccess(head !== undefined && head.projectName !== null ? head : null);
-    setConsentWaiting(
-      "tickets",
-      queue.some((pending) => pending.projectName !== null),
-    );
+    const head = ticketsQueueRef.current[0];
+    const ready = head !== undefined && head.projectName !== null;
+    setTicketsAccess(ready ? head : null);
+    setConsentWaiting("tickets", ready);
   }, [setConsentWaiting]);
 
   // Space code that reads a project's tickets could copy them where others who can reach the
@@ -843,10 +845,34 @@ export function SpaceFrame({
   // project. The same answers as for sessions apply; a remembered Allow replaces only the question.
   // `homeName` is set for the Home project; any other project is looked up for its name.
   const askTicketsAccess = useCallback(
-    (projectId: string, homeName: string | undefined) => {
+    (projectId: string, homeName: string | undefined, signal: AbortSignal) => {
       const decisions = ticketsAccessByProjectRef.current;
+      const queue = ticketsQueueRef.current;
+      // A question still waiting for its name leaves the line once no call waits on it.
+      const waitOn = (pending: PendingTicketsAccess) => {
+        pending.waiters += 1;
+        const leave = () => {
+          pending.waiters -= 1;
+          const index = queue.indexOf(pending);
+          if (pending.waiters > 0 || pending.projectName !== null || index < 0) return;
+          queue.splice(index, 1);
+          decisions.delete(projectId);
+          pending.reject(
+            new BridgeError("CANCELLED", "The call ended before the question showed."),
+          );
+          showNextTicketsAccess();
+        };
+        if (signal.aborted) leave();
+        else signal.addEventListener("abort", leave, { once: true });
+      };
       const decided = decisions.get(projectId);
-      if (decided !== undefined) return decided;
+      if (decided !== undefined) {
+        const waiting = queue.find(
+          (pending) => pending.projectId === projectId && pending.projectName === null,
+        );
+        if (waiting !== undefined) waitOn(waiting);
+        return decided;
+      }
       const scope = consentScopeFor("tickets", projectId);
       const asked = ticketsAskedProjectsRef.current;
       let decision: Promise<boolean>;
@@ -862,41 +888,52 @@ export function SpaceFrame({
         decision = Promise.resolve(false);
       } else {
         if (homeName === undefined) asked.add(projectId);
+        let pending: PendingTicketsAccess | undefined;
         decision = new Promise<boolean>((resolve, reject) => {
-          // The question takes its place in line now; its name may arrive later.
-          const pending: PendingTicketsAccess = {
+          pending = {
             projectId,
             projectName: homeName ?? null,
+            waiters: 0,
             resolve,
+            reject,
             scope,
           };
-          const queue = ticketsQueueRef.current;
           queue.push(pending);
-          showNextTicketsAccess();
-          if (homeName !== undefined) return;
-          lookupTicketProjectName(projectId).then(
+        });
+        const question = pending as PendingTicketsAccess;
+        showNextTicketsAccess();
+        if (homeName === undefined) {
+          waitOn(question);
+          lookupTicketProjectName(
+            projectId,
+            AbortSignal.timeout(TICKET_PROJECT_LOOKUP_TIMEOUT_MS),
+          ).then(
             (name) => {
-              // A page that stopped or reloaded meanwhile asks nothing: its line was cleared.
-              if (!queue.includes(pending) || ticketsQueueRef.current !== queue) return;
-              pending.projectName = name;
+              // A question that left the line, or a page that stopped, asks nothing.
+              if (!queue.includes(question) || ticketsQueueRef.current !== queue) return;
+              question.projectName = name;
               showNextTicketsAccess();
             },
             (error: unknown) => {
-              const index = queue.indexOf(pending);
+              const index = queue.indexOf(question);
               if (index < 0 || ticketsQueueRef.current !== queue) return;
               queue.splice(index, 1);
               showNextTicketsAccess();
               // A project the viewer cannot see is refused as a declined prompt is, for the page
               // load; any other failure is not kept, so the next read looks it up again.
               if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
-                resolve(false);
+                question.resolve(false);
                 return;
               }
               if (decisions.get(projectId) === decision) decisions.delete(projectId);
-              reject(error);
+              question.reject(
+                error instanceof ApiError
+                  ? error
+                  : new BridgeError("UNAVAILABLE", "The project could not be looked up in time."),
+              );
             },
           );
-        });
+        }
       }
       decisions.set(projectId, decision);
       return decision;
@@ -1281,7 +1318,7 @@ export function SpaceFrame({
                 if (hidden()) throw ticketsHiddenError(home !== undefined);
                 const homeName =
                   home !== undefined && projectId === home.id ? home.name : undefined;
-                if (!(await askTicketsAccess(projectId, homeName))) {
+                if (!(await askTicketsAccess(projectId, homeName, signal))) {
                   throw ticketsDeclinedError();
                 }
                 // The viewer may have left Home, or the call ended, while the prompt was open.

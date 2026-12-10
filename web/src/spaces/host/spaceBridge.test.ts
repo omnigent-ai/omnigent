@@ -1764,7 +1764,8 @@ describe("ticket reads", () => {
     const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
     const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
 
-    const malformed = ["", "project 1", "project/1", "x".repeat(129), 7];
+    // `.` and `..` are path segments: the lookup would leave the one-project route.
+    const malformed = ["", "project 1", "project/1", ".", "..", "x".repeat(129), 7];
     malformed.forEach((projectId, index) =>
       port.fromFrame(request(`r${index}`, "tickets.v1.list", { projectId })),
     );

@@ -451,11 +451,12 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   Home. `client.tickets.canReadProjects` is true when the space has that capability and the host can read named
   projects. There is no call that lists the viewer's projects, so the space must get a project's ID from its own code
   or data, for example an ID the agent wrote into the space. `forProject` throws `INVALID_ARGUMENT` at once for an ID
-  that is not 1 to 128 characters of letters, digits, `_`, `.`, `:` or `-`. The viewer is asked about each project
+  that is not 1 to 128 characters of letters, digits, `_`, `.`, `:` or `-`, or that is `.` or `..`. The viewer is asked about each project
   separately, the first time the space reads it. The prompt names the project, and Allow, Don't allow and Not now work
   as they do for the Home project. A page load asks about at most five named projects; a sixth is refused without a
   prompt. A project that does not exist, or that the viewer cannot see, is refused with `PERMISSION_DENIED` and the
-  same message as a declined prompt. While the space is off screen, a ticket call
+  same message as a declined prompt, without a prompt. If the project can't be looked up in time, the call fails with
+  `UNAVAILABLE`; call again. While the space is off screen, a ticket call
   for a project fails with `UNAVAILABLE` and reads nothing, as it does for the Home project.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
