@@ -7600,11 +7600,10 @@ def _serve_host_until_exit(
     from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
+    # Overlaps the zygote's runner-graph import with the broker round trips below.
+    zygote = _prestart_runner_zygote()
     # The host cannot dial until both brokers answer, so the GitHub request is in
     # flight while the Databricks one runs here.
-    # The zygote's one-time import of the runner graph takes about as long as
-    # those round trips, so it runs during them instead of after the dial.
-    zygote = _prestart_runner_zygote()
     finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
     # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
     # model serving and MCP route through their Databricks Unity Gateway.
