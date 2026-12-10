@@ -1343,8 +1343,8 @@ def test_an_added_markdown_files_rich_diff_shows_the_whole_file(
 def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_options(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:
-    """In a narrow rail, Changes' toolbar keeps the counts, find and the tree, and its
-    filters and view toggles move into Diff options."""
+    """In a narrow rail, Changes' toolbar keeps the counts and the tree, and its filters and
+    view toggles move into Diff options. Find has no button there; ⌘F opens it."""
     session = pull_request_session
     sidebar = _open_pull_request_list(page, session)
     row = _row_in_group(sidebar, "Open")
@@ -1367,7 +1367,14 @@ def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_option
     toolbar.screenshot(path=str(tmp_path / "pull-request-toolbar-360.png"), animations="disabled")
     for gathered in ("Filter changed files", "Hide whitespace changes", "More view options"):
         expect(toolbar.get_by_role("button", name=gathered)).to_have_count(0)
-    expect(toolbar.get_by_role("button", name="Find in changes")).to_be_visible()
+    expect(toolbar.get_by_role("button", name="Find in changes")).to_have_count(0)
+    # With the toolbar's button gone, ⌘F opens find while the reader works in the diff.
+    sidebar.get_by_test_id("diff-review").get_by_text("return text.split()").first.click()
+    page.keyboard.press("ControlOrMeta+f")
+    find = page.get_by_test_id("diff-review-find-input")
+    expect(find).to_be_focused()
+    find.press("Escape")
+    expect(find).to_be_hidden()
 
     options = toolbar.get_by_role("button", name="Diff options")
     options.click()
