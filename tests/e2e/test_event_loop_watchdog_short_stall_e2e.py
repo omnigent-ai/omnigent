@@ -47,15 +47,20 @@ def _hold_the_event_loop_for_the_test(seconds):
 
 
 async def _block_on_request():
-    held = 0
+    held = marks = 0
     while True:
         await asyncio.sleep(0.05)
         try:
             with open(_TRIGGER) as trigger:
-                seconds = float(trigger.read())
+                request = trigger.read()
         except FileNotFoundError:
             continue
         os.unlink(_TRIGGER)
+        if request == "mark":
+            marks += 1
+            _log.warning("e2e loop mark %d", marks)
+            continue
+        seconds = float(request)
         started = time.monotonic()
         _hold_the_event_loop_for_the_test(seconds)
         held += 1
@@ -82,6 +87,11 @@ main()
 _BLOCK_S = 2.5
 _BLOCKS = 2
 _ROW_TIMEOUT_S = 60.0
+_BLOCKING_FRAME = "_hold_the_event_loop_for_the_test"
+_STALL_EVENT = "server_event_loop_stalled"
+# The watchdog's report interval: a stall reported before the test's blocks holds
+# back the next report for this long.
+_REPORT_INTERVAL_S = 60.0
 
 
 class _IngestCapture:
@@ -133,11 +143,16 @@ class _IngestCapture:
         self._thread.join(timeout=5)
 
 
+def _request(trigger: Path, request: str) -> None:
+    """Hand the bootstrap task one request: a block length in seconds, or ``mark``."""
+    staged = trigger.with_name(trigger.name + ".tmp")
+    staged.write_text(request)
+    os.replace(staged, trigger)
+
+
 def _hold_loop(trigger: Path, done: Path, count: int) -> None:
     """Have the server hold its loop once, and wait until it lets go."""
-    staged = trigger.with_name(trigger.name + ".tmp")
-    staged.write_text(str(_BLOCK_S))
-    os.replace(staged, trigger)
+    _request(trigger, str(_BLOCK_S))
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if done.exists() and len(done.read_text().split()) >= count:
@@ -182,6 +197,17 @@ def test_a_short_loop_stall_is_reported_once_with_its_stack(tmp_path: Path) -> N
             ResponsivenessProbe(health_call, name="health") as health,
         ):
             health.wait_for_samples(5)
+            # A stall the watchdog reported before the blocks (startup, CI contention)
+            # holds back the next report; wait that interval out so block 1 is reported.
+            _request(trigger, "mark")
+            earlier = [
+                row
+                for row in _rows_through(capture, "e2e loop mark 1")
+                if row.get("event_name") == _STALL_EVENT
+            ]
+            if earlier:
+                last = max(int(row["client_time"]) for row in earlier) / 1_000_000
+                time.sleep(max(0.0, last + _REPORT_INTERVAL_S + 1 - time.time()))
             windows = []
             for count in range(1, _BLOCKS + 1):
                 started = ResponsivenessProbe.mark()
@@ -199,12 +225,13 @@ def test_a_short_loop_stall_is_reported_once_with_its_stack(tmp_path: Path) -> N
     for window in windows:
         assert window.max_s >= _BLOCK_S - 0.5, window.describe()
 
-    stalls = [row for row in rows if row.get("event_name") == "server_event_loop_stalled"]
+    stalls = [row for row in rows if row.get("event_name") == _STALL_EVENT]
+    ours = [row for row in stalls if _BLOCKING_FRAME in str(row.get("stack_trace"))]
     print(json.dumps([{k: row.get(k) for k in ("message", "attributes")} for row in stalls]))
-    assert len(stalls) == 1, (
+    assert len(ours) == 1, (
         f"watchdog stall reports for {_BLOCKS} loop blocks of {_BLOCK_S}s within a minute: "
-        f"{len(stalls)} (expected 1)\n" + "\n".join(str(row.get("message")) for row in stalls)
+        f"{len(ours)} (expected 1); all stall reports:\n"
+        + "\n".join(f"{row.get('message')}\n{row.get('stack_trace')}" for row in stalls)
     )
-    [stall] = stalls
-    assert "_hold_the_event_loop_for_the_test" in str(stall.get("stack_trace")), stall
+    [stall] = ours
     assert str(stall.get("message", "")).startswith("Server event loop has not advanced"), stall
