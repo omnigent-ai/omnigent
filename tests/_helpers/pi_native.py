@@ -26,3 +26,34 @@ def seed_pi_own_login_catalog(agent_dir: Path, provider_id: str, model_ids: Sequ
     (agent_dir / "models-store.json").write_text(
         json.dumps({provider_id: {"models": [{"id": model_id} for model_id in model_ids]}})
     )
+
+
+def seed_pi_declared_provider(
+    agent_dir: Path, provider_id: str, model_ids: Sequence[str], *, api_key: str
+) -> None:
+    """Declare a keyed provider in Pi's ``models.json``, as a user's own login does.
+
+    Pi serves a ``models.json`` provider carrying its own ``apiKey`` even when
+    ``auth.json`` never logged it in, so this seeds a local endpoint (a
+    self-hosted server, say) without touching the login files.
+
+    :param agent_dir: Pi agent dir to write; created if missing.
+    :param provider_id: Pi provider id, e.g. ``"local-gateway"``.
+    :param model_ids: Bare model ids that provider serves, e.g. ``["qwen-8b"]``.
+    :param api_key: Key Pi sends to the provider; tests assert it never leaks.
+    """
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    provider_id: {
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "api": "openai-completions",
+                        "apiKey": api_key,
+                        "models": [{"id": model_id} for model_id in model_ids],
+                    }
+                }
+            }
+        )
+    )

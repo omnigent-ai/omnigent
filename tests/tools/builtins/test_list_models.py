@@ -12,6 +12,7 @@ import pytest
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins.list_models import SysListModelsTool
+from tests._helpers.pi_native import seed_pi_declared_provider, seed_pi_own_login_catalog
 from tests._helpers.providers import isolate_provider_resolution
 
 
@@ -110,3 +111,48 @@ def test_invoke_lists_acp_curated_models_without_gateway_credentials(
     ]
     assert parsed["acp_worker"]["source"] == "static"
     assert parsed["acp_worker"]["verified"] is False
+
+
+def test_pi_subscription_row_lists_pi_own_login_models(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pi-subscription worker's row carries Pi's own local model ids verbatim.
+
+    The orchestrator picks ``args.model`` values straight from this row, so a
+    Pi running on its own login must list the ``provider/model`` references
+    that login serves — its custom local provider included — rather than an
+    empty static row.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Per-test temp dir.
+    """
+    secret = "sk-own-login-key"
+    agent_dir = tmp_path / "pi-agent"
+    seed_pi_own_login_catalog(agent_dir, "openai-codex", ["gpt-5.6-sol"])
+    seed_pi_declared_provider(
+        agent_dir, "local-gateway", ["qwen3-coder-30b-a3b-q8"], api_key=secret
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    isolate_provider_resolution(monkeypatch, tmp_path)
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n  pi-subscription:\n    kind: subscription\n    cli: pi\n    default: pi\n"
+    )
+    child = AgentSpec(
+        spec_version=1,
+        name="pi_worker",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "pi"}),
+    )
+    parent = AgentSpec(spec_version=1, sub_agents=[child])
+
+    result = SysListModelsTool(spec=parent).invoke("{}", _ctx())
+
+    row = json.loads(result)["pi_worker"]
+    assert [model["id"] for model in row["models"]] == [
+        "local-gateway/qwen3-coder-30b-a3b-q8",
+        "openai-codex/gpt-5.6-sol",
+    ]
+    assert row["source"] == "cli"
+    assert row["verified"] is True
+    assert "local config" in row["note"]
+    assert "not a live" in row["note"]
+    assert secret not in result

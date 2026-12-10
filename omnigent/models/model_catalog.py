@@ -1345,6 +1345,8 @@ def _listing_for_provider(
                 "this worker cannot run here"
             ),
         )
+    if provider.kind == SUBSCRIPTION_KIND and provider.cli == "pi":
+        return _pi_own_login_listing(provider)
     if provider.kind == SUBSCRIPTION_KIND and provider.cli not in ("cursor-agent", "devin"):
         return _static_subscription_listing(provider)
     if provider.kind == CLI_CONFIG_KIND:
@@ -1443,6 +1445,41 @@ def _fetch_devin_cli_listing(provider: ResolvedModelProvider) -> ModelListing:
             for option in options
         ),
         note=f"live models advertised by the {provider.cli or 'devin'} CLI",
+    )
+
+
+def _pi_own_login_listing(provider: ResolvedModelProvider) -> ModelListing:
+    """Enumerate the models Pi's own login serves, from its local config.
+
+    A ``cli="pi"`` subscription runs Pi on its own auth, and Pi keeps what
+    that login serves on disk (``models.json`` declared providers plus each
+    login's ``models-store.json`` list). The ``provider/model`` references it
+    holds are exactly what Pi's ``--model`` resolves, so they are listed
+    verbatim — including a custom local provider's. This is a config read, not
+    an endpoint probe, and it is not cached: an edited ``models.json`` shows up
+    on the next call, and a stale entry would misreport dispatchable ids.
+
+    :param provider: A ``kind="subscription"``, ``cli="pi"`` provider descriptor.
+    :returns: A ``source="cli"`` listing of Pi's own references, or the empty
+        static listing when that config declares no models.
+    """
+    # credentials imports this module, so the Pi catalog import stays local.
+    from omnigent.harnesses.pi_native.credentials import pi_own_login_model_options
+
+    options = pi_own_login_model_options()
+    if not options:
+        return _static_subscription_listing(provider)
+    return ModelListing(
+        source="cli",
+        verified=True,
+        models=tuple(
+            ModelEntry(id=str(option["id"]), family=model_family_token(str(option["id"])))
+            for option in options
+        ),
+        note=(
+            "models declared in Pi's own login config; a local config read of "
+            "what Pi serves, not a live endpoint check"
+        ),
     )
 
 

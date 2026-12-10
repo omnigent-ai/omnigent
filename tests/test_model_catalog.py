@@ -1315,6 +1315,74 @@ def test_subscription_listing_is_static_and_unverified(
     assert "static_fallback" not in payload
 
 
+_PI_SUBSCRIPTION_CONFIG = (
+    "providers:\n  pi-subscription:\n    kind: subscription\n    cli: pi\n    default: pi\n"
+)
+
+
+def test_pi_subscription_lists_pi_own_login_models(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pi subscription enumerates Pi's own local model inventory.
+
+    Pi's own login keeps what it serves on disk: ``models.json`` declared
+    providers plus the ``models-store.json`` list a login fetched. Those
+    ``provider/model`` references are exactly what Pi's ``--model`` resolves,
+    so the listing carries them verbatim — a custom local provider included —
+    from a local config read that probes no endpoint.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Per-test temp dir.
+    """
+    from tests._helpers.pi_native import seed_pi_declared_provider, seed_pi_own_login_catalog
+
+    secret = "sk-own-login-key"
+    agent_dir = tmp_path / "pi-agent"
+    seed_pi_own_login_catalog(agent_dir, "openai-codex", ["gpt-5.6-sol"])
+    seed_pi_declared_provider(
+        agent_dir, "local-gateway", ["qwen3-coder-30b-a3b-q8"], api_key=secret
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    _isolate_config(monkeypatch, tmp_path, _PI_SUBSCRIPTION_CONFIG)
+
+    def _offline(request: httpx.Request) -> httpx.Response:
+        """Fail the test if the own-login listing touches the network."""
+        raise AssertionError("the pi own-login listing must not query an endpoint")
+
+    listing = list_models_for_worker(
+        _worker_spec("pi"), "pi", transport=httpx.MockTransport(_offline)
+    )
+
+    assert [model.id for model in listing.models] == [
+        "local-gateway/qwen3-coder-30b-a3b-q8",
+        "openai-codex/gpt-5.6-sol",
+    ]
+    assert listing.source == "cli"
+    assert listing.verified is True
+    # The note describes a config read, never a live endpoint probe.
+    assert "local config" in listing.note
+    assert "not a live" in listing.note
+    assert secret not in json.dumps(model_catalog._listing_payload(listing))
+
+
+def test_pi_subscription_without_own_login_models_stays_static_and_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pi login that declares no models reports the empty static row.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Per-test temp dir.
+    """
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "pi-agent"))
+    _isolate_config(monkeypatch, tmp_path, _PI_SUBSCRIPTION_CONFIG)
+
+    listing = list_models_for_worker(_worker_spec("pi"), "pi")
+
+    assert listing.source == "static"
+    assert listing.verified is False
+    assert listing.models == ()
+
+
 @pytest.mark.parametrize("cache_state", ["fresh", "stale", "empty", "missing"])
 @pytest.mark.parametrize("explicit", [False, True], ids=["default-provider", "spec-provider"])
 def test_codex_cli_config_uses_native_catalog(
