@@ -2385,6 +2385,33 @@ class _StoreWithoutUsageRead:
         return self._store.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
 
 
+class _FullRowStore(SqlAlchemyConversationStore):
+    """
+    The SQL store with its usage read declined, so the roll-up lists full rows.
+
+    The reference the usage read's sums are checked against. Counts full-row
+    tree listings, so a test can tell the fallback really ran.
+    """
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.full_tree_listings = 0
+
+    def list_spawn_tree_usage_page(
+        self,
+        root_conversation_id: str,
+        *,
+        limit: int,
+        after: str | None = None,
+    ) -> None:
+        return None
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
 def _seed_usage_page_tree(
     store: SqlAlchemyConversationStore,
 ) -> tuple[Conversation, Conversation, Conversation, Conversation]:
@@ -2418,9 +2445,9 @@ def test_session_usage_pages_the_stores_usage_read(
     """
     A store's usage read replaces the full-row tree listing with the same sums.
 
-    Each page resumes after the previous page's last member. The default
-    store, whose read returns ``None``, and a store without the read keep
-    listing full rows.
+    Each page resumes after the previous page's last member. A store whose
+    read returns ``None``, and a store without the read, keep listing full
+    rows.
     """
     from omnigent.runtime.policies import builder as builder_mod
     from omnigent.runtime.policies.builder import load_session_usage
@@ -2429,8 +2456,7 @@ def test_session_usage_pages_the_stores_usage_read(
     store = _UsagePageStore(db_uri)
     members = _seed_usage_page_tree(store)
     root = members[0]
-    full_rows = SqlAlchemyConversationStore(db_uri)
-    assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
+    full_rows = _FullRowStore(db_uri)
 
     for conv in members:
         store.cursors.clear()
@@ -2442,6 +2468,7 @@ def test_session_usage_pages_the_stores_usage_read(
         assert store.cursors[0] is None
         assert store.cursors[1] is not None
     assert store.full_tree_listings == 0
+    assert full_rows.full_tree_listings > 0
 
     legacy = _StoreWithoutUsageRead(full_rows)
     assert load_session_usage(root.id, legacy) == load_session_usage(root.id, full_rows)  # type: ignore[arg-type]
@@ -2465,9 +2492,7 @@ def test_session_usage_lists_full_rows_when_the_store_declines_midway(
     store.decline_after_pages = 1
     root = _seed_usage_page_tree(store)[0]
 
-    assert load_session_usage(root.id, store) == load_session_usage(
-        root.id, SqlAlchemyConversationStore(db_uri)
-    )
+    assert load_session_usage(root.id, store) == load_session_usage(root.id, _FullRowStore(db_uri))
     assert store.cursors == [None]
     assert store.full_tree_listings > 0
 
@@ -2485,7 +2510,7 @@ def test_session_usage_restarts_when_a_usage_page_cursor_goes_stale(
     root = _seed_usage_page_tree(store)[0]
 
     assert load_session_usage(root.id, store, root_conversation_id=root.id) == load_session_usage(
-        root.id, SqlAlchemyConversationStore(db_uri)
+        root.id, _FullRowStore(db_uri)
     )
     # The first page, the stale second page, then the restarted walk's two pages.
     assert len(store.cursors) == 4
@@ -2494,20 +2519,24 @@ def test_session_usage_restarts_when_a_usage_page_cursor_goes_stale(
     assert store.full_tree_listings == 0
 
 
-@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+@pytest.mark.parametrize(
+    "store_type",
+    [_FullRowStore, _UsagePageStore, SqlAlchemyConversationStore],
+    ids=["full-rows", "usage-read", "sql-usage-read"],
+)
 def test_session_usage_reads_through_the_project_planes_guarded_store(
-    db_uri: str, usage_read: bool
+    db_uri: str, store_type: Callable[[str], SqlAlchemyConversationStore]
 ) -> None:
     """The project plane's read-only conversation store still serves the usage roll-up."""
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
     from omnigent.runtime.policies.builder import load_session_usage
 
-    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    store = store_type(db_uri)
     root = _seed_usage_page_tree(store)[0]
     guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
 
     assert load_session_usage(root.id, guarded) == load_session_usage(
-        root.id, SqlAlchemyConversationStore(db_uri)
+        root.id, _FullRowStore(db_uri)
     )
 
 
@@ -2522,7 +2551,7 @@ def test_session_usage_from_the_usage_read_resolves_a_stale_root(db_uri: str) ->
 
     assert load_session_usage(
         child.id, store, root_conversation_id=other_root.id
-    ) == load_session_usage(child.id, SqlAlchemyConversationStore(db_uri))
+    ) == load_session_usage(child.id, _FullRowStore(db_uri))
     assert store.full_tree_listings == 0
 
 
@@ -2540,14 +2569,14 @@ def test_usage_tree_rows_sum_each_ancestor_like_full_rows(db_uri: str) -> None:
         load_session_usage_and_tree_usage,
     )
 
-    full_rows = SqlAlchemyConversationStore(db_uri)
+    full_rows = _FullRowStore(db_uri)
     root, child, grandchild, _sibling = _seed_usage_page_tree(full_rows)
     usage, full_tree = load_session_usage_and_tree(
         grandchild.id, full_rows, root_conversation_id=root.id
     )
     expected = [_sum_subtree_usage(full_tree, node) for node in (child.id, root.id)]
 
-    for store in (full_rows, _UsagePageStore(db_uri)):
+    for store in (full_rows, _UsagePageStore(db_uri), SqlAlchemyConversationStore(db_uri)):
         tree_usage, tree = load_session_usage_and_tree_usage(
             grandchild.id, store, root_conversation_id=root.id
         )
