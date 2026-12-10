@@ -167,7 +167,9 @@ _NATIVE_EXECUTABLE_MAGIC = (
 _MANAGED_DATABRICKS_AUTH_TYPES = frozenset({"pat", "oauth-m2m", "databricks-cli"})
 
 
-def _trusted_databricks_cli(configured: str | None, sandbox: SandboxPolicy | None) -> Any:
+def _trusted_databricks_cli(
+    configured: str | None, sandbox: SandboxPolicy | None
+) -> tuple[Path, tuple[int, ...]]:
     """Resolve the Databricks CLI the parent will run and reject replaceable paths.
 
     The CLI runs outside containment with the real credentials, so neither the
@@ -210,13 +212,21 @@ def _trusted_databricks_cli(configured: str | None, sandbox: SandboxPolicy | Non
             "or wrapper.",
             code=ErrorCode.INVALID_INPUT,
         )
-    return executable
+    return executable.path, _file_signature(executable.path)
 
 
-def _profile_pinned_authenticate(profile: str, cli: Any = None) -> Callable[[object], str]:
+def _file_signature(path: Path) -> tuple[int, ...]:
+    # Inode numbers are reused after deletion, so timestamps and size also count.
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _profile_pinned_authenticate(
+    profile: str, cli: tuple[Path, tuple[int, ...]] | None = None
+) -> Callable[[object], str]:
     """Mint SDK tokens, keeping Databricks CLI acquisition pinned to *profile*.
 
-    :param cli: Validated CLI executable, required for ``databricks-cli`` configs.
+    :param cli: Validated CLI path and file signature, required for ``databricks-cli``.
     """
     cli_source: Any = None
 
@@ -229,15 +239,15 @@ def _profile_pinned_authenticate(profile: str, cli: Any = None) -> Callable[[obj
                 "Databricks CLI authentication requires a validated CLI.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        current = cli.path.stat()
-        if (current.st_dev, current.st_ino) != cli.identity:
+        cli_path, signature = cli
+        if _file_signature(cli_path) != signature:
             raise PermissionError("trusted Databricks CLI changed after validation")
         if cli_source is None:
             from databricks.sdk.credentials_provider import DatabricksCliTokenSource
 
             # Omit host so CLIs without profile support cannot select another same-host profile.
             pinned_config: Any = SimpleNamespace(
-                databricks_cli_path=str(cli.path),
+                databricks_cli_path=str(cli_path),
                 profile=profile,
                 host=None,
                 scopes=getattr(config, "scopes", None),
