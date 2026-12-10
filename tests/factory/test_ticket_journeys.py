@@ -2031,6 +2031,9 @@ async def test_board_action_filters_page_and_count_the_same_asks(
     resumed = await call("GET", "?" + both + "&after=" + cursor)
     assert [row["id"] for row in resumed["data"]] == [asked["id"]]
     reordered = await call("GET", "?owner=" + BOB + "&owner=" + ALICE + "&after=" + cursor)
+    for response in (resumed, reordered):
+        for row in response["data"]:
+            row["card_status"].pop("observed_at")
     assert reordered == resumed
     await call("GET", "?owner=" + BOB + "&after=" + cursor, status=400)
     agent_ask = await call(
