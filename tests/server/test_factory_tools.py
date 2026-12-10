@@ -762,6 +762,52 @@ async def test_the_identity_start_tool_works_like_its_route(
     assert session_id != started["session_id"]
 
 
+@pytest.mark.parametrize("cancel_replacement", [False, True])
+async def test_starts_share_a_flight_while_replacement_waits_for_exclusive_use(
+    cancel_replacement: bool,
+) -> None:
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+
+    lifecycle = _identity_lifecycle_lock(uuid.uuid4().hex, uuid.uuid4().hex)
+    queued, replacing, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def replacement() -> None:
+        queued.set()
+        await lifecycle.acquire()
+        try:
+            order.append("replacement")
+            replacing.set()
+            await finish.wait()
+        finally:
+            lifecycle.release()
+
+    async def later_start() -> None:
+        async with lifecycle.start():
+            order.append("later Start")
+
+    async with lifecycle.start():
+        async with lifecycle.start():
+            replace_task = asyncio.create_task(replacement())
+            await queued.wait()
+            start_task = asyncio.create_task(later_start())
+            await asyncio.sleep(0)
+            assert order == []
+            if cancel_replacement:
+                replace_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await replace_task
+                await asyncio.wait_for(start_task, timeout=5)
+                assert order == ["later Start"]
+                return
+        assert not replace_task.done()
+    await asyncio.wait_for(replacing.wait(), timeout=5)
+    assert not start_task.done()
+    finish.set()
+    await asyncio.gather(replace_task, start_task)
+    assert order == ["replacement", "later Start"]
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -775,6 +821,8 @@ async def test_the_identity_start_tool_works_like_its_route(
         "stale-index-prompt",
         "provider-retry",
         "manager",
+        "manager-revoked-waiting",
+        "manager-revoked-after-stop",
         "archive",
         "cancelled",
     ],
@@ -789,6 +837,8 @@ async def test_the_identity_start_tool_works_like_its_route(
         "stale-index-prompt",
         "provider-retry",
         "manager-request-principal",
+        "manager-revoked-waiting",
+        "manager-revoked-after-stop",
         "archive-failure",
         "cancelled-waiting-for-claim",
     ],
@@ -847,7 +897,7 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
     failed, started = await _call(client, lead, "identity_session", identity_id=identity_id)
     assert not failed and started["created"] is True, started
     source_id = started["session_id"]
-    if failure == "manager":
+    if failure and failure.startswith("manager"):
         _share(db_uri, project_id, LEVEL_MANAGE)
         # The runner owns its Lead session, but not the project or target session.
         SqlAlchemyPermissionStore(db_uri).grant(BOB, lead_session_id, LEVEL_OWNER)
@@ -917,7 +967,36 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
                 SqlAlchemyConversationStore, "update_conversation", fail_source_archive
             )
 
-        if failure == "cancelled":
+        if failure == "manager-revoked-waiting":
+            lifecycle = _identity_lifecycle_lock(project_id, identity_id)
+            await lifecycle.acquire()
+            acquire = lifecycle.acquire
+            waiting = asyncio.Event()
+
+            async def queued_acquire() -> None:
+                waiting.set()
+                await acquire()
+
+            monkeypatch.setattr(lifecycle, "acquire", queued_acquire)
+            restart_task = asyncio.create_task(
+                _call(
+                    client,
+                    lead,
+                    "identity_session",
+                    identity_id=identity_id,
+                    restart=True,
+                    session_id=source_id,
+                )
+            )
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+                app.state.factory.revoke_project(
+                    app.state.factory.project(project_id), BOB, actor=ALICE
+                )
+            finally:
+                lifecycle.release()
+            failed, result = await restart_task
+        elif failure == "cancelled":
             lifecycle = _identity_lifecycle_lock(project_id, identity_id)
             await lifecycle.acquire()
             restart_task = asyncio.create_task(
@@ -987,6 +1066,16 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
                 "created": False,
             }
         else:
+            if failure == "manager-revoked-after-stop":
+                stop = app.state.role_session_stop
+
+                async def revoke_after_stop(request: Any, session_id: str, user_id: str) -> None:
+                    await stop(request, session_id, user_id)
+                    app.state.factory.revoke_project(
+                        app.state.factory.project(project_id), BOB, actor=ALICE
+                    )
+
+                monkeypatch.setattr(app.state, "role_session_stop", revoke_after_stop)
             if failure in {
                 "waiting-for-person",
                 "live-index-prompt",
@@ -1047,12 +1136,16 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
         "starting",
         "waiting-for-person",
         "live-index-prompt",
+        "manager-revoked-waiting",
+        "manager-revoked-after-stop",
     }:
         assert failed, result
         if failure == "starting":
             assert "stop the current turn" in result.lower(), result
         elif failure in {"waiting-for-person", "live-index-prompt"}:
             assert "waiting for a person's response" in result.lower(), result
+        elif failure and failure.startswith("manager-revoked"):
+            assert "initiating actor's project access changed" in result, result
         else:
             assert "no replacement was created" in result.lower(), result
         assert active.active_session_id == source_id
@@ -1061,11 +1154,12 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
             session.id
             for session in conversations.list_conversations(limit=100, include_archived=True).data
         } == before
-        assert not [
+        stopped = [
             body
             for path, body in runner.posts
             if path == f"/v1/sessions/{source_id}/events" and body["type"] == "stop_session"
         ]
+        assert len(stopped) == int(failure == "manager-revoked-after-stop")
         assert not [body for path, body in runner.posts if path == "/v1/sessions"]
         assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in source.labels
         return

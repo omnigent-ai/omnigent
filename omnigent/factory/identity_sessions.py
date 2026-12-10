@@ -17,8 +17,8 @@ replaces a live identity session; this route resumes it.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import logging
-from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from collections.abc import AsyncIterator, Callable
+from contextlib import ExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from typing import Annotated, Any
 from weakref import WeakValueDictionary
@@ -39,6 +39,7 @@ from omnigent.factory.identity_store import (
     identity_key,
 )
 from omnigent.factory.module import gate
+from omnigent.factory.notifications import TurnActor, turn_level
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
@@ -67,16 +68,51 @@ _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
 _ROLE_START_WAIT = 40.0
-_identity_lifecycle_locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
+
+
+class _IdentityLifecycleLock:
+    """Let Starts share their create flight; replacements wait for exclusive use."""
+
+    def __init__(self) -> None:
+        self._exclusive = asyncio.Lock()
+        self._starts = 0
+        self._starts_finished = asyncio.Event()
+        self._starts_finished.set()
+
+    @asynccontextmanager
+    async def start(self) -> AsyncIterator[None]:
+        async with self._exclusive:
+            self._starts += 1
+            self._starts_finished.clear()
+        try:
+            yield
+        finally:
+            self._starts -= 1
+            if not self._starts:
+                self._starts_finished.set()
+
+    async def acquire(self) -> None:
+        await self._exclusive.acquire()
+        try:
+            await self._starts_finished.wait()
+        except BaseException:
+            self._exclusive.release()
+            raise
+
+    def release(self) -> None:
+        self._exclusive.release()
+
+
+_identity_lifecycle_locks: WeakValueDictionary[tuple[int, str, str], _IdentityLifecycleLock] = (
     WeakValueDictionary()
 )
 
 
-def _identity_lifecycle_lock(project_id: str, identity_id: str) -> asyncio.Lock:
+def _identity_lifecycle_lock(project_id: str, identity_id: str) -> _IdentityLifecycleLock:
     key = (current_workspace_id(), project_id, identity_id)
     lock = _identity_lifecycle_locks.get(key)
     if lock is None:
-        lock = asyncio.Lock()
+        lock = _IdentityLifecycleLock()
         _identity_lifecycle_locks[key] = lock
     return lock
 
@@ -260,7 +296,9 @@ async def start_identity_session(
             )
         stack.enter_context(scope)
         lifecycle = (
-            _identity_lifecycle_lock(caller.project.id, identity_key(identity_id) or identity_id)
+            _identity_lifecycle_lock(
+                caller.project.id, identity_key(identity_id) or identity_id
+            ).start()
             if getattr(request.app.state, "role_session_replace", None) is not None
             else nullcontext()
         )
@@ -304,11 +342,18 @@ async def replace_identity_session(
     await asyncio.to_thread(
         factory.require_coordination, source_session_id, "Restarting identity sessions"
     )
+    actor = TurnActor(caller.user_id, caller.level_cap)
 
     def current_target() -> tuple[Any, ProjectIdentity, Conversation]:
         project = factory.project(caller.project.id, refresh_gate=False)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        level = turn_level(factory, project, actor)
+        if level is None or level < caller.level:
+            raise OmnigentError(
+                "The initiating actor's project access changed; retry",
+                code=ErrorCode.FORBIDDEN,
+            )
         lead_id = router_identity(factory, project)
         lead = (
             factory.identities.get_identity(project.id, lead_id) if lead_id is not None else None
