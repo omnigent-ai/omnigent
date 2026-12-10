@@ -25,6 +25,20 @@ describe("uploadFile transport options", () => {
       onUploadProgress,
     });
   });
+
+  it("shares image bytes only when asked", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(
+      async () => new Response(JSON.stringify({ id: "file_image" }), { status: 201 }),
+    );
+    const image = new File(["image"], "image.png", { type: "image/png" });
+
+    await uploadFile("session_1", image, { shareImageBytes: true });
+    await uploadFile("session_1", image);
+
+    const [shared, plain] = vi.mocked(authenticatedFetch).mock.calls.map(([, init]) => init);
+    expect(shared).toMatchObject({ headers: { "X-Omnigent-Deduplicate-Image": "1" } });
+    expect(plain).not.toHaveProperty("headers");
+  });
 });
 
 describe("uploadFile filenames", () => {

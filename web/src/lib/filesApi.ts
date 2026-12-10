@@ -12,7 +12,8 @@ export interface UploadedFile {
 
 /**
  * Upload one file to a session. `signal` stops the upload; `onUploadProgress` is told how much
- * has gone, where the transport can say.
+ * has gone, where the transport can say. `shareImageBytes` stores identical image bytes once in
+ * the session; each upload still gets its own file.
  */
 export async function uploadFile(
   sessionId: string,
@@ -21,6 +22,7 @@ export async function uploadFile(
     signal?: AbortSignal;
     onUploadProgress?: UploadProgressListener;
     retryRateLimited?: boolean;
+    shareImageBytes?: boolean;
   } = {},
 ): Promise<UploadedFile> {
   const form = new FormData();
@@ -31,6 +33,7 @@ export async function uploadFile(
     {
       method: "POST",
       body: form,
+      ...(guard.shareImageBytes ? { headers: { "X-Omnigent-Deduplicate-Image": "1" } } : {}),
       signal: guard.signal,
       onUploadProgress: guard.onUploadProgress,
       retryRateLimited: guard.retryRateLimited ?? true,

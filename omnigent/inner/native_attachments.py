@@ -44,6 +44,9 @@ _CLAUDE_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "
 _ATTACHMENT_READ_ATTEMPTS = 3
 _ATTACHMENT_RESOLVE_TIMEOUT_S = 60.0
 _ATTACHMENT_RETRY_STATUSES = frozenset({408, 500, 502, 503, 504})
+# Upload refusals of the image itself: over the image budget after compression
+# (413), or a type the session file store won't keep (415).
+_REFUSED_IMAGE_STATUSES = frozenset({413, 415})
 
 # Characters that would corrupt a "[Attached: ...]" / "[Attachment ...]"
 # marker line for the consumers that regex-match it (forwarders, title
@@ -143,7 +146,11 @@ def _file_resource_response(response: httpx.Response) -> dict[str, Any]:
 async def reference_inline_images(
     client: httpx.AsyncClient, *, session_id: str, content: Sequence[object]
 ) -> list[object]:
-    """Keep image bytes out of conversation events and reuse session uploads across retries."""
+    """
+    Keep image bytes out of conversation events and reuse session uploads across retries.
+
+    An image the upload refuses is left out, so the rest of the message still reaches the chat.
+    """
     files_path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/resources/files"
     referenced: list[object] = []
     for block in content:
@@ -175,6 +182,15 @@ async def reference_inline_images(
                 headers={IMAGE_REFERENCE_HEADER: "1"},
                 timeout=60.0,
             )
+            if uploaded.status_code in _REFUSED_IMAGE_STATUSES:
+                _logger.warning(
+                    "Mirroring a user message without an image the server refused: "
+                    "session=%s status=%d bytes=%d",
+                    session_id,
+                    uploaded.status_code,
+                    len(image),
+                )
+                continue
             uploaded_resource = _file_resource_response(uploaded)
             uploaded_id = urllib.parse.quote(uploaded_resource["id"], safe="")
             response = await client.post(

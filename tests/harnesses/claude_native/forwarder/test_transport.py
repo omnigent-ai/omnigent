@@ -153,6 +153,82 @@ async def test_image_message_survives_server_without_reference_route(unsupported
     ]
 
 
+def _two_image_item() -> ClaudeTranscriptItem:
+    return ClaudeTranscriptItem(
+        source_id="two-images",
+        item_type="message",
+        response_id="turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "describe these images"},
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64," + base64.b64encode(b"first").decode(),
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64," + base64.b64encode(b"second").decode(),
+                },
+            ],
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [413, 415])
+async def test_refused_image_upload_keeps_the_rest_of_the_message(refusal: int) -> None:
+    item = _two_image_item()
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/second-upload/reference"):
+            return httpx.Response(200, json={"id": "second-upload", "name": "image.png"})
+        if request.url.path.endswith("/reference"):
+            return httpx.Response(404)
+        if request.url.path.endswith("/resources/files"):
+            if b"first" in request.read():
+                return httpx.Response(refusal)
+            return httpx.Response(201, json={"id": "second-upload", "name": "image.png"})
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        await forwarder._post_external_conversation_item(client, session_id="parent", item=item)
+
+    assert len(delivered) == 1
+    assert delivered[0]["data"]["item_data"]["content"] == [
+        item.data["content"][0],
+        {"type": "input_image", "file_id": "second-upload", "filename": "image.png"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [403, 503])
+async def test_other_image_upload_failures_fail_the_post(failure: int) -> None:
+    delivered: list[dict[str, Any]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/reference"):
+            return httpx.Response(404)
+        if request.url.path.endswith("/resources/files"):
+            return httpx.Response(failure)
+        delivered.append(json.loads(request.content))
+        return httpx.Response(202)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://example.test"
+    ) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await forwarder._post_external_conversation_item(
+                client, session_id="parent", item=_two_image_item()
+            )
+
+    assert delivered == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("character,encoded_bytes", [("x", 1), ("\x00", 6), ("€", 3)])
 async def test_forwarder_caps_tool_output_before_request_body_limit(

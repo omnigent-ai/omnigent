@@ -2287,6 +2287,10 @@ async function uploadFileBlock(
     signal: guard.signal,
     onUploadProgress: onProgress && ((loaded, total) => onProgress(file, loaded, total)),
     retryRateLimited: guard.retryRateLimited,
+    // Claude Code's echo carries these bytes back, so its mirror reuses this upload's copy.
+    shareImageBytes:
+      file.type.startsWith("image/") &&
+      setterForState(sessionId)?.sessionHarness === "claude-native",
   });
   const block: UploadedFileBlock = file.type.startsWith("image/")
     ? { type: "input_image", file_id: uploaded.id, filename: uploaded.filename }
