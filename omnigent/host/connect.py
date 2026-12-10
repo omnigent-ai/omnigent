@@ -7564,34 +7564,25 @@ def _serve_host_until_exit(
     if _cli_log is not None and _cli_log != host_log_path:
         _print_host_status(f"CLI diagnostics: {display_log_path(_cli_log)}")
 
-    # Executor-agnostic GitHub setup: point git at the server's credential
-    # broker and attribute commits to the owner. Best-effort; the host runs in
-    # every executor and holds the launch token, so no launcher needs to inject
-    # anything GitHub-specific.
-    from omnigent.git_credential_github import (
-        configure_host_gh,
-        configure_host_git,
-        start_host_gh_refresh,
-    )
-
-    configure_host_git(server_url, identity.host_id)
-    # gh CLI ignores git's credential.helper for its own API calls, so also
-    # materialize the owner's brokered token into gh's hosts.yml, then keep it
-    # fresh: git re-fetches per op via the broker, but gh reads a static
-    # hosts.yml, so a background thread re-writes it before the GitHub token
-    # expires (~8h). All three are no-ops outside a managed sandbox; the refresher
-    # runs regardless of the startup write (its ticks re-fetch, so a transient
-    # broker blip at startup can't strand a connected owner for the whole session).
-    configure_host_gh(server_url, identity.host_id)
-    start_host_gh_refresh(server_url, identity.host_id)
-
-    # Executor-agnostic Databricks setup: when the owner has linked a workspace,
-    # materialize their per-user token as a ``~/.databrickscfg`` profile so the
-    # agent's model serving + MCP route through their Databricks Unity Gateway.
-    # Best-effort; a no-op when Databricks isn't connected/configured.
+    # Executor-agnostic owner credentials: the host runs in every executor and
+    # holds the launch token, so no launcher injects anything provider-specific.
+    # All of it is best-effort and a no-op outside a managed sandbox.
+    from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
+    # The host cannot dial until both brokers answer, so the GitHub request is in
+    # flight while the Databricks one runs here.
+    finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
+    # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
+    # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, identity.host_id)
+    # GitHub: make the broker git's credential helper, attribute commits to the
+    # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
+    finish_github_setup()
+    # gh reads a static hosts.yml, so a thread re-writes it before the token
+    # expires (~8h). It runs even when the startup write failed.
+    start_host_gh_refresh(server_url, identity.host_id)
+
     _generate_ucode_configs()
 
     from omnigent.host.chrome_browser_host import (
