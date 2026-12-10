@@ -6416,6 +6416,7 @@ async function bindStream(
     throw new Error("chatStore.bindStream: queryClient not initialized");
   }
   const stateBeforeFetch = get();
+  const turnEdgesBeforeFetch = streamTurnEdgeRevisions.get(id) ?? 0;
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
   try {
     // One larger page, so opening a session is a single round trip that then
@@ -6447,6 +6448,13 @@ async function bindStream(
     const oldestItemId = items[0]?.id ?? null;
     const unsentDraft = hydratePending ? unsentSendToRestore(id, items) : null;
     set((state) => {
+      // A live status edge during the fetch is newer than this snapshot, even
+      // when a whole turn ran inside the fetch and left the status unchanged.
+      const sessionStatus =
+        state.sessionStatus !== stateBeforeFetch.sessionStatus ||
+        (streamTurnEdgeRevisions.get(id) ?? 0) !== turnEdgesBeforeFetch
+          ? state.sessionStatus
+          : session.status;
       const currentBlocks = withoutNativePreviews(state.blocks, snapshotNativeMessageIds);
       const bindingPatch = sessionBindingPatch(session, state, launchBeforeFetch);
       const racedOptions = racedNativeModelOptions.get(id);
@@ -6600,11 +6608,7 @@ async function bindStream(
         historyGeneration: state.historyGeneration + 1,
         // The voided page's stale early-return skips its own flag clear.
         loadingMoreHistory: false,
-        // A live status edge during the fetch is newer than this snapshot.
-        sessionStatus:
-          state.sessionStatus !== stateBeforeFetch.sessionStatus
-            ? state.sessionStatus
-            : session.status,
+        sessionStatus,
         // Mid-turn first open: the snapshot carries the in-flight turn's
         // `activeResponseId`, and the turn-start `running` edge that would
         // have opened the streaming lifecycle is long gone from the SSE
@@ -6612,6 +6616,7 @@ async function bindStream(
         // live turn's bubble renders streaming (trace expanded, tool
         // spinners live) instead of prematurely settled and folded.
         ...(session.status === "running" &&
+        sessionStatus === "running" &&
         session.activeResponseId != null &&
         state.activeResponse?.responseId !== session.activeResponseId
           ? {
