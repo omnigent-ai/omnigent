@@ -7320,6 +7320,11 @@ async def _launch_runner_on_host_locked(
             )
             return _HostLaunchAttempt(runner_id=new_runner_id)
         request_id = secrets.token_hex(8)
+        # Canonical harness (see _resolve_harness) so the host runs the same
+        # configuration check it does at create-time launch. None (agent not
+        # resolvable) skips the host-side check — fail open. It reads the agent
+        # store, so it runs in a worker.
+        harness = await asyncio.to_thread(_resolve_harness, conv)
         launch_frame = encode_host_frame(
             HostLaunchRunnerFrame(
                 request_id=request_id,
@@ -7327,10 +7332,7 @@ async def _launch_runner_on_host_locked(
                 scheduled_run=current_scheduled_run(),
                 workspace=conv.workspace,
                 session_id=conv.id,
-                # Canonical harness (see _resolve_harness) so the host runs the
-                # same configuration check it does at create-time launch. None
-                # (agent not resolvable) skips the host-side check — fail open.
-                harness=_resolve_harness(conv),
+                harness=harness,
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None
