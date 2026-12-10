@@ -4649,7 +4649,8 @@ class _HostStartupTimer:
         if stage == "starting":
             self._started_at = time.time()
         if self._on_stage is not None:
-            self._on_stage(stage, details)
+            # Forwarded as called: some observers take the stage alone.
+            self._on_stage(stage) if details is None else self._on_stage(stage, details)
 
     def command_returned(self) -> None:
         """Mark the launcher's start commands as issued and returned."""

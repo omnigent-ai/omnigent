@@ -11,6 +11,7 @@ import threading
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
 import anyio
 import pytest
@@ -187,11 +188,21 @@ async def _send_hello_and_wait(
 async def test_connected_log_line_reports_the_host_process_age(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The server's own connect line says how old the host process was at its first hello."""
+    """The connect line reports the host's process age, the hello wait and registration time."""
     caplog.set_level(logging.INFO, logger="omnigent.server.routes.host_tunnel")
-    app, registry, _store = host_app
+    app, registry, store = host_app
+    upsert_on_connect = store.upsert_on_connect
+
+    def slow_upsert(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.05)
+        return upsert_on_connect(*args, **kwargs)
+
+    monkeypatch.setattr(store, "upsert_on_connect", slow_upsert)
     comm = await _connect_route(app, _TUNNEL_PATH)
+    # The host is slow to say hello, then the server is slow to register it.
+    await asyncio.sleep(0.1)
     hello = {**json.loads(_make_hello()), "process_age_ms": 850}
     await comm.send_input({"type": "websocket.receive", "text": json.dumps(hello)})
     await wait_for_tunnel_registration(comm, registry, _HOST_ID)
@@ -204,6 +215,15 @@ async def test_connected_log_line_reports_the_host_process_age(
         ]
         assert connected.attributes["process_age_ms"] == 850
         assert "process_age_ms=850" in connected.getMessage()
+        # Each delay lands in its own number, so a slow connect names its side.
+        hello_wait_ms = connected.attributes["hello_wait_ms"]
+        registration_ms = connected.attributes["registration_ms"]
+        assert hello_wait_ms >= 100
+        assert registration_ms >= 50
+        assert (
+            f"hello_wait_ms={hello_wait_ms}, registration_ms={registration_ms})"
+            in connected.getMessage()
+        )
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))
