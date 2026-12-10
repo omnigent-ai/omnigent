@@ -75,15 +75,18 @@ def normalize_host(value: str | None) -> str | None:
 
 
 def _normalize_api_url(value: str) -> str:
-    parts = urlsplit(value.strip())
+    # Errors name the setting and the reason only: the value may carry credentials.
+    try:
+        parts = urlsplit(value.strip())
+        port_in_range = parts.port is None or parts.port > 0
+    except ValueError:
+        raise ValueError(f"{API_URL_ENV_VAR} is not a valid URL or has an invalid port") from None
     if parts.scheme != "https" or not parts.hostname:
-        raise ValueError(f"{API_URL_ENV_VAR} must be an https:// URL, got {value!r}")
+        raise ValueError(f"{API_URL_ENV_VAR} must be an https:// URL")
     if parts.username or parts.password or parts.query or parts.fragment:
-        raise ValueError(
-            f"{API_URL_ENV_VAR} must not carry credentials, a query or a fragment: {value!r}"
-        )
-    if normalize_host(parts.netloc) is None:
-        raise ValueError(f"{API_URL_ENV_VAR} has an invalid host: {value!r}")
+        raise ValueError(f"{API_URL_ENV_VAR} must not carry credentials, a query or a fragment")
+    if normalize_host(parts.netloc) is None or not port_in_range:
+        raise ValueError(f"{API_URL_ENV_VAR} has an invalid host or port")
     return f"https://{parts.netloc.lower()}{parts.path.rstrip('/')}"
 
 
@@ -102,12 +105,10 @@ def parse_github_host(host: str | None, api_url: str | None) -> GitHubHost:
     if host and host.strip():
         resolved_host = normalize_host(host)
         if resolved_host is None:
-            raise ValueError(
-                f"{HOST_ENV_VAR} must be a bare host name such as ghe.example.com, got {host!r}"
-            )
+            raise ValueError(f"{HOST_ENV_VAR} must be a bare host name such as ghe.example.com")
         if ":" in resolved_host:
             raise ValueError(
-                f"{HOST_ENV_VAR} must not include a port, got {host!r}; "
+                f"{HOST_ENV_VAR} must not include a port; "
                 f"a port is only supported in {API_URL_ENV_VAR}"
             )
     else:

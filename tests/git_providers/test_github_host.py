@@ -41,8 +41,9 @@ def test_explicit_api_url_wins_and_is_normalized() -> None:
 
 def test_host_with_port_is_rejected() -> None:
     # Remote parsing and gh's hosts.yml match bare host names only.
-    with pytest.raises(ValueError, match="must not include a port"):
+    with pytest.raises(ValueError, match="must not include a port") as error:
         parse_github_host("ghe.example.com:8443", None)
+    assert "8443" not in str(error.value)
 
 
 @pytest.mark.parametrize(
@@ -56,8 +57,10 @@ def test_host_with_port_is_rejected() -> None:
     ],
 )
 def test_invalid_host_is_rejected(host: str) -> None:
-    with pytest.raises(ValueError, match="OMNIGENT_GITHUB_HOST"):
+    with pytest.raises(ValueError, match="OMNIGENT_GITHUB_HOST") as error:
         parse_github_host(host, None)
+    # A rejected value may carry credentials, so it stays out of the error.
+    assert host not in str(error.value)
 
 
 @pytest.mark.parametrize(
@@ -68,11 +71,16 @@ def test_invalid_host_is_rejected(host: str) -> None:
         "https://user:pass@ghe.example.com/api/v3",
         "https://ghe.example.com/api/v3?x=1",
         "https://ghe.example.com/api/v3#frag",
+        "https://ghe.example.com:99999/api/v3",
+        "https://ghe.example.com:0/api/v3",
     ],
 )
 def test_invalid_api_url_is_rejected(api_url: str) -> None:
-    with pytest.raises(ValueError, match="OMNIGENT_GITHUB_API_URL"):
+    with pytest.raises(ValueError, match="OMNIGENT_GITHUB_API_URL") as error:
         parse_github_host("ghe.example.com", api_url)
+    message = str(error.value)
+    # A rejected value may carry credentials, so no part of it is in the error.
+    assert api_url not in message and "pass" not in message
 
 
 def test_normalize_host_rejects_non_hosts() -> None:

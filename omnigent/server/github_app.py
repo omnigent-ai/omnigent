@@ -175,6 +175,12 @@ class GitHubAppConfig:
             ``OMNIGENT_GITHUB_API_URL`` is malformed — misconfigurations the
             operator should fix rather than silently run against the wrong host.
         """
+        # Validated even when the App is off: sandbox clone wiring reads the host too.
+        try:
+            github = github_host_from_env()
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+
         client_id = os.environ.get("OMNIGENT_GITHUB_APP_CLIENT_ID", "").strip()
         client_secret = os.environ.get("OMNIGENT_GITHUB_APP_CLIENT_SECRET", "").strip()
         if not client_id or not client_secret:
@@ -202,11 +208,6 @@ class GitHubAppConfig:
                     raise RuntimeError(
                         f"OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH={key_path!r} is unreadable: {exc}"
                     ) from exc
-
-        try:
-            github = github_host_from_env()
-        except ValueError as exc:
-            raise RuntimeError(str(exc)) from exc
 
         return GitHubAppConfig(
             app_id=os.environ.get("OMNIGENT_GITHUB_APP_ID", "").strip() or None,

@@ -512,9 +512,7 @@ def _render_workspace_prep_command(
         # reads it in-process instead of persisting it or putting it in argv.
         if github_host is None:
             github_host = github_host_from_env().host
-        # github.com keeps the historical helper byte for byte; a GitHub
-        # Enterprise Server host is passed explicitly so the helper vends only
-        # there.
+        # Omit the flag for github.com: helpers in older images do not parse it.
         host_args = (
             "" if github_host == DEFAULT_GITHUB_HOST else f"'--github-host',{github_host!r},"
         )

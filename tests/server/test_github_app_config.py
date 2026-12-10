@@ -231,6 +231,10 @@ def test_from_env_rejects_malformed_host(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("OMNIGENT_GITHUB_HOST", "https://ghe.example.com")
     with pytest.raises(RuntimeError, match="OMNIGENT_GITHUB_HOST"):
         GitHubAppConfig.from_env()
+    # Also with the App off: sandbox clone wiring reads the host either way.
+    monkeypatch.delenv("OMNIGENT_GITHUB_APP_CLIENT_ID")
+    with pytest.raises(RuntimeError, match="OMNIGENT_GITHUB_HOST"):
+        GitHubAppConfig.from_env()
 
 
 def test_default_urls_unchanged() -> None:
