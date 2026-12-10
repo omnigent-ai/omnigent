@@ -42,9 +42,12 @@ working context when importing:
   browse, and a short transcript may not have compacted at all.
 - **Transcript larger than 2 MB** — it has almost certainly been compacted at
   least once, so the import keeps only the items from the last compaction
-  boundary onward. This is what the agent itself would reconstruct on resume, and
-  it keeps a single import from replaying megabytes of pre-compaction records the
-  agent no longer holds.
+  boundary onward. When that compaction kept recent turns outside its summary
+  (the boundary's `compactMetadata.preservedMessages` or `preservedSegment`),
+  they are kept too, right after the summary. This is what the agent itself would
+  reconstruct on resume, and it keeps a single import from replaying megabytes of
+  pre-compaction records the agent no longer holds.
+  `omnigent import` says so in its output when it drops any records.
 
 The threshold is on the on-disk transcript byte size, not on the serialized item
 count, so it reflects roughly the same signal the harness uses to decide when to
