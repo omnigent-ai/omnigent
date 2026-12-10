@@ -1475,6 +1475,52 @@ async def test_racing_flushes_on_a_childless_root_settle_on_its_stored_total(
 
 
 @pytest.mark.asyncio
+async def test_an_older_report_rolled_up_after_a_newer_one_shows_the_stored_total(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A solo session's badge ends on its stored total when two reports' roll-ups cross.
+
+    The older report is slow between its write and its roll-up. Meanwhile a newer
+    report writes and rolls up, and the throttle's interval passes, so the older
+    report's roll-up runs inline last. Its badge must show the stored total, which
+    is the newer report's, not the cost the older report wrote.
+    """
+    import threading
+
+    from tests.budgets import budget
+
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+    entered, release = threading.Event(), threading.Event()
+    set_labels = store.set_labels
+    held: list[bool] = []
+
+    def hold_the_first_report(*args: Any, **kwargs: Any) -> Any:
+        # The step between a report's usage write and its roll-up.
+        if not held:
+            held.append(True)
+            entered.set()
+            assert release.wait(timeout=budget(10))
+        return set_labels(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_labels", hold_the_first_report)
+
+    older = asyncio.create_task(_flush(store, root, {"cumulative_cost_usd": 4.5}))
+    assert await asyncio.to_thread(entered.wait, budget(10))
+    await _flush(store, root, {"cumulative_cost_usd": 5.0})
+    assert _latest_costs(usage_events)[root] == 5.0
+    clock.now = 2.0  # past the newer roll-up's interval: the older one runs inline
+    release.set()
+    await older
+
+    assert _usage(store, root)["total_cost_usd"] == 5.0
+    assert _latest_costs(usage_events)[root] == 5.0
+
+
+@pytest.mark.asyncio
 async def test_a_first_sub_agent_added_during_a_roots_roll_up_reaches_its_badge(
     db_uri: str,
     usage_events: list[dict],
