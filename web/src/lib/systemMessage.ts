@@ -97,8 +97,10 @@ const TASK_KIND_LABEL: Record<string, string> = {
 // notices arrive on role="user" in some native CLI transcripts. Match only when
 // the entire message consists of those blocks/lines so user prompts that quote
 // `<system-reminder>` or mention "Tool loaded." still render as normal bubbles.
-const SYSTEM_REMINDER_BLOCK_RE =
-  /<system-reminder(?:\s+id="[^"<>\r\n]{1,240}")?>([\s\S]*?)<\/system-reminder>/g;
+// Cursor-anchored scanning guarantees O(n) runtime even on repeated unterminated
+// opening tags by failing immediately on the first missing closing tag.
+const SYSTEM_REMINDER_OPEN_RE = /^<system-reminder(?:\s+id="[^"<>\r\n]{1,240}")?>/;
+const SYSTEM_REMINDER_CLOSE = "</system-reminder>";
 const TOOL_LOADED_LINE_RE = /^Tool loaded(?:\.|: [A-Za-z_][\w.-]*\.?)$/;
 
 function parseSystemReminderBlocks(text: string): ParsedSystemMessage | null {
@@ -107,16 +109,23 @@ function parseSystemReminderBlocks(text: string): ParsedSystemMessage | null {
   const bodies: string[] = [];
   let count = 0;
   let cursor = 0;
-  for (const match of trimmed.matchAll(SYSTEM_REMINDER_BLOCK_RE)) {
-    const start = match.index ?? 0;
-    if (trimmed.slice(cursor, start).trim().length > 0) return null;
+  while (cursor < trimmed.length) {
+    while (cursor < trimmed.length && /\s/.test(trimmed[cursor])) {
+      cursor += 1;
+    }
+    if (cursor >= trimmed.length) break;
+    // Opening tag with optional id attribute (<= 240 chars) fits well inside 300 chars.
+    const openMatch = trimmed.slice(cursor, cursor + 300).match(SYSTEM_REMINDER_OPEN_RE);
+    if (!openMatch) return null;
+    const bodyStart = cursor + openMatch[0].length;
+    const closeIdx = trimmed.indexOf(SYSTEM_REMINDER_CLOSE, bodyStart);
+    if (closeIdx === -1) return null;
     count += 1;
-    const inner = match[1].trim();
+    const inner = trimmed.slice(bodyStart, closeIdx).trim();
     if (inner.length > 0) bodies.push(inner);
-    cursor = start + match[0].length;
+    cursor = closeIdx + SYSTEM_REMINDER_CLOSE.length;
   }
   if (count === 0) return null;
-  if (trimmed.slice(cursor).trim().length > 0) return null;
   return {
     kind: "system_reminder",
     label: count === 1 ? "System reminder" : `${count} system reminders`,

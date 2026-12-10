@@ -341,6 +341,13 @@ describe("system-reminder and tool-loaded markers", () => {
       parseSystemMessage("Why did I see <system-reminder>foo</system-reminder> in my log?"),
     ).toBeNull();
     expect(parseSystemMessage("<system-reminder>unterminated")).toBeNull();
+    // Repeated unterminated openings must fail immediately without quadratic rescans.
+    expect(parseSystemMessage("<system-reminder>".repeat(40_000))).toBeNull();
+    expect(
+      parseSystemMessage(
+        `<system-reminder>ok</system-reminder>\n${"<system-reminder>".repeat(4_000)}`,
+      ),
+    ).toBeNull();
     expect(
       parseSystemMessage("<system-reminder>ok</system-reminder>\nPlease fix this."),
     ).toBeNull();
