@@ -392,8 +392,9 @@ def test_non_signer_egress_rules_route_only_through_owned_proxy(
     assert not egress_tmpdir.exists()
 
 
+@pytest.mark.parametrize("source_kind", ["file", "databricks_profile"])
 def test_brokered_gateway_rewrites_only_parent_secret(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short_tmp_parent: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, short_tmp_parent: Path, source_kind: str
 ) -> None:
     codex = tmp_path / "codex"
     codex.touch()
@@ -408,14 +409,27 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         ca_bundle_path=egress_dir / "ca.pem",
         auth_token="local-relay-token",
     )
-    token_file = short_tmp_parent / "model-token"
-    token_file.write_text("real-parent-token")
+    if source_kind == "file":
+        token_file = short_tmp_parent / "model-token"
+        token_file.write_text("real-parent-token")
+        source = CredentialSourceSpec(
+            kind="file", path=str(token_file), refresh_interval_seconds=300
+        )
+    else:
+        source = CredentialSourceSpec(
+            kind="databricks_profile",
+            databricks_profile="security-profile",
+            workspace_host="https://workspace.example.com",
+        )
+        # Profile and SDK validation are covered in test_credential_proxy.
+        managed_secret = Mock(return_value=lambda: "real-parent-token")
+        monkeypatch.setattr(
+            "omnigent.inner.credential_proxy._managed_databricks_profile_secret", managed_secret
+        )
     binding = CredentialProxyEntry(
         host="model.example.com",
         scheme="bearer",
-        source=CredentialSourceSpec(
-            kind="file", path=str(token_file), refresh_interval_seconds=300
-        ),
+        source=source,
         inject_env=[CODEX_GATEWAY_TOKEN_ENV],
     )
     credentials = CredentialProxySpec(
@@ -491,6 +505,10 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         assert BROKERED_CODEX_RESPONSES_PATH_ENV not in worker_env
         assert worker_env["HOME"] == str(codex_home)
         assert worker_env["TMPDIR"] == str(codex_home)
+        if source_kind == "databricks_profile":
+            managed_secret.assert_called_once_with(
+                "security-profile", "https://workspace.example.com"
+            )
     finally:
         worker.close()
 
