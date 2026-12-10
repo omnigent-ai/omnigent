@@ -58,6 +58,7 @@ pytestmark = pytest.mark.asyncio
     ("author", "delivery", "direction", "harness"),
     [
         ("editor", "direct", "lead-to-role", "claude-sdk"),
+        ("manager", "direct", "lead-to-role", "claude-sdk"),
         ("editor", "immediate", "lead-to-role", "claude-sdk"),
         ("editor", "queued", "lead-to-role", "claude-sdk"),
         ("owner", "immediate", "lead-to-role", "claude-sdk"),
@@ -67,6 +68,7 @@ pytestmark = pytest.mark.asyncio
         ("owner", "queued", "lead-to-role", "claude-native"),
         ("editor", "queued", "role-to-lead", "claude-native"),
         ("owner", "immediate", "lead-to-role", "codex-native"),
+        ("manager", "queued", "lead-to-role", "codex-native"),
         ("editor", "queued", "lead-to-role", "codex-native"),
         ("manager", "queued", "role-to-lead", "codex-native"),
     ],
