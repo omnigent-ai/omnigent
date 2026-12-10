@@ -66,6 +66,7 @@ import {
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
+import { TicketFilterMenu } from "./FactoryTicketFilterMenu";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -1114,56 +1115,21 @@ export function FactoryTicketBoard({
         mobileProjectId={projectId}
         onQueryChange={onSearchChange}
       />
-      {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
-      {!tabOpen && actionsAvailable && (
-        <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
-          <Button
-            size="sm"
-            className="rounded-full"
-            variant={!actions.needs && !yoursActive ? "secondary" : "ghost"}
-            aria-pressed={!actions.needs && !yoursActive}
-            onClick={() => {
-              setChosenActions({});
-              setYours(false);
-            }}
-          >
-            All tickets
-          </Button>
-          {(["you", "input"] as const).map((needs) => (
-            <Button
-              key={needs}
-              className="rounded-full"
-              size="sm"
-              variant={actions.needs === needs ? "secondary" : "ghost"}
-              aria-pressed={actions.needs === needs}
-              disabled={needs === "you" && viewerId === null}
-              onClick={() =>
-                setChosenActions((current) => ({
-                  ...current,
-                  needs: current.needs === needs ? undefined : needs,
-                }))
-              }
-            >
-              {needs === "you" ? "Needs you" : "Needs input"}
-            </Button>
-          ))}
-          {ownerSupported && (
-            <Button
-              size="sm"
-              className="rounded-full"
-              variant={yoursActive ? "secondary" : "ghost"}
-              aria-pressed={yoursActive}
-              disabled={viewerId === null}
-              onClick={() => setYours((current) => !current)}
-            >
-              Yours
-            </Button>
-          )}
-        </div>
-      )}
       {!tabOpen && (
         <div className="order-last ml-auto flex items-center gap-2">
           {canEdit && <FactoryEditStagesButton projectName={projectName} />}
+          {/* The filters apply to search results too, so they stay while Group hides. */}
+          {actionFiltersSupported && viewerId !== null && (
+            <TicketFilterMenu
+              viewerId={viewerId}
+              needs={actions.needs}
+              onNeedsChange={(needs) => setChosenActions((current) => ({ ...current, needs }))}
+              yours={yoursActive}
+              onYoursChange={setYours}
+              ownerAvailable={ownerSupported}
+            />
+          )}
+          {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
           {searchTerm === "" && groupings.length > 0 && (
             <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
           )}

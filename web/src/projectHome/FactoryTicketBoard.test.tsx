@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { toast } from "sonner";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { chooseSummaryWindow } from "@/test/summaryWindow";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
@@ -1263,7 +1264,7 @@ describe("Factory project home gate", () => {
       });
       expect(factoryRequests(recorded)).toEqual([]);
       expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
-      expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^Filter tickets/ })).toBeNull();
       expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
       expect(screen.queryByRole("tab", { name: "Files" })).toBeNull();
       expect(screen.queryByRole("region", { name: "Project files" })).toBeNull();
@@ -6164,6 +6165,17 @@ describe("Factory board groups", () => {
     fireEvent.click(await screen.findByRole("menuitemradio", { name: option }));
   }
 
+  /** Checks or unchecks one filter in the board's filter menu, then closes the menu. */
+  async function toggleFilter(category: string, option: string) {
+    fireEvent.keyDown(await screen.findByRole("button", { name: /^Filter tickets/ }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: new RegExp(`^${category}`) }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: option }));
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  }
+
   async function laneCell(lane: string, stage = "Open") {
     const section = await screen.findByRole("region", { name: `${lane} lane` });
     return within(section).findByRole("group", { name: stage });
@@ -6174,6 +6186,66 @@ describe("Factory board groups", () => {
       .getAllByTestId("factory-group-lane")
       .map((lane) => lane.getAttribute("aria-label"));
   }
+
+  // The filters live in a menu, so it has to work without a mouse and close every way it can.
+  it("filters from the keyboard, gives focus back on Escape, and closes on a right press", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_READ });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <TooltipProvider>
+          <MemoryRouter>
+            <FactoryTicketBoard
+              projectId={PROJECT_ID}
+              projectName="Payments"
+              viewerId="owner@example.com"
+              actionFiltersSupported
+              stages={[{ id: "open", name: "Open" }]}
+              initialStageId="open"
+              canEdit={false}
+              groupings={["owner"]}
+              groupingsReported
+              betaViews={null}
+              viewNavigation={null}
+              summaryOpen={false}
+              summaryView={null}
+              rulesOpen={false}
+              rulesView={null}
+              searchQuery=""
+              selectedTicketId={null}
+              scrollPaused={false}
+            />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    screen.getByRole("button", { name: "Filter tickets" }).focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.getByRole("searchbox", { name: "Filter by" })).toHaveFocus());
+    // Down past Owner to Ticket action, whose submenu opens on its first value.
+    await user.keyboard("{ArrowDown}{ArrowDown}{ArrowRight}");
+    await waitFor(() =>
+      expect(screen.getByRole("menuitemcheckbox", { name: "Needs you" })).toHaveFocus(),
+    );
+    await user.keyboard("{ArrowDown} ");
+    expect(screen.getByRole("menuitemcheckbox", { name: "Needs input" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await waitFor(() =>
+      expect(recorded.some(({ path }) => path.includes("needs=input"))).toBe(true),
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toHaveFocus();
+    // A right or middle press outside closes it at pointerdown, before any click.
+    await user.keyboard("{Enter}");
+    await screen.findByRole("menu");
+    fireEvent.pointerDown(document.body, { button: 2 });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  });
 
   // Guards viewer changes and returning filters: cached pages and totals must restart together.
   it("isolates viewer pages and exact capped unknown totals", async () => {
@@ -6246,7 +6318,7 @@ describe("Factory board groups", () => {
       </QueryClientProvider>
     );
     const rendered = render(subject());
-    fireEvent.click(await screen.findByRole("button", { name: "Needs you" }));
+    await toggleFilter("Ticket action", "Needs you");
     await screen.findByRole("link", { name: /first@example.com first/ });
     fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
     await screen.findByRole("link", { name: /first@example.com later/ });
@@ -6348,12 +6420,12 @@ describe("Factory board groups", () => {
       },
     });
     renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Needs you" }));
+    await toggleFilter("Ticket action", "Needs you");
     let open = await screen.findByRole("region", { name: "Open" });
     fireEvent.click(await within(open).findByRole("button", { name: "Load more" }));
     expect(await within(open).findByRole("link", { name: /Needle decision/ })).toBeInTheDocument();
     expect(within(open).getByRole("heading")).toHaveTextContent("1");
-    fireEvent.click(screen.getByRole("button", { name: "Yours" }));
+    await toggleFilter("Owner", "Yours");
     open = await screen.findByRole("region", { name: "Open" });
     expect(await within(open).findByText("Count unavailable")).toBeInTheDocument();
     await chooseGroup("Group tickets into lanes", "Owner");
@@ -6382,12 +6454,9 @@ describe("Factory board groups", () => {
       expect(within(results).queryByRole("link", { name: /Needle decision/ })).toBeNull(),
     );
     act(() => useProjectBoardSearchStore.getState().setQuery(""));
-    fireEvent.click(await screen.findByRole("button", { name: "Needs input" }));
-    expect(screen.getByRole("button", { name: "Needs you" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(screen.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "true");
+    await toggleFilter("Ticket action", "Needs input");
+    // Needs input replaced Needs you, and Yours stayed on.
+    expect(screen.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
     expect(
       recorded.some(({ path }) => path.includes("needs=you") && path.includes("after=scan")),
     ).toBe(true);
@@ -6930,38 +6999,43 @@ describe("Factory board groups", () => {
         </QueryClientProvider>,
       );
       await screen.findByRole("link", { name: /Fix the login redirect/ });
+      const funnel = () => screen.queryByRole("button", { name: /^Filter tickets/ });
       if (pending) {
-        expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
+        expect(funnel()).toBeNull();
         expect(recorded.filter(({ path }) => /[?&](needs|owner)=/.test(path))).toEqual([]);
         await act(async () => answerIdentity([200, { user_id: "owner@example.com" }]));
       }
       if (!actions) {
-        expect(screen.queryByRole("group", { name: "Filter tickets" })).toBeNull();
+        expect(funnel()).toBeNull();
         expect(recorded.filter(({ path }) => /[?&](needs|owner)=/.test(path))).toEqual([]);
         return;
       }
+      fireEvent.keyDown(await screen.findByRole("button", { name: "Filter tickets" }), {
+        key: "ArrowDown",
+      });
+      const categories = await screen.findAllByRole("menuitem");
       if (filters !== true || !groups.includes("owner")) {
         expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
-        expect(screen.queryByRole("button", { name: "Yours" })).toBeNull();
+        expect(categories.map((item) => item.textContent)).toEqual(["Ticket action"]);
       } else {
-        expect(await screen.findByRole("button", { name: "Yours" })).toBeEnabled();
+        fireEvent.click(screen.getByRole("menuitem", { name: "Owner" }));
+        // The signed-in person's avatar marks the filter for their own tickets.
+        const yours = await screen.findByRole("menuitemcheckbox", { name: "Yours" });
+        expect(within(yours).getByTestId("factory-avatar")).toHaveTextContent(/^O$/);
       }
-      fireEvent.click(await screen.findByRole("button", { name: "Needs you" }));
+      fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await toggleFilter("Ticket action", "Needs you");
       await screen.findByRole("link", { name: /Routed ask/ });
-      expect(screen.getByRole("button", { name: "Needs you" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      fireEvent.click(screen.getByRole("button", { name: "Needs input" }));
+      await toggleFilter("Ticket action", "Needs input");
       await screen.findByRole("link", { name: /Open ask/ });
-      expect(screen.getByRole("button", { name: "Needs input" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      expect(screen.getByRole("button", { name: "Needs you" })).toHaveAttribute(
-        "aria-pressed",
-        "false",
-      );
+      // The server takes one ask filter, so Needs input replaced Needs you.
+      expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
+      // Picking it again clears it and brings back the whole board.
+      await toggleFilter("Ticket action", "Needs input");
+      await screen.findByRole("link", { name: /Fix the login redirect/ });
+      expect(screen.queryByRole("link", { name: /Open ask/ })).toBeNull();
+      expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
       const grouped = /\/tickets\/(lanes|counts)|[?&]owner=/;
       expect(recorded.filter(({ path }) => grouped.test(path))).toEqual([]);
     },

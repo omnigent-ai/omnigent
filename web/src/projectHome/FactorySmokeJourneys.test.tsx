@@ -1467,18 +1467,17 @@ it.each(["", "login"])(
     fireEvent.click(settingsFields.getByRole("button", { name: "Cancel" }));
     const controls = within(await screen.findByRole("region", { name: "Board controls" }));
     expect(controls.getByRole("navigation", { name: "Project views" })).toBeVisible();
-    const filters = within(controls.getByRole("group", { name: "Filter tickets" }));
-    expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
+    // One funnel beside Group holds the filters; with none checked the board shows every ticket.
+    const funnel = controls.getByRole("button", { name: "Filter tickets" });
+    expect(funnel.nextElementSibling).toBe(
+      controls.getByRole("button", { name: "Group tickets into lanes" }),
     );
-    fireEvent.click(filters.getByRole("button", { name: "Needs input" }));
-    expect(filters.getByRole("button", { name: "Needs input" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    fireEvent.click(filters.getByRole("button", { name: "Yours" }));
-    expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "true");
+    expect(controls.queryByRole("button", { name: "All tickets" })).toBeNull();
+    fireEvent.keyDown(funnel, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Ticket action" }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Needs input" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Owner/ }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Yours" }));
     await waitFor(() =>
       expect(
         server.ticketQueries.some(
@@ -1486,17 +1485,11 @@ it.each(["", "login"])(
         ),
       ).toBe(true),
     );
+    expect(funnel).toHaveAccessibleName("Filter tickets, 2 applied");
     const beforeReset = server.ticketQueries.length;
-    fireEvent.click(filters.getByRole("button", { name: "All tickets" }));
-    expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "false");
-    expect(filters.getByRole("button", { name: "Needs input" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Clear filters" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(funnel).toHaveAccessibleName("Filter tickets");
     await waitFor(() =>
       expect(
         server.ticketQueries
