@@ -29,7 +29,7 @@ retain configuration, fault injection and behavioral assertions.
 | Expand a `managed-mcp.json` entry's `${VAR}` / `${VAR:-default}` values as Claude Code does | `expand_entry_value` in [managed_mcp.py](managed_mcp.py) | [Managed relay entry](../inner/test_claude_sdk_executor.py), [native relay env](../harnesses/claude_native/test_claude_native.py) |
 | JSON-RPC lines with a stdio subprocess, each read bounded by a deadline even mid-line (POSIX) | `write_json_line`, `read_json_line` in [stdio_jsonrpc.py](stdio_jsonrpc.py) | [Bridge MCP tools](../harnesses/claude_native/test_claude_native_bridge.py), [managed relay entry](../inner/test_claude_sdk_executor.py) |
 | Wait on a pexpect child's rendered terminal screen, not raw PTY bytes | `TerminalScreen` in [terminal_screen.py](terminal_screen.py); attach right after spawning | [REPL Ctrl+R search](../e2e/omnigent/test_repl_ctrl_r_search.py) |
-| Server and runner lifecycle | `server_runner` in [server_runner.py](server_runner.py) | [Runner shutdown](../e2e/test_runner_shutdown_mcp_notify_hang_e2e.py) |
+| Server and runner lifecycle with a parent-owned listening socket | `server_runner` in [server_runner.py](server_runner.py) | [Runner shutdown](../e2e/test_runner_shutdown_mcp_notify_hang_e2e.py) |
 | Assert a real server keeps answering (REST GET or sessions-updates watch round trip) while a heavy operation runs, e.g. an event-loop regression; pair with a slow-database bootstrap fault | `ResponsivenessProbe`, `rest_probe`, `session_updates_probe`, `assert_responsive` in [loop_responsiveness.py](loop_responsiveness.py) | [Slow session delete](../e2e/test_session_delete_keeps_server_responsive_e2e.py) |
 | Real host with isolated identity/home | `isolated_host` in [host.py](host.py) | [Host reconnect](../e2e/test_host_transient_404_restart.py) |
 | Per-user page, sync or async | `user_page`, `async_user_page` in [browser.py](browser.py) | [Permissions](../e2e_ui/collaboration/test_permissions_modal.py), [async readiness](../e2e_ui/chat/test_credentialless_host_harness_readiness.py) |
@@ -125,6 +125,11 @@ Environment overrides accept `None` to remove inherited variables. Caller
 provider settings, faults, command entry points and compatibility requirements
 must survive migration. Do not start an extra stack when a nearby fixture already
 provides the required one. Inspect function contracts before extending an API.
+
+On POSIX, unpinned servers inherit a listening socket held by the parent through
+startup. Restarts reserve the same port again without keeping a parent listener
+open during server downtime. Pinned compatibility interpreters and Windows keep
+their existing bind-by-port launch path.
 
 ## Own user contexts, borrow the browser
 

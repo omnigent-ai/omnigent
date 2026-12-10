@@ -57,7 +57,13 @@ def _agent(factory: FactoryRuntime, project: Project) -> Agent | None:
     return factory.agent_store.get(agent_id) if agent_id and factory.agent_store else None
 
 
-def _validate_model(factory: FactoryRuntime, agent: Agent | None, model: str | None) -> None:
+def _validate_model(
+    factory: FactoryRuntime,
+    agent: Agent | None,
+    model: str | None,
+    *,
+    harness_override: str | None = None,
+) -> None:
     if agent is None or factory.agent_cache is None:
         return
     try:
@@ -69,9 +75,11 @@ def _validate_model(factory: FactoryRuntime, agent: Agent | None, model: str | N
             "The owner's agent cannot be read. Ask the owner to change it.",
             code=ErrorCode.INVALID_INPUT,
         ) from exc
-    harness = canonicalize_harness(spec.executor.config.get("harness") or spec.executor.type)
+    harness = canonicalize_harness(
+        harness_override or spec.executor.config.get("harness") or spec.executor.type
+    )
     if harness == "acp":
-        validate_acp_spec_models(spec, model)
+        validate_acp_spec_models(spec, model, harness_override)
 
 
 def _view(request: Request, factory: FactoryRuntime, caller: FactoryCaller) -> dict[str, Any]:

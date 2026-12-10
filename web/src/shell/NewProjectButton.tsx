@@ -228,6 +228,7 @@ export const NewProjectButton = memo(function NewProjectButton({
   const runOnPicked = useRef(false);
   const [sourceMode, setSourceMode] = useState<ProjectSource>("folder");
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
+  const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false);
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
         projectName: string;
@@ -287,6 +288,8 @@ export const NewProjectButton = memo(function NewProjectButton({
   const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
   // Folder UI applies to host targets (and the legacy folder-only dialog).
   const folderMode = !runsOnSandbox && (!repositoryCreation || sourceMode === "folder");
+  const workingDirectoryRequired =
+    factoryAvailable && factoryEnabled && folderMode && hostTarget !== null;
   const repositoryMode = repositoryCreation && (runsOnSandbox || sourceMode === "repository");
   const selectedRepository = repositories[0];
   const repoUrl = repositoryMode ? (selectedRepository?.url ?? pendingRepoUrl).trim() : "";
@@ -297,6 +300,10 @@ export const NewProjectButton = memo(function NewProjectButton({
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
+
+  useEffect(() => {
+    if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
+  }, [open, workingDirectoryRequired]);
 
   useEffect(() => {
     if (open && runOn === null && hostId !== null) {
@@ -313,6 +320,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
+    setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
     setCreateWorkspaceFolder(false);
@@ -534,6 +542,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
+    setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
     setCreateWorkspaceFolder(false);
@@ -858,11 +867,13 @@ export const NewProjectButton = memo(function NewProjectButton({
             </div>
           )}
           {folderMode && (
-            <Collapsible>
+            <Collapsible open={workingDirectoryOpen} onOpenChange={setWorkingDirectoryOpen}>
               <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-1 rounded-sm text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                 <span className="font-medium text-ui">
                   Working directory{" "}
-                  <span className="font-normal text-muted-foreground">(optional)</span>
+                  <span className="font-normal text-muted-foreground">
+                    ({workingDirectoryRequired ? "required" : "optional"})
+                  </span>
                 </span>
                 <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
               </CollapsibleTrigger>

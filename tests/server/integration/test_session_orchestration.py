@@ -1,4 +1,4 @@
-"""Runner dispatch through authenticated routes and real ownership/sharing stores."""
+"""Guard runner dispatch, project messaging and private orchestration through real stores."""
 
 import json
 from contextvars import ContextVar
@@ -46,8 +46,237 @@ from tests.server.integration.test_sessions_permissions import _create_session_a
 from tests.server.integration.test_sessions_subagent_context import (
     two_replica_stack as two_replica_stack,
 )
+from tests.server.routes.test_factory_identity_sessions import (
+    client_for as factory_client_for,  # noqa: F401
+)
+from tests.server.test_factory_lifecycle import FACTORY_TABLES
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.mark.parametrize("author", ["owner", "editor", "manager"])
+@pytest.mark.parametrize("direction", ["lead-to-role", "role-to-lead"])
+async def test_shared_factory_project_messages_keep_the_turn_author(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    author,
+    direction,
+):
+    """Guard the shared-project coordination journey for every ordinary turn author."""
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction=direction
+    )
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    actor = {
+        "owner": "alice@example.com",
+        "editor": "bob@example.com",
+        "manager": "manager@example.com",
+    }[author]
+    store = client._transport.app.state.factory.conversation_store
+    store.set_labels(source_id, {_TURN_ACTOR_LABEL: actor})
+    response = await client.post(
+        f"/v1/sessions/{target_id}/events",
+        headers=headers,
+        json={"type": "session_message", "data": {"message": "Please inspect this change"}},
+    )
+    assert response.status_code == 202, response.text
+    assert response.json()["queued"] is True
+    pending = store.list_pending_inputs(target_id)
+    assert len(pending) == 1
+    assert f"[Message from session {source_id}]" in str(pending[0].data)
+    assert store.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == actor
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [
+        "private-target",
+        "other-project",
+        "direct-edit-share",
+        "side-chat",
+        "side-chat-child",
+        "native-side-chat-child",
+        "sibling-launch",
+    ],
+)
+async def test_shared_factory_project_messages_keep_private_boundaries(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    restriction,
+):
+    """Guard the security grid against privacy and launch-boundary regressions."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+    from tests.server.routes.test_factory_identity_sessions import _agent_in
+
+    client, source_id, target_id, headers = await _factory_message_peers(
+        factory_client_for, db_uri
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(source_id)
+    if restriction in ("private-target", "other-project"):
+        other_project_id = source.project_id
+        if restriction == "other-project":
+            project = await client.post(
+                "/v1/projects",
+                json={"name": "Other board"},
+                headers={"X-Forwarded-Email": "alice@example.com"},
+            )
+            assert project.status_code == 200, project.text
+            other_project_id = project.json()["id"]
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                other_project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+            )
+        target_headers = _agent_in(db_uri, other_project_id)
+        target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
+        if restriction == "private-target":
+            store.set_conversation_project(target_id, None)
+        store.set_labels(target_id, {"omnigent.startup": "pending"})
+    elif restriction == "direct-edit-share":
+        app.state.permission_store.ensure_user("outsider@example.com")
+        app.state.permission_store.grant("outsider@example.com", source_id, LEVEL_EDIT)
+    elif restriction == "native-side-chat-child":
+        child = store.create_conversation(
+            title="Native side chat",
+            parent_conversation_id=source_id,
+            agent_id=source.agent_id,
+            runner_id=source.runner_id,
+            project_id=source.project_id,
+            side_chat_parent_id=source_id,
+        )
+        headers = {**headers, ORCHESTRATION_SOURCE_HEADER: child.id}
+    elif restriction.startswith("side-chat"):
+        side_headers = _agent_in(db_uri, source.project_id)
+        side_id = side_headers[ORCHESTRATION_SOURCE_HEADER]
+        store.set_labels(
+            side_id, {SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source_id}
+        )
+        headers = (
+            _agent_in(db_uri, source.project_id, parent_session_id=side_id)
+            if restriction == "side-chat-child"
+            else side_headers
+        )
+    if restriction == "sibling-launch":
+        response = await client.post(
+            "/v1/sessions/orchestrated",
+            headers=headers,
+            json={"agent_id": source.agent_id, "placement": "same_host"},
+        )
+    else:
+        response = await client.post(
+            f"/v1/sessions/{target_id}/events",
+            headers=headers,
+            json={"type": "session_message", "data": {"message": "Inspect this change"}},
+        )
+    assert response.status_code == (404 if restriction == "other-project" else 403), response.text
+    assert any(
+        text in response.text
+        for text in (
+            "shared with edit access",
+            "bound runner",
+            "cannot change that session",
+            "Conversation not found",
+        )
+    ), response.text
+    assert store.list_pending_inputs(target_id) == []
+
+
+async def _factory_message_peers(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    *,
+    direction="lead-to-role",
+):
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from tests.server.routes.test_factory_identity_sessions import (
+        ALICE,
+        HEADERS,
+        _project_with_identity,
+        _start,
+    )
+
+    client = factory_client_for("factory,factory_forwarded_turn_caps,peer_session_messaging")
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    project = app.state.factory.project(project_id)
+    shares = SqlProjectShareProvider(db_uri)
+    shares.grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
+    shares.grant(project, "manager@example.com", LEVEL_MANAGE, actor=ALICE)
+    lead = await _start(client, project_id, "orchestrator")
+    role = await _start(client, project_id, identity_id)
+    assert lead.status_code == role.status_code == 200, (lead.text, role.text)
+    source_id, target_id = lead.json()["session_id"], role.json()["session_id"]
+    sessions = [
+        app.state.factory.conversation_store.get_conversation(session_id)
+        for session_id in (source_id, target_id)
+    ]
+    for writer in ("bob@example.com", "manager@example.com"):
+        assert app.state.factory.session_levels(writer, sessions) == {
+            source_id: LEVEL_EDIT,
+            target_id: LEVEL_EDIT,
+        }
+    if direction == "role-to-lead":
+        source_id, target_id = target_id, source_id
+    app.state.factory.conversation_store.set_labels(target_id, {"omnigent.startup": "pending"})
+    headers = {
+        **HEADERS,
+        **_bind_runner(db_uri, source_id),
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+    }
+    return client, source_id, target_id, headers
+
+
+@pytest.mark.parametrize("factory_scope", ["deployment-off", "project-off"])
+@pytest.mark.parametrize("direct_share", [False, True])
+async def test_factory_off_peer_messages_add_no_factory_reads(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    factory_scope,
+    direct_share,
+):
+    """Guard flags-off behavior and count statements at the actual HTTP boundary."""
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import (
+        ALICE,
+        _agent_in,
+        _project_with_identity,
+    )
+
+    client = factory_client_for(
+        "peer_session_messaging" + (",factory" if factory_scope == "project-off" else "")
+    )
+    project_id, _ = await _project_with_identity(
+        client, db_uri, factory_on=factory_scope == "deployment-off"
+    )
+    app = client._transport.app
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
+    headers = _agent_in(db_uri, project_id)
+    source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    target_headers = _agent_in(db_uri, project_id)
+    target_id = target_headers[ORCHESTRATION_SOURCE_HEADER]
+    app.state.factory.conversation_store.set_labels(target_id, {"omnigent.startup": "pending"})
+    if direct_share:
+        app.state.permission_store.grant("bob@example.com", source_id, LEVEL_EDIT)
+    with recorded_statements(db_uri) as statements:
+        response = await client.post(
+            f"/v1/sessions/{target_id}/events",
+            headers=headers,
+            json={"type": "session_message", "data": {"message": "Keep existing behavior"}},
+        )
+    assert response.status_code == (403 if direct_share else 202), response.text
+    factory_reads = [
+        statement
+        for statement in statements
+        if any(table in statement.lower() for table in ("factory_", *FACTORY_TABLES))
+    ]
+    print("FACTORY_OFF_STATEMENTS", factory_scope, direct_share, len(statements), factory_reads)
+    assert factory_reads == []
 
 
 @pytest.fixture(autouse=True)
