@@ -714,9 +714,10 @@ def test_gateway_databricks_cli_replaced_after_preparation_is_refused(
     assert rule.resolve_secret() == "cli-token"
     calls_before_swap = len(commands)
 
-    # A new inode at the validated path must not run with the real credentials.
+    # A replacement at the validated path, even one reusing the freed inode
+    # number, must not run with the real credentials.
     cli.unlink()
-    _fake_cli(tmp_path / "bin")
+    _fake_cli(tmp_path / "bin", b"\x7fELF\x02\x01\x01\x00replacement")
     with pytest.raises(CredentialSourceUnavailable):
         rule.resolve_secret()
     assert len(commands) == calls_before_swap
