@@ -86,6 +86,7 @@ from omnigent.native.native_coding_agents import (
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
+from omnigent.runner.acp_model_options import post_acp_model_options
 from omnigent.runner.acp_subagent_sessions import (
     _chain_acp_subagent_post,
     _complete_acp_subagent_child,
@@ -8143,6 +8144,22 @@ def create_runner_app(
                                             )
                                         )
                                     )
+                                    continue
+
+                                if _evt_type == "harness.model_options":
+                                    # An ACP agent's own model list, kept by the
+                                    # server for the session's picker. Never relayed.
+                                    _advertised = event.get("models")
+                                    if isinstance(_advertised, list):
+                                        _dispatch_tasks.append(
+                                            _asyncio.create_task(
+                                                post_acp_model_options(
+                                                    server_client,
+                                                    session_id=conv_id,
+                                                    models=_advertised,
+                                                )
+                                            )
+                                        )
                                     continue
 
                                 if _evt_type == "subagent.started":

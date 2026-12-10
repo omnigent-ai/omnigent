@@ -73,6 +73,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -362,6 +363,21 @@ def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
     return mime, payload
 
 
+def _select_option_values(options: object) -> list[tuple[str, str]]:
+    """``(value, name)`` pairs from a select config option, flattening groups."""
+    pairs: list[tuple[str, str]] = []
+    for option in options if isinstance(options, list) else []:
+        if not isinstance(option, dict):
+            continue
+        if isinstance(option.get("options"), list):
+            pairs.extend(_select_option_values(option["options"]))
+            continue
+        value, name = option.get("value"), option.get("name")
+        if isinstance(value, str) and value:
+            pairs.append((value, name if isinstance(name, str) and name else value))
+    return pairs
+
+
 def _tool_name(tool_call: _AcpJsonObject) -> str | None:
     """The tool's machine name from a ``tool_call`` (or permission ``toolCall``).
 
@@ -577,6 +593,8 @@ class AcpExecutor(Executor):
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
         self._session_model_ids: set[str] = set()
+        # The agent's own model list as ``(id, display name)``, for the picker.
+        self._advertised_models: list[tuple[str, str]] = []
 
         # ACP toolCallId → tool name / rawInput from the originating tool_call, so
         # a later tool_call_update can close the right tool card, and a permission
@@ -1054,11 +1072,17 @@ class AcpExecutor(Executor):
             return
         available = models.get("availableModels")
         if isinstance(available, list):
+            advertised: list[tuple[str, str]] = []
             for entry in available:
                 if isinstance(entry, dict):
                     model_id = entry.get("modelId")
                     if isinstance(model_id, str) and model_id:
                         self._session_model_ids.add(model_id)
+                        name = entry.get("name")
+                        advertised.append(
+                            (model_id, name if isinstance(name, str) and name else model_id)
+                        )
+            self._advertised_models = advertised
         current = models.get("currentModelId")
         if isinstance(current, str) and current:
             self._active_model = current
@@ -1607,6 +1631,7 @@ class AcpExecutor(Executor):
         self._initial_model = None
         self._system_prompt_sent = False
         self._system_prompt_in_session = False
+        self._advertised_models = []
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
@@ -1739,6 +1764,8 @@ class AcpExecutor(Executor):
         if model_option is None:
             return None
         self._model_config_option_id = model_option["id"]
+        if not self._session_model_ids:
+            self._advertised_models = _select_option_values(model_option.get("options"))
         current = model_option.get("currentValue")
         if not isinstance(current, str) or not current:
             return None
@@ -1760,13 +1787,7 @@ class AcpExecutor(Executor):
         :param session_id: The live ACP session to reconfigure.
         :param model: Requested model id, or ``None`` to restore the configured default.
         """
-        # A launch override must not replace the default restored by later turns.
-        default_model = self._config.default_model
-        if default_model is None:
-            default_model = self._config.model
-        elif not default_model:
-            default_model = self._initial_model
-        model = model or default_model
+        model = model or self._default_model()
         if not model:
             return
         available = getattr(self._config, "available_models", ())
@@ -1844,6 +1865,26 @@ class AcpExecutor(Executor):
         logger.info(
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
+
+    def _default_model(self) -> str | None:
+        """The model a turn without a pick runs on.
+
+        A launch override must not replace the default restored by later turns:
+        ``default_model`` wins, an empty one means the agent's starting model,
+        and unset falls back to the launch model.
+        """
+        default_model = self._config.default_model
+        if default_model is None:
+            return self._config.model
+        return default_model or self._initial_model
+
+    def _model_options(self) -> list[dict[str, object]]:
+        """The agent's advertised models as picker rows, marking the reset target."""
+        default_model = self._default_model()
+        return [
+            {"id": model_id, "displayName": name, "isDefault": model_id == default_model}
+            for model_id, name in self._advertised_models
+        ]
 
     async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
         """Warm-switch the model with ``session/set_model``.
@@ -2086,6 +2127,8 @@ class AcpExecutor(Executor):
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                if self._advertised_models:
+                    yield ModelOptionsReported(models=self._model_options())
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 

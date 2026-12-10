@@ -160,6 +160,13 @@ describe("shouldShowModelPicker", () => {
     expect(modelPickerKindForConv({ labels: {}, harness: "acp" }, catalog)).toBe("acp");
   });
 
+  it("shows the picker for builtin ACP rows the harness catalog marks as ACP", () => {
+    const catalog = [{ id: "gemini-3.1-pro-low" }, { id: "gemini-4-neon-high" }];
+    const conv = { labels: {}, harness: "antigravity-acp" };
+    expect(modelPickerKindForConv(conv, catalog, new Set(["antigravity-acp"]))).toBe("acp");
+    expect(modelPickerKindForConv(conv, catalog)).toBeNull();
+  });
+
   it("hides the ACP picker until there are models to choose between", () => {
     const conv = { labels: {}, harness: "acp" };
     expect(shouldShowModelPicker(conv)).toBe(false);

@@ -13,7 +13,9 @@ from omnigent.entities.agent import Agent
 from omnigent.entities.conversation import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.runner.app import _build_spawn_env_from_spec
+from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes._sessions import orchestration as orch
+from omnigent.server.schemas import SessionEventInput
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
 from tests._helpers.providers import isolate_provider_resolution
 
@@ -125,6 +127,66 @@ async def test_fetch_model_options_loads_acp_spec_from_the_resolving_cache(
 
     assert [option["id"] for option in options] == list(curated)
     cache.load.assert_called_once_with("agent_1", "bundle", expand_env=False)
+
+
+def _models_push(models: list[dict[str, object]]) -> SessionEventInput:
+    return SessionEventInput(type="external_model_options", data={"models": models})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["acp", "antigravity-acp"])
+async def test_acp_picker_lists_the_agents_own_models_without_a_curated_list(
+    harness: str,
+) -> None:
+    """With no curated shortlist, the picker lists what the agent advertised; repeats are quiet."""
+    conv = _conv(harness_override=harness)
+    advertised = [
+        {"id": "model-a", "displayName": "Model A", "isDefault": True},
+        {"id": "model-b", "displayName": "Model B", "isDefault": False},
+    ]
+    with (
+        patch.object(orch, "_load_agent_spec_for_session", return_value=MagicMock()),
+        patch("omnigent.models.model_catalog.acp_curated_models", return_value=()),
+        patch.object(orch, "_publish_model_options"),
+        patch.object(session_helpers, "_publish_model_options") as publish_push,
+    ):
+        session_helpers._persist_external_model_options("conv_acp", conv, _models_push(advertised))
+        session_helpers._persist_external_model_options("conv_acp", conv, _models_push(advertised))
+        options = await orch._fetch_model_options(
+            None, "conv_acp", conv, MagicMock(), harness=harness
+        )
+
+    assert options == advertised
+    publish_push.assert_called_once_with("conv_acp")
+
+
+@pytest.mark.asyncio
+async def test_acp_curated_shortlist_wins_over_advertised_models() -> None:
+    conv = _conv(harness_override="acp")
+    curated = ("gpt-5.4", "claude-fable-5")
+    with (
+        patch.object(orch, "_load_agent_spec_for_session", return_value=MagicMock()),
+        patch("omnigent.models.model_catalog.acp_curated_models", return_value=curated),
+        patch("omnigent.models.model_catalog._acp_launch_model", return_value=curated[0]),
+        patch.object(orch, "_publish_model_options"),
+        patch.object(session_helpers, "_publish_model_options"),
+    ):
+        session_helpers._persist_external_model_options(
+            "conv_acp", conv, _models_push([{"id": "advertised"}])
+        )
+        options = await orch._fetch_model_options(
+            None, "conv_acp", conv, MagicMock(), harness="acp"
+        )
+
+    assert [option["id"] for option in options] == list(curated)
+
+
+def test_model_options_push_is_rejected_outside_pi_and_acp_sessions() -> None:
+    with pytest.raises(OmnigentError):
+        session_helpers._persist_external_model_options(
+            "conv_acp", _conv(harness_override="codex"), _models_push([{"id": "m"}])
+        )
+    assert "conv_acp" not in orch._pushed_model_options_cache
 
 
 @pytest.mark.asyncio

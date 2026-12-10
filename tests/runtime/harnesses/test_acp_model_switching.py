@@ -87,6 +87,14 @@ for line in sys.stdin:
 """
 
 
+def _reported_model_options(stream: str) -> list[dict[str, object]]:
+    """The model rows of the turn's ``harness.model_options`` event."""
+    for block in stream.split("\n\n"):
+        if block.startswith("event: harness.model_options\n"):
+            return json.loads(block.split("data: ", 1)[1])["models"]
+    raise AssertionError("no harness.model_options event in the turn")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("protocol", "failure"),
@@ -190,6 +198,12 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
                 turn += 1
                 assert "event: response.completed" in response.text
                 assert f"turn={turn};model={override or 'model-a'}" in response.text
+                reported = _reported_model_options(response.text)
+                assert [(row["id"], row["isDefault"]) for row in reported] == [
+                    ("model-a", True),
+                    ("model-b", False),
+                    ("model-c", False),
+                ]
         finally:
             await manager.shutdown()
 

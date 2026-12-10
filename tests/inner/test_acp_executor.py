@@ -204,6 +204,32 @@ async def test_session_new_success_skips_authenticate_despite_auth_methods() -> 
     assert calls == ["initialize", "session/new"]
 
 
+def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
+    """An agent with only a ``model`` config option still fills the picker."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "fast",
+                "options": [
+                    {
+                        "group": "g1",
+                        "name": "Group",
+                        "options": [{"value": "fast", "name": "Fast"}],
+                    },
+                    {"value": "large"},
+                ],
+            }
+        ]
+    )
+    ex._initial_model = ex._active_model
+    assert ex._model_options() == [
+        {"id": "fast", "displayName": "Fast", "isDefault": True},
+        {"id": "large", "displayName": "large", "isDefault": False},
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delegate_writes", [True, False])
 async def test_initialize_offers_file_writes_unless_the_extension_declines(
