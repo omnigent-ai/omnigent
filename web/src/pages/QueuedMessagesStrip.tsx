@@ -351,14 +351,15 @@ export function QueuedMessagesStrip({
   };
 
   const steerBlocked = messages.some((m) => m.waitingForHost || rateLimitResendAt(m) !== null);
-  const rows = messages.map((message) => (
+  const rows = messages.map((message, index) => (
     <QueuedRow
       key={message.queueId}
       message={message}
       onDelete={onDelete}
       onEdit={onEdit}
       onSteer={onSteer}
-      steerBlocked={steerBlocked}
+      // Nothing is sent past a message a rate limit refused earlier; its own Retry still works.
+      steerBlocked={steerBlocked || messages.slice(0, index).some((m) => m.rateLimit !== undefined)}
       reorderable={onReorder !== undefined}
       recallsOnArrowUp={message.queueId === arrowUpRecallQueueId}
     />

@@ -2771,6 +2771,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (target === undefined || agentId === null) return;
     if (sideChatSettingsPending(target.conversationId)) return;
     if (holdsQueue(s.queuedMessages, target.conversationId)) return;
+    // Nor past a message a rate limit refused earlier (e.g. one waiting for its Retry).
+    const others = s.queuedMessages.filter((m) => m.queueId !== queueId);
+    if (rateLimitHoldsQueue(others, target.conversationId, target.rateLimit?.order)) return;
     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
     // Nothing can be steered past a first message still held for startup; it stays queued.
     const targetState = setterForState(target.conversationId);

@@ -1545,6 +1545,29 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["A", "B"]);
     });
 
+    it("doesn't steer a message past one waiting for its Retry", async () => {
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          requiresRetry: true,
+          rateLimit: {
+            retries: RATE_LIMITED_RETRIES_MAX,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
+        },
+        { queueId: "q_b", text: "B", conversationId: "conv_existing", agentId: "agent_xyz" },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_b" })]);
+
+      useChatStore.getState().steerMessage("q_b");
+      await tick();
+
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual(["q_a", "q_b"]);
+    });
+
     it("keeps sends waiting their turn in order behind a message held for its host", async () => {
       idleSession();
       const hostOffline = () =>
