@@ -2810,7 +2810,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   steerAllQueuedMessages: (conversationId) => {
     if (sideChatSettingsPending(conversationId)) return;
     const s = get();
-    const own = s.queuedMessages.filter((m) => m.conversationId === conversationId);
+    // Refused messages go first, in refusal order, however the rows were dragged.
+    const own = inRefusalOrder(s.queuedMessages.filter((m) => m.conversationId === conversationId));
     if (own.length === 0 || holdsQueue(own, conversationId)) return;
     const state = setterForState(conversationId);
     if (state !== null && holdsInitialDraft(state)) return;
@@ -4934,6 +4935,15 @@ function rateLimitHoldsQueue(
       m.rateLimit !== undefined &&
       (order === undefined || m.rateLimit.order < order),
   );
+}
+
+/** Messages in send order: those a rate limit refused first, by refusal, then the rest as queued. */
+function inRefusalOrder(messages: QueuedMessage[]): QueuedMessage[] {
+  const refusalOrder = (m: QueuedMessage) => m.rateLimit?.order ?? Number.POSITIVE_INFINITY;
+  return messages
+    .map((m, index) => ({ m, index }))
+    .sort((a, b) => refusalOrder(a.m) - refusalOrder(b.m) || a.index - b.index)
+    .map(({ m }) => m);
 }
 
 /** Whether a message is still waiting out a rate limit; a passed deadline holds nothing. */

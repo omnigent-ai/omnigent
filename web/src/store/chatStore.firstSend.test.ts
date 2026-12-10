@@ -1534,6 +1534,35 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages).toEqual([]);
     });
 
+    it("bulk-steers a message waiting for its Retry before one dragged above it", async () => {
+      idleSession([
+        { queueId: "q_b", text: "B", conversationId: "conv_existing", agentId: "agent_xyz" },
+        {
+          ...released("q_a", "A", 1),
+          requiresRetry: true,
+          rateLimit: {
+            retries: RATE_LIMITED_RETRIES_MAX,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
+        },
+      ]);
+      const posts = answerPosts([
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+        () => mockResponse({ queued: true, item_id: "item_b" }),
+      ]);
+
+      useChatStore.getState().steerAllQueuedMessages("conv_existing");
+
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      expect(
+        posts.map(
+          (post) => (post as { data: { content: { text: string }[] } }).data.content[0]!.text,
+        ),
+      ).toEqual(["A", "B"]);
+    });
+
     it("doesn't resend on its own once the wait outlasted the retry budget", async () => {
       // Released late (a sleeping laptop, a long turn ahead): its first refusal is past 60 s.
       idleSession([
