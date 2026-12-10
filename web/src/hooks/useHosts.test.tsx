@@ -26,6 +26,14 @@ import { ApiError } from "@/lib/sessionsApi";
 
 const fetchMock = vi.fn();
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
 function mockResponse(body: unknown, status = 200): Response {
   return {
     ok: status >= 200 && status < 300,
@@ -248,14 +256,18 @@ describe("useHosts", () => {
       const advertised = { "acp:demo": true };
       const detail = { host_id: "host-1", status: "online" };
       const enabled = mockResponse({ ...detail, workspace_file_mentions: advertised });
+      const refresh = deferred<Response>();
       fetchMock
         .mockResolvedValueOnce(enabled)
-        .mockResolvedValueOnce(mockResponse(detail))
+        .mockReturnValueOnce(refresh.promise)
         .mockResolvedValueOnce(enabled)
         .mockResolvedValueOnce(mockResponse({}, 503));
       const { result } = renderHook(() => useHostFileMentions(detail.host_id), { wrapper });
       await waitFor(() => expect(result.current).toEqual(advertised));
       await act(async () => vi.advanceTimersByTimeAsync(60_001));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.current).toEqual(advertised);
+      await act(async () => refresh.resolve(mockResponse(detail)));
       await waitFor(() => expect(result.current).toBeNull());
       await act(async () => vi.advanceTimersByTimeAsync(60_001));
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -606,14 +618,6 @@ describe("useInstallHarness + useInstallingHarnesses (concurrent installs)", () 
   // finishes, Codex's per-call onSettled/onSuccess are overwritten — leaving
   // Codex stuck on "Installing…" with an unpatched badge. The in-flight set and
   // the cache patch must therefore NOT ride on per-call callbacks.
-  function deferred<T>() {
-    let resolve!: (v: T) => void;
-    const promise = new Promise<T>((settle) => {
-      resolve = settle;
-    });
-    return { promise, resolve };
-  }
-
   const HOST = "host_1";
   const installResult = (
     harness: string,

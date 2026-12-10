@@ -123,7 +123,10 @@ export async function fetchHostDetail(hostId: string, signal: AbortSignal): Prom
 export function useHostFileMentions(hostId: string | null) {
   const query = useQuery({
     queryKey: ["hosts", { fileMentionsHostId: hostId }],
-    queryFn: async ({ signal }) => [await fetchHostDetail(hostId!, signal)],
+    queryFn: async ({ signal }) => {
+      const deadline = AbortSignal.timeout(5_000);
+      return [await fetchHostDetail(hostId!, AbortSignal.any?.([signal, deadline]) ?? deadline)];
+    },
     enabled: !!hostId,
     select: (hosts: Host[]) =>
       hosts.find((host) => host.host_id === hostId && host.status === "online")
@@ -143,7 +146,7 @@ export function useHostFileMentions(hostId: string | null) {
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   });
-  return hostId && query.isSuccess && !query.isFetching ? query.data : null;
+  return hostId && query.isSuccess ? query.data : null;
 }
 
 /**
