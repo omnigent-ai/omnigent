@@ -20,14 +20,15 @@ import {
 } from "@tanstack/react-query";
 import {
   AlignLeftIcon,
-  FolderIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  HouseIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
@@ -35,11 +36,13 @@ import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useInertRef } from "@/hooks/useInertRef";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
+  LEAD_IDENTITY_ID,
   canEditBoard,
   canManageShares,
   factoryKeys,
@@ -48,6 +51,7 @@ import {
   getReadState,
   getTicketSummary,
   listTickets,
+  setHomeSpace,
   ticketGroupings,
   updateTicket,
   writeErrorMessage,
@@ -63,16 +67,27 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { FactoryShareDialog } from "./FactoryShareDialog";
-import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules } from "./FactoryProjectRules";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
+import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
-import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTeamPanel } from "./FactoryTeamPanel";
+import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
+import {
+  FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
+  FactoryProjectToolsRail,
+  availableProjectTool,
+  type FactoryProjectToolId,
+} from "./FactoryProjectToolsRail";
+import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -80,7 +95,12 @@ import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { ProjectFilesView } from "./ProjectFilesView";
-import { useProjectComposerStore } from "./ProjectHomeHeader";
+import {
+  FactoryEditStagesButton,
+  ProjectBoardSearch,
+  useProjectTicketSearchNavigation,
+  useProjectComposerStore,
+} from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
   BOARD_PADDING_PX,
@@ -93,9 +113,14 @@ import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
+  PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
+  PROJECT_TOOL_PARAM,
+  projectToolSearch,
+  withLegacyFilesTool,
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
+  hasReviewWorkflow,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";
@@ -217,29 +242,99 @@ function FactoryProjectHome({
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
   const splitRef = useRef<HTMLDivElement>(null);
+  const boardAndTicketRef = useRef<HTMLDivElement>(null);
+  const composerOpen = Boolean(composer);
+  // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
+  // returns once they close.
+  // An old view=files link names the Files tool until the rewrite below replaces it.
+  const unavailableTools = useUnavailableProjectTools();
+  const requestedTool = availableProjectTool(
+    searchParams.get(PROJECT_TOOL_PARAM) ?? (searchParams.get("view") === "files" ? "files" : null),
+    unavailableTools,
+  );
+  const selectedTool =
+    requestedTool === "files" && (ticketId !== null || composerOpen) ? null : requestedTool;
+  // The tool the page loads with leaves focus alone; one opened afterwards takes it.
+  const [loadedTool, setLoadedTool] = useState(selectedTool);
+  if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
+  // Too narrow for the board, ticket and tool side by side, the tool takes the ticket's place,
+  // as it covers it on a phone. The ticket stays mounted but out of reach until the tool closes.
+  const rowWidth = useElementWidth(splitRef);
+  const narrowRow =
+    rowWidth > 0 &&
+    rowWidth < BOARD_MIN_WIDTH_PX + TICKET_MIN_WIDTH_PX + FACTORY_PROJECT_TOOL_MIN_WIDTH_PX;
+  // An expanded ticket already stands in the board's place, so it fits beside the tool.
+  const toolWouldCover =
+    ticketId !== null && selectedTool !== null && (phone || (narrowRow && !expanded));
+  // The tool covers only the ticket already open; one opened over it is the latest choice,
+  // so it shows and the tool closes.
+  const [ticketBeforeTool, setTicketBeforeTool] = useState(ticketId);
+  if (!toolWouldCover && ticketBeforeTool !== ticketId) setTicketBeforeTool(ticketId);
+  const ticketOpenedOverTool = toolWouldCover && ticketId !== ticketBeforeTool;
+  const toolCoversTicket = toolWouldCover && !ticketOpenedOverTool;
+  // Before the row is measured the tool may yet cover the ticket, so its activity waits.
+  const toolMayCoverTicket =
+    toolCoversTicket || (ticketId !== null && selectedTool !== null && !expanded && rowWidth === 0);
+  const ticketPanelRef = useInertRef<HTMLElement>(toolCoversTicket, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
     40,
-    360,
+    TICKET_MIN_WIDTH_PX,
     "factoryTicketPanelWidthPx",
     {
-      containerRef: splitRef,
-      minSiblingWidthPx: 320,
+      containerRef: boardAndTicketRef,
+      minSiblingWidthPx: BOARD_MIN_WIDTH_PX,
       maxWidthPx: 960,
       defaultWidthPx: 448,
       label: "Resize ticket panel",
     },
   );
-  const composerOpen = Boolean(composer);
-  const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
+  const queryClient = useQueryClient();
+  const spacesEnabled = useSpacesEnabled();
+  const homeSpaceId =
+    owner && spacesEnabled && settings.data?.beta_available === true
+      ? (settings.data.home_space_id ?? null)
+      : null;
+  const homeOpen = homeSpaceId !== null && searchParams.get("tab") === "home" && !composerOpen;
   const summaryOpen =
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "summary" &&
     !composerOpen;
   const rulesOpen =
     settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
-  const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
-  const teamButton = useRef<HTMLButtonElement>(null);
+  const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
+  // The member the Team dialog is open on, or null while it's closed.
+  const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
+  const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
+  if (
+    homeSpaceDialogOpen &&
+    (!owner || !spacesEnabled || settings.data?.beta_available === false)
+  ) {
+    setHomeSpaceDialogOpen(false);
+  }
+  const activeHomeProject = useRef<string | null>(projectId);
+  useEffect(() => {
+    activeHomeProject.current = projectId;
+    return () => {
+      activeHomeProject.current = null;
+    };
+  }, [projectId]);
+  const unlinkHomeSpace = useMutation({
+    mutationFn: () => setHomeSpace(projectId, null),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(factoryKeys.settings(projectId), updated);
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      if (activeHomeProject.current !== projectId) return;
+      if (searchParams.get("tab") === "home") {
+        const next = new URLSearchParams(searchParams);
+        next.delete("tab");
+        replaceSearchParams(next);
+      }
+    },
+    onError: (error) => {
+      toast.error(`Couldn’t remove Home space: ${writeErrorMessage(error)}`);
+    },
+  });
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
@@ -258,8 +353,8 @@ function FactoryProjectHome({
         !canManageShares(settings.data.permission_level)))
   )
     setRulesDialog(null);
-  const mainAreaVisible = !expanded && !(phone && (ticketId !== null || filesOpen));
-  const boardHidden = !mainAreaVisible || summaryOpen || rulesOpen;
+  const mainAreaVisible = !expanded && !(phone && (ticketId !== null || selectedTool !== null));
+  const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
   useLayoutEffect(() => {
     const active = document.activeElement;
     if (
@@ -289,26 +384,49 @@ function FactoryProjectHome({
     }
     previousTicket.current = ticketId;
   }, [ticketId, phone, expanded, boardHidden]);
-  function viewHref(view: "board" | "summary" | "rules") {
+  function viewHref(view: "home" | "board" | "summary" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
     else next.set("tab", view);
     return `?${next}`;
   }
-  const filesButton = useRef<HTMLButtonElement>(null);
-  const returnToFilesButton = useRef(false);
-  const closeFiles = useCallback(() => {
-    const next = new URLSearchParams(searchParams);
-    next.delete("view");
-    returnToFilesButton.current = true;
-    replaceSearchParams(next);
+  // An old `view=files` link opens the Files tool in place, keeping its folder.
+  useLayoutEffect(() => {
+    const next = withLegacyFilesTool(searchParams);
+    if (next) replaceSearchParams(next);
   }, [searchParams, replaceSearchParams]);
-  useEffect(() => {
-    if (!filesOpen && returnToFilesButton.current) {
-      returnToFilesButton.current = false;
-      filesButton.current?.focus();
-    }
-  }, [filesOpen]);
+  useLayoutEffect(() => {
+    if (!ticketOpenedOverTool) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_TOOL_PARAM);
+    replaceSearchParams(next);
+  }, [ticketOpenedOverTool, searchParams, replaceSearchParams]);
+  const toolTabs = useRef<HTMLDivElement>(null);
+  // Closing a tool focuses its tab first, so focus doesn't drop out with the panel.
+  // The URL may still say view=files until the rewrite above lands, so tool changes start from it.
+  const closeTool = useCallback(() => {
+    // A phone has no rail tab, so focus returns to the project menu that opens its tools.
+    const returnTo = phone
+      ? document.querySelector<HTMLElement>(`[${PROJECT_ACTIONS_TRIGGER_ATTRIBUTE}]`)
+      : toolTabs.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    returnTo?.focus();
+    const next = new URLSearchParams(withLegacyFilesTool(searchParams) ?? searchParams);
+    next.delete(PROJECT_TOOL_PARAM);
+    replaceSearchParams(next);
+  }, [phone, searchParams, replaceSearchParams]);
+  const selectTool = useCallback(
+    (tool: FactoryProjectToolId | null) => {
+      if (tool === null) {
+        closeTool();
+        return;
+      }
+      if (tool === "files") useProjectComposerStore.getState().setOpen(false);
+      replaceSearchParams(
+        projectToolSearch(withLegacyFilesTool(searchParams) ?? searchParams, tool),
+      );
+    },
+    [closeTool, searchParams, replaceSearchParams],
+  );
   const [previousComposerOpen, setPreviousComposerOpen] = useState(composerOpen);
   if (previousComposerOpen !== composerOpen) {
     setPreviousComposerOpen(composerOpen);
@@ -365,13 +483,14 @@ function FactoryProjectHome({
     replaceSearchParams(next);
   }, [ticketId, chatSessionId, searchParams, replaceSearchParams]);
   useEffect(() => {
-    if (ticketId === null && !filesOpen) return;
+    if (ticketId === null && selectedTool === null) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
-      if (filesOpen) {
+      // A tool covering the ticket and its chat closes first.
+      if (ticketId === null || toolCoversTicket) {
         if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
           event.preventDefault();
-          closeFiles();
+          closeTool();
         }
         return;
       }
@@ -387,7 +506,22 @@ function FactoryProjectHome({
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel, closeChat, chatSessionId, expanded, phone, filesOpen, closeFiles]);
+  }, [
+    ticketId,
+    closePanel,
+    closeChat,
+    chatSessionId,
+    expanded,
+    phone,
+    selectedTool,
+    toolCoversTicket,
+    closeTool,
+  ]);
+  const reviewerSetupNeeded = useReviewerSetupNeeded(
+    projectId,
+    owner,
+    hasReviewWorkflow(settings.data?.review_stage),
+  );
 
   if (settings.isPending) {
     return (
@@ -413,9 +547,48 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
-  // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
+  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   return (
-    <div ref={splitRef} className="flex min-h-0 min-w-0 flex-1">
+    <FactoryProjectToolsRail
+      boardAndTicketRef={boardAndTicketRef}
+      innerRef={splitRef}
+      tabsRef={toolTabs}
+      selectedTool={selectedTool}
+      onSelectTool={selectTool}
+      ticketPanelWidthPx={toolCoversTicket ? undefined : resize.panelWidth}
+      // Covering the ticket, the tool takes Escape before a covered chat's approval can.
+      coversTicket={toolCoversTicket}
+      unavailableTools={unavailableTools}
+      attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
+      renderTool={(tool) =>
+        tool === "files" ? (
+          <ProjectFilesView
+            key={projectId}
+            projectId={projectId}
+            projectName={projectName}
+            canEdit={canEditBoard(level)}
+            level={level}
+            onClose={closeTool}
+          />
+        ) : tool === "automations" ? (
+          <FactoryProjectAutomations
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            focusOnOpen={loadedTool !== "automations"}
+            onClose={closeTool}
+          />
+        ) : (
+          <FactoryTeamPanel
+            projectId={projectId}
+            reviewerSetupNeeded={reviewerSetupNeeded}
+            focusOnOpen={loadedTool !== "team"}
+            onClose={closeTool}
+            onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
+          />
+        )
+      }
+    >
       <div
         ref={boardRef}
         hidden={!mainAreaVisible}
@@ -446,7 +619,7 @@ function FactoryProjectHome({
               selectedTicketId={ticketId}
               scrollPaused={boardHidden}
               betaViews={
-                settings.data.beta_available === true ? (
+                phone && settings.data.beta_available === true ? (
                   <FactoryProjectSpend projectId={projectId} />
                 ) : null
               }
@@ -459,6 +632,7 @@ function FactoryProjectHome({
                   >
                     {(
                       [
+                        ...(homeSpaceId !== null ? ([["home", "Home", HouseIcon]] as const) : []),
                         ["board", "Board", PanelsTopLeftIcon],
                         ["summary", "Summary", AlignLeftIcon],
                         ["rules", "Rules", ScrollTextIcon],
@@ -479,6 +653,21 @@ function FactoryProjectHome({
                   </nav>
                 ) : null
               }
+              homeOpen={homeOpen}
+              homeView={
+                homeSpaceId !== null ? (
+                  <FactoryProjectHomeSpace
+                    key={homeSpaceId}
+                    projectId={projectId}
+                    projectName={projectName}
+                    spaceId={homeSpaceId}
+                    active={homeOpen && mainAreaVisible}
+                    unlinking={unlinkHomeSpace.isPending}
+                    onChangeSpace={() => setHomeSpaceDialogOpen(true)}
+                    onUnlink={() => unlinkHomeSpace.mutate()}
+                  />
+                ) : null
+              }
               summaryOpen={summaryOpen}
               rulesOpen={rulesOpen}
               rulesView={
@@ -488,7 +677,7 @@ function FactoryProjectHome({
                     active={rulesOpen && mainAreaVisible}
                     settings={settings.data}
                     owner={owner}
-                    onTeam={() => teamButton.current?.click()}
+                    onTeam={() => setTeamDialogMember(LEAD_IDENTITY_ID)}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -507,48 +696,6 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
-              teamButton={
-                <FactoryTeamButton
-                  buttonRef={teamButton}
-                  projectId={projectId}
-                  projectName={projectName}
-                  access={teamAccess(owner, level)}
-                  betaAvailable={settings.data.beta_available === true}
-                />
-              }
-              filesButton={
-                <Button
-                  ref={filesButton}
-                  size="sm"
-                  variant={filesOpen ? "secondary" : "outline"}
-                  aria-expanded={filesOpen}
-                  aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
-                  onClick={() => {
-                    if (filesOpen) closeFiles();
-                    else {
-                      const next = new URLSearchParams(searchParams);
-                      next.set("view", "files");
-                      next.delete(PROJECT_PANEL_TICKET_PARAM);
-                      next.delete(PROJECT_PANEL_CHAT_PARAM);
-                      useProjectComposerStore.getState().setOpen(false);
-                      replaceSearchParams(next);
-                    }
-                  }}
-                >
-                  <FolderIcon className="size-4" />
-                  Files
-                </Button>
-              }
-              connectionsButton={
-                <FactoryConnectionsMenu
-                  key={projectId}
-                  projectId={projectId}
-                  projectName={projectName}
-                  owner={owner}
-                  slackAvailable={settings.data.beta_available === true}
-                  onOpenSlackSettings={() => setRulesDialog("settings")}
-                />
-              }
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
@@ -557,12 +704,15 @@ function FactoryProjectHome({
       </div>
       {ticketId !== null && (
         <aside
-          ref={panelRef}
+          ref={ticketPanelRef}
           tabIndex={-1}
           aria-label="Ticket"
           data-escape-owner=""
+          // On a narrow desktop row the tool stands where the ticket was; a phone's covers it.
+          hidden={toolCoversTicket && !phone}
           className={cn(
             "relative flex min-h-0 min-w-0 flex-col",
+            toolCoversTicket && !phone && "hidden",
             phone ? "w-full flex-1" : "pt-1 pr-4 pb-4 pl-4",
             !phone && (expanded ? "flex-1" : "shrink-0 pl-0"),
           )}
@@ -605,7 +755,8 @@ function FactoryProjectHome({
                 canEdit={canEditBoard(level)}
                 ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
-                activityPaused={chatSessionId !== null}
+                // A chat, or a phone's full-screen tool, covers the ticket's activity.
+                activityPaused={chatSessionId !== null || toolMayCoverTicket}
                 onClose={closePanel}
                 returnFocusSessionId={
                   chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null
@@ -622,22 +773,16 @@ function FactoryProjectHome({
           </div>
         </aside>
       )}
-      {filesOpen && (
-        <aside
-          id={`factory-project-files-${projectId}`}
-          aria-label="Files"
-          data-escape-owner=""
-          className="flex min-h-0 min-w-0 flex-1 flex-col border-l md:w-[28rem] md:max-w-[45vw] md:flex-none"
-        >
-          <ProjectFilesView
-            key={projectId}
-            projectId={projectId}
-            projectName={projectName}
-            canEdit={canEditBoard(level)}
-            level={level}
-            onClose={closeFiles}
-          />
-        </aside>
+      {teamDialogMember !== null && (
+        <FactoryTeamDialog
+          projectId={projectId}
+          projectName={projectName}
+          access={teamAccess(owner, level)}
+          betaAvailable={settings.data.beta_available === true}
+          initialSelection={teamDialogMember}
+          reviewWorkflow={reviewWorkflow}
+          onClose={() => setTeamDialogMember(null)}
+        />
       )}
       {rulesDialog === "mandate" &&
         settings.data.beta_available === true &&
@@ -666,6 +811,20 @@ function FactoryProjectHome({
             onClose={() => setRulesDialog(null)}
           />
         )}
+      {homeSpaceDialogOpen && settings.data.beta_available === true && owner && spacesEnabled && (
+        <FactoryHomeSpaceDialog
+          projectId={projectId}
+          projectName={projectName}
+          onClose={() => setHomeSpaceDialogOpen(false)}
+          onSaved={(spaceId) => {
+            if (spaceId === null && searchParams.get("tab") === "home") {
+              const next = new URLSearchParams(searchParams);
+              next.delete("tab");
+              replaceSearchParams(next);
+            }
+          }}
+        />
+      )}
       {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
         <ProjectSettingsDialog
           open
@@ -676,19 +835,22 @@ function FactoryProjectHome({
           }}
         />
       )}
-    </div>
+    </FactoryProjectToolsRail>
   );
 }
+
+/** The board's room beside the ticket panel, and the ticket panel's narrowest width. */
+const BOARD_MIN_WIDTH_PX = 320;
+const TICKET_MIN_WIDTH_PX = 360;
 
 /** How long after a drop a card's click is ignored, so the drop doesn't also open it. */
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
-  teamButton,
-  filesButton,
-  connectionsButton,
   betaViews,
   viewNavigation,
+  homeOpen = false,
+  homeView = null,
   summaryOpen,
   summaryView,
   rulesOpen,
@@ -713,9 +875,6 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
-  teamButton: ReactNode;
-  filesButton: ReactNode;
-  connectionsButton?: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -724,6 +883,8 @@ export function FactoryTicketBoard({
   viewerId?: string | null;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
+  homeOpen?: boolean;
+  homeView?: ReactNode;
   summaryOpen: boolean;
   summaryView: ReactNode;
   rulesOpen: boolean;
@@ -734,6 +895,7 @@ export function FactoryTicketBoard({
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const onSearchChange = useProjectTicketSearchNavigation();
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
   const [yours, setYours] = useState(false);
   const ownerSupported = groupings.includes("owner");
@@ -787,8 +949,9 @@ export function FactoryTicketBoard({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticket.id) });
     },
   });
+  const tabOpen = homeOpen || summaryOpen || rulesOpen;
   // Phones show one stage at a time, so there's nowhere to drag a card to.
-  const dragEnabled = canEdit && searchTerm === "" && !phone && !summaryOpen && !rulesOpen;
+  const dragEnabled = canEdit && searchTerm === "" && !phone && !tabOpen;
   // A move in flight holds further drags, so its result or refusal is the one shown.
   const dragHeld = move.isPending;
   const [preferences, setCollapsed] = useLanePreferences(projectId);
@@ -848,14 +1011,38 @@ export function FactoryTicketBoard({
     />
   ) : undefined;
   const toolbar = (
-    <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
+    <div
+      role="region"
+      aria-label="Board controls"
+      className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3"
+    >
       {viewNavigation}
+      <ProjectBoardSearch
+        compact
+        factory
+        label="Search tickets"
+        mobileProjectId={projectId}
+        onQueryChange={onSearchChange}
+      />
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
-      {!summaryOpen && !rulesOpen && actionsAvailable && (
+      {!tabOpen && actionsAvailable && (
         <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
+          <Button
+            size="sm"
+            className="rounded-full"
+            variant={!actions.needs && !yoursActive ? "secondary" : "ghost"}
+            aria-pressed={!actions.needs && !yoursActive}
+            onClick={() => {
+              setChosenActions({});
+              setYours(false);
+            }}
+          >
+            All tickets
+          </Button>
           {(["you", "input"] as const).map((needs) => (
             <Button
               key={needs}
+              className="rounded-full"
               size="sm"
               variant={actions.needs === needs ? "secondary" : "ghost"}
               aria-pressed={actions.needs === needs}
@@ -873,8 +1060,9 @@ export function FactoryTicketBoard({
           {ownerSupported && (
             <Button
               size="sm"
-              variant={yours ? "secondary" : "ghost"}
-              aria-pressed={yours}
+              className="rounded-full"
+              variant={yoursActive ? "secondary" : "ghost"}
+              aria-pressed={yoursActive}
               disabled={viewerId === null}
               onClick={() => setYours((current) => !current)}
             >
@@ -883,12 +1071,14 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
-        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      {!tabOpen && (
+        <div className="order-last ml-auto flex items-center gap-2">
+          {canEdit && <FactoryEditStagesButton projectName={projectName} />}
+          {searchTerm === "" && groupings.length > 0 && (
+            <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+          )}
+        </div>
       )}
-      {teamButton}
-      {filesButton}
-      {connectionsButton}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
@@ -902,10 +1092,13 @@ export function FactoryTicketBoard({
       {toolbar}
       <div
         key={viewId}
-        hidden={summaryOpen || rulesOpen}
-        className={summaryOpen || rulesOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}
+        hidden={tabOpen}
+        className={tabOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}
       >
         {renderBoard()}
+      </div>
+      <div hidden={!homeOpen} className={homeOpen ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+        {homeView}
       </div>
       <div
         hidden={!summaryOpen}

@@ -8,10 +8,25 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { factoryKeys, type TicketAsk, type TicketCardStatus } from "@/lib/factoryApi";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { BotIcon, CircleDashedIcon, HourglassIcon } from "lucide-react";
+import { AvatarStack } from "@/components/PresenceAvatars";
+import { RunningDot } from "@/components/RunningDot";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  factoryKeys,
+  listTicketSessionNames,
+  type NamedTicketSession,
+  type TicketAsk,
+  type TicketCardStatus,
+} from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
-import { askAudience, waitingOnText } from "./factoryTicketDecision";
+import { cn } from "@/lib/utils";
+import { FactoryAvatar } from "./FactoryAvatar";
+import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
+import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
+import { apiRoleId } from "./factoryTicketLabels";
 
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
@@ -19,6 +34,7 @@ const STALL_MS = 30 * 60_000;
 const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
+  projectId: "",
 });
 const CardStatusClock = createContext(0);
 export const useCardStatus = () => useContext(CardStatusContext);
@@ -67,7 +83,7 @@ export function CardStatusProvider({
       document.removeEventListener("visibilitychange", tick);
     };
   }, [client, projectId, enabled, visible]);
-  const value = useMemo(() => ({ enabled, viewerId }), [enabled, viewerId]);
+  const value = useMemo(() => ({ enabled, viewerId, projectId }), [enabled, viewerId, projectId]);
   return (
     <CardStatusContext.Provider value={value}>
       <CardStatusClock.Provider value={now}>{children}</CardStatusClock.Provider>
@@ -105,69 +121,336 @@ function waitText(
   return "Waiting";
 }
 
-/** Recorded list facts only; this hint grants no response or session access. */
+function isStale(status: TicketCardStatus, now: number): boolean {
+  return now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
+}
+
+/** The card's wait, as one line; its sessions' activity is the corner mark. */
 export function TicketCardStatusLine({
   status,
   ask,
+  waitChip,
 }: {
   status: TicketCardStatus | null | undefined;
   ask?: TicketAsk | null;
+  /** The card's needs-human chip already names who it waits on: always, or on coarse pointers. */
+  waitChip?: "shown" | "coarse";
 }) {
   const { enabled, viewerId } = useCardStatus();
   const now = useContext(CardStatusClock);
-  if (!enabled || !status) return null;
-  const agents = status.agents;
-  const known = agents?.filter((agent) => agent.state !== "unknown") ?? [];
-  const updates = known.flatMap((agent) => (agent.last_update !== null ? [agent.last_update] : []));
-  const lastUpdate = updates.length ? Math.max(...updates) : null;
-  const stale = now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
-  const elapsed = elapsedSinceReceipt(status, now);
-  const updateAge =
-    lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
-  const running = known.some((agent) => agent.state === "running");
-  let text: string | null = null;
-  if (status.wait) text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
-  else if (running) {
-    if (stale) text = "Session activity unknown";
-    else if (updateAge !== null && updateAge >= STALL_MS) {
-      const minutes = Math.floor(updateAge / 60_000);
-      text = `Possibly stalled · no recorded session update for ${minutes} min`;
-    } else text = "Linked session running";
-  } else if (
-    agents === null ||
-    agents.some((agent) => !["idle", "archived"].includes(agent.state))
-  ) {
-    text = "Session activity unknown";
-  }
-  const total = status.agents_total;
-  const count =
-    total !== null && total > 0
-      ? `${total}${status.agents_total_capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`
-      : null;
-  if (!text && !count) return null;
+  if (!enabled || !status?.wait) return null;
+  const personWait = status.wait.kind === "person";
+  // The card's hand mark already says the ticket waits on the viewer.
+  if (personWait && askNeedsViewer(ask, viewerId)) return null;
+  if (personWait && waitChip === "shown") return null;
+  const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
+  const text = waitText(status.wait, serverNow, viewerId, ask);
   return (
     <span
       data-testid="factory-card-status"
-      className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
-    >
-      {text && (
-        <span
-          data-testid="factory-card-status-text"
-          className="min-w-0 flex-1 truncate"
-          title={text}
-        >
-          {text}
-        </span>
+      className={cn(
+        "flex min-w-0 items-center gap-2 text-xs text-muted-foreground",
+        personWait && waitChip === "coarse" && "pointer-coarse:hidden",
       )}
-      {count && <span className="shrink-0 tabular-nums">{count}</span>}
+    >
+      <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate" title={text}>
+        {text}
+      </span>
+    </span>
+  );
+}
+
+/** A linked session's name, "Untitled session" when it has none, or null when it's hidden. */
+function sessionName(row: { name?: string | null; redacted?: boolean }): string | null {
+  // Older servers send no flag, so their null names stay hidden.
+  return row.name || (row.redacted === false ? "Untitled session" : null);
+}
+
+/**
+ * A linked session that isn't a role's: a neutral bot, not initials its title would make up.
+ * The filled, opaque disc still reads as an avatar when the stack half-covers it.
+ */
+function SessionPlaceholderAvatar() {
+  return (
+    <Avatar
+      aria-hidden
+      data-testid="factory-session-placeholder"
+      className="size-5 bg-card-solid after:hidden"
+    >
+      <AvatarFallback className="bg-muted-foreground/15 text-muted-foreground">
+        <BotIcon aria-hidden className="size-3" />
+      </AvatarFallback>
+    </Avatar>
+  );
+}
+
+export interface CardActivity {
+  /** A session working, every working one gone quiet, or facts too old or unclear to tell. */
+  kind: "running" | "stalled" | "unknown";
+  lines: { id: string; title: string; detail?: string }[];
+}
+
+/** What the card's corner mark says about its linked sessions, from recorded facts only. */
+export function cardActivity(status: TicketCardStatus, now: number): CardActivity | null {
+  const agents = status.agents;
+  const running = agents?.filter((agent) => agent.state === "running") ?? [];
+  const elapsed = elapsedSinceReceipt(status, now);
+  if (running.length > 0 && !isStale(status, now)) {
+    const lines = running.map((agent) => {
+      const name = sessionName(agent) ?? "Linked session";
+      if (agent.last_update === null)
+        return { id: agent.session_id, title: `${name} · working`, stalled: false };
+      const age = Math.max(0, (status.observed_at - agent.last_update) * 1000) + elapsed;
+      if (age >= STALL_MS)
+        return {
+          id: agent.session_id,
+          title: `${name} · possibly stalled`,
+          detail: `No recorded session update for ${Math.floor(age / 60_000)} min`,
+          stalled: true,
+        };
+      return {
+        id: agent.session_id,
+        title: `${name} · working`,
+        detail: `Last update ${new Date(agent.last_update * 1000).toLocaleString()}`,
+        stalled: false,
+      };
+    });
+    return {
+      kind: lines.every((line) => line.stalled) ? "stalled" : "running",
+      lines: lines.map(({ stalled: _stalled, ...line }) => line),
+    };
+  }
+  if (
+    running.length > 0 ||
+    agents === null ||
+    agents.some((agent) => !["idle", "archived"].includes(agent.state))
+  ) {
+    return { kind: "unknown", lines: [{ id: "unknown", title: "Session activity unknown" }] };
+  }
+  return null;
+}
+
+/**
+ * The card's top-right mark for its linked sessions: a spinner while one works, an hourglass
+ * when they've gone quiet, or a dashed circle when the board can't tell.
+ */
+export function TicketCardActivity({ status }: { status: TicketCardStatus | null | undefined }) {
+  const { enabled } = useCardStatus();
+  const now = useContext(CardStatusClock);
+  if (!enabled || !status) return null;
+  const activity = cardActivity(status, now);
+  if (!activity) return null;
+  const label = activity.lines
+    .map((line) => (line.detail ? `${line.title}, ${line.detail}` : line.title))
+    .join(". ");
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            role="img"
+            aria-label={label}
+            data-testid="factory-card-activity"
+            data-activity={activity.kind}
+            className="mt-1 inline-flex size-4 shrink-0 items-center justify-center"
+          >
+            {activity.kind === "running" ? (
+              <RunningDot className="size-3.5" />
+            ) : activity.kind === "stalled" ? (
+              <HourglassIcon aria-hidden className="size-3.5 text-amber-600 dark:text-amber-400" />
+            ) : (
+              <CircleDashedIcon aria-hidden className="size-3.5 text-muted-foreground" />
+            )}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent {...CARD_TOOLTIP_GUARDS}>
+          <span className="flex flex-col gap-1">
+            {activity.lines.map((line) => (
+              <span key={line.id} className="flex flex-col">
+                <span className="font-medium">{line.title}</span>
+                {line.detail && <span className="text-muted-foreground">{line.detail}</span>}
+              </span>
+            ))}
+          </span>
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
+/** The card footer's linked agents: overlapping avatars named in one tooltip, then `+N`. */
+export function TicketCardAgents({
+  ticketId,
+  status,
+  activityMark = true,
+}: {
+  ticketId: string;
+  status: TicketCardStatus | null | undefined;
+  /** The card shows its activity mark, whose label names each working session. */
+  activityMark?: boolean;
+}) {
+  const { enabled, projectId } = useCardStatus();
+  const now = useContext(CardStatusClock);
+  if (!enabled || !status) return null;
+  const total = status.agents_total;
+  if (total === null || total < 1) return null;
+  const capped = status.agents_total_capped === true;
+  const count = `${total}${capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`;
+  const agents = status.agents;
+  const named = (agents ?? []).flatMap((agent) => {
+    const name = sessionName(agent);
+    // Only a role's current session has initials; older servers leave out its role.
+    const roleless = agent.identity_id === null || !agent.name;
+    return name !== null ? [{ ...agent, name, roleless }] : [];
+  });
+  const stale = isStale(status, now);
+  return (
+    <span className="flex shrink-0 items-center tabular-nums">
+      {named.length === 0 ? (
+        count
+      ) : (
+        <TooltipProvider delayDuration={0}>
+          {/* The screen reader text below names each agent and the count. */}
+          <AvatarStack
+            overlap
+            aria-hidden
+            data-testid="factory-card-agents"
+            overflowTestId="factory-card-agents-more"
+            countClassName="size-5 w-auto min-w-5 px-0.5 text-[0.5625rem] font-semibold"
+            items={named.map((agent) => ({
+              id: agent.session_id,
+              name: agent.name,
+              avatar: agent.roleless ? (
+                <SessionPlaceholderAvatar />
+              ) : (
+                <FactoryAvatar
+                  name={agent.name}
+                  colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
+                />
+              ),
+            }))}
+            more={Math.max(0, total - named.length)}
+            tooltipProps={CARD_TOOLTIP_GUARDS}
+            tooltip={
+              <TicketAgentNames
+                projectId={projectId}
+                ticketId={ticketId}
+                count={count}
+                known={named}
+                total={total}
+                capped={capped}
+              />
+            }
+          />
+        </TooltipProvider>
+      )}
       <span className="sr-only">
+        {named.length > 0 && `${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
+          // The corner mark already names each working session and its last update.
+          if (activityMark && agent.state === "running" && !stale) return "";
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
-          return `${agent.name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
+          return `${sessionName(agent) ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
         })}
       </span>
+    </span>
+  );
+}
+
+/** Past this many names, the tooltip wraps them as one list so it stays on screen. */
+const NAME_LINES_MAX = 8;
+
+interface CardAgentName {
+  session_id: string;
+  name: string;
+}
+
+/**
+ * The agent tooltip's names, in the card's order and then the read's. The read decides the
+ * name, or the redaction, of each session it lists; the card's names cover the rest. Until
+ * *rows* carry names (loading, a failed read, or an older server that lists links without
+ * them), the card's names stand with a count of the rest.
+ */
+export function agentTooltipNames(
+  known: readonly CardAgentName[],
+  rows: readonly Partial<NamedTicketSession>[] | undefined,
+  total: number,
+): { names: CardAgentName[]; closed: number; unread: number } {
+  if (!rows?.some((row) => row.name !== undefined)) {
+    return { names: [...known], closed: 0, unread: Math.max(0, total - known.length) };
+  }
+  const read = new Map(
+    rows.flatMap((row) => (row.session_id ? [[row.session_id, sessionName(row)] as const] : [])),
+  );
+  const names = known.flatMap((agent) => {
+    if (!read.has(agent.session_id)) return [agent];
+    const name = read.get(agent.session_id);
+    return typeof name === "string" ? [{ session_id: agent.session_id, name }] : [];
+  });
+  const shown = new Set(known.map((agent) => agent.session_id));
+  for (const [sessionId, name] of read) {
+    if (typeof name === "string" && !shown.has(sessionId))
+      names.push({ session_id: sessionId, name });
+  }
+  const represented = new Set([...shown, ...read.keys()]);
+  return {
+    names,
+    closed: [...read.values()].filter((name) => name === null).length,
+    unread: Math.max(0, total - represented.size),
+  };
+}
+
+/**
+ * Every linked agent the viewer can read, read once the tooltip opens. The card's own names
+ * show until then, so the tooltip is never only a loading message.
+ */
+function TicketAgentNames({
+  projectId,
+  ticketId,
+  count,
+  known,
+  total,
+  capped,
+}: {
+  projectId: string;
+  ticketId: string;
+  count: string;
+  known: readonly CardAgentName[];
+  total: number;
+  capped: boolean;
+}) {
+  const read = useQuery({
+    queryKey: [...factoryKeys.ticket(projectId, ticketId), "session-names"],
+    queryFn: () => listTicketSessionNames(projectId, ticketId),
+    staleTime: 60_000,
+    retry: false,
+    // The card already names everyone on a small ticket.
+    enabled: total > known.length,
+  });
+  const { names, closed, unread } = agentTooltipNames(known, read.data?.data, total);
+  return (
+    <span className="flex max-w-64 flex-col gap-0.5">
+      <span className="text-muted-foreground">{count}</span>
+      {names.length > NAME_LINES_MAX ? (
+        <span className="font-medium">{names.map((agent) => agent.name).join(", ")}</span>
+      ) : (
+        names.map((agent) => (
+          <span key={agent.session_id} className="font-medium">
+            {agent.name}
+          </span>
+        ))
+      )}
+      {closed > 0 && (
+        <span className="text-muted-foreground">{`${closed} more you can't open`}</span>
+      )}
+      {unread > 0 && (
+        <span className="text-muted-foreground">
+          {unread}
+          {capped && "+"} more
+        </span>
+      )}
     </span>
   );
 }

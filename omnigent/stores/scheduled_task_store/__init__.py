@@ -389,13 +389,22 @@ class ScheduledTaskStore(ABC):
         revalidate before retrying.
 
         ``guard`` is called with the task as locked for this update, before any
-        change. Whatever it raises aborts the update with nothing saved. It runs
-        while the task row is locked, so it should do bounded work.
+        change. Whatever it raises aborts the update with nothing saved, except what
+        a pause's separate writes below skipped. It runs while the task row is
+        locked, so it should do bounded work.
 
         Pausing the task, or setting ``max_retries`` below the attempt of a retry
         that is waiting to start, records that retry as ``skipped`` in the same write.
         Pausing also skips an occurrence queued behind the task's previous run, and
-        so does changing ``overlap_mode`` from ``queue`` to ``skip``.
+        so does changing ``overlap_mode`` from ``queue`` to ``skip``. Pausing an
+        unpaused task also skips all its waiting Run now requests by the time it
+        commits; later ones still start. With more than a bounded page waiting, the
+        pause is retried after separate writes skip them a page at a time. Each of
+        those writes checks ``guard``, ``expected_schedule`` and the accounts too,
+        so a rejected pause usually skips nothing, but one rejected after some of
+        them committed keeps their skips. A pause that keeps finding new requests
+        raises a ``CONFLICT`` :class:`OmnigentError` without pausing, also keeping
+        those skips; pausing again carries on.
 
         Returns ``None`` if the task does not exist.
 
@@ -454,6 +463,7 @@ class ScheduledTaskStore(ABC):
         scheduled_task_id: str,
         *,
         guard: Callable[[ScheduledTask], None] | None = None,
+        drain_history: bool = True,
     ) -> bool:
         """
         Delete a scheduled task. Idempotent.
@@ -464,6 +474,8 @@ class ScheduledTaskStore(ABC):
         :param scheduled_task_id: Opaque task identifier.
         :param guard: Validate the current task under its row lock before deletion.
             Raising leaves the task and history unchanged.
+        :param drain_history: When false, purge at most one history page. Call again
+            until the tombstone is gone, even without the persistent scheduler.
         :returns: ``True`` if newly deleted; ``False`` if missing or already deleted.
         """
         ...

@@ -1,5 +1,5 @@
 // The session list's view choices, defined once for the sidebar's filter menu and
-// ⌘K: grouping, ordering, which sessions to display, and which fields rows show.
+// ⌘K: grouping, ordering, owner selection, archived sessions and row fields.
 // ⌘K offers each section as a setting showing its choice, and runs the menu's handlers.
 
 import {
@@ -10,7 +10,7 @@ import {
   ListFilterIcon,
 } from "lucide-react";
 
-import type { SessionFilter } from "@/lib/sessionFilterPreferences";
+import type { SidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import {
   SIDEBAR_GROUPINGS,
   SIDEBAR_ORDERINGS,
@@ -44,20 +44,20 @@ export const SHOW_LABELS: Record<SidebarShowField, string> = {
   repo: "Repo",
   branch: "Branch",
 };
-export const SIDEBAR_FILTERS: readonly { value: SessionFilter; label: string }[] = [
-  { value: "all", label: "All sessions" },
-  { value: "mine", label: "My sessions" },
-  { value: "shared", label: "Shared with me" },
-  { value: "archived", label: "Archived sessions" },
+export const SIDEBAR_FILTERS: readonly { value: SidebarOwnerFilter; label: string }[] = [
+  { value: "all", label: "Me and Others" },
+  { value: "mine", label: "Me" },
+  { value: "shared", label: "Others" },
+  { value: "none", label: "None" },
 ];
 
 /** ⌘K's setting names for the menu's sections, with the context its submenus give. */
 export const SIDEBAR_SETTING_LABELS = {
   grouping: "Session List: Group by",
-  display: "Session List: Display",
+  display: "Sidebar: Owner",
   ordering: "Session List: Sort by",
 } as const;
-/** The row fields as ⌘K names them, e.g. "Session List: Show Last Updated Time". */
+/** The row fields as ⌘K names them, e.g. "Session List: Property visibility: Last Updated Time". */
 const SHOW_FIELD_NAMES: Record<SidebarShowField, string> = {
   harness: "Harness",
   project: "Project",
@@ -67,21 +67,23 @@ const SHOW_FIELD_NAMES: Record<SidebarShowField, string> = {
   branch: "Branch",
 };
 
-/** The Display choices offered here: Shared only where other people's sessions exist. */
+/** Owner choices; Others is offered where sharing is available. */
 export function sidebarFilters(
   multiUser: boolean,
-): readonly { value: SessionFilter; label: string }[] {
+): readonly { value: SidebarOwnerFilter; label: string }[] {
   return multiUser
     ? SIDEBAR_FILTERS
     : SIDEBAR_FILTERS.filter((filter) => filter.value !== "shared");
 }
 
 export interface SidebarViewState {
-  filter: SessionFilter;
+  filter: SidebarOwnerFilter;
   multiUser: boolean;
-  /** Null while grouping, ordering and fields aren't offered; only Display is. */
+  archived: boolean;
+  onArchivedChange: (archived: boolean) => void;
+  /** Null while grouping, ordering and row fields are unavailable. */
   view: SidebarViewPreferences | null;
-  onFilterChange: (filter: SessionFilter) => void;
+  onFilterChange: (filter: SidebarOwnerFilter) => void;
   onViewChange: (patch: Partial<SidebarViewPreferences>) => void;
 }
 
@@ -97,10 +99,10 @@ export interface SidebarViewChoice<Value extends string> {
 /** One row field the user can show or hide. */
 export interface SidebarShowToggle {
   id: string;
-  field: SidebarShowField;
+  field: SidebarShowField | "archived";
   shown: boolean;
   menuLabel: string;
-  /** ⌘K's name for the field's switch, e.g. "Session List: Show Repo". */
+  /** ⌘K's name for the field's switch, e.g. "Session List: Property visibility: Repo". */
   settingLabel: string;
   toggle: () => void;
 }
@@ -108,7 +110,7 @@ export interface SidebarShowToggle {
 export interface SidebarViewChoices {
   /** Empty while grouping, ordering and fields aren't offered. */
   grouping: SidebarViewChoice<SidebarGrouping>[];
-  display: SidebarViewChoice<SessionFilter>[];
+  display: SidebarViewChoice<SidebarOwnerFilter>[];
   ordering: SidebarViewChoice<SidebarOrdering>[];
   show: SidebarShowToggle[];
 }
@@ -120,6 +122,8 @@ export function sidebarViewChoices({
   view,
   onFilterChange,
   onViewChange,
+  archived,
+  onArchivedChange,
 }: SidebarViewState): SidebarViewChoices {
   const display = sidebarFilters(multiUser).map((choice) => ({
     id: `sidebar-filter:${choice.value}`,
@@ -128,7 +132,15 @@ export function sidebarViewChoices({
     selected: choice.value === filter,
     select: () => onFilterChange(choice.value),
   }));
-  if (!view) return { grouping: [], display, ordering: [], show: [] };
+  const archivedToggle: SidebarShowToggle = {
+    id: "sidebar-show:archived",
+    field: "archived",
+    shown: archived,
+    menuLabel: "Archived",
+    settingLabel: "Session List: Archived",
+    toggle: () => onArchivedChange(!archived),
+  };
+  if (!view) return { grouping: [], display, ordering: [], show: [archivedToggle] };
   return {
     grouping: SIDEBAR_GROUPINGS.map((grouping) => ({
       id: `sidebar-grouping:${grouping}`,
@@ -145,22 +157,25 @@ export function sidebarViewChoices({
       selected: ordering === view.ordering,
       select: () => onViewChange({ ordering }),
     })),
-    show: SIDEBAR_SHOW_FIELDS.map((field) => {
-      const shown = view.show.includes(field);
-      return {
-        id: `sidebar-show:${field}`,
-        field,
-        shown,
-        menuLabel: SHOW_LABELS[field],
-        settingLabel: `Session List: Show ${SHOW_FIELD_NAMES[field]}`,
-        toggle: () =>
-          onViewChange({
-            show: SIDEBAR_SHOW_FIELDS.filter((candidate) =>
-              candidate === field ? !shown : view.show.includes(candidate),
-            ),
-          }),
-      };
-    }),
+    show: [
+      archivedToggle,
+      ...SIDEBAR_SHOW_FIELDS.map((field) => {
+        const shown = view.show.includes(field);
+        return {
+          id: `sidebar-show:${field}`,
+          field,
+          shown,
+          menuLabel: SHOW_LABELS[field],
+          settingLabel: `Session List: Property visibility: ${SHOW_FIELD_NAMES[field]}`,
+          toggle: () =>
+            onViewChange({
+              show: SIDEBAR_SHOW_FIELDS.filter((candidate) =>
+                candidate === field ? !shown : view.show.includes(candidate),
+              ),
+            }),
+        };
+      }),
+    ],
   };
 }
 

@@ -114,6 +114,7 @@ from omnigent.inner.codex_executor import (
     materialize_codex_provider_config,
     read_codex_model_catalog,
     write_codex_hooks_file,
+    write_launch_model_catalog,
 )
 from omnigent.inner.databricks_executor import (
     _databricks_gateway_host,
@@ -330,11 +331,10 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
     return ".".join(str(part) for part in version)
 
 
-#: Omnigent tools the framework calls on every session's behalf, pre-approved
-#: so codex never raises an interactive prompt for them. The rename keeps a
-#: session's title current, which the framework does unprompted on any session.
+#: Pre-approve session self-management so it can run without an interactive prompt.
 # Automation mutations still require Omnigent's server-side human approval.
 _FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
+    "sys_session_compact",
     "sys_session_rename",
     "sys_scheduled_task_create",
     "sys_scheduled_task_update",
@@ -2880,6 +2880,22 @@ class CodexNativeAppServer:
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
         )
+        if effective_model:
+            launch_catalog = await asyncio.to_thread(
+                write_launch_model_catalog,
+                self.codex_home,
+                effective_model,
+                command=[
+                    *(self.app_server_command or (self.codex_path,)),
+                    *(arg for override in self.config_overrides for arg in ("-c", override)),
+                ],
+                env=self.env,
+                cwd=self.cwd,
+            )
+            if launch_catalog is not None:
+                self.config_overrides.append(
+                    f"model_catalog_json={json.dumps(str(launch_catalog))}"
+                )
         if codex_version is not None and not policy_hooks_supported:
             self._disable_policy_hook(
                 f"Codex CLI {_format_codex_version(codex_version)} is older than "

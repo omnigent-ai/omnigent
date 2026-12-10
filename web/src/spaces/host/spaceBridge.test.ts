@@ -600,6 +600,27 @@ describe("startSpaceBridge", () => {
       });
     });
 
+    it("holds a ticket call's deadline while a decision is open, as it does a session call's", async () => {
+      const read = vi.fn(neverAnswers);
+      const { port, bridge } = start({
+        context: { ...CONTEXT, capabilities: ["tickets.read" as const] },
+        tickets: { read },
+      });
+      bridge.setConsentPending(true);
+      port.fromFrame(sessionRequest("r1", "tickets.v1.list", 1_000));
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(port.responseFor("r1")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
     it("keeps a data call's deadline running while the decision is open", async () => {
       const callRpc = vi.fn<CallRpc>((_method, _params, signal) => neverAnswers(undefined, signal));
       const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, callRpc });
@@ -1187,7 +1208,36 @@ describe("startSpaceBridge", () => {
       bridge.setPendingInput([]);
       bridge.setPendingInput([]);
       expect(events(port, "sessions.pendingInput")).toEqual([
-        { v: 1, kind: "event", event: "sessions.pendingInput", items: [] },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
+      ]);
+    });
+
+    it("names the sessions the viewer answered, and tells the frame again when only that changes", async () => {
+      const pendingInput = host();
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", { subscribe: true }));
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { items: [waiting] } }),
+      );
+      // Cleared in the session: the report names it as answered, once.
+      bridge.setPendingInput([], [waiting.sessionId]);
+      bridge.setPendingInput([], [waiting.sessionId]);
+      // When items stay identical and only answered metadata changes, the frame is notified again.
+      bridge.setPendingInput([], []);
+      // Pushed out of the loaded rows without an answer: the report names nothing.
+      bridge.setPendingInput([waiting]);
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([
+        {
+          v: 1,
+          kind: "event",
+          event: "sessions.pendingInput",
+          items: [],
+          answered: [waiting.sessionId],
+        },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [waiting], answered: [] },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
       ]);
     });
 
@@ -1224,8 +1274,12 @@ describe("startSpaceBridge", () => {
         expect.any(AbortSignal),
       );
       bridge.pendingInputClosed("t1", true);
+      bridge.returnPendingInputFocus("t1");
       expect(events(port, "sessions.pendingInputClosed")).toEqual([
         { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t1", answered: true },
+      ]);
+      expect(events(port, "sessions.pendingInputFocus")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInputFocus", token: "t1" },
       ]);
     });
 
@@ -1333,6 +1387,55 @@ describe("startSpaceBridge", () => {
     expect(
       port.posted.filter((message) => (message as { kind?: string }).kind === "event"),
     ).toHaveLength(2);
+  });
+
+  it("tells the frame when it goes off screen and comes back, once each", () => {
+    const { port, bridge } = start();
+    const visibilityEvents = () =>
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.visibility");
+    bridge.setHidden(false);
+    bridge.setHidden(true);
+    bridge.setHidden(true);
+    bridge.setHidden(false);
+    expect(visibilityEvents()).toEqual([
+      { v: 1, kind: "event", event: "ui.visibility", hidden: true },
+      { v: 1, kind: "event", event: "ui.visibility", hidden: false },
+    ]);
+    bridge.dispose();
+    bridge.setHidden(true);
+    expect(visibilityEvents()).toHaveLength(2);
+  });
+
+  it("refuses a hidden frame's calls without reaching the server, and serves it again once shown", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const { port, bridge } = start({ callRpc });
+
+    bridge.setHidden(true);
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+    expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
+    expect(callRpc).not.toHaveBeenCalled();
+
+    bridge.setHidden(false);
+    port.fromFrame(request("r2", "data.v1.list", { collection: "cards" }));
+    await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a call the frame made before it was hidden finish", async () => {
+    let finish: (page: { items: never[]; next_cursor: null }) => void = () => {};
+    const callRpc = vi.fn<CallRpc>().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const { port, bridge } = start({ callRpc });
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+
+    bridge.setHidden(true);
+    finish({ items: [], next_cursor: null });
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
   });
 
   it("sends the app's look once with the context, then only when it changes", () => {
@@ -1572,6 +1675,135 @@ describe("startSpaceBridge", () => {
       await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
       expect(cache.readsFor(cacheContext)).toEqual([]);
     });
+  });
+});
+
+describe("ticket reads", () => {
+  const BOUND_CONTEXT = {
+    ...CONTEXT,
+    capabilities: ["data.read" as const, "tickets.read" as const],
+    ticketsAvailable: true,
+  };
+  const summary = { stages: [{ id: "open", name: "Open", outcome: null, count: 3, more: false }] };
+  const page = {
+    items: [
+      {
+        id: "t1",
+        number: 7,
+        title: "Synthetic ticket",
+        stageId: "open",
+        needsInput: false,
+        updatedAt: 1_700_000_000,
+      },
+    ],
+    nextCursor: null,
+  };
+
+  it("answers summary and list from the host's bound-project read", async () => {
+    const read = vi
+      .fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>()
+      .mockResolvedValueOnce(summary)
+      .mockResolvedValueOnce(page);
+    const { port, callRpc } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", {}));
+    port.fromFrame(request("r2", "tickets.v1.list", { stageId: "open", limit: 5, cursor: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true, result: page }));
+    expect(port.responseFor("r1")).toMatchObject({ ok: true, result: summary });
+    expect(read).toHaveBeenNthCalledWith(1, { kind: "summary" }, expect.any(AbortSignal));
+    expect(read).toHaveBeenNthCalledWith(
+      2,
+      { kind: "list", limit: 5, stageId: "open", cursor: "c1" },
+      expect.any(AbortSignal),
+    );
+    expect(callRpc).not.toHaveBeenCalled();
+  });
+
+  it("defaults the list limit and refuses a limit over the page size", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.list", {}));
+    port.fromFrame(
+      request("r2", "tickets.v1.list", { limit: SPACE_LIMITS.maxTicketListLimit + 1 }),
+    );
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true, result: page }));
+    expect(read).toHaveBeenCalledWith({ kind: "list", limit: 20 }, expect.any(AbortSignal));
+    expect(port.responseFor("r2")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a project parameter: the frame never names the project", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.list", { projectId: "project-2" }));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("answers UNSUPPORTED without reaching the RPC route when no project is bound", async () => {
+    const callRpc = vi.fn<CallRpc>();
+    const { port } = start({
+      context: { ...BOUND_CONTEXT, ticketsAvailable: undefined },
+      tickets: undefined,
+      callRpc,
+    });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED" },
+      }),
+    );
+    expect(callRpc).not.toHaveBeenCalled();
+  });
+
+  it("answers UNSUPPORTED without the tickets.read capability", async () => {
+    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
+    const { port } = start({
+      context: { ...CONTEXT, ticketsAvailable: true },
+      tickets: { read },
+    });
+
+    port.fromFrame(request("r1", "tickets.v1.list", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "UNSUPPORTED", message: expect.stringContaining("tickets.read") },
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("passes the reader's error code through to the frame", async () => {
+    const read = vi
+      .fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>()
+      .mockRejectedValue(new BridgeError("PERMISSION_DENIED", "No access to this project."));
+    const { port } = start({ context: BOUND_CONTEXT, tickets: { read } });
+
+    port.fromFrame(request("r1", "tickets.v1.summary", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED", message: "No access to this project." },
+      }),
+    );
   });
 });
 

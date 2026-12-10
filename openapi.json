@@ -2654,6 +2654,12 @@
             "title": "Config",
             "type": "object"
           },
+          "factory_enabled": {
+            "default": false,
+            "description": "Whether the caller intends to turn on Factory after creation. This lets the server validate connected-host runtime defaults before the project row is written; Factory opt-in remains a separate route.",
+            "title": "Factory Enabled",
+            "type": "boolean"
+          },
           "name": {
             "description": "Human-readable project name. Trimmed; must be non-empty and at most 100 characters; unique among the caller's projects.",
             "title": "Name",
@@ -4397,6 +4403,19 @@
       "HeartbeatEvent": {
         "description": "Keepalive event emitted on a fixed cadence during streaming.\n\nLets consumers detect stalled producers via missed-interval\ntiming. Cadence is set by `_HEARTBEAT_INTERVAL_S` in\n`omnigent/runtime/workflow.py` (15 seconds at the time of\nwriting). Wire shape matches the existing emit at\n`omnigent/runtime/workflow.py:4636-4639`.\n\nPer `designs/SERVER_HARNESS_CONTRACT.md` \u00a7Heartbeats, the\nevent MAY carry timing metadata so consumers can do richer\ndead-detection than \"did anything arrive\":\n\n- `server_time` is the producer's wall-clock at emission,\n  letting consumers detect clock drift between producer and\n  consumer.\n- `last_event_seq` is the `sequence_number` of the most\n  recent NON-heartbeat event (or `None` when this is the\n  first heartbeat before any user-visible event), letting\n  consumers detect dropped events on reconnect.\n\nBoth fields are optional on the wire (`None` round-trips as\nomitted) so older AP\u2192harness pairs that pre-date the field\naddition still parse cleanly.",
         "properties": {
+          "input_held": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`True` when the turn held its input before handing it to the agent since the previous heartbeat (e.g. while Codex is still starting), so the server keeps waiting for the input's transcript receipt. `None` otherwise.",
+            "title": "Input Held"
+          },
           "last_event_seq": {
             "anyOf": [
               {
@@ -8611,6 +8630,11 @@
           "branding": {
             "$ref": "#/components/schemas/BrandingInfo"
           },
+          "chrome_browser_profile_setup": {
+            "default": false,
+            "title": "Chrome Browser Profile Setup",
+            "type": "boolean"
+          },
           "codex_nonblocking_decline": {
             "default": false,
             "title": "Codex Nonblocking Decline",
@@ -8644,6 +8668,11 @@
           "factory_available": {
             "default": false,
             "title": "Factory Available",
+            "type": "boolean"
+          },
+          "factory_project_runtime_validation": {
+            "default": true,
+            "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
           "factory_ticket_cleanup": {
@@ -11201,7 +11230,7 @@
         "type": "object"
       },
       "SessionHeartbeatEvent": {
-        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's\n`request.is_disconnected()` check both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
+        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's disconnect\ndetection both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
         "properties": {
           "sequence_number": {
             "anyOf": [
@@ -22753,7 +22782,7 @@
     },
     "/v1/scheduled-tasks/{scheduled_task_id}": {
       "delete": {
-        "description": "Check ownership, then delete the task and history in a worker thread.\n\nThe ownership lookup remains synchronous; remove the timer after deletion.",
+        "description": "Check ownership, then delete the task and history in a worker thread.\n\nRemove the timer after deletion.",
         "operationId": "delete_scheduled_task_v1_scheduled_tasks__scheduled_task_id__delete",
         "parameters": [
           {
@@ -29497,6 +29526,58 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files": {
+      "post": {
+        "description": "Send one file to the host of a session's terminal; answer where it was staged.\n\nOwner only, and never typed: the page types the path into the terminal its\nown drop or paste is bound to. Every header check runs before the body is\nread, and the bytes are held in memory only while they go to the session's\nown runner, which looks the terminal up under this session again.\n\n**Returns:** `{\"path\"}`, the staged file's absolute path on the host.",
+        "operationId": "stage_session_terminal_file_v1_sessions__session_id__resources_terminals__terminal_id__files_post",
+        "parameters": [
+          {
+            "description": "Session/conversation identifier.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Terminal resource id, e.g. `\"terminal_bash_s1\"`.",
+            "in": "path",
+            "name": "terminal_id",
+            "required": true,
+            "schema": {
+              "title": "Terminal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stage Session Terminal File",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/resources/terminals/{terminal_id}/shell": {
       "get": {
         "description": "Whether a terminal runs anything besides its login shell, so closing it can skip asking.\n\nOnly a caller who may close the terminal may ask: edit access, as deleting it needs.\nEvery miss answers one fixed 404, and runner failures become fixed messages: the\nrunner's text never reaches the caller, and its answer is rebuilt field by field. A\nrunner tunnel on another replica keeps its routing error, so the client can resend.\n\n**Returns:** `{\"state\", \"foreground\", \"background_jobs\"}`.",
@@ -32118,7 +32199,7 @@
         ]
       },
       "put": {
-        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
+        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces (including while the `space_sharing` feature is off) or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
         "operationId": "grant_space_permission_v1_spaces__space_id__permissions_put",
         "parameters": [
           {

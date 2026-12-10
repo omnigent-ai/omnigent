@@ -75,6 +75,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import Host, HostStore
@@ -450,6 +451,21 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("image", "example.com/host:latest"), ("cpu", 2), ("memory", 4), ("disk", 10)],
+)
+def test_daytona_snapshot_conflicts_with_image_settings(field: str, value: object) -> None:
+    with pytest.raises(ValueError, match=rf"sandbox\.daytona\.snapshot.*{field}"):
+        parse_sandbox_config(
+            {
+                "provider": "daytona",
+                "server_url": "https://server.example.com",
+                "daytona": {"snapshot": "host-release", field: value},
+            }
+        )
+
+
 def test_parse_daytona_without_section_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -465,6 +481,7 @@ def test_parse_daytona_without_section_defaults(
     install_fake_daytona_launcher(monkeypatch, fake)
     assert cfg.launcher_factory() is fake
     assert fake.image is None
+    assert fake.snapshot is None
     assert fake.env is None
     assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
     assert fake.auto_stop_minutes is None
@@ -1907,6 +1924,10 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
         ),
         # daytona section present but malformed.
         ({"provider": "daytona", "server_url": "https://s", "daytona": "x"}, "sandbox.daytona"),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"snapshot": " "}},
+            "sandbox.daytona.snapshot",
+        ),
         (
             {"provider": "daytona", "server_url": "https://s", "daytona": {"image": "  "}},
             "sandbox.daytona.image",
@@ -6771,7 +6792,13 @@ async def test_recreated_sandbox_records_and_publishes_workspace_reset_notice(
                 terminal_launch_args=None,
             )
 
-        def append(self, session_id: str, items: list[object]) -> list[object]:
+        def append(
+            self,
+            session_id: str,
+            items: list[object],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[object]:
             assert session_id == "conv_1"
             appended.extend(items)
             return items
