@@ -1,4 +1,4 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { usePermissions, useSessionOwner } from "@/hooks/usePermissions";
 import { useLoadedConversation } from "@/hooks/useSidebarData";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -6,6 +6,7 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { factorySharesKey, listFactoryShares } from "@/lib/factoryApi";
 import { getCurrentAuthorId } from "@/lib/identity";
 import { isSessionSharedWithOthers } from "@/lib/permissionsApi";
+import { getProject } from "@/lib/projectsApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 
 /** Whether this session's user messages need attribution to other people. */
@@ -23,6 +24,14 @@ export function useSessionShared(sessionId: string | null, projectId?: string | 
   const info = useServerInfo();
   const projectSharingEnabled =
     viewerOwnsSession && project !== null && isFeatureEnabled(info, "factory");
+  // Share rows never list the project's owner, who can still post in its sessions.
+  const { data: projectRecord } = useQuery({
+    queryKey: ["project", project],
+    queryFn: () => getProject(project!),
+    enabled: projectSharingEnabled,
+    staleTime: Infinity,
+    retry: false,
+  });
   const { data: projectShares } = useInfiniteQuery({
     queryKey: factorySharesKey(project ?? ""),
     queryFn: ({ pageParam }) => listFactoryShares(project!, pageParam),
@@ -35,7 +44,10 @@ export function useSessionShared(sessionId: string | null, projectId?: string | 
   return (
     isSessionSharedWithOthers(owner, viewerId, grants) ||
     (projectSharingEnabled &&
-      (projectShares?.pages.some((page) => page.data.some((share) => share.user_id !== viewerId)) ??
-        false))
+      (projectRecord?.shared === true ||
+        (projectShares?.pages.some((page) =>
+          page.data.some((share) => share.user_id !== viewerId),
+        ) ??
+          false)))
   );
 }

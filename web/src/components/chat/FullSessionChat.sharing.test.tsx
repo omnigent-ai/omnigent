@@ -32,6 +32,7 @@ async function sessionView({
   owner = VIEWER,
   directlyShared = false,
   projectShared = false,
+  projectSharedWithViewer = false,
   factory = true,
   project = false,
   shareStatus = 200,
@@ -39,6 +40,7 @@ async function sessionView({
   owner?: string | null;
   directlyShared?: boolean;
   projectShared?: boolean;
+  projectSharedWithViewer?: boolean;
   factory?: boolean;
   project?: boolean;
   shareStatus?: number;
@@ -49,6 +51,12 @@ async function sessionView({
     requests.push(url.pathname);
     const json = (body: unknown, status = 200) => Response.json(body, { status });
     if (url.pathname === "/v1/me") return json({ user_id: VIEWER });
+    if (url.pathname === `/v1/projects/${PROJECT}`)
+      return json(
+        projectSharedWithViewer
+          ? { id: PROJECT, name: "Shared project", config: {}, shared: true, permission_level: 3 }
+          : { id: PROJECT, name: "Own project", config: {} },
+      );
     if (url.pathname === `/v1/sessions/${SESSION}/owner`) return json({ owner });
     if (url.pathname === `/v1/sessions/${SESSION}/permissions`)
       return json({
@@ -61,7 +69,11 @@ async function sessionView({
     if (url.pathname === `/v1/projects/${PROJECT}/factory/shares`)
       return json(
         {
-          data: projectShared ? [{ user_id: COLLABORATOR, level: "editor" }] : [],
+          data: projectSharedWithViewer
+            ? [{ user_id: VIEWER, level: "manager" }]
+            : projectShared
+              ? [{ user_id: COLLABORATOR, level: "editor" }]
+              : [],
           next_cursor: projectShared ? "another-page" : null,
         },
         shareStatus,
@@ -152,6 +164,35 @@ it("shows project-only sharing to the owner with one cached first-page query, no
 });
 
 it.each([false, true])(
+  // Guards implicit project-owner access, which is easy to miss because share rows omit owners.
+  "badges the project owner only with Factory on when the viewer is the only explicit share (%s)",
+  async (factory) => {
+    const { requests, rerender } = await sessionView({
+      project: true,
+      projectSharedWithViewer: true,
+      factory,
+    });
+    if (factory) {
+      expect(screen.getAllByTestId("message-author")).toHaveLength(1);
+      expect(screen.getByTestId("message-author")).toHaveAttribute("aria-label", COLLABORATOR);
+    } else {
+      expect(screen.queryByTestId("message-author")).not.toBeInTheDocument();
+      expect(requests.some((path) => path.endsWith("/factory/shares"))).toBe(false);
+    }
+    expect(screen.getByText("Message 1")).toBeInTheDocument();
+    expect(screen.getByText("Message 2")).toBeInTheDocument();
+    const requestCount = requests.length;
+    rerender(factory);
+    expect(requests).toHaveLength(requestCount);
+    expect(requests.filter((path) => path === `/v1/projects/${PROJECT}`)).toHaveLength(
+      factory ? 1 : 0,
+    );
+    rerender(false);
+    expect(screen.queryByTestId("message-author")).not.toBeInTheDocument();
+  },
+);
+
+it.each([false, true])(
   "makes no sharing requests or badges with Factory off (project: %s)",
   async (project) => {
     const { requests } = await sessionView({
@@ -165,6 +206,7 @@ it.each([false, true])(
     expect(requests.filter((path) => path.endsWith("/owner"))).toHaveLength(0);
     expect(requests.filter((path) => path.endsWith("/permissions"))).toHaveLength(0);
     expect(requests.filter((path) => path.endsWith("/factory/shares"))).toHaveLength(0);
+    expect(requests.filter((path) => path === `/v1/projects/${PROJECT}`)).toHaveLength(0);
   },
 );
 
