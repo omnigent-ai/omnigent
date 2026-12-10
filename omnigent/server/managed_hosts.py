@@ -310,7 +310,8 @@ def _managed_host_online_timeout_s() -> int:
 
 MANAGED_HOST_ONLINE_TIMEOUT_S = _managed_host_online_timeout_s()
 _MANAGED_RECOVERY_HEARTBEAT_S = 20
-_ONLINE_POLL_INTERVAL_S = 1.0
+# Only the hosts table shows a tunnel that landed on another replica.
+_ONLINE_POLL_INTERVAL_S = 0.25
 
 # Provider defaults; sandbox.token_ttl_s can override these windows.
 # Authenticated hosts renew halfway through their TTL.

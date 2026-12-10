@@ -7683,3 +7683,27 @@ async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
     finally:
         set_server_host_registry(None)
     assert checks == ["host_remote"] * 3
+
+
+async def test_wait_for_host_online_notices_a_host_registered_elsewhere_within_the_poll() -> None:
+    """A host that only the store shows online ends the wait well inside a second."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    checks: list[str] = []
+
+    def _is_online(host_id: str) -> bool:
+        # Online in the store right after the first check, so one full poll interval passes.
+        checks.append(host_id)
+        return len(checks) >= 2
+
+    set_server_host_registry(HostRegistry())
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_remote"),  # type: ignore[arg-type]
+            timeout=0.75,
+        )
+    finally:
+        set_server_host_registry(None)
+    assert checks == ["host_remote"] * 2
