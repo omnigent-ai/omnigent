@@ -4544,16 +4544,6 @@ class ClaudeSDKExecutor(Executor):
         # ``""`` here would still leave an empty key in the child env.
         env = dict(self._extra_env)
         env["CLAUDE_AGENT_SDK_CLIENT_APP"] = "omnigent"
-        if session_key != "default":
-            env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = "\n".join(
-                filter(
-                    None,
-                    (
-                        env.get(_ANTHROPIC_CUSTOM_HEADERS_ENV),
-                        f"{_OMNIGENT_SESSION_ID_HEADER}: {session_key}",
-                    ),
-                )
-            )
         api_key_helper = self._model_auth_helper
         env.pop(_CLAUDE_API_KEY_HELPER_ENV_KEY, None)
         brokered = self._prepared_cli is not None and self._prepared_cli.model_access is not None
@@ -4654,6 +4644,15 @@ class ClaudeSDKExecutor(Executor):
             bundle_plugins.append({"type": "local", "path": str(plugin_dir)})
         if resolved.setting_sources == [] and not self._gateway and not brokered:
             env = {**_claude_user_settings_env(self._cwd), **env}
+        if session_key != "default":
+            # The CLI sees options.env over the inherited environment; a brokered worker
+            # gets an allowlisted env, so the parent's headers must not leak into it.
+            existing_headers = env.get(_ANTHROPIC_CUSTOM_HEADERS_ENV) or (
+                None if brokered else os.environ.get(_ANTHROPIC_CUSTOM_HEADERS_ENV)
+            )
+            env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = "\n".join(
+                filter(None, (existing_headers, f"{_OMNIGENT_SESSION_ID_HEADER}: {session_key}"))
+            )
         max_output_tokens = cfg.extra.get("max_tokens")
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)

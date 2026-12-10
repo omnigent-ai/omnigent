@@ -78,6 +78,7 @@ _ALTERNATE_TRANSPORT_FLAGS = (
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
 )
+_SESSION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _BETA = re.compile(r"[a-z0-9][a-z0-9.-]{0,100}(?:,[a-z0-9][a-z0-9.-]{0,100})*\Z")
 # Match the Messages API request limit so attachments the provider accepts still pass.
 _MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
@@ -602,6 +603,10 @@ class ClaudeModelAccess:
                 raise SigningRejected("unsupported model response format")
             rebuilt.append(("Accept", normalized["accept"]))
         rebuilt.extend(self._attribution_headers)
+        # Attribution only: a malformed worker value is dropped, never forwarded.
+        session_id = normalized.get("omnigent-session-id", "")
+        if _SESSION_ID.match(session_id):
+            rebuilt.append(("Omnigent-Session-Id", session_id))
         return SignedModelRequest("POST", self.host, target, body, tuple(rebuilt))
 
     def create_proxy(
