@@ -50,6 +50,7 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
     push,
+    slow_changes,
     take_pull_request_off_branch,
     write_fake_gh,
 )
@@ -96,6 +97,8 @@ _REVISIONS = {
 }
 
 
+_UPDATED_AT = "2026-12-01T00:00:00Z"
+
 _FEATURES = "workspace_api_server_access,workspace_sidebar_v2,pull_requests_v2"
 
 
@@ -117,6 +120,7 @@ def _pull_request_stack(
     head_ref: str | None = None,
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
+    size: dict[str, Any] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -134,6 +138,7 @@ def _pull_request_stack(
     :param head_ref: The head branch's name as GitHub reports it.
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments.
+    :param size: The diff size and update time the PR's overview reports.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -171,6 +176,7 @@ def _pull_request_stack(
         head_ref=head_ref,
         body=body,
         comments=comments,
+        size=size,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -476,6 +482,33 @@ def test_the_overview_names_base_then_head_and_copies_the_head_branch(
         middle = branches_box["y"] + branches_box["height"] / 2
         assert abs(middle - (size_box["y"] + size_box["height"] / 2)) < 4
         expect(line).not_to_contain_text("files")
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_the_overview_shows_the_size_github_reports_before_the_changes_load(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """The PR's own read reports its diff size, which shows while its files and patch load."""
+    page.emulate_media(color_scheme=color_scheme)
+    size = {"additions": 120, "deletions": 7, "changedFiles": 4, "updatedAt": _UPDATED_AT}
+    with _pull_request_stack(tmp_path, size=size) as session:
+        slow_changes(session.gh_binary)
+        sidebar = _open_pull_request_list(page, session)
+        # The list's row shows the size and update time from the same read; with room, the
+        # list lays out its Diff column.
+        sidebar.get_by_role("button", name="Full screen").click()
+        row = sidebar.get_by_role("row").filter(has_text=_TITLE)
+        expect(row.get_by_text("+120").filter(visible=True).first).to_be_visible(timeout=60_000)
+        page.screenshot(path=str(tmp_path / f"list-size-{color_scheme}.png"))
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        # The files take 20 s; the size and the Changes count show well before then.
+        expect(overview.get_by_text("+120", exact=True)).to_be_visible(timeout=15_000)
+        expect(overview.get_by_text("−7", exact=True)).to_be_visible()
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes")).filter(visible=True)
+        expect(changes).to_contain_text("4")
+        page.screenshot(path=str(tmp_path / f"overview-size-{color_scheme}.png"))
         _assert_no_gh_call_failed(session.gh_binary)
 
 
