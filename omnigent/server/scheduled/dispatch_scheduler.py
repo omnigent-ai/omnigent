@@ -883,6 +883,21 @@ class PersistentTaskScheduler:
             )
             return "send"
         self._trigger_checks.pop(key, None)
+        if run.check.cancelled():
+            # Cancelled from outside the scheduler's own handling, so the check did not answer.
+            _log_event(
+                _logger.info,
+                "Trigger check for task %s was inconclusive (%s); sending its prompt",
+                task.id,
+                "error",
+                extra=debug_event(
+                    "scheduled_trigger_check_inconclusive",
+                    task_id=task.id,
+                    task_workspace_id=task.workspace_id,
+                    reason="error",
+                ),
+            )
+            return "send"
         try:
             unchanged = run.check.result()
         except Exception:

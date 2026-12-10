@@ -875,6 +875,9 @@ class TriggerCheckRunner:
             self._abandoned.add(lifecycle)
             lifecycle.add_done_callback(self._abandoned.discard)
             return _inconclusive(task, "timeout")
+        if lifecycle.cancelled():
+            # Cancelled by something other than this call, so the check did not answer.
+            return _inconclusive(task, "error")
         try:
             return lifecycle.result()
         except Exception:  # noqa: BLE001
@@ -1015,6 +1018,16 @@ async def _run_trigger_check(
     # The owner registration is checked first, as a fire checks it before anything else.
     if await _owner_is_deleted(deps, task):
         return _inconclusive(task, "not_authorized")
+    # Fire steps the check does not take: a proactive task has its own skip, and only the two
+    # supported targets reach the continued-session path.
+    if is_proactive_task(task) or task.execution_target not in (
+        "managed_sandbox",
+        "connected_host",
+    ):
+        return _inconclusive(task, "not_authorized")
+    # The cost cap is written by the fire, and its conflict refusal needs a read the fire avoids.
+    if deps.policy_store is not None and task.max_cost_usd is not None:
+        return _inconclusive(task, "not_authorized")
     # A factory-managed trigger's gate prepares the manager, so only a fire runs it.
     if factory_target(task.prompt) is not None:
         return _inconclusive(task, "not_authorized")
@@ -1030,14 +1043,8 @@ async def _run_trigger_check(
     # The projection lists a bounded number of repositories; more than that is not admitted.
     if f"{MANAGED_REPO_LABEL_KEY}.{CONTINUED_SESSION_MAX_REPOSITORIES - 1}" in conversation.labels:
         return _inconclusive(task, "not_authorized")
-    # The same ownership and session rules a continued fire applies to the session.
-    refusal = await continued_session_problem(
-        task,
-        conversation,
-        host_store=deps.host_store,
-        permission_store=deps.permission_store,
-    )
-    if refusal is not None:
+    # The same admission a continued fire applies before it sends a prompt.
+    if await continued_fire_admission_problem(deps, task, conversation) is not None:
         return _inconclusive(task, "not_authorized")
     if task.execution_target == "managed_sandbox" and conversation.host_id != (
         continued_task_sandbox_host_id(task)
@@ -1769,25 +1776,28 @@ async def _continue_session(
     assert session_id is not None  # guarded by the caller
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
-    problem = await continued_session_problem(
-        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
-    )
-    if problem is not None:
-        reason, error_code = problem
-        _logger.warning("scheduled fire: task %s cannot continue its session: %s", task.id, reason)
-        await recorder.finish(
-            "failed", error=f"{reason}; {_recovery_hint(task)}", error_code=error_code
-        )
+    refusal = await continued_fire_admission_problem(deps, task, conv)
+    if refusal is not None:
+        if refusal.stage == "session":
+            _logger.warning(
+                "scheduled fire: task %s cannot continue its session: %s",
+                task.id,
+                refusal.reason,
+            )
+            await recorder.finish(
+                "failed",
+                error=f"{refusal.reason}; {_recovery_hint(task)}",
+                error_code=refusal.error_code,
+            )
+        else:
+            await recorder.finish(
+                "failed",
+                conversation_id=session_id,
+                error=refusal.reason,
+                error_code=refusal.error_code,
+            )
         return
     assert conv is not None
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-    inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
-    if inherited is not None:
-        reason, error_code = inherited
-        await recorder.finish(
-            "failed", conversation_id=session_id, error=reason, error_code=error_code
-        )
-        return
 
     await recorder.check()
     start_fire_stage("budget_validation", session_id=session_id)
@@ -2029,6 +2039,50 @@ async def continued_session_problem(
         host_store=host_store,
         permission_store=permission_store,
     )
+
+
+@dataclass(frozen=True)
+class ContinuedAdmissionProblem:
+    """A decision that refuses a continued fire before its prompt is sent."""
+
+    stage: Literal["session", "permission"]
+    reason: str
+    error_code: str
+
+
+async def continued_fire_admission_problem(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation | None
+) -> ContinuedAdmissionProblem | None:
+    """Every read-only decision a continued fire makes before it sends a prompt.
+
+    The continued fire and the trigger check both call this, so they admit the same sessions.
+    In order: the session (owner, archived, sub-agent, agent, approval-skipping mode, placement,
+    full context window), then the task's agent spec (one primary-key read) and an inherited
+    agent default that skips approval, for a task that selects no mode (agent cache only).
+
+    Steps the fire takes outside this function, and what the check does about each:
+    - owner registration: the check declines when it is deleted; the fire disables the task;
+    - factory-managed and proactive tasks, and execution targets other than ``managed_sandbox``
+      or ``connected_host``: the check declines;
+    - a connected host's reconnect wait: the check needs a live runner instead;
+    - releasing a deleted or never-started session: the check declines when the session is
+      missing or has no sandbox host;
+    - the cost cap (``_attach_cost_budget``): it writes, and its conflict refusal needs a read of
+      the session's policies that the fire never makes, so the check declines any task with a
+      cap while a policy store is configured;
+    - session sharing (``sync_continued_session``): it changes sharing and never refuses.
+    """
+    problem = await continued_session_problem(
+        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+    )
+    if problem is not None:
+        return ContinuedAdmissionProblem("session", *problem)
+    assert conv is not None  # a missing session is refused by continued_session_problem
+    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
+    if inherited is not None:
+        return ContinuedAdmissionProblem("permission", *inherited)
+    return None
 
 
 # Project admission labels with bounded repository keys; decline the pre-check at the cap
