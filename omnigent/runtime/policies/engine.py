@@ -1125,7 +1125,7 @@ def _filter_writable_labels(
     PromptPolicy), any key in the returned dict that is NOT
     in the list is silently dropped. When ``spec.set_labels``
     is absent or not a list, every key passes through. The web
-    Board's acceptance stamp is always dropped: only a user's
+    Board's acceptance label is always dropped: only a user's
     Accept may write it.
 
     :param set_labels: The label writes the policy returned.

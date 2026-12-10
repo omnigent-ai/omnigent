@@ -18,6 +18,7 @@ import {
   withLabelWrite,
   type Conversation,
   type LabelWriteTombstone,
+  useArchiveConversation,
 } from "./useConversations";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
@@ -28,7 +29,9 @@ vi.mock("@/lib/identity", async (importActual) => ({
 
 const LIST_KEY = ["conversations", "", false, null, "mine"];
 const FOLDER_KEY = ["project-sessions", "Sprint", "updated_at", false];
-const ACCEPTED = { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101" };
+const ACCEPTED = { [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed:9f2c4e1a7b03" };
+// What the card shows until the server answers.
+const OPTIMISTIC = { [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed:pending" };
 
 function row(
   labels: Record<string, string> = {},
@@ -94,7 +97,7 @@ function pinnedLabels(client: QueryClient) {
 
 const failure = (status: number) =>
   new Response(JSON.stringify({ error: { message: "nope" } }), { status });
-const accepted = (stamp = "1700000101", id = "conv_a") =>
+const accepted = (stamp = ACCEPTED[BOARD_ACCEPTED_LABEL_KEY], id = "conv_a") =>
   new Response(JSON.stringify(row({ [BOARD_ACCEPTED_LABEL_KEY]: stamp }, "rev_reviewed", id)), {
     status: 200,
   });
@@ -186,13 +189,13 @@ describe("useSetBoardAccepted", () => {
 
     act(() => result.current.mutate({ row: row(), reviewedRevision: "rev_reviewed" }));
 
-    // Optimistically just past the reviewed time, so the card reads as accepted.
-    const optimistic = { keep: "1", ...ACCEPTED };
+    // Optimistically at the reviewed revision, so the card reads as accepted.
+    const optimistic = { keep: "1", ...OPTIMISTIC };
     await waitFor(() => expect(cachedLabels(client, LIST_KEY)).toEqual(optimistic));
     expect(cachedLabels(client, FOLDER_KEY)).toEqual(optimistic);
     expect(pinnedLabels(client)).toEqual(optimistic);
 
-    const stored = { keep: "1", [BOARD_ACCEPTED_LABEL_KEY]: "1700000105" };
+    const stored = { keep: "1", [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed:5a1e7c0b9d42" };
     respond[0](new Response(JSON.stringify(row(stored)), { status: 200 }));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(cachedLabels(client, LIST_KEY)).toEqual(stored);
@@ -276,7 +279,7 @@ describe("useSetBoardAccepted", () => {
     resolveStale({ conversations: [row()], filterHonored: true });
     await staleRefetch;
 
-    expect(pinnedLabels(client)?.[BOARD_ACCEPTED_LABEL_KEY]).toBe("1700000101");
+    expect(pinnedLabels(client)).toEqual({ keep: "1", ...ACCEPTED });
   });
 
   it("keeps newer same-second activity reopened when the older Accept response lands", async () => {
@@ -305,7 +308,9 @@ describe("useSetBoardAccepted", () => {
     const { result } = renderMutation(client);
 
     act(() => result.current.mutate({ row: row(), reviewedRevision: "rev_reviewed" }));
-    await waitFor(() => expect(cachedLabels(client, LIST_KEY)).toEqual({ keep: "1", ...ACCEPTED }));
+    await waitFor(() =>
+      expect(cachedLabels(client, LIST_KEY)).toEqual({ keep: "1", ...OPTIMISTIC }),
+    );
     expect(cachedRow(client, FOLDER_KEY)).toEqual(newer);
     respond[0](accepted());
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
@@ -344,7 +349,7 @@ describe("useSetBoardAccepted", () => {
 
     act(() => result.current.mutate({ row: second, reviewedRevision: "rev_reviewed" }));
     await waitFor(() => expect(respond).toHaveLength(1));
-    respond.to("conv_b")(accepted("1700000101", "conv_b"));
+    respond.to("conv_b")(accepted(undefined, "conv_b"));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     act(() => result.current.mutate({ row: third, reviewedRevision: "rev_reviewed" }));
     act(() => result.current.mutate({ row: first, reviewedRevision: "rev_reviewed" }));
@@ -360,7 +365,7 @@ describe("useSetBoardAccepted", () => {
     expect(cachedLabels(client, LIST_KEY, "conv_a")).toEqual({ keep: "1" });
     // The settled Accept and the one still in flight both stay accepted.
     expect(cachedLabels(client, LIST_KEY, "conv_b")).toEqual({ keep: "1", ...ACCEPTED });
-    expect(cachedLabels(client, LIST_KEY, "conv_c")).toEqual({ keep: "1", ...ACCEPTED });
+    expect(cachedLabels(client, LIST_KEY, "conv_c")).toEqual({ keep: "1", ...OPTIMISTIC });
     expect(client.getQueryState(PINNED_CONVERSATIONS_KEY)?.isInvalidated).toBe(false);
   });
 
@@ -386,7 +391,7 @@ describe("useSetBoardAccepted", () => {
     );
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
-    expect(seen).not.toContain("1700000101");
+    expect(seen).not.toContain(OPTIMISTIC[BOARD_ACCEPTED_LABEL_KEY]);
     expect(cachedLabels(client, LIST_KEY)?.[BOARD_ACCEPTED_LABEL_KEY]).toBe("");
     expect(showToast).not.toHaveBeenCalled();
   });
@@ -407,6 +412,73 @@ describe("useSetBoardAccepted", () => {
     // A refusal stored nothing, so nothing refetches.
     expect(invalidated(client)).toEqual([]);
   });
+
+  it("rolls back an Accept a server without Board review stored unchecked", async () => {
+    // A new server listed the revision; an old one stores it as a plain label.
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      new Response(JSON.stringify(row({ [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed" })), {
+        status: 200,
+      }),
+    );
+    const client = seededClient(row());
+    const { result } = renderMutation(client);
+
+    act(() => result.current.mutate({ row: row(), reviewedRevision: "rev_reviewed" }));
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(cachedLabels(client, LIST_KEY)).toEqual({ keep: "1" });
+    expect(cachedLabels(client, FOLDER_KEY)).toEqual({ keep: "1" });
+    expect(pinnedLabels(client)).toEqual({ keep: "1" });
+    expect(boardColumn(cachedRow(client, LIST_KEY)!)).toBe("needs_review");
+    expect(showToast).toHaveBeenCalledWith("This server can't accept Board reviews yet.");
+    // Even once a list shows the raw value, the card is not accepted.
+    deliver(client, row({ [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed" }));
+    expect(boardColumn(cachedRow(client, LIST_KEY)!)).toBe("needs_review");
+  });
+
+  it.each([
+    ["Accept", {}, "rev_reviewed", ACCEPTED[BOARD_ACCEPTED_LABEL_KEY], "done"],
+    ["Reopen", ACCEPTED, null, ":5a1e7c0b9d42", "needs_review"],
+  ] as const)(
+    "keeps a landed %s when another session's archive fails",
+    async (_action, labels, reviewedRevision, stored, column) => {
+      const respond = deferredResponses();
+      const reviewed = row(labels);
+      const other = row({}, "rev_reviewed", "conv_b");
+      const client = seededClient(reviewed);
+      client.setQueryData(LIST_KEY, pages(reviewed, other));
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(
+        () => ({ archive: useArchiveConversation(), board: useSetBoardAccepted() }),
+        { wrapper },
+      );
+
+      // The archive snapshots the lists before the Board write.
+      act(() => result.current.archive.mutate({ id: "conv_b", archived: true }));
+      await waitFor(() => expect(respond).toHaveLength(1));
+      act(() => result.current.board.mutate({ row: reviewed, reviewedRevision }));
+      await waitFor(() => expect(respond).toHaveLength(2));
+      respond.to("conv_a")(
+        new Response(JSON.stringify(row({ [BOARD_ACCEPTED_LABEL_KEY]: stored })), {
+          status: 200,
+        }),
+      );
+      await waitFor(() => expect(result.current.board.isSuccess).toBe(true));
+      respond.to("conv_b")(failure(500));
+      await waitFor(() => expect(result.current.archive.isError).toBe(true));
+
+      const landed = { keep: "1", [BOARD_ACCEPTED_LABEL_KEY]: stored };
+      expect(cachedLabels(client, LIST_KEY)).toEqual(landed);
+      expect(cachedLabels(client, FOLDER_KEY)).toEqual(landed);
+      expect(pinnedLabels(client)).toEqual(landed);
+      expect(boardColumn(cachedRow(client, LIST_KEY)!)).toBe(column);
+      // The failed archive puts its own row back.
+      expect(cachedRow(client, LIST_KEY, "conv_b")).toMatchObject({ id: "conv_b" });
+      expect(cachedRow(client, LIST_KEY, "conv_b")?.archived).toBeFalsy();
+    },
+  );
 
   it("leaves newer activity alone when a Reopen fails after it streamed in", async () => {
     const respond = deferredResponses();
@@ -479,7 +551,7 @@ describe("useSetBoardAccepted", () => {
     try {
       // The server never repeats a value, so another tab's Reopen differs from the earlier one.
       const reopened = row({ [BOARD_ACCEPTED_LABEL_KEY]: ":earlier" });
-      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:mine" };
+      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed:mine" };
       const reopenedElsewhere = row({ [BOARD_ACCEPTED_LABEL_KEY]: ":elsewhere" });
       let listed = reopened;
       let detail = row(mine);
@@ -527,7 +599,7 @@ describe("useSetBoardAccepted", () => {
   it("skips expiry's read-back once a newer write owns the label", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:mine" };
+      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed:mine" };
       const respond = deferredResponses();
       const client = seededClient(row());
       const { result } = renderMutation(client);
@@ -558,7 +630,7 @@ describe("useSetBoardAccepted", () => {
   it("drops expiry's read-back when a newer write starts while it loads", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:mine" };
+      const mine = { [BOARD_ACCEPTED_LABEL_KEY]: "rev_reviewed:mine" };
       let readBack: (response: Response) => void = () => {};
       vi.mocked(authenticatedFetch).mockImplementation(async (url, init) => {
         if (init?.method === "PATCH")
@@ -634,7 +706,7 @@ describe("withLabelWrite", () => {
   const entry: LabelWriteTombstone = {
     key: BOARD_ACCEPTED_LABEL_KEY,
     before: undefined,
-    value: "1700000101",
+    value: ACCEPTED[BOARD_ACCEPTED_LABEL_KEY],
     boardRevision: "rev_reviewed",
     updatedAt: 1_700_000_100,
   };
@@ -663,7 +735,7 @@ describe("withLabelWrite", () => {
     vi.useFakeTimers();
     try {
       const onExpire = vi.fn();
-      const superseded = { ...entry, value: "1700000101:superseded" };
+      const superseded = { ...entry, value: "rev_reviewed:superseded" };
       markLabelWrite("conv_a", superseded);
       expireLabelWrite("conv_a", superseded, onExpire);
       markLabelWrite("conv_a", entry);

@@ -1311,7 +1311,7 @@ export function useRenameConversation() {
 /**
  * Snapshot of every cache an optimistic archive overlays — the flat lists,
  * the project folders, and the pinned backfill — captured before the overlay
- * so a failed archive rolls back to exactly this state. Mirrors delete's
+ * so a failed archive puts its sessions' rows back as they were. Mirrors delete's
  * `DeletedListsSnapshot`: restoring the snapshot rather than refetching keeps
  * the rollback off the search-indexed list fetch, which lags the write and
  * would otherwise resurrect a row that DID archive (a bulk partial failure).
@@ -1342,9 +1342,64 @@ function snapshotArchiveLists(
   };
 }
 
-function restoreArchiveLists(queryClient: QueryClient, snapshot: ArchiveListsSnapshot): void {
-  for (const [key, data] of snapshot.lists) queryClient.setQueryData(key, data);
-  queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, snapshot.pinned);
+/**
+ * Snapshot rows with every other session's row as the cache now has it, so a
+ * rollback can't revert newer writes to, or removals of, sessions it didn't
+ * touch. Rolled-back rows keep their in-flight label writes.
+ */
+function keepOtherSessionsCurrent(
+  snapshotRows: Conversation[],
+  currentRows: Conversation[] | undefined,
+  rolledBack: ReadonlySet<string>,
+): Conversation[] {
+  if (currentRows === undefined) return snapshotRows.map((row) => withLabelWrite(row));
+  const current = new Map(currentRows.map((row) => [row.id, row]));
+  return snapshotRows.flatMap((row) => {
+    if (rolledBack.has(row.id)) return [withLabelWrite(row)];
+    const kept = current.get(row.id);
+    return kept ? [kept] : [];
+  });
+}
+
+/** Put back the snapshotted lists for the `rolledBack` sessions. */
+function restoreSnapshotLists(
+  queryClient: QueryClient,
+  snapshot: ArchiveListsSnapshot,
+  rolledBack: ReadonlySet<string>,
+): void {
+  for (const [key, data] of snapshot.lists) {
+    const currentRows = queryClient
+      .getQueryData<ConversationsInfiniteData>(key)
+      ?.pages.flatMap((page) => page.data);
+    queryClient.setQueryData(
+      key,
+      data && {
+        ...data,
+        pages: data.pages.map((page) => ({
+          ...page,
+          data: keepOtherSessionsCurrent(page.data, currentRows, rolledBack),
+        })),
+      },
+    );
+  }
+  const pinned = snapshot.pinned;
+  const currentPinned =
+    queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)?.conversations;
+  queryClient.setQueryData(
+    PINNED_CONVERSATIONS_KEY,
+    pinned && {
+      ...pinned,
+      conversations: keepOtherSessionsCurrent(pinned.conversations, currentPinned, rolledBack),
+    },
+  );
+}
+
+function restoreArchiveLists(
+  queryClient: QueryClient,
+  snapshot: ArchiveListsSnapshot,
+  ids: readonly string[],
+): void {
+  restoreSnapshotLists(queryClient, snapshot, new Set(ids));
   for (const [id, row] of snapshot.backfill) restoreOpenSessionRow(queryClient, id, row);
 }
 
@@ -1421,10 +1476,9 @@ export function useArchiveConversation() {
         if (live !== undefined && live !== marked) return;
         unmarkSessionsArchiving([id], context.marked);
       }
-      // Roll back to exactly the pre-archive caches, synchronously — so the
-      // row (and any dropped pin) returns at once, rather than waiting on a
-      // search-indexed refetch that lags the write.
-      if (context?.snapshot) restoreArchiveLists(queryClient, context.snapshot);
+      // Put the row (and any dropped pin) back synchronously, rather than
+      // waiting on a search-indexed refetch that lags the write.
+      if (context?.snapshot) restoreArchiveLists(queryClient, context.snapshot, [id]);
       reapplyLiveSessionTombstones(queryClient);
       showToast(
         archived
@@ -1528,8 +1582,8 @@ async function paintConversationsDeleted(
 /**
  * Put optimistically-removed rows back after a failed delete.
  *
- * Restores the snapshot wholesale (the same rollback shape
- * `useMoveToProject` uses) rather than re-deriving positions, then
+ * Restores the failed rows from the snapshot rather than re-deriving
+ * positions, keeping other sessions as the cache now has them, then
  * re-splices whatever DID delete — a bulk delete can fail for only part
  * of its selection. The lists are invalidated afterwards so the server
  * reconciles the window the snapshot froze over.
@@ -1547,8 +1601,7 @@ function restoreDeletedConversations(
 ): void {
   unmarkSessionsDeleting(failedIds);
   if (snapshot) {
-    for (const [key, data] of snapshot.lists) queryClient.setQueryData(key, data);
-    queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, snapshot.pinned);
+    restoreSnapshotLists(queryClient, snapshot, new Set([...failedIds, ...deletedIds]));
     if (deletedIds.length > 0) removeConversationsFromLists(queryClient, new Set(deletedIds));
   }
   void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -1800,7 +1853,7 @@ export function useBulkArchiveConversations() {
         unmarkSessionsArchiving(failed, context.marked);
         expireSessionsArchiving(context.marked, succeeded);
       }
-      restoreArchiveLists(queryClient, context.snapshot);
+      restoreArchiveLists(queryClient, context.snapshot, ids);
       if (!archived) {
         for (const id of succeeded) overlayArchivedIntoCaches(queryClient, id, false);
       }

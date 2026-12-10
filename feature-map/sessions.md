@@ -637,8 +637,9 @@ the header menu), and each place is a separate entry point.
   **Board** shows the viewer's own loaded sessions as cards in **Running**,
   **Needs you** (approvals, terminal prompts, failed turns), **Needs review**
   and **Done** columns, each card linking to its session. **Accept** moves an
-  idle or failed session to Done; **Reopen** moves it back. New session activity
-  after acceptance also moves it out of Done. Shared sessions are not shown.
+  idle or failed session to Done, but not while background work still runs;
+  **Reopen** moves it back. New session activity after acceptance also moves it
+  out of Done. Shared sessions are not shown.
   Empty, loading and **Load more sessions** states mirror the Inbox.
 - `session-overview`: behind the `session_overview` release flag (off by
   default), the desktop chat header shows the session cost as a `$x.xx` chip
@@ -1539,12 +1540,12 @@ feature overrides cannot enable unavailable ticket routes.
   acceptance check, which refuses a review whose `board_revision` the session
   has moved past, has unit coverage in `tests/server/test_session_board.py`;
   through the route,
-  `tests/server/routes/test_sessions_crud.py::test_patch_board_acceptance_stores_a_stamp_and_keeps_activity_time`,
+  `tests/server/routes/test_sessions_crud.py::test_patch_board_acceptance_stores_the_revision_and_keeps_activity_time`,
   `tests/server/routes/test_sessions_crud.py::test_activity_after_board_acceptance_reopens_it`,
   `tests/server/routes/test_sessions_crud.py::test_board_acceptance_of_a_stale_review_is_refused`
   and
   `tests/server/routes/test_sessions_crud.py::test_new_session_starts_without_a_seeded_board_acceptance`
-  cover the stored stamp, activity after Accept, the 409 and creation seeding;
+  cover the stored revision, activity after Accept, the 409 and creation seeding;
   `tests/server/routes/test_sessions_crud.py::test_native_clear_replacement_keeps_creating_surface`
   covers a native `/clear` replacement of an accepted or reopened session. The
   store's locked accept and the activity writers that drop it, including an
@@ -1552,7 +1553,11 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/stores/test_conversation_store.py::test_delayed_activity_writer_reopens_the_board_acceptance`
   and its neighbours;
   `tests/stores/test_conversation_store.py::test_same_second_output_after_review_blocks_accept`
-  covers output committed after review within the reviewed second.
+  covers output committed after review within the reviewed second;
+  `tests/stores/test_conversation_store.py::test_same_second_output_from_a_writer_without_board_hooks_stales_the_acceptance`
+  covers a writer without the reopen hook, and
+  `tests/stores/test_conversation_store.py::test_non_activity_append_keeps_the_board_acceptance`
+  a terminal event after Accept.
   To check manually, enable `session_board` on the isolated server, run one
   session to idle, open **Board**, and confirm the card sits in Needs review.
   Choose **Accept**: it moves to Done and stays there after a reload. Send the
@@ -2305,11 +2310,13 @@ its discoverability.
 - Sandbox expiry and explicit whole-host destruction remain separate from
   deleting one session. Shared compute means a shared filesystem, not history.
 
-- The Board's Done column needs the acceptance label to be present and newer
-  than the session's `updated_at`. **Accept** sends the card's `board_revision`
+- The Board's Done column needs the acceptance label to store the session's
+  current `board_revision`, and no work, including background work behind a
+  failed turn, still running. **Accept** sends the card's `board_revision`
   and is refused with a message if the session changed after the card was
   shown, including output in the same second. A server that sends no revision
-  offers no **Accept**. Errored activity the sidebar flags lands in Needs you.
+  offers no **Accept**, and one that stores the sent revision unchecked is
+  reported as unable to accept. Errored activity the sidebar flags lands in Needs you.
   Every write that advances `updated_at` stores a reopened value, and new
   sessions, forks and native `/clear` replacements start unaccepted, so new
   output, renaming, or changing a session's model, effort or harness moves an

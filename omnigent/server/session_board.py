@@ -1,17 +1,14 @@
 """Server-owned acceptance for the web session Board.
 
-The Board treats a session as accepted while its acceptance label carries a
-stamp newer than the session's ``updated_at``. Every write stores a fresh
-:func:`~omnigent.stores.conversation_store.board_acceptance_value`, so a
-client can tell a lagging read of a label from a later write. The client sends the
+The client sends the
 :func:`~omnigent.stores.conversation_store.board_revision` it reviewed (from
-the session list); the store writes the label only if that revision is still
-current, under the conversation's write lock. Every store write that later
-advances ``updated_at`` reopens the label in its own transaction, so later
-activity reopens the work whatever timestamp its writer sampled. Accepting needs
-``session_board`` on for the viewer, and activity reopens only while it may be on
-for anyone. An acceptance left while it was off still reads as reopened once
-``updated_at`` reaches its stamp, except for activity in the accepted second.
+the session list); the store checks it is still current under the
+conversation's write lock and stores it in a fresh
+:func:`~omnigent.stores.conversation_store.board_acceptance_value`. The Board
+shows work as accepted only while that stored revision equals the session's
+current ``board_revision``, so any later write reopens it, even one by a server
+that predates the Board. Activity writers also store a reopen value while
+``session_board`` may be on for anyone; accepting needs it on for the viewer.
 """
 
 from __future__ import annotations
@@ -96,8 +93,8 @@ async def write_board_acceptance(
             {BOARD_ACCEPTED_LABEL_KEY: board_acceptance_value(None)},
         )
         return
-    stamp = await asyncio.to_thread(
+    stored = await asyncio.to_thread(
         conversation_store.accept_board_review, session_id, acceptance.reviewed_revision
     )
-    if stamp is None:
+    if stored is None:
         raise OmnigentError(_CHANGED_MESSAGE, code=ErrorCode.CONFLICT)

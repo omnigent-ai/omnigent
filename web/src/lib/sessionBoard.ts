@@ -3,15 +3,15 @@
 // are unit-testable on their own.
 
 import type { Conversation } from "@/hooks/useConversations";
-import { getSessionState, type SessionState } from "@/hooks/useSessionState";
+import { getSessionState, isSessionWorking, type SessionState } from "@/hooks/useSessionState";
 import { latestErrorFromLabels } from "@/lib/sessionError";
 
 /**
  * Session label recording the user's acceptance of a session's work. The client
- * sends the `board_revision` it reviewed; the server stores `<stamp>:<write id>`,
- * the stamp one second past `updated_at`, if that revision is still current. A
- * reopen, and every later write that advances `updated_at`, stores a stampless
- * `:<write id>`. No two writes store the same value.
+ * sends the `board_revision` it reviewed; the server stores
+ * `<revision>:<write id>` if that revision is still current. The work stays
+ * accepted only while the stored revision is the row's `board_revision`. A
+ * reopen stores `:<write id>`. No two writes store the same value.
  */
 export const BOARD_ACCEPTED_LABEL_KEY = "omnigent.board.accepted";
 
@@ -33,20 +33,19 @@ export const BOARD_COLUMNS: readonly BoardColumn[] = [
 ];
 
 /**
- * The server's acceptance stamp, or null when the session was never accepted or
- * was reopened. Values without a write id are a bare stamp, or empty.
+ * The `board_revision` the stored acceptance covers, or null when the session
+ * was never accepted or was reopened. A value without a write id was not stored
+ * by an Accept, e.g. a raw revision a server without the Board kept as-is.
  */
-export function boardAcceptedAt(row: Pick<Conversation, "labels">): number | null {
-  const stamp = row.labels?.[BOARD_ACCEPTED_LABEL_KEY]?.split(":")[0];
-  if (!stamp) return null;
-  const value = Number(stamp);
-  return Number.isFinite(value) ? value : null;
+export function boardAcceptedRevision(row: Pick<Conversation, "labels">): string | null {
+  const [revision, writeId] = row.labels?.[BOARD_ACCEPTED_LABEL_KEY]?.split(":") ?? [];
+  return revision && writeId ? revision : null;
 }
 
-/** Whether the user accepted the session and nothing has happened since. */
-export function isBoardAccepted(row: Pick<Conversation, "labels" | "updated_at">): boolean {
-  const acceptedAt = boardAcceptedAt(row);
-  return acceptedAt !== null && acceptedAt > row.updated_at;
+/** Whether the user accepted the session's current revision. */
+export function isBoardAccepted(row: Pick<Conversation, "labels" | "board_revision">): boolean {
+  const revision = boardAcceptedRevision(row);
+  return revision !== null && revision === row.board_revision;
 }
 
 /**
@@ -59,21 +58,22 @@ export function boardSessionState(row: Conversation): SessionState | null {
 
 /**
  * The column a session belongs in. Waiting on the user and running work win
- * over acceptance; a failed turn, errored activity or a disconnected host needs
- * the user until it is accepted; any other idle session needs review until the
- * user accepts it.
+ * over acceptance, and work still running, even behind a failure, is never
+ * Done; a failed turn, errored activity or a disconnected host needs the user
+ * until it is accepted; any other idle session needs review until accepted.
  */
 export function boardColumn(row: Conversation): BoardColumnId {
   const state = boardSessionState(row);
   if (state?.kind === "awaiting") return "needs_you";
   if (state?.kind === "running") return "running";
-  if (isBoardAccepted(row)) return "done";
+  if (isBoardAccepted(row) && !isSessionWorking(row)) return "done";
   if (state?.kind === "error" || state?.kind === "disconnected") return "needs_you";
   return "needs_review";
 }
 
-/** Whether a card offers Accept: the session is idle and not already accepted. */
+/** Whether a card offers Accept: nothing is running and it is not already accepted. */
 export function canAcceptOnBoard(row: Conversation): boolean {
+  if (isSessionWorking(row)) return false;
   const column = boardColumn(row);
   return (
     column === "needs_review" ||

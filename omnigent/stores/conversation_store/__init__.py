@@ -161,27 +161,28 @@ MUTED_LABEL_KEY = "omnigent.muted"
 BOARD_ACCEPTED_LABEL_KEY = "omnigent.board.accepted"
 
 
-def board_acceptance_value(stamp: int | None) -> str:
+def board_acceptance_value(revision: str | None) -> str:
     """
-    Build a fresh acceptance label value: ``"<stamp>:<write id>"``, or
+    Build a fresh acceptance label value: ``"<revision>:<write id>"``, or
     ``":<write id>"`` for reopened work.
 
-    The random write id keeps any two writes from storing the same value, so a
-    client can tell a lagging read of the label it replaced from a later write.
+    The work stays accepted while the stored revision is the session's current
+    :func:`board_revision`, so a later write by any server reopens it. The random
+    write id keeps any two writes from storing the same value, and marks a value
+    this protocol wrote rather than a raw label a server without it stored.
 
-    :param stamp: One second past the accepted ``updated_at``, or ``None`` to reopen.
-    :returns: e.g. ``"1700000101:9f2c4e1a7b03"`` or ``":9f2c4e1a7b03"``.
+    :param revision: The accepted :func:`board_revision`, or ``None`` to reopen.
+    :returns: e.g. ``"3f2a9c0d81b4e6f7:9f2c4e1a7b03"`` or ``":9f2c4e1a7b03"``.
     """
-    return f"{'' if stamp is None else stamp}:{secrets.token_hex(6)}"
+    return f"{revision or ''}:{secrets.token_hex(6)}"
 
 
 def is_board_acceptance_value(value: str | None) -> bool:
     """
     Whether an acceptance label value records an acceptance rather than a reopen.
 
-    :param value: The stored label value, or ``None`` when absent. Values written
-        before write ids existed are a bare stamp or ``""``.
-    :returns: ``True`` when the value carries a stamp.
+    :param value: The stored label value, or ``None`` when absent.
+    :returns: ``True`` when the value carries a revision.
     """
     return value is not None and value != "" and not value.startswith(":")
 
@@ -198,7 +199,8 @@ def board_revision(conversation: Conversation) -> str:
     replacement (which reuses its position) are therefore not distinguished
     within a second, though both still drop an existing acceptance. Marker
     appends advance ``item_revision`` without counting as activity, which can
-    make a review stale without new output.
+    make a review stale without new output; a store moves an existing
+    acceptance to the new revision instead (servers without the Board don't).
 
     :param conversation: The session row.
     :returns: A short hex digest, e.g. ``"3f2a9c0d81b4e6f7"``.
@@ -1734,14 +1736,13 @@ class ConversationStore(ABC):
 
         :param conversation_id: The session being accepted, e.g. ``"conv_abc123"``.
         :param reviewed_revision: The :func:`board_revision` the user reviewed.
-        :returns: The stored :func:`board_acceptance_value`, stamped one second
-            past the reviewed ``updated_at``, or ``None`` when the session is
-            missing or changed since review.
+        :returns: The stored :func:`board_acceptance_value` of the reviewed
+            revision, or ``None`` when the session is missing or changed since review.
         """
         conversation = self.get_conversation(conversation_id)
         if conversation is None or board_revision(conversation) != reviewed_revision:
             return None
-        value = board_acceptance_value(conversation.updated_at + 1)
+        value = board_acceptance_value(reviewed_revision)
         self.set_labels(conversation_id, {BOARD_ACCEPTED_LABEL_KEY: value})
         return value
 

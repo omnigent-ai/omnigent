@@ -1605,13 +1605,13 @@ async def _listed_session(client: httpx.AsyncClient, session_id: str) -> dict:
 
 
 @pytest.mark.usefixtures("board_on")
-async def test_patch_board_acceptance_stores_a_stamp_and_keeps_activity_time(
+async def test_patch_board_acceptance_stores_the_revision_and_keeps_activity_time(
     client: httpx.AsyncClient,
     session_id: str,
     db_uri: str,
 ) -> None:
     """The web Board sends the listed ``board_revision`` it reviewed; the server
-    stores a stamp one second past ``updated_at`` in ``omnigent.board.accepted``.
+    stores that revision with a write id in ``omnigent.board.accepted``.
     Writing or clearing that label must not count as session activity."""
     from sqlalchemy import update
 
@@ -1634,13 +1634,14 @@ async def test_patch_board_acceptance_stores_a_stamp_and_keeps_activity_time(
     )
     assert resp.status_code == 200, resp.text
     accepted = resp.json()["labels"]["omnigent.board.accepted"]
-    assert accepted.startswith(f"{reviewed_at + 1}:")
+    assert accepted.startswith(f"{reviewed['board_revision']}:")
+    assert accepted != reviewed["board_revision"]
     row = await _listed_session(client, session_id)
     assert row["labels"]["omnigent.board.accepted"] == accepted
     assert row["updated_at"] == reviewed_at
     assert row["board_revision"] == reviewed["board_revision"]
 
-    # Reopening stores a stampless value without bumping the activity time either.
+    # Reopening stores a revisionless value without bumping the activity time either.
     resp = await client.patch(
         f"/v1/sessions/{session_id}",
         json={"labels": {"omnigent.board.accepted": ""}},

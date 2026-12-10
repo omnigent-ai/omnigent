@@ -136,7 +136,7 @@ describe("BoardPage", () => {
       conversation({
         id: "conv_done",
         title: "Shipped",
-        labels: { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101" },
+        labels: { [BOARD_ACCEPTED_LABEL_KEY]: "rev_review:3f9a0c1d2e4b" },
       }),
       conversation({ id: "conv_shared", title: "Someone else's", permission_level: 2 }),
     ]);
@@ -185,7 +185,10 @@ describe("BoardPage", () => {
 
   it("reopens an accepted session by clearing its acceptance", async () => {
     mockRows([
-      conversation({ title: "Shipped", labels: { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101" } }),
+      conversation({
+        title: "Shipped",
+        labels: { [BOARD_ACCEPTED_LABEL_KEY]: "rev_review:3f9a0c1d2e4b" },
+      }),
     ]);
     renderPage();
 
@@ -236,7 +239,7 @@ describe("BoardPage", () => {
     expect(column("needs_review").getByRole("button", { name: "Accept Other" })).toBeEnabled();
     respond(
       new Response(
-        JSON.stringify(conversation({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101:a" } })),
+        JSON.stringify(conversation({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "rev_review:a" } })),
         { status: 200 },
       ),
     );
@@ -250,7 +253,7 @@ describe("BoardPage", () => {
       conversation({
         title: "Broke, accepted",
         status: "failed",
-        labels: { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101" },
+        labels: { [BOARD_ACCEPTED_LABEL_KEY]: "rev_review:3f9a0c1d2e4b" },
       }),
     ]);
     renderPage();

@@ -764,7 +764,13 @@ def _reopen_board_acceptance(session: Session, conversation_id: str) -> None:
     :param session: The activity write's session.
     :param conversation_id: The session whose activity is being written.
     """
-    stored = session.scalar(
+    if is_board_acceptance_value(_locked_board_acceptance(session, conversation_id)):
+        _write_board_acceptance(session, conversation_id, None)
+
+
+def _locked_board_acceptance(session: Session, conversation_id: str) -> str | None:
+    """Read a session's Board acceptance label, locking it for this write."""
+    return session.scalar(
         select(SqlConversationLabel.value)
         .where(
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -774,13 +780,36 @@ def _reopen_board_acceptance(session: Session, conversation_id: str) -> None:
         .limit(1)
         .with_for_update()
     )
-    if is_board_acceptance_value(stored):
-        _upsert_prepared_labels(
-            session,
-            conversation_id,
-            _prepare_label_updates({BOARD_ACCEPTED_LABEL_KEY: board_acceptance_value(None)}),
-            now_epoch(),
-        )
+
+
+def _write_board_acceptance(session: Session, conversation_id: str, revision: str | None) -> None:
+    """Store a fresh acceptance of ``revision``, or a reopen when it is ``None``."""
+    _upsert_prepared_labels(
+        session,
+        conversation_id,
+        _prepare_label_updates({BOARD_ACCEPTED_LABEL_KEY: board_acceptance_value(revision)}),
+        now_epoch(),
+    )
+
+
+def _carry_board_acceptance(session: Session, row: SqlConversation, next_position: int) -> None:
+    """
+    Advance ``row`` to ``next_position``, keeping accepted Board work accepted.
+
+    An append of items that are not activity (e.g. a terminal resource event)
+    changes the item counter, and so the ``board_revision``, without new output;
+    an acceptance of the revision before it moves to the revision after it.
+
+    :param session: The append's session, holding the conversation's lock.
+    :param row: The conversation row, at its pre-append counter.
+    :param next_position: The counter after the append.
+    """
+    before = board_revision(_to_conversation(row))
+    row.next_position = next_position
+    # Only a value an Accept wrote, never a raw label a server without the Board kept.
+    revision, _, write_id = (_locked_board_acceptance(session, row.id) or "").partition(":")
+    if revision and write_id and revision == before:
+        _write_board_acceptance(session, row.id, board_revision(_to_conversation(row)))
 
 
 def _fetch_labels(
@@ -4373,6 +4402,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
             if conv_row is not None:
+                if (
+                    not has_new_conversation_activity
+                    and next_pos != conv_row.next_position
+                    and self.board_acceptance_enabled()
+                ):
+                    _carry_board_acceptance(session, conv_row, next_pos)
                 conv_row.next_position = next_pos
 
             return persisted
@@ -4592,7 +4627,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
             if row is None or board_revision(_to_conversation(row)) != reviewed_revision:
                 return None
-            value = board_acceptance_value(row.updated_at + 1)
+            value = board_acceptance_value(reviewed_revision)
             _upsert_prepared_labels(
                 session,
                 conversation_id,

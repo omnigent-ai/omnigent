@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   BOARD_ACCEPTED_LABEL_KEY,
-  boardAcceptedAt,
+  boardAcceptedRevision,
   boardColumn,
   canAcceptOnBoard,
   groupBoardColumns,
@@ -19,46 +19,49 @@ function row(overrides: Partial<Conversation> = {}): Conversation {
     labels: {},
     permission_level: null,
     status: "idle",
+    board_revision: "rev_current",
     ...overrides,
   };
 }
 
-const accepted = (at: number) => ({ [BOARD_ACCEPTED_LABEL_KEY]: `${at}:3f9a0c1d2e4b` });
+const accepted = (revision = "rev_current") => ({
+  [BOARD_ACCEPTED_LABEL_KEY]: `${revision}:3f9a0c1d2e4b`,
+});
 
-describe("boardAcceptedAt", () => {
-  it("reads the accepted timestamp and ignores reopened or malformed values", () => {
-    expect(boardAcceptedAt(row({ labels: accepted(1_700_000_101) }))).toBe(1_700_000_101);
-    expect(boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "" } }))).toBeNull();
+describe("boardAcceptedRevision", () => {
+  it("reads the accepted revision and ignores reopened or unchecked values", () => {
+    expect(boardAcceptedRevision(row({ labels: accepted("rev_a") }))).toBe("rev_a");
+    expect(boardAcceptedRevision(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "" } }))).toBeNull();
     expect(
-      boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: ":3f9a0c1d2e4b" } })),
+      boardAcceptedRevision(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: ":3f9a0c1d2e4b" } })),
     ).toBeNull();
-    // A value stored before write ids is a bare stamp.
-    expect(boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "1700000101" } }))).toBe(
-      1_700_000_101,
-    );
-    expect(boardAcceptedAt(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "soon" } }))).toBeNull();
-    expect(boardAcceptedAt(row())).toBeNull();
+    // A server without Board review stores the sent revision as-is, unchecked.
+    expect(
+      boardAcceptedRevision(row({ labels: { [BOARD_ACCEPTED_LABEL_KEY]: "rev_current" } })),
+    ).toBeNull();
+    expect(boardAcceptedRevision(row())).toBeNull();
   });
 });
 
 describe("isBoardAccepted", () => {
-  it("holds until the session changes after acceptance", () => {
-    expect(isBoardAccepted(row({ labels: accepted(1_700_000_101) }))).toBe(true);
-    expect(isBoardAccepted(row({ labels: accepted(1_700_000_099) }))).toBe(false);
+  it("holds only while the session is at the accepted revision", () => {
+    expect(isBoardAccepted(row({ labels: accepted() }))).toBe(true);
+    expect(isBoardAccepted(row({ labels: accepted("rev_older") }))).toBe(false);
+    // A server without revisions can't show the accepted state is still current.
+    expect(isBoardAccepted(row({ labels: accepted(), board_revision: undefined }))).toBe(false);
   });
 
-  it("reopens on activity within the second the server stamped the acceptance", () => {
-    // The server stamps a second after the reviewed activity; a write landing
-    // in that same second gives updated_at equal to the stamp.
-    expect(
-      isBoardAccepted(row({ updated_at: 1_700_000_101, labels: accepted(1_700_000_101) })),
-    ).toBe(false);
+  it("reopens on same-second activity from a writer that left the label alone", () => {
+    // The writer kept updated_at but advanced the revision.
+    const reviewed = row({ labels: accepted("rev_reviewed"), board_revision: "rev_reviewed" });
+    expect(isBoardAccepted(reviewed)).toBe(true);
+    expect(isBoardAccepted({ ...reviewed, board_revision: "rev_after_output" })).toBe(false);
   });
 });
 
 describe("boardColumn", () => {
   it("puts pending approvals and terminal prompts in Needs you, even when accepted", () => {
-    const labels = accepted(1_700_000_101);
+    const labels = accepted();
     expect(boardColumn(row({ status: "running", pending_elicitations_count: 1, labels }))).toBe(
       "needs_you",
     );
@@ -74,9 +77,9 @@ describe("boardColumn", () => {
 
   it("keeps idle work in Needs review until it is accepted", () => {
     expect(boardColumn(row())).toBe("needs_review");
-    expect(boardColumn(row({ labels: accepted(1_700_000_101) }))).toBe("done");
+    expect(boardColumn(row({ labels: accepted() }))).toBe("done");
     // New activity after acceptance reopens the review.
-    expect(boardColumn(row({ labels: accepted(1_700_000_050) }))).toBe("needs_review");
+    expect(boardColumn(row({ labels: accepted("rev_older") }))).toBe("needs_review");
   });
 
   it("asks for attention on a failed turn until the user accepts it", () => {
@@ -85,10 +88,29 @@ describe("boardColumn", () => {
     const errored = { "omnigent.latest_activity_error": "error" };
     expect(boardColumn(row({ status: "idle", labels: errored }))).toBe("needs_you");
     expect(canAcceptOnBoard(row({ status: "idle", labels: errored }))).toBe(true);
-    expect(
-      boardColumn(row({ status: "idle", labels: { ...errored, ...accepted(1_700_000_101) } })),
-    ).toBe("done");
-    expect(boardColumn(row({ status: "failed", labels: accepted(1_700_000_101) }))).toBe("done");
+    expect(boardColumn(row({ status: "idle", labels: { ...errored, ...accepted() } }))).toBe(
+      "done",
+    );
+    expect(boardColumn(row({ status: "failed", labels: accepted() }))).toBe("done");
+  });
+
+  it("keeps a failure with background work still running out of Done", () => {
+    const errored = { "omnigent.latest_activity_error": "error" };
+    for (const failure of [
+      { status: "failed" as const, labels: {} },
+      { status: "idle" as const, labels: errored },
+    ]) {
+      const working = row({ ...failure, background_work_running: true });
+      expect(boardColumn(working)).toBe("needs_you");
+      expect(canAcceptOnBoard(working)).toBe(false);
+      const acceptedWhileWorking = row({
+        ...failure,
+        background_work_running: true,
+        labels: { ...failure.labels, ...accepted() },
+      });
+      expect(boardColumn(acceptedWhileWorking)).toBe("needs_you");
+      expect(canAcceptOnBoard(acceptedWhileWorking)).toBe(false);
+    }
   });
 });
 
@@ -108,7 +130,7 @@ describe("canAcceptOnBoard", () => {
     expect(canAcceptOnBoard(row({ status: "failed" }))).toBe(true);
     expect(canAcceptOnBoard(row({ status: "running" }))).toBe(false);
     expect(canAcceptOnBoard(row({ pending_elicitations_count: 2 }))).toBe(false);
-    expect(canAcceptOnBoard(row({ labels: accepted(1_700_000_101) }))).toBe(false);
+    expect(canAcceptOnBoard(row({ labels: accepted() }))).toBe(false);
   });
 });
 

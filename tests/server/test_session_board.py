@@ -31,14 +31,14 @@ def _conversation(**overrides: object) -> Conversation:
 
 
 class _Store:
-    def __init__(self, stamp: str | None = "1") -> None:
-        self.stamp = stamp
+    def __init__(self, stored: str | None = "rev:9f2c4e1a7b03") -> None:
+        self.stored = stored
         self.accepted: list[tuple[str, str]] = []
         self.labels: list[dict[str, str]] = []
 
     def accept_board_review(self, conversation_id: str, reviewed: str) -> str | None:
         self.accepted.append((conversation_id, reviewed))
-        return self.stamp
+        return self.stored
 
     def set_labels(self, conversation_id: str, updates: dict[str, str]) -> None:
         self.labels.append(updates)
@@ -58,13 +58,13 @@ def test_revision_tells_apart_writes_that_share_a_second() -> None:
 
 
 async def test_write_refuses_when_the_session_changed_after_review() -> None:
-    store = _Store(stamp=None)
+    store = _Store(stored=None)
     with pytest.raises(OmnigentError) as raised:
         await write_board_acceptance(store, "conv_a", BoardAcceptance("rev"))  # type: ignore[arg-type]
     assert raised.value.code == ErrorCode.CONFLICT
 
 
-async def test_reopen_stores_a_fresh_stampless_value() -> None:
+async def test_reopen_stores_a_fresh_revisionless_value() -> None:
     store = _Store()
     for _ in range(2):
         await write_board_acceptance(store, "conv_a", BoardAcceptance(None))  # type: ignore[arg-type]
@@ -74,13 +74,11 @@ async def test_reopen_stores_a_fresh_stampless_value() -> None:
     assert store.accepted == []
 
 
-def test_acceptance_values_carry_a_stamp_and_never_repeat() -> None:
-    accepted = board_acceptance_value(1_700_000_101)
-    assert accepted.startswith("1700000101:")
-    assert accepted != board_acceptance_value(1_700_000_101)
+def test_acceptance_values_carry_the_revision_and_never_repeat() -> None:
+    accepted = board_acceptance_value("3f2a9c0d81b4e6f7")
+    assert accepted.startswith("3f2a9c0d81b4e6f7:")
+    assert accepted != board_acceptance_value("3f2a9c0d81b4e6f7")
     assert is_board_acceptance_value(accepted)
-    # Values from before write ids: a bare stamp, or empty for reopened work.
-    assert is_board_acceptance_value("1700000101")
     for reopened in (None, "", board_acceptance_value(None)):
         assert not is_board_acceptance_value(reopened)
 

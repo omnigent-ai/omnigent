@@ -18,12 +18,21 @@ import {
 } from "./useConversations";
 import { fetchConversationById } from "./useOpenSessionRow";
 
+/** The code of the error a server without Board review answers an Accept with. */
+const BOARD_REVIEW_UNSUPPORTED = "board_review_unsupported";
+
+/** Shown as accepted until the server answers with its own stored value. */
+const OPTIMISTIC_WRITE_ID = "pending";
+
 /**
  * PATCH the board acceptance label. `reviewedRevision` is the session's
  * `board_revision` the user reviewed; the server refuses it (409) once the
- * session has changed, and otherwise stores a stamp one second past its
- * `updated_at`. `null` sends an empty value, which reopens the session (labels
- * are upsert-only). Either way the server stores a value no other write repeats.
+ * session has changed, and otherwise stores it with a write id. `null` sends an
+ * empty value, which reopens the session (labels are upsert-only). Either way
+ * the server stores a value no other write repeats.
+ *
+ * @throws ApiError when a server without Board review stored the raw revision
+ *   unchecked, which leaves the work unaccepted.
  */
 export async function setSessionBoardAccepted(
   id: string,
@@ -41,7 +50,14 @@ export async function setSessionBoardAccepted(
     },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
-  return (await res.json()) as Conversation;
+  const updated = (await res.json()) as Conversation;
+  if (reviewedRevision !== null && updated.labels?.[BOARD_ACCEPTED_LABEL_KEY] === reviewedRevision)
+    throw new ApiError(
+      "This server can't accept Board reviews yet.",
+      res.status,
+      BOARD_REVIEW_UNSUPPORTED,
+    );
+  return updated;
 }
 
 const BOARD_ACCEPT_MUTATION_KEY = ["board-accept"] as const;
@@ -143,7 +159,8 @@ export function useSetBoardAccepted() {
       setSessionBoardAccepted(row.id, reviewedRevision),
     onMutate: async ({ row, reviewedRevision }): Promise<BoardAcceptContext> => {
       const before = row.labels?.[BOARD_ACCEPTED_LABEL_KEY];
-      const optimistic = reviewedRevision === null ? "" : String(row.updated_at + 1);
+      const optimistic =
+        reviewedRevision === null ? "" : `${reviewedRevision}:${OPTIMISTIC_WRITE_ID}`;
       const entry: LabelWriteTombstone = {
         key: BOARD_ACCEPTED_LABEL_KEY,
         before,
@@ -168,6 +185,7 @@ export function useSetBoardAccepted() {
     },
     onError: async (error, { row, reviewedRevision }, context) => {
       const refused = error instanceof ApiError && error.status === 409;
+      const unsupported = error instanceof ApiError && error.code === BOARD_REVIEW_UNSUPPORTED;
       // A newer write to this session owns its label and its outcome.
       if (context && isLatestLabelWrite(row.id, context.entry)) {
         // The detail read comes from the database, not the lagging list index.
@@ -182,7 +200,7 @@ export function useSetBoardAccepted() {
         }
         rollBack(row, context);
         if (reviewedRevision === null) showToast("Couldn't reopen the session.");
-        else if (refused) showToast(error.message);
+        else if (refused || unsupported) showToast(error.message);
         else showToast("Couldn't accept the session.");
       }
       // A refused Accept needs the current revision for a retry. The Pinned
