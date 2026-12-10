@@ -100,30 +100,34 @@ it("records the explicit requirement snapshot and refreshes it after success", a
 });
 
 it("refetches a 409 and requires a new human decision with the new snapshot", async () => {
-  let changed = false;
-  let posts = 0;
+  let current = initial;
+  const submissions: unknown[] = [];
   const { requests } = setup((method, body) => {
     if (method === "POST") {
-      posts += 1;
-      if (!changed) {
-        changed = true;
+      submissions.push(body);
+      if (submissions.length === 1) {
+        current = { ...initial, snapshot: "b".repeat(64) };
         return [
           409,
           { detail: "The ticket or its requirements changed; reload before signing off" },
         ];
       }
-      expect(body).toEqual({ key: "risk-ok", snapshot: "b".repeat(64) });
-      return [200, { ...initial, pending: [] }];
+      current = { ...current, snapshot: "c".repeat(64), pending: [] };
     }
-    return [200, changed ? { ...initial, snapshot: "b".repeat(64) } : initial];
+    return [200, current];
   });
   fireEvent.click(await screen.findByRole("button", { name: "Give risk-ok" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("requirements changed");
   await waitFor(() => expect(screen.getByRole("button", { name: "Give risk-ok" })).toBeEnabled());
-  expect(posts).toBe(1);
+  expect(submissions).toEqual([{ key: "risk-ok", snapshot: initial.snapshot }]);
   expect(requests).toEqual(["GET", "POST", "GET"]);
   fireEvent.click(screen.getByRole("button", { name: "Give risk-ok" }));
-  await waitFor(() => expect(posts).toBe(2));
+  expect(await screen.findByText("Sign-off recorded.")).toBeVisible();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Give risk-ok" })).toBeNull());
+  expect(submissions).toEqual([
+    { key: "risk-ok", snapshot: initial.snapshot },
+    { key: "risk-ok", snapshot: "b".repeat(64) },
+  ]);
 });
 
 it("preserves a non-stale conflict reason without replaying the decision", async () => {

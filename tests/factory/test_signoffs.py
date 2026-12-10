@@ -162,16 +162,22 @@ def test_sign_off_snapshot_and_revocation(board: tuple[FactoryRuntime, str]) -> 
                 factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
             )
         assert error.value.code == ErrorCode.CONFLICT
-    view = sign_off_actions.get_sign_offs(factory, _caller(board, MANAGER), ticket)
-    factory.access_provider.revoke(owner.project, MANAGER, actor=OWNER)
-    with pytest.raises(OmnigentError) as error:
-        sign_off_actions.approve_sign_off(
-            factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
-        )
-    assert error.value.code == ErrorCode.FORBIDDEN
-    assert "risk-ok" not in {
-        label["key"] for label in factory.tickets.get_ticket(project, ticket).labels
-    }
+    for level in (LEVEL_EDIT, None):
+        view = sign_off_actions.get_sign_offs(factory, _caller(board, MANAGER), ticket)
+        if level is None:
+            factory.access_provider.revoke(owner.project, MANAGER, actor=OWNER)
+        else:
+            factory.access_provider.grant(owner.project, MANAGER, level, actor=OWNER)
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+            )
+        assert error.value.code == ErrorCode.FORBIDDEN
+        assert "risk-ok" not in {
+            label["key"] for label in factory.tickets.get_ticket(project, ticket).labels
+        }
+        if level is not None:
+            factory.access_provider.grant(owner.project, MANAGER, LEVEL_MANAGE, actor=OWNER)
     # Imported requesters owe a commit-bound owner decision, never a ticket-wide action.
     outside = factory.tickets.create_ticket(
         project,

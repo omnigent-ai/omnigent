@@ -257,6 +257,16 @@ function serve({
     if (ticketMatch) {
       const [, id, rest = ""] = ticketMatch;
       if (rest === "") return [200, ticket({ id })];
+      if (rest === "/sign-offs" && method === "GET")
+        return [
+          200,
+          {
+            snapshot: "a".repeat(64),
+            last_position: ticket().last_position,
+            pending: [],
+            stored_commits: [],
+          },
+        ];
       if (rest === "/events") return [200, list(id === TICKET_ID ? events : [])];
       if (rest === "/sessions") return [200, list([])];
       if (rest === "/attachments") return [200, list([])];
