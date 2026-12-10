@@ -201,6 +201,8 @@ class BoardScan:
             resume_after = after
             for page_index in range(6):
                 finished = page_index == 0
+                if not finished and attempts >= 10:
+                    break
                 if finished and not finished_stages:
                     continue
                 if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:

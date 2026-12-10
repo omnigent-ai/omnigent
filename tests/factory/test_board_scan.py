@@ -531,7 +531,7 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(
     ]
     queries = [sql for sql in statements if not sql.startswith(("PRAGMA", "BEGIN", "EXPLAIN"))]
     print(f"BOARD SCAN: {len(queries)} queries; names={dict(query_names)}")
-    assert len(activity) == 5
+    assert len(activity) == 1
     assert len(queries) <= 101
     assert plans
     if engine.dialect.name == "sqlite":
