@@ -142,13 +142,15 @@ a signed-in profile.
 
 ### Sign in from the tab's menu
 
-Choose **⋯** > **Sign in to this browser…** in the tab's toolbar. The item is
+Choose **⋯** > **Add sign-ins…** in the tab's toolbar. The item is
 there when you own the session and its host, the host owns its Chrome, has a
 screen (macOS, or Linux with `DISPLAY` or `WAYLAND_DISPLAY`) and has Google
 Chrome installed, and the host's Omnigent is new enough. It needs no profile
 setup setting.
 
-The dialog asks for a **Start page**, filled in with the tab's current page:
+The dialog lists the ways to add sign-ins. Choose **Sign in in a Chrome
+window**, for a work-account sign-in or sites you aren't signed in to yet. It
+asks for a **Start page**, filled in with the tab's current page:
 the page the sign-in window opens at. Use your sign-in page if the current one
 keeps refusing. It must be an `http://` or `https://` address. **Open sign-in
 window** then runs the same setup as below at that page: sign in, accept the
@@ -164,7 +166,9 @@ offers **Try again**, which opens the same start page.
 ### Set up the browser from the tab
 
 When a page needs a signed-in profile, the tab says "This browser needs to be
-signed in to open this page." with **Set up browser** and **Not now**. **Not
+signed in to open this page." with **Set up browser** and **Not now**.
+**Set up browser** goes straight to the sign-in window, without the
+**Add sign-ins…** dialog. **Not
 now** puts the card away for that page so you can use it as it is.
 
 **Set up browser** closes the host's headless Chrome and opens a visible Chrome

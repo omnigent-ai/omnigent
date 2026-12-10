@@ -38,7 +38,7 @@ import {
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
   SETUP_NOT_SUPPORTED_TEXT,
 } from "./ChromeBrowserSetupCard";
-import { ChromeBrowserSignInDialog } from "./ChromeBrowserSignInDialog";
+import { ChromeBrowserAddSignInsDialog } from "./ChromeBrowserAddSignInsDialog";
 import {
   decodeFrame,
   fitPage,
@@ -955,7 +955,7 @@ export function ChromeBrowserPane({
                       setSignInOpen(true);
                     }}
                   >
-                    Sign in to this browser…
+                    Add sign-ins…
                   </DropdownMenuItem>
                 )}
                 <DropdownMenuItem variant="destructive" onSelect={() => setResetConfirmOpen(true)}>
@@ -965,7 +965,7 @@ export function ChromeBrowserPane({
             </DropdownMenu>
           )}
       </div>
-      <ChromeBrowserSignInDialog
+      <ChromeBrowserAddSignInsDialog
         open={signInOpen && !viewOnly && status === "live"}
         onOpenChange={(open) => {
           setSignInOpen(open);
@@ -974,7 +974,7 @@ export function ChromeBrowserPane({
         currentUrl={browser?.url ?? ""}
         busy={setupBusy}
         error={setupError}
-        onSubmit={(startUrl) => void signIn(startUrl)}
+        onOpenWindow={(startUrl) => void signIn(startUrl)}
       />
       <Dialog
         open={resetConfirmOpen && !viewOnly}

@@ -1060,14 +1060,14 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("offers Sign in to this browser… only when the session's host can open a sign-in window", async () => {
+  it("offers Add sign-ins… only when the session's host can open a sign-in window", async () => {
     const user = userEvent.setup();
     const { unmount } = render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     await waitFor(() => expect(chromeBrowserSignInAvailable).toHaveBeenCalledWith("conv_1"));
 
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
-    expect(screen.queryByRole("menuitem", { name: "Sign in to this browser…" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Add sign-ins…" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Reset browser…" })).toBeInTheDocument();
     unmount();
 
@@ -1075,9 +1075,7 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLiveOn(1);
     await user.click(await screen.findByRole("button", { name: "Browser menu" }));
-    expect(
-      await screen.findByRole("menuitem", { name: "Sign in to this browser…" }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole("menuitem", { name: "Add sign-ins…" })).toBeInTheDocument();
   });
 
   it("doesn't ask a view-only viewer's host whether it can sign in", async () => {
@@ -1095,9 +1093,17 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Sign in to this browser…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
 
-    const dialog = screen.getByRole("dialog", { name: "Sign in to this browser" });
+    const dialog = screen.getByRole("dialog", { name: "Add sign-ins" });
+    // The one way to add sign-ins still shows as a choice, picked.
+    const choices = within(dialog).getByRole("radiogroup", { name: "How to add sign-ins" });
+    const windowChoice = within(choices).getByRole("radio", { name: "Sign in in a Chrome window" });
+    expect(within(choices).getAllByRole("radio")).toHaveLength(1);
+    expect(windowChoice).toBeChecked();
+    expect(windowChoice).toHaveAccessibleDescription(
+      "For work-account sign-in, or sites you're not signed in to yet.",
+    );
     const field = within(dialog).getByRole("textbox", { name: "Start page" });
     expect(field).toHaveValue("https://example.com/");
     expect(dialog).toHaveTextContent(
@@ -1137,10 +1143,10 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Sign in to this browser…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
     await user.click(screen.getByRole("button", { name: "Open sign-in window" }));
 
-    const dialog = screen.getByRole("dialog", { name: "Sign in to this browser" });
+    const dialog = screen.getByRole("dialog", { name: "Add sign-ins" });
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("3 times in 10 minutes");
     expect(within(dialog).getByRole("button", { name: "Open sign-in window" })).toBeEnabled();
   });
@@ -1158,7 +1164,7 @@ describe("ChromeBrowserPane", () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Sign in to this browser…" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
     const field = screen.getByRole("textbox", { name: "Start page" });
     await user.clear(field);
     await user.type(field, "https://sso.example.com/start");
