@@ -1,4 +1,4 @@
-"""Rotate through active boards and durably remind the router about stalled work."""
+"""Rotate through active boards and remind the router about stalled or untriaged work."""
 
 from __future__ import annotations
 
@@ -26,9 +26,11 @@ SCAN_LEASE = "factory-board-stall-scan"
 SYSTEM_ACTOR = uuid.uuid5(uuid.NAMESPACE_URL, "omnigent:board-stall-scanner").hex
 
 
-def reminder_id(workspace: int, project: str, ticket: str, generation: str) -> str:
+def reminder_id(
+    workspace: int, project: str, ticket: str, generation: str, *, kind: str = "stall"
+) -> str:
     return uuid.uuid5(
-        uuid.NAMESPACE_URL, f"board-stall-v1:{workspace}:{project}:{ticket}:{generation}"
+        uuid.NAMESPACE_URL, f"board-{kind}-v1:{workspace}:{project}:{ticket}:{generation}"
     ).hex
 
 
@@ -117,28 +119,46 @@ class BoardScan:
                 return
             thresholds = settings.get("stage_minutes")
             thresholds = thresholds if isinstance(thresholds, dict) else {}
+            board = project_stages(factory_settings(project.config)).stages
             stages = {
                 stage.id: stage.name
-                for stage in project_stages(factory_settings(project.config)).stages
+                for stage in board
                 if not stage.is_complete and thresholds.get(stage.id) not in (0, False)
             }
-            if not stages:
+            triage_minutes = settings.get("triage_minutes", 5)
+            triage_minutes = (
+                max(0, triage_minutes)
+                if isinstance(triage_minutes, (int, float))
+                and not isinstance(triage_minutes, bool)
+                else 5
+            )
+            initial = board[0] if triage_minutes > 0 and not board[0].is_complete else None
+            scan_stages = dict(stages)
+            if initial is not None:
+                scan_stages[initial.id] = initial.name
+            if not scan_stages:
                 return
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
-            attempts = deferred = 0
+            attempts = deferred = untriageable = 0
             resume_after = after
             for _ in range(5):
                 if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                     break
                 page = await asyncio.to_thread(
-                    self._runtime.tickets.scan_ticket_page, project_id, list(stages), after=after
+                    self._runtime.tickets.scan_ticket_page,
+                    project_id,
+                    list(scan_stages),
+                    after=after,
                 )
                 if not ceiling and page.items:
                     first = page.items[0]
                     ceiling = f"{first.created_at}:{first.id}"
                 candidates = [
-                    ticket for ticket in page.items if self._eligible(ticket, stages, roles.names)
+                    ticket
+                    for ticket in page.items
+                    if self._eligible(ticket, stages, roles.names)
+                    or self._triage_candidate(ticket, initial.id if initial else None)
                 ]
                 activity = (
                     await asyncio.to_thread(
@@ -153,17 +173,40 @@ class BoardScan:
                     events = sorted(
                         activity.get(ticket.id, []), key=lambda event: event.position, reverse=True
                     )
-                    genuine = next((event for event in events if not system_event(event)), None)
+                    triage = self._triage_candidate(ticket, initial.id if initial else None)
+                    genuine = (
+                        self._triage_created(events)
+                        if triage
+                        else next((event for event in events if not system_event(event)), None)
+                    )
                     if genuine is None:
-                        if len(events) == 20:
+                        if (
+                            triage
+                            and len(events) == 20
+                            and not any(
+                                event.kind == "created" and event.position == 0 for event in events
+                            )
+                        ):
+                            untriageable += 1
+                        elif not triage and len(events) == 20:
                             deferred += 1
                             _logger.warning(
                                 "Board stall scan deferred ticket number %s: system event window",
                                 ticket.number,
                             )
                         continue
-                    event_id = reminder_id(workspace, project_id, ticket.id, genuine.id)
-                    minutes = thresholds.get(ticket.stage_id, settings.get("stall_minutes", 30))
+                    event_id = reminder_id(
+                        workspace,
+                        project_id,
+                        ticket.id,
+                        genuine.id,
+                        kind="untriaged" if triage else "stall",
+                    )
+                    minutes = (
+                        triage_minutes
+                        if triage
+                        else thresholds.get(ticket.stage_id, settings.get("stall_minutes", 30))
+                    )
                     minutes = (
                         minutes
                         if isinstance(minutes, (int, float))
@@ -182,6 +225,16 @@ class BoardScan:
                         return
                     attempts += 1
                     resume_after = f"{ticket.created_at}:{ticket.id}"
+                    text = (
+                        self._triage_message(ticket, scan_stages[ticket.stage_id], age)
+                        if triage
+                        else (
+                            f'"{ticket.title[:80]}" has stalled for {int(age // 60)} minutes. '
+                            f"Assignee: {roles.names[self._role(ticket)]}; "
+                            f"stage: {stages[ticket.stage_id]}. "
+                            "Please check the work and decide the next step."
+                        )
+                    )
                     await asyncio.to_thread(
                         self._runtime.tickets.append_scan_reminder,
                         ticket,
@@ -189,11 +242,7 @@ class BoardScan:
                         actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
                         text=(
                             "Automatic board check: the board stall scanner wrote this message. "
-                            "The project owner did not write this message.\n"
-                            f'"{ticket.title[:80]}" has stalled for {int(age // 60)} minutes. '
-                            f"Assignee: {roles.names[self._role(ticket)]}; "
-                            f"stage: {stages[ticket.stage_id]}. "
-                            "Please check the work and decide the next step."
+                            "The project owner did not write this message.\n" + text
                         ),
                     )
                 after = page.next_cursor
@@ -204,14 +253,53 @@ class BoardScan:
             if attempts >= 10:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
-            if after is not None or deferred:
+            if after is not None or deferred or untriageable:
                 _logger.warning(
                     "Board stall scan project %s deferred work: "
-                    "more tickets=%s, system windows=%d",
+                    "more tickets=%s, system windows=%d, untriageable tickets=%d",
                     project_id,
                     after is not None,
                     deferred,
+                    untriageable,
                 )
+
+    @staticmethod
+    def _triage_candidate(ticket: Ticket, initial: str | None) -> bool:
+        return ticket.stage_id == initial and not any(
+            label.get("key") in ("assignee", "waiting", "needs-human") for label in ticket.labels
+        )
+
+    @staticmethod
+    def _triage_created(events: list[PendingNotification]) -> PendingNotification | None:
+        created = next(
+            (event for event in events if event.kind == "created" and event.position == 0), None
+        )
+        if created is None:
+            return None
+        if created.actor.agent_id is not None or created.actor.session_id is not None:
+            return None
+        if any(
+            not system_event(event)
+            and (event.actor.agent_id is not None or event.actor.session_id is not None)
+            for event in events
+        ):
+            return None
+        return created
+
+    @staticmethod
+    def _triage_message(ticket: Ticket, stage_name: str, age: float) -> str:
+        return (
+            f"A ticket a person filed is still untriaged in {stage_name}, with no assignee:\n"
+            f'- "{ticket.title[:80]}" (`{ticket.id}`), filed {max(1, int(age // 60))} min ago: '
+            "no assignee"
+            + (
+                ""
+                if any(label.get("key") == "kind" for label in ticket.labels)
+                else " and no kind"
+            )
+            + "\nTriage it now: set `kind` and `assignee` and open that role's session, "
+            "or move it on."
+        )
 
     @staticmethod
     def _role(ticket: Ticket) -> str:

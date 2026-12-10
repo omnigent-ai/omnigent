@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, current_workspace_id
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import ticket_store, tickets
@@ -58,12 +58,12 @@ def _worker(
     )
 
 
-def _ticket(board: _Board, project, role, **kwargs):
+def _ticket(board: _Board, project, role=None, **kwargs):
     ticket = tickets.create_ticket(
         board.factory,
         board.person(project),
         title="Repair the import",
-        labels=[{"key": "assignee", "value": role.name}],
+        labels=[{"key": "assignee", "value": role.name}] if role else [],
         **kwargs,
     )
     for event in board.factory.tickets.list_events(project.id, ticket["id"]).items:
@@ -258,7 +258,10 @@ async def test_write_budget_resumes_before_repeatedly_active_tickets(scan_board)
 
 
 @pytest.mark.asyncio
-async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board, caplog):
+@pytest.mark.parametrize("assigned", [True, False], ids=["stalls", "untriaged"])
+async def test_rotation_over_500_tied_tickets_and_activity_query_plan(
+    scan_board, caplog, assigned
+):
     # A stale ticket beyond the first budget catches prefix starvation and timestamp-only cursors.
     board, clock = scan_board
     project = board.project()
@@ -269,14 +272,41 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board
             board.factory,
             board.person(project),
             title="Import repair",
-            labels=[{"key": "assignee", "value": role.name}],
+            labels=[{"key": "assignee", "value": role.name}] if assigned else [],
         )
         for _ in range(501)
     ]
     oldest = min(created, key=lambda ticket: ticket["id"])
+    same_page = sorted(created, key=lambda ticket: ticket["id"], reverse=True)[10]
     await _flush_usage(board)
     board.factory._background_enabled = lambda: True
     assert len({ticket["created_at"] for ticket in created}) == 1
+    if not assigned:
+        # Unassigned boards previously skipped activity reads; measure that bounded increase.
+        clock.now += 239
+        counts = []
+        for minutes, stage_minutes in (
+            (0, {}),
+            (5, {}),
+            (0, {"open": 0, "in_progress": 0, "review": 0}),
+            (5, {"open": 0, "in_progress": 0, "review": 0}),
+        ):
+            SqlAlchemyProjectStore(board.db_uri).update(
+                project.id,
+                user_id=OWNER,
+                config={
+                    "reliability": {"triage_minutes": minutes, "stage_minutes": stage_minutes}
+                },
+            )
+            with recorded_statements(board.db_uri) as measured:
+                await _worker(board, clock)._board_scan.maybe_scan(leased=False)
+            counts.append(len([sql for sql in measured if sql.startswith("SELECT")]))
+        assert counts[1] - counts[0] == 5
+        assert counts[3] <= counts[1]
+        print(f"TRIAGE READ BUDGET: normal off/on={counts[:2]}, stall stages off={counts[2:]}")
+        SqlAlchemyProjectStore(board.db_uri).update(
+            project.id, user_id=OWNER, config={"reliability": {"triage_minutes": 5}}
+        )
     clock.now += 1801
     engine = get_or_create_engine(board.db_uri)
     plans = []
@@ -323,9 +353,13 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board
     else:
         print(f"BOARD SCAN PLAN ({engine.dialect.name}): {plans[0]}")
     assert _reminders(board, project, oldest) == []
-    for _ in range(51):
+    assert _reminders(board, project, same_page) == []
+    for visit in range(51):
         clock.now += 61
         await board.worker._board_scan.maybe_scan(leased=False)
+        if visit == 0:
+            # Either reminder type must leave the rest of its first page reachable.
+            assert len(_reminders(board, project, same_page)) == 1
         if _reminders(board, project, oldest):
             break
     assert len(_reminders(board, project, oldest)) == 1
@@ -469,3 +503,165 @@ async def test_project_read_failure_does_not_stall_other_projects(scan_board, ca
     finally:
         sa.event.remove(engine, "before_cursor_execute", fail_project_read)
     assert broken.id in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_person_filed_untriaged_ticket_reaches_router_once_across_restarts(scan_board):
+    # Creator provenance, system notes and fresh processes can defeat process-local triage dedup.
+    board, clock = scan_board
+    project = board.project()
+    SqlAlchemyProjectStore(board.db_uri).update(
+        project.id, user_id=OWNER, config={"reliability": {"stage_minutes": {"open": 0}}}
+    )
+    lead = board.conversations.create_conversation(
+        project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="triage-runner"
+    ).id
+    board.conversations.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead)
+    board.conversations.touch_runner_liveness(["triage-runner"], int(time.time()))
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    delivery = InProcessTurnDelivery(
+        SimpleNamespace(
+            state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
+        ),
+        inputs,
+    )
+
+    async def deliver(session, text, *, actor, stable_id, automatic):
+        accepted = await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=session.project_id,
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+            ),
+        )
+        return True if accepted else accepted
+
+    board.worker = _worker(board, clock, deliver=deliver)
+    ticket = _ticket(board, project)
+    with get_or_create_engine(board.db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(
+                SqlProjectTicket.workspace_id == current_workspace_id(),
+                SqlProjectTicket.project_id == project.id,
+                SqlProjectTicket.id == ticket["id"],
+            )
+            .values(requested_by=f"project:{uuid.uuid4().hex}")
+        )
+    board.factory.tickets.append_event(
+        project.id,
+        ticket["id"],
+        kind="execution",
+        payload={"text": "Automatic maintenance"},
+        actor=EventActor(user_id=OWNER, agent_id=uuid.uuid4().hex),
+        notification_state=NOTIFICATION_QUEUED,
+    )
+    try:
+        clock.now += 239
+        await board.worker._run_owned_pass()
+        assert _reminders(board, project, ticket) == []
+        clock.now += 61
+        await board.worker._run_owned_pass()
+        assert len(_reminders(board, project, ticket)) == 1
+        replica = _worker(board, clock, deliver=deliver)
+        await replica._board_scan.maybe_scan(leased=False)
+        assert len(_reminders(board, project, ticket)) == 1
+        clock.now += 181
+        await replica.run_pass()
+        pending = board.conversations.list_pending_inputs(lead)
+        assert len(pending) == 1
+        assert "untriaged" in str(pending[0].data)
+        assert "Needs triage" not in str(pending[0].data)
+        board.comment(project, ticket["id"], "Please pick this up")
+        clock.now += 61
+        restarted = _worker(board, clock, deliver=deliver)
+        await restarted._board_scan.maybe_scan(leased=False)
+        assert len(_reminders(board, project, ticket)) == 1
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "agent-filed",
+        "system-filed",
+        "agent-comment",
+        "agent-edit",
+        "assignee",
+        "waiting",
+        "needs-human",
+        "another-stage",
+        "disabled",
+        "long-human-history",
+        "old-agent-history",
+    ],
+)
+async def test_untriaged_exclusions_remain_quiet(scan_board, reason, caplog):
+    # Each cell prevents a false reminder; truncated history cannot establish untouched work.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    if reason == "agent-filed":
+        ticket = tickets.create_ticket(
+            board.factory, board.agent(project, role.active_session_id), title="Agent-filed work"
+        )
+    else:
+        ticket = _ticket(board, project)
+    if reason == "system-filed":
+        with get_or_create_engine(board.db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.workspace_id == current_workspace_id(),
+                    SqlProjectTicketEvent.project_id == project.id,
+                    SqlProjectTicketEvent.ticket_id == ticket["id"],
+                    SqlProjectTicketEvent.position == 0,
+                )
+                .values(agent_id=uuid.uuid4().hex)
+            )
+    if reason in ("agent-comment", "old-agent-history"):
+        board.comment(project, ticket["id"], "I am triaging this", by=role.active_session_id)
+    if reason == "agent-edit":
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, role.active_session_id),
+            ticket["id"],
+            title="Triage started",
+        )
+    if reason in ("assignee", "waiting", "needs-human"):
+        key, value = {
+            "assignee": ("assignee", role.name),
+            "waiting": ("waiting", "later"),
+            "needs-human": ("needs-human", "question"),
+        }[reason]
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket["id"],
+            add_labels=[{"key": key, "value": value}],
+        )
+    if reason == "another-stage":
+        tickets.update_ticket(
+            board.factory, board.person(project), ticket["id"], stage_id="in_progress"
+        )
+    if reason == "disabled":
+        SqlAlchemyProjectStore(board.db_uri).update(
+            project.id, user_id=OWNER, config={"reliability": {"triage_minutes": 0}}
+        )
+    if reason in ("long-human-history", "old-agent-history"):
+        caplog.set_level("INFO", logger="omnigent.factory.board_scan")
+        for _ in range(21):
+            board.comment(project, ticket["id"], "More context from the requester")
+    clock.now += 601
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert _reminders(board, project, ticket) == []
+    if reason in ("long-human-history", "old-agent-history"):
+        assert "untriageable tickets=1" in caplog.text
+        assert "ticket number" not in caplog.text
