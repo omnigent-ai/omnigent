@@ -118,6 +118,7 @@ export function FactoryProjectHomeSpace({
         toolbarTarget={null}
         ticketsProject={{ id: projectId, name: projectName }}
         ticketsViewerId={viewerId}
+        ticketsActive={active}
         renderToolbar={(commentsButton) => (
           <>
             <span className="min-w-0 truncate text-sm font-medium text-foreground">

@@ -50,6 +50,7 @@ function PublishedSpace({
   commentsStacked,
   ticketsProject,
   ticketsViewerId,
+  ticketsActive,
 }: {
   space: Space;
   revision: string;
@@ -60,6 +61,7 @@ function PublishedSpace({
   commentsStacked?: boolean;
   ticketsProject?: SpaceFrameProps["ticketsProject"];
   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
+  ticketsActive?: SpaceFrameProps["ticketsActive"];
 }) {
   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
@@ -209,6 +211,7 @@ function PublishedSpace({
           commentsStacked={commentsStacked}
           ticketsProject={ticketsProject}
           ticketsViewerId={ticketsViewerId}
+          ticketsActive={ticketsActive}
         />
       </div>
     </div>
@@ -233,6 +236,7 @@ export interface SpaceViewProps {
   /** The Factory project whose Home tab shows this space; its tickets are readable to the space. */
   ticketsProject?: SpaceFrameProps["ticketsProject"];
   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
+  ticketsActive?: SpaceFrameProps["ticketsActive"];
 }
 
 export function SpaceView({
@@ -246,6 +250,7 @@ export function SpaceView({
   onOpenSession,
   ticketsProject,
   ticketsViewerId,
+  ticketsActive,
 }: SpaceViewProps) {
   const navigate = useSpaceNavigate();
   const queryClient = useQueryClient();
@@ -325,6 +330,7 @@ export function SpaceView({
               commentsStacked={comments.open}
               ticketsProject={ticketsProject}
               ticketsViewerId={ticketsViewerId}
+              ticketsActive={ticketsActive}
             />
           ) : (
             <SpaceBuildingState

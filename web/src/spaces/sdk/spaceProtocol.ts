@@ -235,7 +235,7 @@ export const SPACE_FRAME_ERROR_DETAILS = {
   /** The frame never said hello, so its SDK never connected. */
   connect_timeout: [],
   /** The viewer declined to let the space read their sessions. */
-  consent_declined: ["sessions_read"],
+  consent_declined: ["sessions_read", "tickets_read"],
   /** The host closed the frame's port after too many invalid messages. */
   protocol_violations: ["protocol_violations"],
 } as const satisfies Record<string, readonly string[]>;

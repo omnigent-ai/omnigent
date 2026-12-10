@@ -87,7 +87,9 @@ import {
   getSpaceActionProgress,
   listViewerSessions,
   reportSpaceFrameError,
+  spaceHasGrants,
 } from "../api/spaceApi";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import type {
   SpaceCapability,
   SpaceFrameErrorCategory,
@@ -345,6 +347,8 @@ export interface SpaceFrameProps {
   ticketsProject?: { id: string; name: string };
   /** The signed-in viewer's Factory user id, so ticket reads can say which tickets are theirs. */
   ticketsViewerId?: string | null;
+  /** Whether the project's Home tab is on screen; ticket reads are refused while it is not. */
+  ticketsActive?: boolean;
 }
 
 interface PendingConfirmation {
@@ -456,6 +460,7 @@ export function SpaceFrame({
   commentsStacked = false,
   ticketsProject,
   ticketsViewerId = null,
+  ticketsActive = false,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
   // One reader per mount, so identical ticket reads within its window share one request.
@@ -476,6 +481,15 @@ export function SpaceFrame({
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
   const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
+  // The viewer's answer to letting this mount read the project's tickets, asked once per page load.
+  const [ticketsAccess, setTicketsAccess] = useState<PendingConfirmation | null>(null);
+  const ticketsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
+  // Whether anyone else can reach the space, checked at most once per mount.
+  const ticketsUnsharedRef = useRef<Promise<boolean> | null>(null);
+  // The consent decisions open now; the calls they hold wait while any is open.
+  const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
+  const serverInfo = useServerInfo();
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -491,6 +505,8 @@ export function SpaceFrame({
     sessionId,
     ticketsProject,
     ticketsViewerId,
+    ticketsActive,
+    serverInfo,
   });
   latestRef.current = {
     app,
@@ -500,6 +516,8 @@ export function SpaceFrame({
     sessionId,
     ticketsProject,
     ticketsViewerId,
+    ticketsActive,
+    serverInfo,
   };
 
   // Errors this mount reports to the server, checked and throttled. A new mount gets a new
@@ -694,17 +712,51 @@ export function SpaceFrame({
     return items.map((item) => ({ ...item }));
   }, []);
 
+  // Pauses the deadlines of the calls a consent decision holds, while any decision is open.
+  const setConsentWaiting = useCallback((kind: "sessions" | "tickets", waiting: boolean) => {
+    const waits = consentWaitsRef.current;
+    if (waiting) waits.add(kind);
+    else waits.delete(kind);
+    bridgeRef.current?.setConsentPending(waits.size > 0);
+  }, []);
+
   // A space that can read sessions and write shared data could copy what it learns about the
   // viewer's sessions where its author can read them, so the viewer decides first. Only Allow
   // lasts for the page load; a refusal is asked again by the next call.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setSessionsAccess({ resolve });
-      // The calls waiting on this decision keep their deadlines paused until it is made.
-      bridgeRef.current?.setConsentPending(true);
+      setConsentWaiting("sessions", true);
     });
     return sessionsAccessRef.current;
+  }, [setConsentWaiting]);
+
+  // Whether nobody else can reach the space, so reading its project's tickets needs no prompt. A
+  // server where nothing can be shared has no grants; `space_sharing` off does not say that, since
+  // grants made earlier keep working. Otherwise a manager lists the first grant, and a check that
+  // cannot run or fails counts as shared, so the viewer is asked.
+  const checkTicketsUnshared = useCallback(async (): Promise<boolean> => {
+    const { app: current, serverInfo: info } = latestRef.current;
+    if (info !== "loading" && info.space_shared_list === false) return true;
+    if (!current.permissions.manage) return false;
+    try {
+      return !(await spaceHasGrants(current.id));
+    } catch {
+      return false;
+    }
   }, []);
+
+  // A space's first ticket read asks the viewer unless the space is unshared. Like sessions, only
+  // Allow lasts for the page load; a refusal is asked again by the next call.
+  const askTicketsAccess = useCallback(async () => {
+    ticketsUnsharedRef.current ??= checkTicketsUnshared();
+    if (await ticketsUnsharedRef.current) return true;
+    ticketsAccessRef.current ??= new Promise<boolean>((resolve) => {
+      setTicketsAccess({ resolve });
+      setConsentWaiting("tickets", true);
+    });
+    return ticketsAccessRef.current;
+  }, [checkTicketsUnshared, setConsentWaiting]);
 
   const listSessions = useCallback(
     async (request: SpaceSessionListRequest, signal: AbortSignal) => {
@@ -930,6 +982,9 @@ export function SpaceFrame({
   useEffect(() => {
     if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
   }, [sessionsAccess]);
+  useEffect(() => {
+    if (ticketsAccess !== null) declineTicketsAccessRef.current?.focus();
+  }, [ticketsAccess]);
 
   // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
   // button only dismiss the dialog ("Not now"), so the next call asks again.
@@ -939,13 +994,29 @@ export function SpaceFrame({
         reportFrameError("consent_declined", "sessions_read");
         if (!remembered) sessionsAccessRef.current = null;
       }
-      bridgeRef.current?.setConsentPending(false);
+      setConsentWaiting("sessions", false);
       setSessionsAccess((pending) => {
         pending?.resolve(allowed);
         return null;
       });
     },
-    [reportFrameError],
+    [reportFrameError, setConsentWaiting],
+  );
+
+  // The same semantics as the sessions decision, for the project's tickets.
+  const settleTicketsAccess = useCallback(
+    (allowed: boolean, remembered = false) => {
+      if (!allowed) {
+        reportFrameError("consent_declined", "tickets_read");
+        if (!remembered) ticketsAccessRef.current = null;
+      }
+      setConsentWaiting("tickets", false);
+      setTicketsAccess((pending) => {
+        pending?.resolve(allowed);
+        return null;
+      });
+    },
+    [reportFrameError, setConsentWaiting],
   );
 
   const connect = useCallback(
@@ -1027,13 +1098,27 @@ export function SpaceFrame({
         listSessions: preview ? undefined : listSessions,
         tickets: ticketsBoundTo
           ? {
-              read: (request, signal) =>
-                ticketReader.read(
+              read: async (request, signal) => {
+                // Home stays mounted while Board is shown; a hidden Home reads nothing.
+                if (!latestRef.current.ticketsActive) {
+                  throw new BridgeError(
+                    "UNAVAILABLE",
+                    "Open the project's Home tab to read its tickets.",
+                  );
+                }
+                if (!(await askTicketsAccess())) {
+                  throw new BridgeError(
+                    "PERMISSION_DENIED",
+                    "The viewer did not allow this space to read this project's tickets.",
+                  );
+                }
+                return ticketReader.read(
                   // Read when asked: the viewer's identity can resolve after the frame connects.
                   { projectId: ticketsBoundTo.id, viewerId: latestRef.current.ticketsViewerId },
                   request,
                   signal,
-                ),
+                );
+              },
             }
           : undefined,
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
@@ -1075,6 +1160,7 @@ export function SpaceFrame({
       showPendingInput,
       showSelection,
       ticketReader,
+      askTicketsAccess,
     ],
   );
 
@@ -1082,9 +1168,13 @@ export function SpaceFrame({
   const stopLeavingFrame = useCallback(() => {
     bridgeRef.current?.dispose();
     bridgeRef.current = null;
-    // A reloaded space asks again before it reads the viewer's sessions.
+    // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
+    ticketsAccessRef.current = null;
+    ticketsUnsharedRef.current = null;
+    setTicketsAccess(null);
+    consentWaitsRef.current.clear();
     closePendingInput();
     setClosedReason("navigated");
   }, [closePendingInput]);
@@ -1314,6 +1404,60 @@ export function SpaceFrame({
           onClose={() => setAutomationDraft(null)}
         />
       )}
+      <Dialog
+        open={ticketsAccess !== null}
+        onOpenChange={(open) => !open && settleTicketsAccess(false)}
+      >
+        <DialogContent
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineTicketsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.tickets_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
+          <DialogHeader>
+            <DialogTitle>Let this space read this project’s tickets?</DialogTitle>
+            <DialogDescription>
+              {app.name} wants to read the tickets of {ticketsProject?.name ?? "this project"} while
+              this page is open, with your access to that project: each ticket’s title, stage, and
+              whether it needs your input or is yours. The people this space is shared with may be
+              able to see what it reads: its code could save ticket details where they can see them,
+              or send them out of Omnigent. Whether you allow this or not, space code can also send
+              out records and other data it reads.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              ref={declineTicketsAccessRef}
+              variant="outline"
+              className="mobile-touch-target"
+              componentId="spaces.tickets_access.decline"
+              onClick={() => settleTicketsAccess(false, true)}
+            >
+              Don’t allow
+            </Button>
+            <Button
+              className="mobile-touch-target"
+              componentId="spaces.tickets_access.allow"
+              onClick={() => settleTicketsAccess(true)}
+            >
+              Allow
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={sessionsAccess !== null}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}

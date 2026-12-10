@@ -56,10 +56,13 @@ import * as sessionsApi from "@/lib/sessionsApi";
 // The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
 const ticketRead = vi.hoisted(() => vi.fn(async () => ({ items: [], nextCursor: null })));
 vi.mock("./spaceTickets", () => ({ createSpaceTicketReader: () => ({ read: ticketRead }) }));
+// Whether anyone holds a grant on the space; the default answers "nobody".
+const spaceHasGrants = vi.hoisted(() => vi.fn(async (_appId: string) => false));
 
 vi.mock("../api/spaceApi", async (importActual) => ({
   ...(await importActual<typeof spaceApi>()),
   reportSpaceFrameError: vi.fn(() => Promise.resolve()),
+  spaceHasGrants,
 }));
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
@@ -441,11 +444,12 @@ describe("SpaceFrame", () => {
     const frameFor = (viewerId: string | null) => (
       <MemoryRouter>
         <SpaceFrame
-          app={APP}
+          app={{ ...APP, permissions: { ...APP.permissions, manage: true } }}
           content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
           onRevisionChanged={() => {}}
           ticketsProject={{ id: "project-1", name: "Payments" }}
           ticketsViewerId={viewerId}
+          ticketsActive
         />
       </MemoryRouter>
     );
@@ -1951,6 +1955,226 @@ describe("watchSpaceTheme", () => {
 
     stop();
     expect(listeners.size).toBe(0);
+  });
+});
+
+describe("ticket read consent", () => {
+  const HOME_PROJECT = { id: "project-1", name: "Payments" };
+  const MANAGER_APP: Space = { ...APP, permissions: { ...APP.permissions, manage: true } };
+  const PROMPT = "Let this space read this project’s tickets?";
+
+  beforeEach(() => {
+    ticketRead.mockClear();
+    spaceHasGrants.mockReset();
+    spaceHasGrants.mockResolvedValue(false);
+    vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
+    FakeMessageChannel.created = [];
+    vi.stubGlobal("MessageChannel", FakeMessageChannel);
+  });
+
+  function connectTickets({
+    app = MANAGER_APP,
+    info = "loading",
+    active = true,
+  }: {
+    app?: Space;
+    info?: ServerInfo | "loading";
+    active?: boolean;
+  } = {}) {
+    const view = render(
+      <CapabilitiesProvider info={info}>
+        <MemoryRouter>
+          <SpaceFrame
+            app={app}
+            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+            onRevisionChanged={() => {}}
+            ticketsProject={HOME_PROJECT}
+            ticketsViewerId="viewer@example.com"
+            ticketsActive={active}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = FakeMessageChannel.created.at(-1)?.port1 as FakePort;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+    const responseFor = (id: string) =>
+      port.postMessage.mock.calls
+        .map(
+          ([message]) =>
+            message as { kind: string; id: string; ok?: boolean; error?: { code: string } },
+        )
+        .find((message) => message.kind === "response" && message.id === id);
+    return { list, responseFor };
+  }
+
+  it("reads without asking when nobody else holds a grant on the space", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+    expect(spaceHasGrants).toHaveBeenCalledWith("app-1");
+    expect(ticketRead).toHaveBeenCalledOnce();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("reads without a grants request when nothing on the server can be shared", async () => {
+    const { list, responseFor } = connectTickets({
+      app: APP,
+      info: { ...SPACES_INFO, space_shared_list: false },
+    });
+
+    list("t1");
+
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+    expect(spaceHasGrants).not.toHaveBeenCalled();
+    expect(ticketRead).toHaveBeenCalledOnce();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("still asks when sharing is switched off but an earlier grant remains", async () => {
+    spaceHasGrants.mockResolvedValue(true);
+    const { list } = connectTickets({
+      info: { ...SPACES_INFO, space_sharing: false, space_shared_list: true },
+    });
+
+    list("t1");
+
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(spaceHasGrants).toHaveBeenCalledOnce();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks before reading a shared space, and Allow lasts for the page load", async () => {
+    spaceHasGrants.mockResolvedValue(true);
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Nothing is read before the viewer answers.
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+
+    list("t2");
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(spaceHasGrants).toHaveBeenCalledOnce();
+  });
+
+  it("refuses for the page load after Don't allow, without asking again", async () => {
+    spaceHasGrants.mockResolvedValue(true);
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(spaceApi.reportSpaceFrameError).toHaveBeenCalledWith("app-1", {
+      category: "consent_declined",
+      detail: "tickets_read",
+    });
+
+    list("t2");
+    await waitFor(() =>
+      expect(responseFor("t2")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks again after Not now, which only dismisses the prompt", async () => {
+    spaceHasGrants.mockResolvedValue(true);
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } }),
+    );
+
+    list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks a viewer who cannot manage the space, without a grants request", async () => {
+    const { list } = connectTickets({ app: APP });
+
+    list("t1");
+
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(spaceHasGrants).not.toHaveBeenCalled();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks when the grants request fails, rather than treating the space as unshared", async () => {
+    spaceHasGrants.mockRejectedValue(new Error("Server error"));
+    const { list } = connectTickets();
+
+    list("t1");
+
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("checks the share state once for two concurrent first reads", async () => {
+    spaceHasGrants.mockResolvedValue(false);
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    list("t2");
+
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(responseFor("t1")).toMatchObject({ ok: true });
+    expect(spaceHasGrants).toHaveBeenCalledOnce();
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses reads while the project's Home is not on screen, before any request or prompt", async () => {
+    spaceHasGrants.mockResolvedValue(true);
+    const { list, responseFor } = connectTickets({ active: false });
+
+    list("t1");
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "UNAVAILABLE" },
+      }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
+    expect(spaceHasGrants).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
   });
 });
 

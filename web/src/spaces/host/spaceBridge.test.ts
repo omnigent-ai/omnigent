@@ -1683,12 +1683,12 @@ describe("ticket reads", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("answers UNSUPPORTED without asking when no project is bound", async () => {
-    const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>();
+  it("answers UNSUPPORTED without reaching the RPC route when no project is bound", async () => {
+    const callRpc = vi.fn<CallRpc>();
     const { port } = start({
       context: { ...BOUND_CONTEXT, ticketProject: undefined },
       tickets: undefined,
-      callRpc: vi.fn<CallRpc>(),
+      callRpc,
     });
 
     port.fromFrame(request("r1", "tickets.v1.summary", {}));
@@ -1699,7 +1699,7 @@ describe("ticket reads", () => {
         error: { code: "UNSUPPORTED" },
       }),
     );
-    expect(read).not.toHaveBeenCalled();
+    expect(callRpc).not.toHaveBeenCalled();
   });
 
   it("answers UNSUPPORTED without the tickets.read capability", async () => {

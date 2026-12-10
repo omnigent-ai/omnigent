@@ -422,6 +422,12 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   only until the space reloads, so do not store it in records. Tickets carry no description, comments, labels or
   owner identity. Pass `nextCursor` as `cursor` to continue. Identical reads share a result for about 5 seconds, so
   poll at a few seconds or more.
+  The viewer is asked before the first ticket call of a page load, unless nobody else can reach the space; the call
+  waits for the answer. Allow lasts for the page load. After Don't allow, every later ticket call fails with
+  `PERMISSION_DENIED` and nothing is read. Closing the prompt with Not now fails only that call, and the next call asks
+  again. While the project's Home tab is not on screen, a ticket call fails with `UNAVAILABLE` and reads nothing, with
+  no prompt: it is retryable, so call again once the Home tab is shown. Treat `PERMISSION_DENIED` as the viewer's
+  choice, not a fault, and show a message that the space needs their allowance.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.

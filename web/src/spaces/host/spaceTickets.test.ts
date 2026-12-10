@@ -361,7 +361,18 @@ describe("ownership", () => {
       );
 
     const first = await listedItems(reader, SCOPE, 2);
-    const second = await listedItems(reader, SCOPE, 3);
+    // The second page follows the first page's cursor with the same limit.
+    const secondPage = (await reader.read(
+      SCOPE,
+      { kind: "list", limit: 2, cursor: "page-2" },
+      SIGNAL,
+    )) as { items: { id: string; ownerKey: string | null }[] };
+    const second = secondPage.items;
+    expect(listProjectTickets).toHaveBeenLastCalledWith(PROJECT, {
+      stageId: undefined,
+      after: "page-2",
+      limit: 2,
+    });
     // A repeated read inside the window answers the same keys as the first.
     const repeated = await listedItems(reader, SCOPE, 2);
 

@@ -68,7 +68,9 @@ the default route. Inside Home, toolbar actions refresh the Space, toggle commen
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
 Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
 its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about
-5 seconds, and refuses those calls when the Space is opened outside Home.
+5 seconds, and refuses those calls when the Space is opened outside Home. Before a space's first ticket
+read, the viewer is asked, unless nobody else holds a grant on the space; a refusal lasts for the page
+load. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
 
 ## Driving it with the repro environment
 
