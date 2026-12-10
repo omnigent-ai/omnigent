@@ -55,6 +55,10 @@ from omnigent.inner.model_egress import (
     UCODE_SIGNER_BINDING_ID,
     registered_model_provider_binding,
 )
+from omnigent.inner.sandbox import (
+    databricks_profile_credential_paths,
+    protect_declared_credential_paths,
+)
 from omnigent.llms import Client as LLMClient
 from omnigent.models.model_catalog import resolve_catalog_model
 from omnigent.models.model_override import is_databricks_model_id
@@ -1618,12 +1622,15 @@ def _apply_codex_provider_env(
     env: dict[str, str],
     spec: AgentSpec,
     provider: ProviderEntry | None,
+    *,
+    cwd: Path | None = None,
 ) -> OSEnvSpec | None:
     """Set the ``HARNESS_CODEX_*`` routing a Codex launch on *provider* uses.
 
     :param env: The spawn-env dict being built (mutated in place).
     :param spec: The agent spec.
     :param provider: The launch's resolved provider, or ``None`` when none resolved.
+    :param cwd: Session workspace that sandbox grants resolve against.
     """
     if provider is not None:
         if provider.kind == DATABRICKS_KIND:
@@ -1638,7 +1645,7 @@ def _apply_codex_provider_env(
         # default model_provider. (Gateway mode never reaches here: it resolves a
         # provider above, and the executor rejects a double pin.)
         env["HARNESS_CODEX_MODEL_PROVIDER"] = "openai"
-    return _bind_codex_gateway_credential(env, spec, provider)
+    return _bind_codex_gateway_credential(env, spec, provider, cwd=cwd)
 
 
 def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
@@ -1652,7 +1659,11 @@ def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
 
 
 def _bind_codex_gateway_credential(
-    env: dict[str, str], spec: AgentSpec, provider: ProviderEntry | None = None
+    env: dict[str, str],
+    spec: AgentSpec,
+    provider: ProviderEntry | None = None,
+    *,
+    cwd: Path | None = None,
 ) -> OSEnvSpec | None:
     """Use a host-bound placeholder for an explicitly brokered Codex gateway."""
     from omnigent.inner.datamodel import (
@@ -1670,7 +1681,8 @@ def _bind_codex_gateway_credential(
         if proxy is not None
         else []
     )
-    family = provider.family(OPENAI_FAMILY) if provider is not None else None
+    # Unexpanded config is enough to read ``auth``; expanding resolves secrets again.
+    family = provider.families.get(OPENAI_FAMILY) if provider is not None else None
     managed_auth = family.auth if family is not None else None
     pending_managed_binding = False
     if managed_auth is not None:
@@ -1800,6 +1812,18 @@ def _bind_codex_gateway_credential(
             "OMNIGENT_CODEX_GATEWAY_TOKEN "
             "and the exact POST Responses egress rule",
         )
+    if managed_auth is not None:
+        # Runner OS tools resolve the declared grants without this worker binding.
+        try:
+            protect_declared_credential_paths(
+                sandbox, databricks_profile_credential_paths(), cwd=cwd or Path.cwd()
+            )
+        except ValueError as error:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires sandbox grants and the workspace "
+                "to stay outside ~/.databrickscfg and ~/.databricks.",
+                diagnostic=f"Databricks custom-gateway auth: {error}",
+            ) from error
     if pending_managed_binding:
         proxy = CredentialProxySpec(
             entries=[
@@ -1888,7 +1912,7 @@ def _build_codex_spawn_env(
     # :func:`_resolve_provider_for_build`. Otherwise the existing path is
     # unchanged.
     provider = _resolve_provider_for_build(spec, harness_type="codex", for_launch=True)
-    effective_os_env = _apply_codex_provider_env(env, spec, provider)
+    effective_os_env = _apply_codex_provider_env(env, spec, provider, cwd=cwd)
     _apply_codex_tool_switches(env, spec)
     # Skills bridge — same shape as the claude-sdk variant. Always
     # set so the harness wrap doesn't fall back to its ``"all"``

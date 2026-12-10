@@ -918,9 +918,11 @@ providers:
 
 Structured Databricks authentication is mutually exclusive with `api_key`,
 `api_key_ref`, and `auth_command`. The named profile must resolve to the exact
-`workspace_host`; ambient Databricks, Azure, Google, and OIDC credential
-selectors prevent launch unless `DATABRICKS_CONFIG_PROFILE` exactly matches
-the explicit profile. The trusted parent mints and refreshes the token and
+`workspace_host`, including on every refresh; ambient Databricks, Azure,
+Google, model-serving, and OIDC credential selectors prevent launch unless
+`DATABRICKS_CONFIG_PROFILE` exactly matches the explicit profile. Sandbox
+grants and the workspace must not overlap `~/.databrickscfg` or
+`~/.databricks`. The trusted parent mints and refreshes the token and
 sends it only to the configured gateway's exact `POST .../responses` route.
 The host synthesizes this managed binding for each launch; it is not persisted
 in the agent spec.

@@ -29,6 +29,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -405,8 +406,8 @@ def _brokered_codex_spec(
     return spec, sandbox, binding
 
 
-def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> None:
-    provider_config = {
+def _managed_databricks_gateway_config() -> dict[str, Any]:
+    return {
         "providers": {
             "cyber": {
                 "kind": "gateway",
@@ -424,6 +425,10 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
             }
         }
     }
+
+
+def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> None:
+    provider_config = _managed_databricks_gateway_config()
     _write_config(config_home, provider_config)
     unlocked = _make_spec(
         harness="codex",
@@ -512,6 +517,47 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
     )
     with pytest.raises(HarnessConfigurationError, match="another credential_proxy binding"):
         _build_codex_spawn_env(spec)
+
+
+@pytest.mark.parametrize(
+    "grant",
+    ["read_paths", "nested_read_paths", "write_paths", "write_files", "home_read", "cwd"],
+)
+def test_codex_gateway_databricks_binding_rejects_grants_reaching_profile_credentials(
+    config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, grant: str
+) -> None:
+    # Runner OS tools resolve these declared grants without the worker-only
+    # binding, so the launch must refuse grants exposing the profile or cache.
+    home = tmp_path / "home"
+    (home / ".databricks").mkdir(parents=True)
+    (home / ".databrickscfg").write_text("[security-profile]\n")
+    monkeypatch.setenv("HOME", str(home))
+    _write_config(config_home, _managed_databricks_gateway_config())
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sandbox = OSEnvSandboxSpec(
+        type="darwin_seatbelt",
+        egress_rules=["POST gateway.example.com/cyber/v1/responses"],
+    )
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=sandbox))
+    spec.executor.config.update(web_search=False, disable_native_tools=True, broker_gateway=True)
+    assert "HARNESS_CODEX_OS_ENV" in _build_codex_spawn_env(spec, cwd=workspace)
+
+    if grant == "read_paths":
+        sandbox.read_paths = ["~/.databricks"]
+    elif grant == "nested_read_paths":
+        sandbox.read_paths = [str(home / ".databricks" / "token-cache.json")]
+    elif grant == "write_paths":
+        sandbox.write_paths = [str(home / ".databricks")]
+    elif grant == "write_files":
+        sandbox.write_files = ["~/.databrickscfg"]
+    elif grant == "home_read":
+        sandbox.read_paths = ["~"]
+        sandbox.cwd_allow_hidden = [".databricks"]
+    else:
+        workspace = home
+    with pytest.raises(HarnessConfigurationError, match="Databricks custom-gateway auth"):
+        _build_codex_spawn_env(spec, cwd=workspace)
 
 
 @pytest.mark.parametrize("harness", ["openai-agents", "pi"])
