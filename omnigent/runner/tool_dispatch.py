@@ -41,7 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -6695,6 +6695,21 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+def _session_input_ids(value: object) -> tuple[list[str] | None, bool]:
+    """Project receipt IDs without content; missing or malformed evidence stays unknown."""
+    if not isinstance(value, list):
+        return None, False
+    identifiers: list[str] = []
+    truncated = len(value) > MAX_PENDING_INPUTS
+    for raw in value[:MAX_PENDING_INPUTS]:
+        entry = _string_object_dict(raw)
+        pending_id = entry.get("pending_id") if entry is not None else None
+        if not isinstance(pending_id, str) or not 1 <= len(pending_id) <= 128:
+            return None, truncated
+        identifiers.append(pending_id)
+    return identifiers, truncated
+
+
 async def _session_get_info_via_rest(
     args: _JsonObject,
     conversation_id: str,
@@ -6768,6 +6783,8 @@ async def _session_get_info_via_rest(
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
     usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
+    pending_input_ids, pending_truncated = _session_input_ids(snap.get("pending_inputs"))
+    failed_input_ids, failed_truncated = _session_input_ids(snap.get("failed_inputs"))
     return json.dumps(
         {
             "session_id": snap.get("id"),
@@ -6778,6 +6795,10 @@ async def _session_get_info_via_rest(
             # status: repeated polls with an unchanged value let an
             # orchestrator detect a running session that is not advancing.
             "last_activity_at": snap.get("updated_at"),
+            "pending_input_ids": pending_input_ids,
+            "pending_input_ids_truncated": pending_truncated,
+            "failed_input_ids": failed_input_ids,
+            "failed_input_ids_truncated": failed_truncated,
             "title": snap.get("title"),
             "agent_id": snap.get("agent_id"),
             # Present the public agent name: a native-UI wrapper session
