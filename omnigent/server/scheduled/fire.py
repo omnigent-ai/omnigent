@@ -3098,6 +3098,15 @@ async def _raise_if_runner_alive(deps: FireDeps, host_conn: Any, runner_id: str 
         raise RunnerConnectRateLimited(f"runner {runner_id} is running but couldn't connect")
 
 
+async def _stop_unused_runner(
+    deps: FireDeps, session_id: str, host_id: str, runner_id: str
+) -> None:
+    """Stop the runner a run launched for its own new session that never got the prompt."""
+    from omnigent.server.routes.sessions import _stop_session_host_runner
+
+    await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
+
+
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, RunnerConnectRateLimited):
@@ -3158,7 +3167,13 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                 timeout_s=_RUNNER_CONNECT_TIMEOUT_S,
             )
             if runner_client is None:
-                await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
+                try:
+                    await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
+                except RunnerConnectRateLimited:
+                    # A deferred try launches its own runner, so stop this one, which never
+                    # got the prompt, rather than leave it redialing through the limit.
+                    await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
+                    raise
                 raise RuntimeError("runner did not connect before timeout")
 
             # Re-read the row: the launch wrote runner_id, and the session-init

@@ -135,9 +135,11 @@ is saved.
   don't use up the task's retries: each try is due after a jittered step from
   `DEFERRED_START_STEPS_S` (30 s, 60, 120, 240, then 300), half to all of the
   step, and none is recorded `DEFERRED_START_DEADLINE_S` (30 minutes) after the
-  occurrence was due, or once the task's next occurrence is due. The scheduler
-  starts a retry only when it is due. A scheduler from before deferred starts
-  handles a deferred try as it handles any retry: it claims it on its next poll,
+  occurrence was due, or once the task's next occurrence is due. A new-session
+  run's deferred start stops the runner it launched, which never got the prompt,
+  since the next try launches its own; a continued session keeps its runner. The
+  scheduler starts a retry only when it is due. A scheduler from before deferred
+  starts handles a deferred try as it handles any retry: it claims it on its next poll,
   then cancels it as `retry_cancelled` once it is past `max_retries`, or starts
   it. Either way the occurrence ends as it does today without the feature, and
   the claim keeps it from running twice, so the feature is safe while older

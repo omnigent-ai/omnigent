@@ -4515,18 +4515,29 @@ _NEVER_CONNECTED_CASES = pytest.mark.parametrize(
 )
 
 
-def _runner_statuses(monkeypatch: pytest.MonkeyPatch, status: str | None) -> list[str]:
-    """Answer host runner-status queries with *status*; returns the runners asked about."""
+def _runner_statuses(
+    monkeypatch: pytest.MonkeyPatch, status: str | None
+) -> tuple[list[str], list[str]]:
+    """Answer host runner-status queries with *status*, and accept stops.
+
+    Returns the runners asked about and the runners stopped.
+    """
     import omnigent.server.routes.sessions as sessions_routes
 
     asked: list[str] = []
+    stopped: list[str] = []
 
     async def _query(host_conn: Any, host_registry: Any, runner_id: str) -> str | None:
         asked.append(runner_id)
         return status
 
+    async def _stop(session_id: str, host_id: str, runner_id: str, *_: Any, **__: Any) -> bool:
+        stopped.append(runner_id)
+        return True
+
     monkeypatch.setattr(sessions_routes, "_query_host_runner_status", _query)
-    return asked
+    monkeypatch.setattr(sessions_routes, "_stop_session_host_runner", _stop)
+    return asked, stopped
 
 
 def _scheduler_state(features: str, dispatch: bool) -> SimpleNamespace:
@@ -4563,7 +4574,7 @@ async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_
     monkeypatch.setattr(host_launch, "resolve_host_launch", _resolve_host_launch)
     monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", _launch_runner_on_host)
     monkeypatch.setattr(sessions_routes, "_wait_for_runner_client", _never_connects)
-    queried = _runner_statuses(monkeypatch, status)
+    queried, stopped = _runner_statuses(monkeypatch, status)
     dispatcher = fire_mod._make_connected_host_dispatch(
         _deps(
             FakeScheduledTaskStore(rows={"task_1": _task()}),
@@ -4581,6 +4592,8 @@ async def test_a_new_sessions_runner_that_never_connected_is_rate_limited_while_
     assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
     # Off, nothing asks the host; on, one status query on this failure path.
     assert queried == ["runner_1"] * asked
+    # A deferred try launches its own runner, so this run's unused one is stopped.
+    assert stopped == (["runner_1"] if error_code == "rate_limited" else [])
 
 
 @pytest.mark.asyncio
@@ -4599,7 +4612,7 @@ async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_
         return None, conv
 
     monkeypatch.setattr(sessions, "ensure_runner_connected", _unreachable)
-    queried = _runner_statuses(monkeypatch, status)
+    queried, stopped = _runner_statuses(monkeypatch, status)
     conv_store = _ExistingConversationStore(_continued_session(runner_id="runner_prev"))
     dispatcher = fire_mod._make_reuse_dispatch(
         _deps(
@@ -4615,6 +4628,8 @@ async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_
 
     assert fire_mod._launch_failure(failure.value)["error_code"] == error_code
     assert queried == ["runner_prev"] * asked
+    # The continued session's runner is the session's own; a deferred try wakes it again.
+    assert stopped == []
 
 
 @pytest.mark.parametrize(

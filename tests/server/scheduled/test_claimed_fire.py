@@ -667,6 +667,97 @@ async def test_a_continued_run_whose_runner_is_rate_limited_is_deferred_without_
     assert deferred.scheduled_at > first.finished_at
 
 
+async def test_a_deferred_new_session_start_leaves_no_unused_runner_running(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each try of a new-session run launches its own runner, so a deferred start stops its own."""
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    claimed = _claim(store)
+    assert claimed.task.max_retries == 0
+    conversations = _ConversationStore()
+    host = SimpleNamespace(limited=True, live=set(), launched=[], prompted=[])
+
+    def resolve(**kwargs: Any) -> Any:
+        conv = kwargs["conversation_store"].get_conversation(kwargs["session_id"])
+        return SimpleNamespace(conv=conv, conn=SimpleNamespace(host_id=kwargs["host_id"]))
+
+    async def launch(conv: Any, *_: Any) -> Any:
+        runner_id = f"runner_{len(host.launched) + 1}"
+        host.launched.append(runner_id)
+        host.live.add(runner_id)
+        return SimpleNamespace(error=None, runner_id=runner_id)
+
+    async def wait_for_runner(*_: Any, runner_id: str, **__: Any) -> Any:
+        # While the limit lasts, the runner's tunnel never connects.
+        return None if host.limited else SimpleNamespace(runner_id=runner_id)
+
+    async def runner_status(host_conn: Any, host_registry: Any, runner_id: str) -> str:
+        return "alive" if runner_id in host.live else "dead"
+
+    async def stop(session_id: str, host_id: str, runner_id: str, *_: Any, **__: Any) -> bool:
+        host.live.discard(runner_id)
+        return True
+
+    async def initialize(*_: Any, **__: Any) -> None:
+        return None
+
+    async def send(session_id: str, *_: Any, **__: Any) -> Any:
+        host.prompted.append(session_id)
+        return sessions_routes._SessionEventDispatchResult(item_id="item", pending_id=None)
+
+    monkeypatch.setattr(host_launch, "resolve_host_launch", resolve)
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", launch)
+    monkeypatch.setattr(sessions_routes, "_wait_for_runner_client", wait_for_runner)
+    monkeypatch.setattr(sessions_routes, "_query_host_runner_status", runner_status)
+    monkeypatch.setattr(sessions_routes, "_stop_session_host_runner", stop)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_session_initialized", initialize)
+    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", send)
+    deps = replace(
+        _deps(
+            store,
+            conversation_store=conversations,
+            app_state=SimpleNamespace(
+                feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "serving_capacity"}),
+                scheduled_task_dispatch_enabled=True,
+            ),
+        ),
+        host_registry=SimpleNamespace(get=lambda host_id: object()),
+    )
+    executor = ClaimedRunExecutor(
+        deps, launch_dispatch=fire_mod._make_connected_host_dispatch(deps)
+    )
+
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    [deferred] = runs.values()
+    assert (first.status, first.error_code, deferred.status) == (
+        "failed",
+        "rate_limited",
+        "scheduled",
+    )
+    assert host.launched == ["runner_1"] and host.live == set()
+
+    host.limited = False
+    retry = store.claim_pending_run(deferred, now=deferred.scheduled_at, lease_seconds=60)
+    assert retry is not None
+    clock = FakeClock(deferred.scheduled_at)
+    lease = StartupLease(store, retry[1], now=clock.now, lease_seconds=_LEASE_SECONDS)
+    await executor.fire(store.get(claimed.task.id), lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    # Its prompt went in; the session's turn finishes the run.
+    assert runs[deferred.trigger_key].status == "running"
+    # Only the runner serving the deferred try's session is left, and only it got the prompt.
+    assert host.launched == ["runner_1", "runner_2"] and host.live == {"runner_2"}
+    assert host.prompted == [runs[deferred.trigger_key].conversation_id]
+    assert first.conversation_id not in host.prompted
+
+
 async def test_a_continued_fire_names_its_run_on_the_session_before_sending(store) -> None:
     """What the agent records about this firing goes to its run, on any replica.
 
