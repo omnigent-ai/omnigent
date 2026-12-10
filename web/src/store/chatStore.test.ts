@@ -15178,6 +15178,37 @@ describe("chatStore — background cross-session flush", () => {
     expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBeFalsy();
   });
 
+  it("doesn't resend a background message whose wait outlasted the retry budget", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "released late",
+          conversationId: "conv_bg",
+          rateLimit: { retries: 1, since: Date.now() - 61_000, resendAt: null, order: 1 },
+        },
+      ],
+    });
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return mockResponse({ queued: true, item_id: "item" });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+    );
+    expect(posts).toBe(0);
+    expect(useChatStore.getState().queuedMessages[0]).toMatchObject({ text: "released late" });
+  });
+
   it("re-queues a failed head ahead of its own successors (FIFO preserved)", async () => {
     // conv_bg has two queued messages; only the head fails. It must land back
     // in front of its successor, not behind it.

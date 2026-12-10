@@ -1534,6 +1534,39 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages).toEqual([]);
     });
 
+    it("doesn't resend on its own once the wait outlasted the retry budget", async () => {
+      // Released late (a sleeping laptop, a long turn ahead): its first refusal is past 60 s.
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now() - 61_000, resendAt: null, order: 1 },
+        },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      const state = useChatStore.getState();
+      expect(posts).toEqual([]);
+      expect(state.queuedMessages[0]).toMatchObject({
+        text: "A",
+        stableId: released("q_a", "A", 1).stableId,
+        rateLimit: { order: 1, resendAt: null },
+      });
+      expect(state.blocks.filter((b) => b.type === "error")).toEqual([
+        expect.objectContaining({
+          level: "info",
+          title: "Rate limited: not sent. Try again shortly.",
+        }),
+      ]);
+      // The user's Retry starts a fresh budget and sends it.
+      useChatStore.getState().steerMessage(state.queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+    });
+
     it("keeps a send waiting its turn behind a refused message about to resend", async () => {
       // A's wait is over (released) but its resend hasn't taken its turn yet.
       idleSession([released("q_a", "A", 1)]);

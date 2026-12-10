@@ -118,7 +118,11 @@ import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 import { describeSendFailure } from "@/lib/sendFailure";
-import { rateLimitedRetryAt, type RateLimitedRetries } from "@/lib/rateLimitedRetry";
+import {
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitedRetryAt,
+  type RateLimitedRetries,
+} from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
 import {
@@ -1711,6 +1715,24 @@ let pendingSeq = 0;
 let queueSeq = 0;
 /** Thrown inside `send` when the queue became held while the send waited for its turn. */
 class QueueHeldError extends Error {}
+/** Thrown inside `send` when an automatic resend's rate-limit time budget ran out first. */
+class RateLimitBudgetSpentError extends Error {}
+
+/**
+ * Whether an automatic resend of a refused message is past its time budget: a wait
+ * stretched by a sleeping laptop or a long turn ahead of it. A manual Retry (a fresh
+ * budget) and a message only held behind another (never refused) aren't.
+ */
+function rateLimitBudgetSpent(prior: RateLimitedRetries | undefined, now = Date.now()): boolean {
+  return (
+    prior?.since !== undefined && prior.retries > 0 && now - prior.since >= RATE_LIMITED_WAIT_MAX_MS
+  );
+}
+
+/** A 429 naming no wait, standing in for a refusal whose budget ran out while it waited. */
+function spentRateLimit(): ApiError {
+  return new ApiError("Rate limit retry budget spent", 429, null);
+}
 // Orders the messages a rate limit refused, by first refusal.
 let rateLimitOrderSeq = 0;
 // When a send last latched local `status` to "streaming". Stamped on the way in
@@ -2997,6 +3019,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         if (rateLimitHoldsQueue(get().queuedMessages, conversationId, head.rateLimit?.order)) {
           throw new QueueHeldError();
         }
+        if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         // Reuse prior successful uploads so cooldown-paced retries do not
         // orphan blobs that already landed.
         const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? []);
@@ -3012,6 +3035,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         .catch((err: unknown) => {
           if (err instanceof QueueHeldError) {
             queueBehindHold(head);
+            return;
+          }
+          if (err instanceof RateLimitBudgetSpentError) {
+            requeueRateLimited(head, spentRateLimit(), head.rateLimit);
             return;
           }
           // Rate limited: wait and retry on the same terms as a foreground send.
@@ -3365,6 +3392,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         text,
       );
       postedSessionId = sessionId;
+      // An automatic resend whose time budget ran out while it waited goes no further.
+      if (!opts?.external && rateLimitBudgetSpent(opts?.rateLimitRetries)) {
+        throw new RateLimitBudgetSpentError();
+      }
       // An earlier send to this session (the one a new chat just created included) was
       // refused for a rate limit while this one waited its turn: wait behind it.
       if (
@@ -3680,10 +3711,34 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...(sentOnScreen ? {} : { offScreen: true }),
         });
       }
+      // Its rate-limit budget ran out while it waited: it stays queued for the user's Retry.
+      const budgetSpent = err instanceof RateLimitBudgetSpentError && holdTarget !== null;
+      if (budgetSpent) {
+        queueSeq += 1;
+        requeueRateLimited(
+          {
+            queueId: `q_${queueSeq}`,
+            conversationId: holdTarget,
+            text,
+            stableId,
+            ...(opts?.command ? { command: opts.command } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(files && files.length > 0 ? { files } : {}),
+            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            ...(sentOnScreen ? {} : { offScreen: true }),
+          },
+          spentRateLimit(),
+          opts?.rateLimitRetries,
+        );
+      }
       const callerHandlesError =
-        heldForHost || rateLimitedHere || waitsBehindHold || opts?.onError !== undefined;
+        heldForHost ||
+        rateLimitedHere ||
+        waitsBehindHold ||
+        budgetSpent ||
+        opts?.onError !== undefined;
       // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !rateLimitedHere && !waitsBehindHold && !opts?.external) {
+      if (!heldForHost && !rateLimitedHere && !waitsBehindHold && !budgetSpent && !opts?.external) {
         opts?.onError?.(message);
       }
       // Hand the failed message back to the composer so the user can retry it —
