@@ -2281,7 +2281,13 @@ def _extract_global_logging_flags(argv: list[str]) -> tuple[list[str], bool, boo
     help="Show the version and exit.",
 )
 def cli() -> None:
-    """Omnigent CLI."""
+    """Omnigent CLI.
+
+    \b
+    Exit codes, besides 0 for success and 1 for an error:
+      75  Rate limited for longer than the command waits; retry later.
+      77  An administrator has disabled execution for this account; don't retry.
+    """
 
 
 # Names of every subcommand the click group owns. Used by
@@ -2583,20 +2589,32 @@ def main() -> None:
     try:
         cli(args=argv, standalone_mode=False)
     except click.ClickException as exc:
+        from omnigent.server_rejection import rejection_of
+
         log_cli_exception(exc, prefix="Click CLI error")
         exc.show()
+        # A rate limit or ban is the server's answer, not a stale host.
+        rejection = rejection_of(exc)
         # Withhold the stale-host hint for failures `omnigent stop` cannot
         # fix — a crashed background server (LocalServerStartupError) or a
         # missing dependency — whose real cause is already surfaced above.
-        if suggest_stale_host_recovery and not suppresses_recovery_hint(exc):
+        if suggest_stale_host_recovery and rejection is None and not suppresses_recovery_hint(exc):
             print_stale_host_hint()
-        raise SystemExit(exc.exit_code) from exc
+        raise SystemExit(exc.exit_code if rejection is None else rejection.exit_code) from exc
     except click.Abort as exc:
         # Ctrl+C / user cancel — no hint, the user knows what they did.
         log_cli_exception(exc, prefix="Aborted CLI")
         click.echo("Aborted!", err=True)
         raise SystemExit(1) from exc
     except Exception as exc:
+        from omnigent.server_rejection import rejection_of
+
+        rejection = rejection_of(exc)
+        if rejection is not None:
+            # The server rate-limited or banned this caller: report it, not a crash.
+            log_cli_exception(exc, prefix="Server rejected the CLI request")
+            click.echo(f"Error: {rejection.message}", err=True)
+            raise SystemExit(rejection.exit_code) from exc
         # Keep the diagnostics log line ("Details logged to …") — the
         # always-on CLI log has more context than this single crash — then
         # hand off to the friendly crash handler for the calm screen,
@@ -7896,9 +7914,9 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
       omnigent usage --limit 25
       omnigent usage --json
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
 
     cfg = _load_effective_config()
     base_url = _resolve_attach_server(server, cfg.get("server"))
@@ -7907,7 +7925,7 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
         base_url = startup.url
     base_url = base_url.rstrip("/")
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(server_url=base_url, host_id=None),
         timeout=60.0,
@@ -7979,9 +7997,9 @@ def session_export(session_id: str, output: str | None, server: str | None) -> N
       omnigent session export --id conv_abc123 --output my_session.jsonl
       omnigent session export --id conv_abc123 --server https://myserver.com
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
 
     cfg = _load_effective_config()
     resolved_server = _resolve_attach_server_url(server, cfg.get("server"))
@@ -7992,7 +8010,7 @@ def session_export(session_id: str, output: str | None, server: str | None) -> N
     base_url = resolved_server.api_base
     out_path = Path(output) if output else Path(f"{session_id}.jsonl")
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(
             server_url=base_url,
@@ -8152,13 +8170,17 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
       omnigent session import -i my_session.jsonl --title "Repro of ES-2065116"
       omnigent session import -i my_session.jsonl --server https://myserver.com
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
     from omnigent.db.utils import builtin_agent_id
     from omnigent.harness_capabilities import ForkHistory
     from omnigent.harness_plugins import harness_capabilities
     from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+    from omnigent.server_rejection import (
+        RateLimitRetryingClient,
+        ServerRejectionError,
+        server_rejection,
+    )
     from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY, ImportSource
     from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
 
@@ -8259,7 +8281,7 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
                 body[key] = value
         return client.post("/v1/sessions", json=body)
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(server_url=base_url, host_id=None),
         timeout=120.0,
@@ -8280,6 +8302,8 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
                 continue
             break
         assert resp is not None
+        if (rejection := server_rejection(resp)) is not None:
+            raise ServerRejectionError(rejection)
         if resp.status_code == 404:
             raise click.ClickException(
                 f"Agent not found on server for import (tried {candidates}). "
@@ -8386,9 +8410,9 @@ def session_create(
       omnigent session create --agent codex --project-id proj_123 --message-file task.md
       id=$(omnigent session create --agent claude --permission-mode auto --message-file -)
     """
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
     from omnigent.session_create_cli import (
         ScriptedSession,
         create_session,
@@ -8433,7 +8457,7 @@ def session_create(
         base_url = attach_url
     base_url = base_url.rstrip("/")
 
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         # Session requests must reach the replica holding the host's tunnel.
         headers=_remote_headers(server_url=base_url, host_id=host_id),
@@ -13180,9 +13204,13 @@ def _agent_cli_error(message: str) -> click.ClickException:
 @contextlib.contextmanager
 def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[explicit-any]  # httpx imported lazily
     """Yield an authenticated client for ``/v1/agents`` on the resolved server."""
-    import httpx
 
     from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import (
+        RateLimitRetryingClient,
+        ServerRejectionError,
+        server_rejection,
+    )
 
     configured = _load_effective_config().get("server")
     chosen = server if server is not None else configured
@@ -13194,7 +13222,7 @@ def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[expl
     if resolved is None:
         resolved = ServerUrl(ensure_local_omnigent_server().url)
     base_url = resolved.api_base
-    with httpx.Client(
+    with RateLimitRetryingClient(
         base_url=base_url,
         headers=_remote_headers(server_url=base_url, host_id=None, org_id=resolved.org_id),
         timeout=60.0,
@@ -13203,6 +13231,8 @@ def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[expl
         # Older servers lack user agents; say so rather than failing with a
         # 405 or reporting an empty list.
         info = client.get("/v1/info")
+        if (rejection := server_rejection(info)) is not None:
+            raise ServerRejectionError(rejection)
         if not (info.is_success and info.json().get("agent_install") is True):
             raise _agent_cli_error(
                 f"{base_url} does not support installing agents; upgrade the server "
@@ -13215,6 +13245,10 @@ def _raise_for_agent_api(resp: Any) -> None:  # type: ignore[explicit-any]  # ht
     """Turn a failed ``/v1/agents`` response into a clean CLI error."""
     if resp.is_success:
         return
+    from omnigent.server_rejection import ServerRejectionError, server_rejection
+
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
     try:
         body = resp.json()
         detail = body.get("error", {}).get("message") or body.get("detail") or resp.text
@@ -13387,6 +13421,8 @@ def agent_add(source: str, yes: bool, list_only: bool, server: str | None) -> No
       omnigent agent add acme/agents@orion
       omnigent agent add https://github.com/acme/agents/tree/main/orion
     """
+    from omnigent.server_rejection import ServerRejectionError
+
     path = Path(source)
     github = None if path.exists() else _parse_github_source(source)
     if github is None:
@@ -13454,6 +13490,8 @@ def agent_add(source: str, yes: bool, list_only: bool, server: str | None) -> No
                 # One conflict (e.g. a built-in's name) shouldn't skip the rest.
                 try:
                     _upload_agent(client, bundle_bytes)
+                except ServerRejectionError:
+                    raise
                 except click.ClickException as exc:
                     click.echo(f"Skipped {_printable(n)}: {_printable(exc.message)}", err=True)
                     failed.append(n)

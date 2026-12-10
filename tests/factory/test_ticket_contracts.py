@@ -1674,3 +1674,4 @@ def test_card_agent_interpretation(
     agent = _agent(session.id, {session.id: session}, {session.id}, {}, {}, None, now)
     assert agent["state"] == expected and agent["can_respond"] is respond
     assert agent["name"] == "Builder" and agent["last_update"] == now - 60
+    assert agent["redacted"] is False

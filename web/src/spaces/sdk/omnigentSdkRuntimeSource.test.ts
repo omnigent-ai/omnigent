@@ -1409,6 +1409,116 @@ describe("omnigent SDK runtime", () => {
         await vi.advanceTimersByTimeAsync(1);
         expect(requestsWithMethod(hiddenClient.hostPort, "data.v1.changes")).toHaveLength(2);
       });
+
+      it("sends no poll while Omnigent keeps the page off screen, and polls at once when it shows", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Long past the change check, the safety read and every backoff.
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        // Waiting is not failing: the watch still shows what it last read.
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsOn(hostPort, sentBefore).map(methodOf)).toContain("data.v1.changes");
+        // The feed carries on from there at its usual pace.
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: true,
+          result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+      });
+
+      it("checks at once when the page shows again after a short time off screen", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const item = { id: "a1", status: "pending", reason: null, action: "run", params: {} };
+        const progress = client.agent.watch(() => undefined, { intervalMs: 30_000 });
+        respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [item] } });
+        await vi.advanceTimersByTimeAsync(0);
+        const sentBefore = requestsOn(hostPort, 0).length;
+
+        // Off screen for a second: the next change check and progress read are still to come.
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Both ask now, rather than waiting out the times they were set before the page left.
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).sort()).toEqual([
+          "agent.v1.progress",
+          "data.v1.changes",
+        ]);
+        progress.dispose();
+      });
+
+      it("asks again, without failing, for a poll Omnigent turned away as the page left the screen", async () => {
+        const seen: { status: string }[] = [];
+        client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        // The next change check is on its way when the page is taken off screen.
+        await vi.advanceTimersByTimeAsync(3_000);
+        const checks = requestsWithMethod(hostPort, "data.v1.changes").length;
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        answerLatest(hostPort, "data.v1.changes", {
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "This space is not on screen." },
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks);
+        expect(seen.at(-1)?.status).toBe("live");
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(checks + 1);
+        expect(seen.at(-1)?.status).toBe("live");
+      });
+
+      it("reads once, not twice, when the page shows again where a read was already waiting", async () => {
+        // A host from before the change feed: the watch reads at its own interval.
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort, "unsupported");
+        await answerListReads(hostPort);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Its next read comes due off screen, and waits there.
+        await vi.advanceTimersByTimeAsync(5_000);
+        const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(0);
+
+        // The read that waited is the one for the return: its answer starts no second one.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+      });
+
+      it("drops a waiting poll whose watch was disposed while the page was off screen", async () => {
+        const watch = client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        await vi.advanceTimersByTimeAsync(60_000);
+        const sentBefore = requestsOn(hostPort, 0).length;
+        watch.dispose();
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(60_000);
+
+        expect(requestsOn(hostPort, sentBefore).map(methodOf).filter(Boolean)).toEqual([]);
+      });
     });
 
     it("follows the viewer's action progress, and reads it again at once on refresh", async () => {
@@ -1894,6 +2004,44 @@ describe("omnigent SDK pending input", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(outcome).toBe("DEADLINE_EXCEEDED");
     });
+
+    it.each(["summary", "list"] as const)(
+      "holds a tickets.%s call's deadline, started before or during the decision",
+      async (method) => {
+        const runtime = loadRuntime();
+        const { hostPort, client } = await connected(runtime, {
+          ...CONTEXT,
+          capabilities: ["tickets.read"],
+          ticketsAvailable: true,
+        });
+        const outcomes = { before: "pending", during: "pending" };
+        const start = (key: "before" | "during") =>
+          (method === "summary"
+            ? client.tickets.summary({ timeoutMs: 1_000 })
+            : client.tickets.list({}, { timeoutMs: 1_000 })
+          ).then(
+            () => {
+              outcomes[key] = "read";
+            },
+            (error: { code: string }) => {
+              outcomes[key] = error.code;
+            },
+          );
+
+        start("before");
+        await vi.advanceTimersByTimeAsync(0);
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+        await vi.advanceTimersByTimeAsync(0);
+        start("during");
+        // Well past the ordinary deadline, both still wait for the viewer.
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(outcomes).toEqual({ before: "pending", during: "pending" });
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(outcomes).toEqual({ before: "DEADLINE_EXCEEDED", during: "DEADLINE_EXCEEDED" });
+      },
+    );
 
     it("does not hold a data call's deadline", async () => {
       const runtime = loadRuntime();
@@ -3230,5 +3378,71 @@ describe("omnigent SDK error reports", () => {
     }
 
     expect(reportsOf(runtime)).toHaveLength(5);
+  });
+});
+
+// The injected SDK's ticket reads: granted only in a bound Home space with `tickets.read`.
+describe("omnigent SDK tickets", () => {
+  const BOUND_CONTEXT: SpaceInitContext = {
+    ...CONTEXT,
+    capabilities: ["tickets.read"],
+    ticketsAvailable: true,
+  };
+  const page = {
+    items: [
+      { id: "t1", number: 7, title: "Synthetic", stageId: "open", needsInput: false, updatedAt: 1 },
+    ],
+    nextCursor: null,
+  };
+
+  it("reads the bound project's ticket page through the host", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, BOUND_CONTEXT);
+    expect(client.tickets.canRead).toBe(true);
+
+    const pending = client.tickets.list({ stageId: "open", limit: 5 });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "tickets.v1.list",
+        params: { stageId: "open", limit: 5 },
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: page });
+
+    await expect(pending).resolves.toEqual(page);
+  });
+
+  it("is not readable without a project, and the host answers the call UNSUPPORTED", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...CONTEXT,
+      capabilities: ["tickets.read"],
+    });
+    expect(client.tickets.canRead).toBe(false);
+
+    const pending = client.tickets.summary();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "tickets.v1.summary" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: false,
+      error: { code: "UNSUPPORTED", message: "Tickets are available only in a Home space." },
+    });
+
+    await expect(pending).rejects.toMatchObject({ code: "UNSUPPORTED" });
+  });
+
+  it("refuses ticket calls locally without the tickets.read capability", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, {
+      ...BOUND_CONTEXT,
+      capabilities: ["data.read"],
+    });
+    expect(client.tickets.canRead).toBe(false);
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+    await expect(client.tickets.list()).rejects.toMatchObject({ code: "UNSUPPORTED" });
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
   });
 });

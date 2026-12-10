@@ -57,7 +57,9 @@ import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
-import { teamAccess } from "./FactoryTeamDialog";
+import { reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
+import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import { AttentionDot } from "./FactoryAttentionBadges";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 
@@ -324,6 +326,14 @@ function ProjectHomeActionsMenu({
   const factory = useFactoryProject(projectName);
   const spacesEnabled = useSpacesEnabled();
   const unavailableTools = useUnavailableProjectTools();
+  // Phones have no tool rail, so this menu carries the Team tab's mark.
+  const teamNeeds = useReviewerSetupNeeded(
+    isMobile ? factory.projectId : null,
+    factory.owner,
+    factory.reviewWorkflow,
+  )
+    ? reviewerEmptyStateText(true)
+    : null;
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;
   const homeSpaceProjectId =
@@ -405,12 +415,13 @@ function ProjectHomeActionsMenu({
             type="button"
             variant="ghost"
             size="icon-sm"
-            aria-label={`Project actions for ${projectName}`}
+            aria-label={`Project actions for ${projectName}${teamNeeds ? `, Team: ${teamNeeds}` : ""}`}
             data-testid="project-home-actions"
             {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
-            className={buttonClass}
+            className={cn(buttonClass, teamNeeds && "relative")}
           >
             <MoreHorizontalIcon className={iconClass} />
+            {teamNeeds && <AttentionDot corner />}
           </MobileHeaderButton>
         </DropdownMenuTrigger>
         <DropdownMenuContent
@@ -462,6 +473,12 @@ function ProjectHomeActionsMenu({
               >
                 <UsersIcon className="size-3.5" />
                 Team
+                {teamNeeds && (
+                  <>
+                    <span className="sr-only">: {teamNeeds}</span>
+                    <AttentionDot className="ml-auto" />
+                  </>
+                )}
               </DropdownMenuItem>
               {!unavailableTools.has("automations") && (
                 <DropdownMenuItem

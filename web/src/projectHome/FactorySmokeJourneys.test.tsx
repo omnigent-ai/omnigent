@@ -761,11 +761,25 @@ function sourceAutomation(linkBack = false) {
   };
 }
 
-// A successful task/run is not proof of provider access or confirmed ticket intake.
-it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+async function mountBoardConnections(taskRows: Record<string, unknown>[]) {
   const server = serve();
+  server.taskRows = taskRows;
+  await resolveIdentity();
+  const view = mount(
+    <SidebarDataProvider identityReady={false}>
+      <BoardView />
+    </SidebarDataProvider>,
+    "/projects/Payments",
+    CONNECTIONS_INFO,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+  return { server, view };
+}
+
+// A successful task/run is not proof of provider access or confirmed ticket intake.
+it("shows task states and last runs and hides other owners' and projects' tasks", async () => {
   const base = sourceAutomation();
-  server.taskRows = [
+  await mountBoardConnections([
     { ...base, id: "never", name: "New source" },
     { ...base, id: "paused", name: "Paused source", state: "paused" },
     { ...base, id: "unknown", name: "Unknown source", state: "", last_run_status: "" },
@@ -787,16 +801,7 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     })),
     { ...base, id: "shared", name: "Someone else's source", viewer_role: "viewer" },
     { ...base, id: "elsewhere", name: "Another project", project_id: "other" },
-  ];
-  await resolveIdentity();
-  const view = mount(
-    <SidebarDataProvider identityReady={false}>
-      <BoardView />
-    </SidebarDataProvider>,
-    "/projects/Payments",
-    CONNECTIONS_INFO,
-  );
-  fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+  ]);
   await screen.findByText("New source");
   for (const [name, state, lastRun] of [
     ["New source", "Active", "Never run"],
@@ -820,6 +825,22 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     "href",
     "/tasks/never",
   );
+});
+
+it("keeps stale rows through a refresh outage and opens Jira setup without saving", async () => {
+  const base = sourceAutomation();
+  const { server, view } = await mountBoardConnections([
+    { ...base, id: "never", name: "New source" },
+    {
+      ...base,
+      id: "failed",
+      name: "failed source",
+      last_run_status: "failed",
+      last_run_at: 1_700_000_000,
+      error_detail: "PRIVATE provider detail",
+    },
+  ]);
+  await screen.findByText("New source");
   server.refuseTasks = true;
   await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
   await screen.findByText(/Could not refresh/);
@@ -835,14 +856,19 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
       name: "Set up automation",
     }),
   );
-  await screen.findByRole("dialog");
-  fireEvent.click(screen.getByRole("button", { name: /Advanced settings/ }));
-  expect(await screen.findByTestId("task-project-trigger")).toHaveTextContent("Payments");
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
+  expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
   expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
-  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  fireEvent.keyDown(dialog, { key: "Escape" });
   await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+});
+
+it("hands the Connections menu off to Slack channel links and keeps settings free of them", async () => {
+  const { view } = await mountBoardConnections([
+    { ...sourceAutomation(), id: "never", name: "New source" },
+  ]);
   // Follow the board entry so a callback alone cannot satisfy this journey.
-  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
   const connections = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
   expect(await within(connections).findByText("Slack channels")).toBeVisible();
@@ -1326,6 +1352,53 @@ it("reads activity, loads earlier history and follows an output link", async () 
   expect(
     screen.getAllByTestId("factory-ticket-event").map((entry) => entry.dataset.ticketEventPosition),
   ).toEqual(["0", "1", "2", "3", "4", "5"]);
+});
+
+it("shows a question once, as its full comment, and lands a link and unread mark there", async () => {
+  // The ask's question is the comment capped at 500 characters, so only the comment has it all.
+  const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
+  const server = serve();
+  server.events.push(
+    { ...comment(1, text), payload: { text, audience: "human", ask: true } },
+    {
+      ...comment(2, ""),
+      kind: "ask",
+      payload: { reason: "question", question: text.slice(0, 500) },
+    },
+    { ...comment(3, ""), kind: "ask", payload: { reason: "question", question: "Ship it?" } },
+  );
+  server.ticket.last_position = 3;
+  await resolveIdentity();
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={2}
+      viewerId={OWNER}
+    />,
+    `/projects/Payments?ticket=${TICKET_ID}&event=2`,
+  );
+  const unreadBefore = () =>
+    screen.getByTestId("factory-ticket-unread-divider").nextElementSibling as HTMLElement;
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position)!;
+  // Until its comment loads, the ask shows on its own.
+  await waitFor(() => expect(entry("2")).toHaveAttribute("aria-current", "true"));
+  expect(entry("2")).toHaveTextContent(/asked a question.*Which release window/);
+  expect(unreadBefore()).toBe(entry("2"));
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+  await screen.findByText("Initial report");
+  expect(
+    screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
+  ).toEqual(["0", "1", "3"]);
+  expect(entry("1")).toHaveTextContent(/asked a question.*Reply by Friday\./);
+  expect(entry("1")).not.toHaveTextContent("commented");
+  expect(entry("1")).toHaveAttribute("aria-current", "true");
+  // The comment was seen before its ask loaded, so the unread mark moves to the folded entry.
+  expect(unreadBefore()).toBe(entry("1"));
+  expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
 });
 
 it.each(["", "login"])(

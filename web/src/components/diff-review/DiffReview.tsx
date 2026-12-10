@@ -41,6 +41,7 @@ import {
   InfoIcon,
   MoreHorizontalIcon,
   RotateCwIcon,
+  SquareMinusIcon,
   SquarePlusIcon,
   UserCheckIcon,
   XIcon,
@@ -1858,13 +1859,17 @@ export function DiffReview<A = undefined>({
       if (!file || !isExpandable(file, contents.get(path))) {
         return (
           <span data-github-file={path} className="inline-flex">
-            <span className="inline-block size-5" aria-hidden="true" />
+            <PlaceholderChangeIcon change={file?.change} />
           </span>
         );
       }
       const expanded = !item.collapsed;
       return (
         <span data-github-file={path} className="inline-flex">
+          {/* A rich preview is a plain file to the diff view, so its header icon shows no change. */}
+          {item.type !== "diff" && (file.change === "added" || file.change === "deleted") && (
+            <PlaceholderChangeIcon change={file.change} />
+          )}
           <Button
             type="button"
             variant="ghost"
@@ -1906,7 +1911,6 @@ export function DiffReview<A = undefined>({
     },
     [fileActions, opensInNewTab],
   );
-  const showChangeBadges = presentation?.fileBadges !== "icons";
   const renderHeaderMetadata = useCallback(
     (item: CodeViewItem<A>) => {
       const path = pathFromReviewItemId(item.id);
@@ -1920,17 +1924,6 @@ export function DiffReview<A = undefined>({
       const actions = menuActionsFor(file);
       return (
         <span className="flex items-center gap-1.5 text-xs">
-          {/* A narrow header keeps the name: the file's icon already shows the change. */}
-          {showChangeBadges && file.change === "added" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Added
-            </Badge>
-          )}
-          {showChangeBadges && file.change === "deleted" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Deleted
-            </Badge>
-          )}
           {richAction && <RichDiffToggle path={path} action={richAction} />}
           {file.ownedByViewer && ownedFiles && (
             <OwnedFilesToggle command={ownedFilesCommand(ownedFiles)} />
@@ -1982,7 +1975,6 @@ export function DiffReview<A = undefined>({
       toggleFileViewed,
       viewedMarksOffered,
       titleShowsCopy,
-      showChangeBadges,
     ],
   );
 
@@ -2999,5 +2991,34 @@ function FileStatusNote({
         {label}
       </PopoverContent>
     </Popover>
+  );
+}
+
+/**
+ * An added or deleted file's mark in the chevron's place while its header has no diff, such as a
+ * binary file or one still loading: the diff's own header icon then shows a plain file.
+ */
+function PlaceholderChangeIcon({ change }: { change: DiffReviewFile["change"] | undefined }) {
+  const mark =
+    change === "added"
+      ? { Icon: SquarePlusIcon, label: "Added", color: "text-[color:var(--diffs-addition-base)]" }
+      : change === "deleted"
+        ? {
+            Icon: SquareMinusIcon,
+            label: "Deleted",
+            color: "text-[color:var(--diffs-deletion-base)]",
+          }
+        : null;
+  if (!mark) return <span className="inline-block size-5" aria-hidden="true" />;
+  return (
+    <span
+      role="img"
+      aria-label={mark.label}
+      title={mark.label}
+      data-placeholder-change={change}
+      className={cn("inline-flex size-5 items-center justify-center", mark.color)}
+    >
+      <mark.Icon className="size-3.5" aria-hidden />
+    </span>
   );
 }

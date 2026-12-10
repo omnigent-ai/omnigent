@@ -16,7 +16,12 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { TicketCardAgents, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import {
+  TicketCardActivity,
+  TicketCardAgents,
+  TicketCardStatusLine,
+  useCardStatus,
+} from "./FactoryTicketCardStatus";
 import { askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
@@ -213,6 +218,7 @@ export function TicketCard({
   const statusContext = useCardStatus();
   // A question for the viewer shows once, as the hand mark, not also as a label chip.
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
+  const chipAsk = statusContext.enabled ? ticket.ask : undefined;
   const labels = needsYou
     ? ticket.labels.filter((label) => label.key !== NEEDS_HUMAN_LABEL)
     : ticket.labels;
@@ -258,7 +264,6 @@ export function TicketCard({
           <span
             className={cn(
               "line-clamp-2 font-medium leading-snug break-words",
-              unread && "font-semibold",
               cancelled && "line-through decoration-muted-foreground/60",
             )}
           >
@@ -266,22 +271,13 @@ export function TicketCard({
           </span>
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
-        {needsYou && <NeedsYouMark />}
-        {unread && (
-          <span
-            className={cn(
-              "size-2 shrink-0 rounded-full bg-primary",
-              ticket.number == null ? "mt-1.5" : "mt-6",
-            )}
-          >
-            <span className="sr-only">Unread</span>
-          </span>
-        )}
+        {/* Needs you outranks session activity, so the corner shows one mark. */}
+        {needsYou ? <NeedsYouMark /> : <TicketCardActivity status={ticket.card_status} />}
       </span>
       {labels.length > 0 && (
         <TicketLabelChips
           labels={labels}
-          ask={statusContext.enabled ? ticket.ask : undefined}
+          ask={chipAsk}
           viewerId={statusContext.viewerId}
           compact={desktopPresentation}
         />
@@ -289,7 +285,19 @@ export function TicketCard({
       {ticket.latest_update && (
         <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}
-      <TicketCardStatusLine status={ticket.card_status} ask={ticket.ask} />
+      <TicketCardStatusLine
+        status={ticket.card_status}
+        ask={ticket.ask}
+        // The chip names the ask's audience, as the line would: phone chips always show it,
+        // and compact ones do on coarse pointers.
+        waitChip={
+          chipAsk && labels.some((label) => label.key === NEEDS_HUMAN_LABEL)
+            ? desktopPresentation
+              ? "coarse"
+              : "shown"
+            : undefined
+        }
+      />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">
@@ -298,18 +306,45 @@ export function TicketCard({
           {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
         </span>
         <span className="flex shrink-0 items-center gap-2">
-          <TicketCardAgents ticketId={ticket.id} status={ticket.card_status} />
-          {ticket.comment_count > 0 && (
-            <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
-              {desktopPresentation ? (
-                <>
-                  <MessageSquareIcon aria-hidden className="size-3.5" />
-                  <span aria-hidden>{ticket.comment_count}</span>
-                  <span className="sr-only">{commentLabel}</span>
-                </>
-              ) : (
-                commentLabel
+          <TicketCardAgents
+            ticketId={ticket.id}
+            status={ticket.card_status}
+            activityMark={!needsYou}
+          />
+          {(ticket.comment_count > 0 || unread) && (
+            <span
+              data-testid="factory-card-comments"
+              data-unread={unread || undefined}
+              // New activity shows only on the comment count, in the theme's accent.
+              className={cn(
+                "flex shrink-0 items-center gap-1 tabular-nums",
+                unread && "font-semibold text-brand-accent",
               )}
+              title={ticket.comment_count > 0 ? commentLabel : undefined}
+            >
+              {desktopPresentation ? (
+                <span className="relative inline-flex">
+                  <MessageSquareIcon aria-hidden className="size-3.5" />
+                  {unread && (
+                    <span
+                      aria-hidden
+                      className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-brand-accent ring-2 ring-card-solid"
+                    />
+                  )}
+                </span>
+              ) : (
+                unread && <span aria-hidden className="size-1.5 rounded-full bg-brand-accent" />
+              )}
+              {ticket.comment_count > 0 &&
+                (desktopPresentation ? (
+                  <>
+                    <span aria-hidden>{ticket.comment_count}</span>
+                    <span className="sr-only">{commentLabel}</span>
+                  </>
+                ) : (
+                  commentLabel
+                ))}
+              {unread && <span className="sr-only">Unread</span>}
             </span>
           )}
         </span>
