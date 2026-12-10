@@ -757,6 +757,53 @@ async def test_start_writes_add_dir_roots_for_remote_threads(
     assert (real_codex_home / "config.toml").read_text(encoding="utf-8") == original
 
 
+async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The catalog is read through the wrapper and overrides the app-server launches with."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
+    _disable_codex_startup_rpc(monkeypatch)
+    catalog_path = tmp_path / "codex-home" / "launch_model_catalog.json"
+    probes: list[tuple[str, list[str], Path]] = []
+    launched: list[list[str]] = []
+
+    def _write_launch_model_catalog(
+        codex_home: Path, model: str, *, command: list[str], env: object, cwd: Path
+    ) -> Path:
+        del codex_home, env
+        probes.append((model, command, cwd))
+        return catalog_path
+
+    async def _spawn(server: object, listen: str) -> None:
+        del listen
+        launched.append(list(server.config_overrides))  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(
+        codex_native_app_server, "write_launch_model_catalog", _write_launch_model_catalog
+    )
+    monkeypatch.setattr(
+        codex_native_app_server.CodexNativeAppServer, "_spawn_app_server_process", _spawn
+    )
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
+    server.pinned_model = "system.ai.gpt-6-1-sol"
+    server.app_server_command = ("/bin/wrapper", "codex")
+    server.config_overrides = ["analytics.enabled=false"]
+
+    await server.start()
+    await server.close()
+
+    assert probes == [
+        (
+            "system.ai.gpt-6-1-sol",
+            ["/bin/wrapper", "codex", "-c", "analytics.enabled=false"],
+            tmp_path,
+        )
+    ]
+    assert f"model_catalog_json={json.dumps(str(catalog_path))}" in launched[0]
+
+
 @pytest.mark.parametrize(
     ("requested", "inherited", "expected"),
     [

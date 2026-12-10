@@ -95,8 +95,9 @@ def sse_text_response(text: str) -> bytes:
 class LoopbackResponsesProvider(http.server.ThreadingHTTPServer):
     """Record the model input after Codex has normalized resumed history."""
 
-    def __init__(self) -> None:
+    def __init__(self, models: list[dict[str, Any]] | None = None) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.models = models or []
         super().__init__(("127.0.0.1", 0), _LoopbackHandler)
 
     @property
@@ -115,7 +116,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
-        self._send(200, "application/json", b'{"models":[]}')
+        self._send(200, "application/json", json.dumps({"models": self.server.models}).encode())
 
     def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", 0))
