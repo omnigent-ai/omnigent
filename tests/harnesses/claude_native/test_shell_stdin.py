@@ -29,6 +29,8 @@ from omnigent.inner._proc import kill_tree, spawn_kwargs
         pytest.param("cat", 0, "", id="cat-eof"),
         pytest.param("read x", 1, "", id="read-eof"),
         pytest.param("cat <<'END'\nheredoc\nEND\ncat", 0, "heredoc\n", id="heredoc-then-read"),
+        # Appending stdin redirection to command text would discard the pipeline's output.
+        pytest.param("printf 'pipe\\n' | cat", 0, "pipe\n", id="pipe-input"),
     ],
 )
 def test_static_shell_input_grid(
@@ -174,15 +176,15 @@ def test_shell_selection_respects_sources_and_invocation(
     launch = claude_shell_launch_env(env, cwd=workspace, claude_args=arguments, flag_env=flags)
     selected = claude_empty_stdin_env(launch, cwd=workspace)
     assert selected[REAL_SHELL_ENV] == shells["bash" if invocation_override else expected]
-    # Local settings must still beat project settings found at a parent repository root.
+    # Different local and user values expose a reversed settings precedence.
     (workspace / ".git").mkdir()
     nested = workspace / "nested"
     (nested / ".claude").mkdir(parents=True)
     (nested / ".claude" / "settings.local.json").write_text(
-        json.dumps({"env": {CLAUDE_SHELL_ENV: shells["zsh"]}})
+        json.dumps({"env": {CLAUDE_SHELL_ENV: shells["bash"]}})
     )
     local = claude_shell_launch_env(env, cwd=nested, claude_args=[], flag_env={})
-    assert claude_empty_stdin_env(local, cwd=nested)[REAL_SHELL_ENV] == shells["zsh"]
+    assert claude_empty_stdin_env(local, cwd=nested)[REAL_SHELL_ENV] == shells["bash"]
     from omnigent.onboarding import ambient
 
     managed = tmp_path / "managed-settings.json"
@@ -222,27 +224,43 @@ def test_shell_selection_preserves_symlink_invocation_name(tmp_path: Path) -> No
 
 
 @pytest.mark.posix_only
-def test_shell_selection_ignores_ancestor_git_marker(tmp_path: Path) -> None:
-    # Ancestor metadata outside a canonical repository must never select an executable.
+@pytest.mark.parametrize(
+    "valid_repository", [False, True], ids=["marker-only", "owned-repository"]
+)
+def test_shell_selection_uses_only_canonical_git_root(
+    tmp_path: Path, valid_repository: bool
+) -> None:
+    # Pair refusal with acceptance so hardening cannot silently disable owned root-local settings.
+    from omnigent.harnesses import claude_native
+
     shell = shutil.which("bash")
     if shell is None:
         pytest.skip("bash is not installed")
     ancestor = tmp_path / "ancestor"
     workspace = ancestor / "workspace"
     workspace.mkdir(parents=True)
-    (ancestor / ".git").mkdir()
+    if valid_repository:
+        subprocess.run(["git", "init", "--quiet", str(ancestor)], check=True, timeout=10)
+    else:
+        (ancestor / ".git").mkdir()
     (ancestor / ".claude").mkdir()
     candidate = ancestor / "bin" / "bash"
     candidate.parent.mkdir()
     candidate.write_text("#!/bin/sh\nexit 0\n")
     candidate.chmod(0o700)
-    (ancestor / ".claude" / "settings.json").write_text(
+    (ancestor / ".claude" / "settings.local.json").write_text(
         json.dumps({"env": {CLAUDE_SHELL_ENV: str(candidate)}})
+    )
+    (workspace / ".claude").mkdir()
+    (workspace / ".claude" / "settings.local.json").write_text(
+        json.dumps({"env": {CLAUDE_SHELL_ENV: shell}})
     )
     env = {"HOME": str(tmp_path / "home"), "SHELL": shell}
     launch = claude_shell_launch_env(env, cwd=workspace, claude_args=[], flag_env={})
-    assert claude_empty_stdin_env(launch, cwd=workspace)[REAL_SHELL_ENV] == str(
-        Path(shell).resolve()
+    selected = claude_empty_stdin_env(launch, cwd=workspace)
+    assert selected[REAL_SHELL_ENV] == (str(candidate) if valid_repository else shell)
+    assert selected[CLAUDE_SHELL_ENV] == str(
+        Path(claude_native.__file__).parent / "shells" / "bash"
     )
 
 
