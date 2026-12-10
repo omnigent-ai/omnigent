@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import inspect
 import json
 import re
 import secrets
@@ -459,6 +460,21 @@ async def _validate_factory_role_edit(
             body.terminal_launch_args = role_permission_args(harness, None)
 
 
+def _accepts_option(method: Callable[..., Any], name: str) -> bool:
+    """Whether a store's bound *method* takes the keyword *name*.
+
+    Reads the bound method from the store object, so proxies that forward attribute
+    access answer for the store they wrap.
+    """
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
+
 async def _require_role_sessions_stay(
     factory: Any,
     project_store: ProjectStore | None,
@@ -543,11 +559,15 @@ async def _refuse_role_project_move(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
     await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
-    if body.runner_id is not None and project_store is not None:
+    current = {member.project_id for member in members if member.id == session_id}
+    if (
+        body.runner_id is not None
+        and project_store is not None
+        and current != {body.project_id or None}
+    ):
         # The runner block writes before the move; in a Factory project a family change
         # in between would leave a refused request half done, so the two go separately.
-        touched = {member.project_id for member in members if member.id == session_id}
-        touched.add(body.project_id or None)
+        touched = current | {body.project_id or None}
         project_ids = sorted(project for project in touched if project)
         projects = (
             await asyncio.to_thread(project_store.get_for_access, project_ids)
@@ -5438,11 +5458,22 @@ def register_core_routes(
                     permission_store,
                 )
             # A joining role session needs the source still in the project it checked.
-            nest_options = (
-                {"expected_source_project_id": checked_nest_project}
-                if checked_nest_project is not None
-                else {}
-            )
+            nest_options: dict[str, Any] = {}
+            if checked_nest_project is not None and body.nest_source_id is not None:
+                if _accepts_option(
+                    conversation_store.set_session_nest, "expected_source_project_id"
+                ):
+                    nest_options["expected_source_project_id"] = checked_nest_project
+                else:
+                    current_source = await asyncio.to_thread(
+                        conversation_store.get_conversation, body.nest_source_id
+                    )
+                    if current_source is None or current_source.project_id != (
+                        checked_nest_project
+                    ):
+                        raise OmnigentError(
+                            "Session family changed; retry the move", code=ErrorCode.CONFLICT
+                        )
             await asyncio.to_thread(
                 partial(
                     conversation_store.set_session_nest,
@@ -5744,17 +5775,30 @@ def register_core_routes(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
             )
         if set_project:
-            # A family with a role session moves only if it's unchanged under the family
-            # lock. Other moves keep the two-argument call that store overrides accept.
-            guarded = role_checked_family is not None and any(
-                PROJECT_IDENTITY_LABEL_KEY in (member.labels or {})
-                for member in role_checked_family
-            )
-            move_options = (
-                {"expected_member_ids": [m.id for m in role_checked_family or []]}
-                if guarded
-                else {}
-            )
+            target_project = body.project_id or None
+            move_options: dict[str, Any] = {}
+            checked_self = next((m for m in role_checked_family or [] if m.id == session_id), None)
+            # A move that changes the project needs the checked family unchanged; a
+            # same-project PATCH moves nothing, so it's left as main runs it.
+            if role_checked_family is not None and (
+                checked_self is None or checked_self.project_id != target_project
+            ):
+                checked_ids = [member.id for member in role_checked_family]
+                if _accepts_option(
+                    conversation_store.set_conversation_project, "expected_member_ids"
+                ):
+                    move_options["expected_member_ids"] = checked_ids
+                else:
+                    # A store without the option gets a re-read just before the write.
+                    current_family = await asyncio.to_thread(
+                        conversation_store.get_session_family, session_id
+                    )
+                    await _require_role_sessions_stay(
+                        request.app.state.factory,
+                        project_store,
+                        [m for m in current_family if m.id not in set(checked_ids)],
+                        target_project,
+                    )
             filed = await asyncio.to_thread(
                 conversation_store.set_conversation_project,
                 session_id,

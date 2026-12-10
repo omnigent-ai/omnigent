@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 import uuid
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -4585,13 +4585,105 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
 
 
-class _TwoArgumentMoveStore(SqlAlchemyConversationStore):
+class _RacingStore(SqlAlchemyConversationStore):
+    """A real store that lands one concurrent change at a chosen point of a request.
+
+    With ``race_on_read`` set, the change lands just before that family read; otherwise
+    it lands just before the project move.
+    """
+
+    race: Callable[[], None] | None = None
+    race_on_read: int | None = None
+    reads = 0
+
+    def get_session_family(self, session_id: str) -> list[Any]:
+        self.reads += 1
+        if self.race is not None and self.race_on_read == self.reads:
+            self._land()
+        return super().get_session_family(session_id)
+
+    def set_conversation_project(
+        self, conversation_id: str, project_id: str | None, **options: Any
+    ) -> bool:
+        if self.race is not None and self.race_on_read is None:
+            self._land()
+        return super().set_conversation_project(conversation_id, project_id, **options)
+
+    def arm(self, race: Callable[[], None], *, on_read: int | None = None) -> None:
+        self.race, self.race_on_read, self.reads = race, on_read, 0
+
+    def _land(self) -> None:
+        race, self.race = self.race, None
+        assert race is not None
+        race()
+
+
+class _TwoArgumentMoveStore(_RacingStore):
     """A store override written before the move took keyword options."""
 
     def set_conversation_project(  # type: ignore[override]
         self, conversation_id: str, project_id: str | None
     ) -> bool:
         return super().set_conversation_project(conversation_id, project_id)
+
+
+class _ForwardingStore:
+    """Wraps a store the way metering proxies do, forwarding every attribute."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+# A role session that joins a family after the route's check never leaves with it: the
+# move is refused under the store's lock, or by a re-read on stores without that option.
+@pytest.mark.parametrize("store_kind", ["current", "two-argument"])
+async def test_a_role_joining_after_the_check_is_never_moved_out(
+    client_for: Any, db_uri: str, store_kind: str
+) -> None:
+    racing = _RacingStore(db_uri) if store_kind == "current" else _TwoArgumentMoveStore(db_uri)
+    store: Any = racing if store_kind == "current" else _ForwardingStore(racing)
+    on = client_for(f"factory,{Feature.SIBLING_SESSIONS.value}", conversations=store)
+    project_id, identity_id = await _project_with_identity(on, db_uri, factory_on=True)
+    elsewhere = await on.post("/v1/projects", json={"name": "Elsewhere"}, headers=HEADERS)
+    other_id = elsewhere.json()["id"]
+    head = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    member = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    racing.add_new_sibling(head, member, user_id=ALICE, move_existing=True)
+    role = await _filed_session(on, project_id, project_identity_id=identity_id)
+
+    def role_joins() -> None:
+        racing.add_new_sibling(head, role, user_id=ALICE, move_existing=True)
+
+    # The current store refuses under its lock; the two-argument one at the re-read.
+    racing.arm(role_joins, on_read=None if store_kind == "current" else 2)
+    refused = await on.patch(
+        f"/v1/sessions/{head}", json={"project_id": other_id}, headers=HEADERS
+    )
+    assert refused.status_code == 409, refused.text
+    assert {m.project_id for m in racing.get_session_family(head)} == {project_id}
+    assert {m.id for m in racing.get_session_family(head)} == {head, member, role}
+
+    # A same-project update moves nothing, so a concurrent ordinary join doesn't refuse
+    # it, and its runner detach applies.
+    late = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    assert racing.set_runner_id(head, "d" * 32)
+
+    def ordinary_joins() -> None:
+        racing.add_new_sibling(head, late, user_id=ALICE, move_existing=True)
+
+    racing.arm(ordinary_joins, on_read=None if store_kind == "current" else 2)
+    kept = await on.patch(
+        f"/v1/sessions/{head}",
+        json={"project_id": project_id, "runner_id": ""},
+        headers=HEADERS,
+    )
+    assert kept.status_code == 200, kept.text
+    stored = racing.get_conversation(head)
+    assert stored is not None and stored.runner_id is None and stored.project_id == project_id
+    assert {m.project_id for m in racing.get_session_family(head)} == {project_id}
 
 
 # Store overrides with the original two-argument move keep working for every move that
@@ -4601,7 +4693,9 @@ async def test_ordinary_moves_keep_the_two_argument_store_call(
     client_for: Any, db_uri: str, features: str
 ) -> None:
     store = _TwoArgumentMoveStore(db_uri)
-    client = client_for(f"{features},{Feature.SIBLING_SESSIONS.value}", conversations=store)
+    client = client_for(
+        f"{features},{Feature.SIBLING_SESSIONS.value}", conversations=_ForwardingStore(store)
+    )
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     elsewhere = await client.post("/v1/projects", json={"name": "Elsewhere"}, headers=HEADERS)
     assert elsewhere.status_code == 200, elsewhere.text
