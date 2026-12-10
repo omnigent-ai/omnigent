@@ -1755,10 +1755,21 @@ def register_events_routes(
             )
             if context is not None:
                 forwarding_source_id = source.id
-                from omnigent.server.factory_turn_cap import enabled
+            if factory_message_actor is not None or context is not None:
+                from omnigent.server.factory_turn_cap import effective_level_cap, enabled
 
-                if enabled(request.app, user_id):
-                    forwarding_cap = LEVEL_EDIT
+                caps_enabled = enabled(request.app, user_id)
+                forwarding_cap = effective_level_cap(source.labels, forwarded=caps_enabled)
+                if context is not None and caps_enabled:
+                    forwarding_cap = (
+                        min(forwarding_cap, LEVEL_EDIT)
+                        if forwarding_cap is not None
+                        else LEVEL_EDIT
+                    )
+                if forwarding_cap is not None and not caps_enabled:
+                    raise OmnigentError(
+                        "The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN
+                    )
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
