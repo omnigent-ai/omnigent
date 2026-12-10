@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -309,6 +309,19 @@ _LIST_ITEMS_MAX_ROWS_PER_STATEMENT = 200
 
 # Max stable ids bound per idempotency-probe statement; each can match a full row.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
+_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+)
+
+
+def _is_agent_output(item: NewConversationItem) -> bool:
+    """Whether an item is agent output: an assistant message, tool call or result, or reasoning."""
+    return item.type in {"function_call", "function_call_output", "reasoning", "native_tool"} or (
+        item.type == "message" and getattr(item.data, "role", None) == "assistant"
+    )
+
 
 # How many co-located sessions ``has_other_live_session_in_workspace`` will
 # name before it stops looking. Real directories hold one or two sessions; the
@@ -1399,6 +1412,58 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Raw SQL bypasses the Uuid16 decorator; bind the 16-byte form.
                 {"workspace_id": current_workspace_id(), "id": uuid_to_bytes(conversation_id)},
             )
+
+    def _lock_and_load_conversation(
+        self,
+        session: Session,
+        conversation_id: str,
+        label_keys: Sequence[str] = (),
+    ) -> tuple[SqlConversation | None, dict[str, str]]:
+        """
+        Lock the conversation like :meth:`_lock_conversation` and load its row
+        and the requested labels in the same read.
+
+        Where ``FOR UPDATE`` is supported this is one statement; the label
+        scalar subqueries are not locked. On SQLite the no-op ``UPDATE`` lock
+        runs first, then one plain ``SELECT``.
+
+        Under ``READ COMMITTED`` the labels come from the statement's snapshot,
+        so a label committed while ``FOR UPDATE`` waited is not seen; callers
+        that need it must re-read after locking.
+
+        :returns: The locked row (``None`` when it does not exist) and the
+            requested labels that are set, keyed by label key.
+        """
+        workspace_id = current_workspace_id()
+        label_columns = [
+            select(SqlConversationLabel.value)
+            .where(
+                SqlConversationLabel.workspace_id == workspace_id,
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key == key,
+            )
+            .scalar_subquery()
+            for key in label_keys
+        ]
+        stmt = (
+            select(SqlConversation, *label_columns)
+            .where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if self._supports_for_update:
+            stmt = stmt.with_for_update()
+        else:
+            self._lock_conversation(session, conversation_id)
+        row = session.execute(stmt).first()
+        if row is None:
+            return None, {}
+        labels = {
+            key: value for key, value in zip(label_keys, row[1:], strict=True) if value is not None
+        }
+        return row[0], labels
 
     def create_conversation(
         self,
@@ -3999,15 +4064,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
+        # Only agent output can latch scheduled-run activity, so other appends
+        # skip loading those labels. Output racing a run's start predates its
+        # prompt, so the snapshot read need not see that run's label.
+        activity_label_keys = (
+            _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
+            if any(_is_agent_output(item) for item in items)
+            else ()
+        )
+
         def write(session: Session) -> list[ConversationItem]:
             # Built fresh on every attempt: a CockroachDB 40001 replay must
             # re-run the dedup probe against a fresh snapshot and rebuild the
             # result list rather than appending to a previous attempt's.
             persisted: list[ConversationItem] = []
-            # Lock the conversation row to serialize position writes.
-            # On PostgreSQL this is a row-level FOR UPDATE lock; on
-            # SQLite the database-level lock already serializes.
-            self._lock_conversation(session, conversation_id)
+            # Lock the conversation row to serialize position writes, loading
+            # the row and scheduled-run labels used below in the same read.
+            conv_row, scheduled_run_labels = self._lock_and_load_conversation(
+                session, conversation_id, activity_label_keys
+            )
             if delivery_claim is not None:
                 # Lock order: destination conversation, then worker receipt label.
                 # Re-pinning locks only the label; it never locks the destination.
@@ -4172,7 +4247,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                     )
 
-            conv_row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
             has_new_conversation_activity = any(
                 item.type != "resource_event"
                 and (item.stable_id is None or item.stable_id not in existing_by_id)
@@ -4258,7 +4332,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session.execute(insert(SqlConversationItem), row_values)
             insert_fts_bulk(session, fts_rows)
             self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
-            self._record_scheduled_run_activity(session, conversation_id, fresh_items, now)
+            self._record_scheduled_run_activity(
+                session, conversation_id, fresh_items, scheduled_run_labels, now
+            )
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
@@ -4278,32 +4354,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         session: Session,
         conversation_id: str,
         fresh_items: list[tuple[int, NewConversationItem]],
+        labels: Mapping[str, str],
         stamp: int,
     ) -> None:
-        """Latch the session-creating run's activity independently of continuations."""
-        if not any(
-            item.type in {"function_call", "function_call_output", "reasoning", "native_tool"}
-            or (item.type == "message" and getattr(item.data, "role", None) == "assistant")
-            for _, item in fresh_items
-        ):
+        """Latch the session-creating run's activity independently of continuations.
+
+        ``labels`` holds the conversation's scheduled-run labels, read under its lock.
+        """
+        if not any(_is_agent_output(item) for _, item in fresh_items):
             return
-        labels = dict(
-            session.execute(
-                select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id == conversation_id,
-                    SqlConversationLabel.key.in_(
-                        (
-                            SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
-                            SCHEDULED_TASK_RUN_LABEL_KEY,
-                            SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
-                        )
-                    ),
-                )
-            )
-            .tuples()
-            .all()
-        )
         run_id = labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) or labels.get(
             SCHEDULED_TASK_RUN_LABEL_KEY
         )
