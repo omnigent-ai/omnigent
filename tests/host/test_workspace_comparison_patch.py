@@ -587,3 +587,40 @@ async def test_a_later_batch_crossing_the_output_limit_leaves_its_file_for_the_n
 
     assert [[file.path for file in page] for page in pages] == [["big.txt"], ["small.txt"]]
     assert paged[0].too_large and paged[1].patch == small
+
+
+async def test_the_listing_is_walked_once_a_call_however_many_batches_it_takes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding a batch's folder-matched files never walks the whole listing again per batch."""
+    root = tmp_path / "repo"
+    base, head = _changed_repository(root)
+    walks = [0]
+
+    class CountedList(list[str]):
+        def __iter__(self) -> Any:
+            walks[0] += 1
+            return super().__iter__()
+
+    real_descendants = comparison_patch.folder_matches
+
+    def counted(listed: Any) -> Any:
+        return real_descendants(CountedList(listed))
+
+    monkeypatch.setattr(comparison_patch, "folder_matches", counted)
+    monkeypatch.setattr(comparison_patch, "ARGUMENT_BUDGET_BYTES", 40)  # many batches
+
+    files, _ = await _all_pages(root, base=base, head=head)
+
+    assert len(files) > 10
+    assert walks[0] == 1
+
+
+def test_a_batch_drops_only_listed_files_beneath_its_own_paths() -> None:
+    listed = ["a", "a/b", "a/b/c", "ab", "x/y", "z"]
+    matches = comparison_patch.folder_matches(listed)
+
+    assert matches(["a"]) == frozenset({"a/b", "a/b/c"})
+    assert matches(["a", "a/b"]) == frozenset({"a/b/c"})
+    assert matches(["ab", "x/y", "z"]) == frozenset()
+    assert comparison_patch.folder_matches(["p/q", "r"])(["p/q", "r"]) == frozenset()

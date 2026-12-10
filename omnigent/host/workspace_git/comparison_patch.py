@@ -8,7 +8,7 @@ must be the next expected file's, or the call fails and the client reads files o
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -256,17 +256,31 @@ async def _require_commits(repository: GitRepository, deadline: Deadline, *names
         raise ConnectError(Code.NOT_FOUND, "This clone doesn't have both commits")
 
 
-def _descendants(listed: Sequence[str], batch: Sequence[str]) -> frozenset[str]:
-    """Listed files outside ``batch`` beneath one of its paths, which Git matches too."""
-    asked = set(batch)
-    found = set()
-    for path in listed:
-        if path in asked:
-            continue
+def folder_matches(listed: Iterable[str]) -> Callable[[Sequence[str]], frozenset[str]]:
+    """For a batch, the listed files outside it beneath one of its paths, which Git matches too.
+
+    The listing is walked once. Only files with a listed ancestor are indexed, as when a file
+    was replaced by a folder of its name, so the index is usually empty.
+    """
+    paths = list(listed)
+    present = set(paths)
+    beneath: dict[str, list[str]] = {}
+    for path in paths:
         parts = path.split("/")
-        if any("/".join(parts[:depth]) in asked for depth in range(1, len(parts))):
-            found.add(path)
-    return frozenset(found)
+        for depth in range(1, len(parts)):
+            ancestor = "/".join(parts[:depth])
+            if ancestor in present:
+                beneath.setdefault(ancestor, []).append(path)
+
+    def matches(batch: Sequence[str]) -> frozenset[str]:
+        if not beneath:
+            return frozenset()
+        asked = set(batch)
+        return frozenset(
+            path for ancestor in batch for path in beneath.get(ancestor, ()) if path not in asked
+        )
+
+    return matches
 
 
 def _selected(listed: Sequence[str], request: ReadComparisonPatchRequest) -> list[str]:
@@ -322,6 +336,7 @@ async def read_comparison_patch(
         if any(len(path.encode()) + 1 > ARGUMENT_BUDGET_BYTES for path in selected):
             raise ConnectError(Code.INVALID_ARGUMENT, "A path is too long to compare")
         page_used = received = 0
+        matched_beneath = folder_matches(listed)
         for batch in argument_batches(selected, ARGUMENT_BUDGET_BYTES):
             splitter = _Splitter(
                 batch,
@@ -330,7 +345,7 @@ async def read_comparison_patch(
                 page_used,
                 received,
                 len(files),
-                _descendants(listed, batch),
+                matched_beneath(batch),
             )
             full = False
             try:
