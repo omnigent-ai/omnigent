@@ -80,7 +80,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     direction,
     harness,
 ):
-    """A relay must not let an Editor obtain the reviewer's owner-only sign-off."""
+    """A relay must not let an Editor obtain the reviewer's protected sign-off."""
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.server.startup_inputs import session_inputs
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -197,9 +197,10 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             ticket_id=ticket.json()["id"],
             add_labels=[{"key": "approved", "value": SHA}],
         )
-        assert failed is (author != "owner"), result
+        reviewer_author = direction == "lead-to-role" and author in {"owner", "manager"}
+        assert failed is not reviewer_author, result
         if failed:
-            assert "Only the project owner or its reviewer" in result
+            assert "Only the project owner" in result
         if harness != "claude-sdk":
             from omnigent.server.schemas import SessionEventInput
 
@@ -303,7 +304,7 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
         ticket_id=ticket.json()["id"],
         add_labels=[{"key": "approved", "value": SHA}],
     )
-    assert failed and "Only the project owner or its reviewer" in result
+    assert failed and "Only the project owner" in result
 
 
 @pytest.mark.parametrize(

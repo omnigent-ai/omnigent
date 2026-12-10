@@ -556,8 +556,8 @@ TOOLS: tuple[_Tool, ...] = (
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
         "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or one of the project's reviewers. Returns the ticket with completed_at, as "
-        "ticket_get does." + _SCOPE,
+        "owner or one of the project's reviewers acting for an owner or Manager. Returns "
+        "the ticket with completed_at, as ticket_get does." + _SCOPE,
         _TicketUpdate,
         _in_thread(tickets.update_ticket, "ticket_id"),
     ),

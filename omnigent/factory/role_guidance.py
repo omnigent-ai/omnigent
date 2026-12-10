@@ -305,7 +305,8 @@ with its accountable role; the Lead continues coordinating rather than implement
 When the project has a Reviewer and a review stage (the stages' names and instructions say
 which one), every change gets an independent review. The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
-ran. Only the Reviewer or the owner sets `approved`, naming that SHA, and a newer commit
+ran. Only the owner in person or the Reviewer acting for an owner or Manager sets
+`approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.
 

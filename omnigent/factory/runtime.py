@@ -1575,10 +1575,18 @@ class FactoryRuntime:
             )
         return visible
 
-    def session_identity(self, session_id: str, project_id: str) -> str | None:
+    def session_identity(
+        self,
+        session_id: str,
+        project_id: str,
+        *,
+        session: Session | None = None,
+        lock: bool = False,
+    ) -> str | None:
         """The identity *session_id* works as in project *project_id*, or ``None``.
 
-        Reads the session by primary key, with its labels.
+        Reads the session by primary key, with its labels. With *session*, the identity
+        binding is read on the caller's transaction and may be locked through commit.
         """
         if self._sessions is None:
             return None
@@ -1592,7 +1600,9 @@ class FactoryRuntime:
             or is_session_closed(conversation.labels, conversation.title)
         ):
             return None
-        identity = self.identities.get_identity(project_id, identity_id)
+        identity = self.identities.get_identity(
+            project_id, identity_id, session=session, lock=lock
+        )
         return (
             identity_id
             if identity is not None and identity.active_session_id == session_id

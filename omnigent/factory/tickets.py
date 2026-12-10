@@ -686,6 +686,8 @@ def _reads(
     caller: FactoryCaller,
     labels: Sequence[Mapping[str, Any]],
     removed: Collection[str] = (),
+    *,
+    session: Session | None = None,
 ) -> _Reads:
     keys = {label["key"] for label in labels} | set(removed)
     members: Mapping[str, int] = {}
@@ -695,7 +697,12 @@ def _reads(
         role_names = tuple(project_roles(factory.identities, caller.project).names.values())
     acting_as = None
     if keys & {APPROVED_LABEL, RISK_LABEL, KIND_LABEL} and caller.source_session_id is not None:
-        acting_as = factory.session_identity(caller.source_session_id, caller.project.id)
+        acting_as = factory.session_identity(
+            caller.source_session_id,
+            caller.project.id,
+            session=session,
+            lock=session is not None and APPROVED_LABEL in keys,
+        )
     if acting_as is None:
         return _Reads(members, role_names)
     settings = factory_settings(caller.project.config)
@@ -977,6 +984,21 @@ def update_ticket(
     if all(value is None for value in requested) and not (added or removed or linked):
         return get_ticket(factory, caller, ticket_key)
     reads = _reads(factory, caller, added, removed)
+    current, current_reads = caller, reads
+    approving = APPROVED_LABEL in {label["key"] for label in added}
+
+    def check_project(session: Session, project: Project) -> None:
+        nonlocal current, current_reads
+        if not factory.project_active(project):
+            raise _ticket_not_found()
+        level = factory.project_level(project, caller.user_id, session=session)
+        current_level = level or 0
+        if caller.level_cap is not None:
+            current_level = min(current_level, caller.level_cap)
+        current = replace(caller, project=project, level=current_level)
+        require_level(current, LEVEL_EDIT)
+        current_reads = _reads(factory, current, added, removed, session=session)
+
     explicit = NEEDS_HUMAN_LABEL in removed | {label["key"] for label in added}
     ask_field = next(
         (
@@ -995,8 +1017,8 @@ def update_ticket(
             _require_complete(target or previous)
         moved_to = target if target is not None and target.id != ticket.stage_id else None
         settled = _settle(
-            caller,
-            reads,
+            current,
+            current_reads,
             before=ticket.labels,
             after=labels_after(ticket.labels, added, sorted(removed)),
             requested_by=ticket.requested_by,
@@ -1045,7 +1067,7 @@ def update_ticket(
             payload=payload,
             comment=comment_payload,
             comment_with_move=final and moved_to is not None,
-            settles_handoffs_for=_settles_handoffs(caller, comment_payload, answering),
+            settles_handoffs_for=_settles_handoffs(current, comment_payload, answering),
             events=(*_ask_events(settled, redacted=ask_redacted), *linked),
         )
 
@@ -1055,7 +1077,8 @@ def update_ticket(
             ticket_key,
             actor=caller.actor,
             edit=edit,
-            lock_project=stage_id is not None or final,
+            lock_project=stage_id is not None or final or approving,
+            check_project=check_project if approving else None,
             latest_kind=ASK_EVENT if explicit else _answerable(caller, posted, audience),
         )
     if written is None:
@@ -1063,7 +1086,7 @@ def update_ticket(
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket)
-    return _with_ask(factory, caller, ticket, asked)
+    return _with_ask(factory, current, ticket, asked)
 
 
 def comment_on_ticket(
