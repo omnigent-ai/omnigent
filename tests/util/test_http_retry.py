@@ -145,6 +145,44 @@ def test_retry_wait_seconds_without_a_response_uses_the_backoff(
     assert http_retry.retry_wait_seconds(None, backoff=2.0) == pytest.approx(1.5)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("statuses", "retry_after", "expected_sleeps", "expected_status"),
+    [
+        pytest.param([429, 429, 429, 200], "1", [1.0, 1.0, 2.0], 200, id="short-hint"),
+        pytest.param([429] * 9, "1", [1.0, 1.0, 2.0, 4.0, 8.0, 16.0], 429, id="budget-spent"),
+        pytest.param([429, 200], "90", [], 429, id="hint-past-budget"),
+    ],
+)
+async def test_wait_out_rate_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    statuses: list[int],
+    retry_after: str,
+    expected_sleeps: list[float],
+    expected_status: int,
+) -> None:
+    """A 429 is sent again after at least its hint, as the backoff grows, within the budget."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    now = [0.0]
+    sleeps: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    pending = iter(statuses)
+
+    async def _send() -> httpx.Response:
+        return httpx.Response(next(pending), headers={"Retry-After": retry_after})
+
+    response = await http_retry.wait_out_rate_limits(_send)
+
+    assert sleeps == expected_sleeps
+    assert response.status_code == expected_status
+
+
 def test_rate_limit_gate_backs_off_across_requests_until_a_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

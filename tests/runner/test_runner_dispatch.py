@@ -1550,6 +1550,20 @@ def test_spec_resolve_error_detail_relays_credential_remedy(
     assert "conv_x" not in detail
 
 
+def test_spec_resolve_error_detail_says_rate_limited_plainly() -> None:
+    """A spec fetch still rate limited after its wait reads as a rate limit, not a runner fault."""
+    from omnigent.runner._entry import AgentSpecFetchError
+    from omnigent.runner.app import _spec_resolve_error_detail
+
+    error = AgentSpecFetchError(
+        "spec_resolver: GET /v1/sessions/conv_x/agent/contents failed with HTTP 429"
+    )
+
+    assert _spec_resolve_error_detail(error) == (
+        "Could not load the agent spec: rate limited by the server. Try again in a minute."
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure",
