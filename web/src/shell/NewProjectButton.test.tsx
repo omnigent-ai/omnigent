@@ -852,7 +852,9 @@ describe("Factory during project creation", () => {
   }
 
   function chooseWorkspace() {
-    fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
+    if (screen.queryByTestId("new-project-workspace") === null) {
+      fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
+    }
     fireEvent.click(screen.getByRole("button", { name: "Working directory: Not selected" }));
     fireEvent.click(screen.getByRole("button", { name: "Select test folder" }));
   }
@@ -867,6 +869,44 @@ describe("Factory during project creation", () => {
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
     expect(
       screen.getByText(/Factory will be turned on after the project is created/),
+    ).toBeVisible();
+  });
+
+  it("opens a connected-host working directory whenever Factory makes it required", async () => {
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+    };
+    renderButton([laptop]);
+
+    const workingDirectory = screen.getByRole("button", {
+      name: "Working directory (required)",
+    });
+    const factory = screen.getByRole("switch", { name: "Factory" });
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).toBeVisible();
+
+    fireEvent.click(workingDirectory);
+    expect(
+      screen.queryByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).toBeNull();
+
+    fireEvent.click(factory);
+    expect(workingDirectory).toHaveTextContent("Working directory (optional)");
+
+    fireEvent.click(factory);
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
+    expect(
+      screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
     ).toBeVisible();
   });
 
