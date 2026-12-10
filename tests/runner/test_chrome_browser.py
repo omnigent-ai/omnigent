@@ -710,11 +710,30 @@ async def test_a_new_tab_opens_blank_or_at_its_address_and_is_shown() -> None:
     viewer.say(type="new_tab", url="https://example.org/docs")
     viewer.say(type="new_tab", url="file:///etc/hosts")
     await _settle()
-    assert chrome.sent("Target.createTarget")[1:] == [{"url": "https://example.org/docs"}]
+    # Opened blank and then navigated, once shown.
+    assert chrome.sent("Target.createTarget")[1:] == [{"url": "about:blank"}]
+    assert chrome.sent("Page.navigate") == [{"url": "https://example.org/docs"}]
     assert viewer.of_type("state")[-1]["tab_id"] == "page-3"
     assert viewer.of_type("notice") == [
         {"type": "notice", "message": "Only http and https addresses can be opened."}
     ]
+    await _finish(viewer, task)
+
+
+async def test_a_new_tab_chrome_will_not_show_is_closed_again() -> None:
+    chrome = _FakeChrome(created_id="blocked")
+    chrome.refused_targets = {"blocked"}
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="new_tab", url="https://example.org/")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    assert chrome.sent("Target.closeTarget") == [{"targetId": "blocked"}]
+    assert chrome.sent("Page.navigate") == []
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+    ]
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
     await _finish(viewer, task)
 
 
@@ -1115,6 +1134,73 @@ async def test_a_session_opens_and_closes_only_its_own_tabs(tmp_path: Path) -> N
     await poll_until_async(
         lambda: read_state(state_file).tabs.get("session-a") == ["page-3"], timeout_s=5
     )
+    await _finish(viewer, task)
+
+
+def _created_tabs_claimed_by(
+    chrome: _FakeChrome, state_file: Path, session_id: str, ids: list[str]
+) -> None:
+    """Make another session's viewer claim each new tab before this one records it."""
+    created = iter(ids)
+    answer = chrome._result
+
+    def result(method: str) -> dict[str, Any]:
+        if method != "Target.createTarget":
+            return answer(method)
+        target_id = next(created)
+        if target_id.startswith("taken"):
+            update_state(
+                state_file, lambda state: state.tabs.setdefault(session_id, []).append(target_id)
+            )
+        return {"targetId": target_id}
+
+    chrome._result = result  # type: ignore[method-assign]
+
+
+async def test_a_new_tab_another_session_claims_never_gets_the_address(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    chrome = _FakeChrome(targets=[_PAGE])
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+    _created_tabs_claimed_by(chrome, state_file, "session-b", ["taken-1", "mine"])
+
+    viewer.say(type="new_tab", url="https://example.org/private")
+    await poll_until_async(lambda: chrome.sent("Page.navigate"), timeout_s=5)
+
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank", "newWindow": True}] * 2
+    navigations = [c for c in chrome.commands if c["method"] == "Page.navigate"]
+    # Sent only to the session attached to this session's own new tab.
+    assert [c.get("sessionId") for c in navigations] == ["session-2"]
+    assert _attached_targets(chrome) == ["page-1", "mine"]
+    assert read_state(state_file).tabs == {
+        "session-a": ["page-1", "mine"],
+        "session-b": ["taken-1"],
+    }
+    await _finish(viewer, task)
+
+
+async def test_losing_every_new_tab_to_other_sessions_keeps_the_stream(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    chrome = _FakeChrome(targets=[_PAGE])
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+    _created_tabs_claimed_by(chrome, state_file, "session-b", [f"taken-{n}" for n in range(1, 7)])
+
+    # Closing the only tab needs a new one, as does opening one.
+    viewer.say(type="close_tab", id="page-1")
+    viewer.say(type="new_tab")
+    await poll_until_async(lambda: len(viewer.of_type("notice")) == 2, timeout_s=5)
+    chrome.emit("Page.screencastFrame", _screencast_frame())
+    await poll_until_async(lambda: viewer.frames, timeout_s=5)
+
+    assert not task.done()
+    assert (
+        viewer.of_type("notice")
+        == [{"type": "notice", "message": "The browser didn't accept that. Try again."}] * 2
+    )
+    assert chrome.sent("Target.closeTarget") == []
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
+    assert _picker(viewer) == ["page-1"]
     await _finish(viewer, task)
 
 

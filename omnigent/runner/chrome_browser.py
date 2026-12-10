@@ -692,13 +692,13 @@ class ChromeBrowserSession:
                 "Chrome refused to show any tab", close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE
             )
 
-    async def _create_own_tab(self, url: str = "about:blank") -> str:
-        """Open a tab at *url*, in its own window when sessions share Chrome, and record it.
+    async def _create_own_tab(self) -> str:
+        """Open a blank tab, in its own window when sessions share Chrome, and record it.
 
         Another session's viewer may claim a new tab before it is recorded here;
         that tab stays theirs and this session opens another.
         """
-        params: dict[str, Any] = {"url": url}
+        params: dict[str, Any] = {"url": "about:blank"}
         if self._ownership is not None:
             # Chrome paints only the front tab of a window, so sessions sharing one freeze.
             params["newWindow"] = True
@@ -707,7 +707,7 @@ class ChromeBrowserSession:
             created_id = str(created["targetId"])
             # Listed now, so the state sent on attach has it before Chrome announces it.
             if created_id not in self._tabs:
-                self._note_tab({"targetId": created_id, "type": "page", "url": url})
+                self._note_tab({"targetId": created_id, "type": "page", "url": "about:blank"})
             if self._ownership is None:
                 return created_id
             if await self._ownership.add(created_id):
@@ -1078,15 +1078,43 @@ class ChromeBrowserSession:
 
     async def _open_new_tab(self, raw_url: object) -> None:
         """Open a tab of this session's, blank or at *raw_url*, and show it."""
-        url = "about:blank"
+        url = None
         if raw_url is not None:
-            checked = navigable_url(raw_url)
-            if checked is None:
+            url = navigable_url(raw_url)
+            if url is None:
                 await self._send_notice(_WEB_ADDRESSES_ONLY)
                 return
-            url = checked
-        if not await self._attach(await self._create_own_tab(url)):
+        if not await self._show_new_tab():
             await self._send_refused_notice()
+            return
+        # Only once the tab is this session's: another session may claim a new tab first.
+        if url is not None:
+            await self._page("Page.navigate", {"url": url})
+
+    async def _show_new_tab(self) -> bool:
+        """Open a blank tab of this session's and show it; False when Chrome won't show it.
+
+        :raises CdpCommandError: When other sessions keep claiming the new tabs; the
+            shown tab stays as it is.
+        """
+        try:
+            created_id = await self._create_own_tab()
+        except ChromeBrowserError as exc:
+            # Fatal while a viewer attaches; during its action the shown tab is still fine.
+            raise CdpCommandError(str(exc)) from exc
+        try:
+            if await self._attach(created_id):
+                return True
+        except Exception:
+            await self._close_quietly(created_id)
+            raise
+        # A tab no viewer can show would stay open until the runner stops.
+        await self._close_quietly(created_id)
+        return False
+
+    async def _close_quietly(self, target_id: str) -> None:
+        with contextlib.suppress(CdpCommandError, TimeoutError):
+            await self._cdp.command("Target.closeTarget", {"targetId": target_id})
 
     async def _close_tab(self, raw_id: object) -> None:
         """Close one of this session's tabs; closing the shown one shows a neighbor first.
@@ -1127,7 +1155,7 @@ class ChromeBrowserSession:
             except (CdpCommandError, TimeoutError):
                 # E.g. the tab closed meanwhile; the next one may still do.
                 continue
-        if not await self._attach(await self._create_own_tab()):
+        if not await self._show_new_tab():
             raise CdpCommandError("Chrome refused the new tab")
 
     async def _step_history(self, offset: int) -> None:
