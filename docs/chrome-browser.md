@@ -56,7 +56,11 @@ default. The host then:
   sessions keep the same address when Chrome restarts;
 - restarts Chrome with a growing delay if it exits, stops a Chrome an earlier
   host left running on the profile, and stops Chrome when the host stops,
-  including on `SIGTERM` or `SIGHUP`.
+  including on `SIGTERM` or `SIGHUP`;
+- renders pages at 2x (`--force-device-scale-factor=2`), so the tab is sharp on
+  high-DPI screens. Each viewer's frames are scaled down to its own screen, which
+  saves bandwidth but not rendering: Chrome still draws four times the pixels,
+  and pages may load higher-density images, even when every viewer is at 1x.
 
 Only one host on a machine owns the profile. A second host using the same data
 folder, such as a local host next to a remote one, reports that the profile is
@@ -102,8 +106,11 @@ export OMNIGENT_CHROME_BROWSER_CDP_URL=http://127.0.0.1:9222
 omnigent host --server https://omnigent.example.com
 ```
 
-Add `--headless=new` to run Chrome without a window. The address may be the
-`http://` debugging address or Chrome's `ws://` browser endpoint.
+Add `--headless=new` to run Chrome without a window. Headless Chrome streams
+one pixel per CSS pixel, which looks soft on high-DPI screens; add
+`--force-device-scale-factor=2`, as host-owned Chrome does, for sharp frames.
+Viewers on standard screens still get frames at their own density. The address
+may be the `http://` debugging address or Chrome's `ws://` browser endpoint.
 
 ## Make it the default browser
 

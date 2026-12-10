@@ -13,13 +13,16 @@ Wire protocol, viewer side:
   couldn't carry out says so in ``failed_tab_action``, with the tab's ``tab_id``.
 - Text JSON, viewer to runner: ``frame_ack``, ``resize``, ``mouse``, ``key``,
   ``text``, ``navigate``, ``back``, ``forward``, ``reload``, ``select_tab``,
-  ``new_tab``, ``close_tab``.
+  ``new_tab``, ``close_tab``. ``resize`` gives the page's size in CSS pixels
+  and, optionally, the viewer's ``device_scale_factor``, which caps frames at
+  that many pixels per CSS pixel.
 
 ``ready`` carries ``tab_controls: true`` so a viewer knows this runner opens and
 closes tabs; an older runner omits it and ignores those messages.
 
-A read-only viewer gets frames and state; everything it sends except
-``frame_ack`` is dropped.
+A read-only viewer gets frames and state. Of what it sends, only ``frame_ack``
+and ``resize`` are used, and its ``resize`` only caps its own frames, never the
+page's size.
 
 When the host owns Chrome it also sets ``OMNIGENT_CHROME_BROWSER_STATE_FILE``,
 and each session works in its own tabs, recorded in that file: a session
@@ -33,8 +36,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import io
 import json
 import logging
+import math
 import os
 import time
 from collections.abc import Mapping
@@ -82,6 +87,10 @@ _COMMAND_TIMEOUT_S: Final[float] = 10.0
 _CDP_MAX_MESSAGE_BYTES: Final[int] = 64 * 1024 * 1024
 
 _JPEG_QUALITY: Final[int] = 70
+# At 2x a JPEG artefact covers a quarter of the screen area, so dense frames compress harder.
+_DENSE_JPEG_QUALITY: Final[int] = 50
+# Queued after a screencast starts; frames ahead of it belong to the screencast it replaced.
+_SCREENCAST_STARTED_EVENT: Final[str] = "omnigent.screencastStarted"
 # Frames a viewer may hold unacknowledged before newer ones replace the waiting one.
 _MAX_FRAMES_IN_FLIGHT: Final[int] = 2
 _FRAME_ACK_TIMEOUT_S: Final[float] = 2.0
@@ -91,6 +100,12 @@ _PROFILE_STATE_POLL_S: Final[float] = 1.0
 _MIN_VIEWPORT: Final[int] = 200
 _MAX_VIEWPORT_WIDTH: Final[int] = 3840
 _MAX_VIEWPORT_HEIGHT: Final[int] = 2160
+# Pixels per CSS pixel a viewer may ask frames to carry.
+_MIN_DEVICE_SCALE_FACTOR: Final[float] = 1.0
+# The host launches headless Chrome at this scale; a screencast never exceeds Chrome's own.
+MAX_DEVICE_SCALE_FACTOR: Final[float] = 2.0
+# Pixels per frame, a 4K screen's worth; a larger pane gets a lower density.
+_MAX_FRAME_PIXELS: Final[int] = 3840 * 2160
 _MAX_COORDINATE: Final[float] = 100_000.0
 _MAX_KEY_FIELD_CHARS: Final[int] = 64
 _MAX_INSERT_TEXT_CHARS: Final[int] = 64 * 1024
@@ -466,6 +481,49 @@ def clamp_viewport(width: object, height: object) -> tuple[int, int] | None:
     )
 
 
+def clamp_device_scale_factor(value: object, viewport: tuple[int, int]) -> float | None:
+    """
+    Return the pixel density to cap frames of *viewport* at.
+
+    :returns: ``None`` when *value* is missing or malformed; frames are then uncapped.
+    """
+    requested = _number(value)
+    if requested is None or requested <= 0:
+        return None
+    width, height = viewport
+    densest_within_budget = (_MAX_FRAME_PIXELS / (width * height)) ** 0.5
+    capped = min(requested, MAX_DEVICE_SCALE_FACTOR, densest_within_budget)
+    # Rounded down, so frames never exceed the budget.
+    return max(_MIN_DEVICE_SCALE_FACTOR, math.floor(capped * 100) / 100)
+
+
+def frame_cap(viewport: tuple[int, int], device_scale_factor: float) -> tuple[int, int]:
+    """The largest frame, in pixels, for a *viewport* in CSS pixels at *device_scale_factor*."""
+    width, height = viewport
+    return math.floor(width * device_scale_factor), math.floor(height * device_scale_factor)
+
+
+def screencast_jpeg_quality(frame_density: float) -> int:
+    """The JPEG quality for frames with *frame_density* pixels per CSS pixel."""
+    density_range = MAX_DEVICE_SCALE_FACTOR - _MIN_DEVICE_SCALE_FACTOR
+    progress = min(max(frame_density - _MIN_DEVICE_SCALE_FACTOR, 0.0) / density_range, 1.0)
+    return round(_JPEG_QUALITY - progress * (_JPEG_QUALITY - _DENSE_JPEG_QUALITY))
+
+
+def jpeg_density(jpeg: bytes, css_width: float) -> float | None:
+    """Pixels per CSS pixel of a frame *css_width* wide, or ``None`` if *jpeg* won't parse."""
+    from PIL import Image, UnidentifiedImageError
+
+    if css_width <= 0:
+        return None
+    try:
+        # Reads the header only.
+        pixel_width, _height = Image.open(io.BytesIO(jpeg)).size
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None
+    return pixel_width / css_width
+
+
 def navigable_url(value: object) -> str | None:
     """Return *value* when a viewer may navigate to it: an http(s) URL."""
     if not isinstance(value, str) or len(value) > _MAX_URL_CHARS:
@@ -630,6 +688,22 @@ class ChromeBrowserSession:
         self._incoming_session_id: str | None = None
         self._loading = False
         self._viewport: tuple[int, int] | None = None
+        # The last size Chrome accepted; differs from _viewport after a refused resize.
+        self._applied_viewport: tuple[int, int] | None = None
+        # The viewer's density, and the frame size in pixels it caps; None when it sends none.
+        self._device_scale_factor: float | None = None
+        self._frame_cap: tuple[int, int] | None = None
+        # The density of the last frame Chrome sent, which sets the JPEG quality.
+        self._frame_density: float | None = None
+        self._screencast_quality = _JPEG_QUALITY
+        # Bumped whenever the frame settings change and per screencast start. Frames are
+        # measured once that start's marker is consumed, and the screencast is up to date
+        # once a start of the current generation succeeds.
+        self._screencast_generation = 0
+        self._measured_generation = 0
+        self._started_generation = 0
+        # Resizes and frames both restart the screencast; interleaved, a stop could follow a start.
+        self._screencast_lock = asyncio.Lock()
 
     async def run(self) -> None:
         """Serve the viewer until either side goes away."""
@@ -780,7 +854,9 @@ class ChromeBrowserSession:
         # Set the new tab up fully before switching, so a failure leaves the current one shown.
         self._incoming_session_id = session_id
         try:
-            main_frame_id = await self._set_up_page(target_id, session_id)
+            main_frame_id, applied_viewport, started_generation = await self._set_up_page(
+                target_id, session_id
+            )
         except Exception:
             with contextlib.suppress(Exception):
                 await self._detach(session_id)
@@ -796,39 +872,78 @@ class ChromeBrowserSession:
         self._session_id = session_id
         self._main_frame_id = main_frame_id
         self._loading = False
+        self._applied_viewport = applied_viewport
+        self._started_generation = started_generation
         if previous_session_id is not None:
             with contextlib.suppress(Exception):
                 await self._detach(previous_session_id)
         await self._send_state()
         return True
 
-    async def _set_up_page(self, target_id: str, session_id: str) -> str | None:
-        """Enable, size and start screencasting the page; returns its main frame id."""
+    async def _set_up_page(
+        self, target_id: str, session_id: str
+    ) -> tuple[str | None, tuple[int, int] | None, int]:
+        """
+        Enable, size and start screencasting the page.
+
+        :returns: Its main frame id, the size it got, and the screencast's generation.
+        """
         await self._cdp.command("Page.enable", session_id=session_id)
         frame_tree = await self._cdp.command("Page.getFrameTree", session_id=session_id)
         # Chrome only paints, and so only screencasts, the tab in front.
         with contextlib.suppress(Exception):
             await self._cdp.command("Target.activateTarget", {"targetId": target_id})
-        if self._viewport is not None:
+        applied_viewport = self._viewport
+        if applied_viewport is not None:
             await self._apply_viewport(session_id)
-        await self._start_screencast(session_id)
-        return frame_tree.get("frameTree", {}).get("frame", {}).get("id")
+        started_generation = await self._start_screencast(session_id)
+        return (
+            frame_tree.get("frameTree", {}).get("frame", {}).get("id"),
+            applied_viewport,
+            started_generation,
+        )
 
     async def _detach(self, session_id: str) -> None:
         await self._cdp.command("Target.detachFromTarget", {"sessionId": session_id})
 
-    async def _start_screencast(self, session_id: str | None = None) -> None:
+    async def _start_screencast(self, session_id: str | None = None) -> int:
+        """Start screencasting with the current frame settings; returns their generation."""
+        density = self._frame_density or self._device_scale_factor or _MIN_DEVICE_SCALE_FACTOR
+        self._screencast_quality = screencast_jpeg_quality(density)
+        params: dict[str, Any] = {
+            "format": "jpeg",
+            "quality": self._screencast_quality,
+            "everyNthFrame": 1,
+        }
+        if self._frame_cap is not None:
+            # Chrome captures at its own scale; a less dense viewer gets smaller frames.
+            params["maxWidth"], params["maxHeight"] = self._frame_cap
+        # Chrome sends the old screencast's last frames before replying; they no longer count.
+        self._screencast_generation += 1
+        generation = self._screencast_generation
         await self._cdp.command(
-            "Page.startScreencast",
-            {"format": "jpeg", "quality": _JPEG_QUALITY, "everyNthFrame": 1},
-            session_id=session_id or self._session_id,
+            "Page.startScreencast", params, session_id=session_id or self._session_id
         )
+        self._cdp.events.put_nowait(
+            {"method": _SCREENCAST_STARTED_EVENT, "generation": generation}
+        )
+        if session_id is None or session_id == self._session_id:
+            self._started_generation = max(self._started_generation, generation)
+        return generation
+
+    def _screencast_outdated(self) -> bool:
+        """Whether no screencast has started with the current frame settings yet."""
+        return self._started_generation != self._screencast_generation
 
     async def _restart_screencast(self) -> None:
-        # A running screencast keeps the frame size it started with.
-        with contextlib.suppress(CdpCommandError):
-            await self._page("Page.stopScreencast")
-        await self._start_screencast()
+        # A running screencast keeps the frame size it started with. Frames from here on
+        # are the old one's, so they aren't measured until the new one's start marker.
+        self._screencast_generation += 1
+        async with self._screencast_lock:
+            with contextlib.suppress(CdpCommandError):
+                await self._page("Page.stopScreencast")
+            # A page being replaced refuses the start; the next navigation starts it instead.
+            await self._start_screencast()
 
     async def _page(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return await self._cdp.command(method, params, session_id=self._session_id)
@@ -842,10 +957,12 @@ class ChromeBrowserSession:
         width, height = self._viewport
         await self._cdp.command(
             "Emulation.setDeviceMetricsOverride",
-            # deviceScaleFactor 0 keeps Chrome's own scale.
+            # deviceScaleFactor 0 keeps Chrome's own scale; each viewer caps its frames instead.
             {"width": width, "height": height, "deviceScaleFactor": 0, "mobile": False},
             session_id=session_id or self._session_id,
         )
+        if session_id is None or session_id == self._session_id:
+            self._applied_viewport = (width, height)
 
     async def _send_json(self, payload: Mapping[str, Any]) -> None:
         async with self._send_lock:
@@ -932,6 +1049,9 @@ class ChromeBrowserSession:
     async def _handle_event(self, event: Mapping[str, Any]) -> None:
         method = event.get("method")
         params = event.get("params", {})
+        if method == _SCREENCAST_STARTED_EVENT:
+            self._measured_generation = event.get("generation", 0)
+            return
         if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
             target = params.get("targetInfo", {})
             self._note_tab(target)
@@ -970,6 +1090,8 @@ class ChromeBrowserSession:
             if params.get("frame", {}).get("id") == self._main_frame_id:
                 # A new renderer process starts without the emulated size.
                 await self._apply_viewport()
+                if self._screencast_outdated():
+                    await self._restart_screencast()
                 await self._send_state()
         elif method == "Page.navigatedWithinDocument":
             await self._send_state()
@@ -985,11 +1107,12 @@ class ChromeBrowserSession:
         )
         metadata = params.get("metadata", {})
         sequence = self._frames.next_sequence()
+        jpeg = base64.b64decode(params.get("data", ""))
         frame = encode_frame(
             sequence,
             round(metadata.get("deviceWidth", 0)),
             round(metadata.get("deviceHeight", 0)),
-            base64.b64decode(params.get("data", "")),
+            jpeg,
         )
         if self._frames.can_send(time.monotonic()):
             # Anything still queued is older than this frame.
@@ -998,6 +1121,20 @@ class ChromeBrowserSession:
         else:
             self._frames.waiting = frame
             self._frames.waiting_sequence = sequence
+        if (
+            session_id == self._session_id
+            and self._measured_generation == self._screencast_generation
+        ):
+            await self._match_quality_to_frames(jpeg, _number(metadata.get("deviceWidth")) or 0)
+
+    async def _match_quality_to_frames(self, jpeg: bytes, css_width: float) -> None:
+        # Chrome may send fewer pixels than asked for, e.g. one not launched at a high scale.
+        density = jpeg_density(jpeg, css_width)
+        if density is None:
+            return
+        self._frame_density = density
+        if screencast_jpeg_quality(density) != self._screencast_quality:
+            await self._restart_screencast()
 
     async def _send_frame(self, sequence: int, frame: bytes) -> None:
         self._frames.in_flight[sequence] = time.monotonic()
@@ -1043,7 +1180,8 @@ class ChromeBrowserSession:
                 self._frames.waiting = None
                 await self._send_frame(sequence, frame)
             return
-        if self._read_only:
+        # A read-only viewer may still size its own frames, but not the page.
+        if self._read_only and kind != "resize":
             return
         failed = _FailedTabAction.of(kind, payload)
         try:
@@ -1069,11 +1207,7 @@ class ChromeBrowserSession:
             if isinstance(text, str) and 0 < len(text) <= _MAX_INSERT_TEXT_CHARS:
                 await self._page_notify("Input.insertText", {"text": text})
         elif kind == "resize":
-            viewport = clamp_viewport(payload.get("width"), payload.get("height"))
-            if viewport is not None and viewport != self._viewport:
-                self._viewport = viewport
-                await self._apply_viewport()
-                await self._restart_screencast()
+            await self._resize(payload)
         elif kind == "navigate":
             url = navigable_url(payload.get("url"))
             if url is None:
@@ -1201,6 +1335,31 @@ class ChromeBrowserSession:
                 continue
         if not await self._show_new_tab():
             raise CdpCommandError("Chrome refused the new tab")
+
+    async def _resize(self, payload: Mapping[str, Any]) -> None:
+        viewport = clamp_viewport(payload.get("width"), payload.get("height"))
+        if viewport is None:
+            return
+        scale = clamp_device_scale_factor(payload.get("device_scale_factor"), viewport)
+        cap = None if scale is None else frame_cap(viewport, scale)
+        # A size Chrome refused is tried again by the same resize, or by a navigation.
+        resizes_page = not self._read_only and viewport != self._applied_viewport
+        changes_page = not self._read_only and viewport != self._viewport
+        if changes_page or cap != self._frame_cap:
+            if scale != self._device_scale_factor:
+                # Until a new frame is measured, the viewer's density is the guess.
+                self._frame_density = None
+            self._device_scale_factor = scale
+            self._frame_cap = cap
+            # Frames of the old settings aren't measured, and the screencast is outdated.
+            self._screencast_generation += 1
+        if not self._read_only:
+            # The latest size asked for, which a navigation or tab switch applies too.
+            self._viewport = viewport
+        if resizes_page:
+            await self._apply_viewport()
+        if self._screencast_outdated():
+            await self._restart_screencast()
 
     async def _step_history(self, offset: int) -> None:
         history = await self._page("Page.getNavigationHistory")

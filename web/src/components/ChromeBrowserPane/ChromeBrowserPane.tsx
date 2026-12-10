@@ -308,7 +308,9 @@ export function ChromeBrowserPane({
 
   const sendViewport = useCallback(() => {
     const { width, height } = stageSizeRef.current;
-    if (width > 0 && height > 0) send({ type: "resize", width, height });
+    if (width > 0 && height > 0) {
+      send({ type: "resize", width, height, device_scale_factor: window.devicePixelRatio || 1 });
+    }
   }, [send]);
 
   const drawFrame = useCallback(async (buffer: ArrayBuffer, source: WebSocket) => {
@@ -623,8 +625,21 @@ export function ChromeBrowserPane({
       settleTimer = setTimeout(sendViewport, RESIZE_SETTLE_MS);
     });
     observer.observe(stage);
+    // Moving the window to a screen of another density changes it without a resize.
+    let density: MediaQueryList | null = null;
+    const watchDensity = () => {
+      density?.removeEventListener("change", onDensityChange);
+      density = window.matchMedia?.(`(resolution: ${window.devicePixelRatio || 1}dppx)`) ?? null;
+      density?.addEventListener("change", onDensityChange);
+    };
+    const onDensityChange = () => {
+      watchDensity();
+      sendViewport();
+    };
+    watchDensity();
     return () => {
       observer.disconnect();
+      density?.removeEventListener("change", onDensityChange);
       if (settleTimer !== null) clearTimeout(settleTimer);
     };
   }, [sendViewport]);

@@ -240,6 +240,43 @@ describe("ChromeBrowserPane", () => {
     );
   });
 
+  it("asks for the page at the screen's pixel density, again when the density changes", async () => {
+    let resizeStage: (width: number, height: number) => void = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resizeStage = (width, height) =>
+            callback(
+              [{ contentRect: { width, height } } as ResizeObserverEntry],
+              this as unknown as ResizeObserver,
+            );
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const densityListeners = new Map<string, () => void>();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      addEventListener: (_type: string, listener: () => void) =>
+        densityListeners.set(query, listener),
+      removeEventListener: () => densityListeners.delete(query),
+    }));
+    vi.stubGlobal("devicePixelRatio", 2);
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    act(() => resizeStage(800.4, 600));
+    await goLive();
+
+    vi.stubGlobal("devicePixelRatio", 1);
+    act(() => densityListeners.get("(resolution: 2dppx)")?.());
+
+    expect(socket().sentOfType("resize")).toEqual([
+      { type: "resize", width: 800, height: 600, device_scale_factor: 2 },
+      { type: "resize", width: 800, height: 600, device_scale_factor: 1 },
+    ]);
+    expect([...densityListeners.keys()]).toEqual(["(resolution: 1dppx)"]);
+  });
+
   it("draws and acknowledges a frame only on the socket it came from", async () => {
     vi.useFakeTimers();
     let finishOldDecode: (bitmap: ImageBitmap) => void = () => {};
