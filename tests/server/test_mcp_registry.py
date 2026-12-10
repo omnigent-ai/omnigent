@@ -228,11 +228,11 @@ def test_env_catalog_uses_the_credential_cipher(db_uri, tmp_path, monkeypatch):
     catalog = tmp_path / "mcp-registry.yaml"
     catalog.write_text(json.dumps({"services": [service().model_dump()]}))
     monkeypatch.setenv("OMNIGENT_MCP_REGISTRY", str(catalog))
-    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda: None)
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda **_kwargs: None)
     with pytest.raises(ValueError, match="cipher"):
         mcp_registry.build_mcp_registry_from_env(db_uri)
 
-    monkeypatch.setattr(mcp_registry, "build_secret_cipher", _FakeCipher)
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda **_kwargs: _FakeCipher())
     registry = mcp_registry.build_mcp_registry_from_env(db_uri)
     assert isinstance(registry.store, CredentialStore)
     assert list(registry.services) == ["tracker"]
