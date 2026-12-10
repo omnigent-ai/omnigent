@@ -3246,6 +3246,39 @@ describe("useBulkArchiveConversations", () => {
     return { queryClient, invalidateSpy, rendered };
   }
 
+  it("keeps at most 8 archive PATCHes in flight and skips their usage totals", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const releases: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      const id = url.split("/").pop()!.split("?")[0];
+      return new Promise((resolve) => {
+        releases.push(() => {
+          inFlight--;
+          resolve(mockResponse({ id, object: "conversation", created_at: 0, updated_at: 1 }));
+        });
+      });
+    });
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+
+    const { rendered } = renderBulkArchiveHook();
+    rendered.result.current.mutate({ ids, archived: true });
+    for (let sent = 0; sent < ids.length; sent++) {
+      // oxlint-disable-next-line no-await-in-loop -- release one response at a time
+      await waitFor(() => expect(releases.length).toBeGreaterThan(sent));
+      releases[sent]!();
+    }
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    expect(fetchMock).toHaveBeenCalledTimes(ids.length);
+    expect(peak).toBe(8);
+    for (const [url] of fetchMock.mock.calls as [string][]) {
+      expect(url).toMatch(/^\/v1\/sessions\/conv_\d+\?include_usage=false$/);
+    }
+  });
+
   it("PATCHes each session and refreshes projects (not conversations) on success", async () => {
     fetchMock
       .mockResolvedValueOnce(
@@ -3316,7 +3349,7 @@ describe("useBulkArchiveConversations", () => {
     // conv_a archives OK; conv_b fails.
     fetchMock.mockImplementation((url: string) =>
       Promise.resolve(
-        url.endsWith("/conv_a")
+        url.endsWith("/conv_a?include_usage=false")
           ? mockResponse({
               id: "conv_a",
               object: "conversation",
@@ -4106,7 +4139,7 @@ describe("useMoveToProject", () => {
 
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
     const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_move");
+    expect(url).toBe("/v1/sessions/conv_move?include_usage=false");
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body as string)).toEqual({
       project_id: "p_sprint",
@@ -4144,7 +4177,7 @@ describe("useMoveToProject", () => {
     expect(createInit.method).toBe("POST");
     expect(JSON.parse(createInit.body as string)).toEqual({ name: "Fresh" });
     const [patchUrl, patchInit] = fetchMock.mock.calls[2] as [string, RequestInit];
-    expect(patchUrl).toBe("/v1/sessions/conv_move");
+    expect(patchUrl).toBe("/v1/sessions/conv_move?include_usage=false");
     expect(JSON.parse(patchInit.body as string)).toEqual({
       project_id: "p_new",
       labels: { omni_project: "" },
@@ -4173,7 +4206,7 @@ describe("useMoveToProject", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_move");
+    expect(url).toBe("/v1/sessions/conv_move?include_usage=false");
     expect(JSON.parse(init.body as string)).toEqual({
       project_id: "",
       labels: { omni_project: "" },
@@ -4810,7 +4843,7 @@ describe("useMoveToProject", () => {
       result.current.mutate({ id: "conv_move", project: "New" });
       await waitFor(() =>
         expect(fetchMock).toHaveBeenCalledWith(
-          "/v1/sessions/conv_move",
+          "/v1/sessions/conv_move?include_usage=false",
           expect.objectContaining({ method: "PATCH" }),
         ),
       );
@@ -4829,7 +4862,7 @@ describe("useMoveToProject", () => {
       result.current.mutate({ id: "conv_move", project: "New" });
       await waitFor(() =>
         expect(fetchMock).toHaveBeenCalledWith(
-          "/v1/sessions/conv_move",
+          "/v1/sessions/conv_move?include_usage=false",
           expect.objectContaining({ method: "PATCH" }),
         ),
       );
@@ -4965,7 +4998,7 @@ describe("useArchiveConversation", () => {
     expect(settled.pages[0].data[0].updated_at).toBe(10);
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_a");
+    expect(url).toBe("/v1/sessions/conv_a?include_usage=false");
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body as string)).toEqual({ archived: true });
     // Projects refresh (DB-direct, no lag). Conversations is NOT refetched on
@@ -5481,8 +5514,8 @@ describe("useDeleteProject", () => {
       ([url, init]) => ({ url, init }),
     );
     expect(patches.map((p) => p.url).sort()).toEqual([
-      "/v1/sessions/conv_a",
-      "/v1/sessions/conv_b",
+      "/v1/sessions/conv_a?include_usage=false",
+      "/v1/sessions/conv_b?include_usage=false",
     ]);
     for (const { init } of patches) {
       expect(init.method).toBe("PATCH");
@@ -5523,13 +5556,13 @@ describe("useDeleteProject", () => {
     const { result } = renderHook(() => useDeleteProject(), { wrapper });
     result.current.mutate({ id: "p_1", name: "Sprint 42" });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/a");
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/a?include_usage=false");
     expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
       archived: true,
       project_id: "",
       labels: { omni_project: "" },
     });
-    expect(fetchMock.mock.calls[2][0]).toBe("/v1/sessions/b");
+    expect(fetchMock.mock.calls[2][0]).toBe("/v1/sessions/b?include_usage=false");
     expect(JSON.parse((fetchMock.mock.calls[2][1] as RequestInit).body as string)).toEqual({
       archived: true,
     });
@@ -5588,7 +5621,7 @@ describe("useDeleteProject", () => {
       succeeded: ["conv_busy"],
       failed: [],
     });
-    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/conv_busy");
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/conv_busy?include_usage=false");
     expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe("PATCH");
     expect(fetchMock.mock.calls[2][0]).toBe("/v1/projects/p_1");
     expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe("DELETE");
