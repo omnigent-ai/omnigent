@@ -245,13 +245,12 @@ def test_permissions_modal_controls_drive_server_state(
     _open_share_modal(page)
     dialog = page.get_by_role("dialog")
 
-    # General access: No access -> Viewer creates a __public__ grant.
-    public_level = dialog.get_by_role("combobox", name="General access")
-    expect(public_level).to_have_text("No access")
+    # General access: turning the switch on creates a Viewer __public__ grant.
+    public_access = dialog.get_by_role("switch", name="General access")
+    expect(public_access).not_to_be_checked()
     assert _PUBLIC_USER not in _permissions(base_url, session_id)
-    public_level.click()
-    page.get_by_role("option", name="Viewer", exact=True).click()
-    expect(public_level).to_have_text("Viewer")
+    public_access.click()
+    expect(public_access).to_be_checked()
     # Wait for the mutation before cross-checking the grant through the API.
     _wait_for(lambda: _permissions(base_url, session_id).get(_PUBLIC_USER) == _LEVEL_READ)
 
@@ -378,11 +377,16 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         page.goto(f"{multi_user_server.public_url}/c/{session_id}")
         _open_share_modal(page)
         dialog = page.get_by_role("dialog")
-        general = dialog.get_by_role("combobox", name="General access")
-        expect(general).to_have_text("No access")
+        general = dialog.get_by_role("switch", name="General access")
+        expect(general).not_to_be_checked()
         general.click()
+        expect(general).to_be_checked()
+        # Editor is allowed here, so a role menu appears beside the switch.
+        role = dialog.get_by_role("combobox", name="General access role")
+        expect(role).to_have_text("Viewer")
+        role.click()
         page.get_by_role("option", name="Editor", exact=True).click()
-        expect(general).to_have_text("Editor")
+        expect(role).to_have_text("Editor")
         _wait_for(
             lambda: (
                 _permissions(base_url, session_id, headers=admin_headers).get(_PUBLIC_USER) == 2
@@ -436,12 +440,13 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         _open_share_modal(page)
         page.set_viewport_size({"width": 390, "height": 844})
         dialog = page.get_by_role("dialog")
-        general = dialog.get_by_role("combobox", name="General access")
-        expect(general).to_have_text("Viewer")
+        general = dialog.get_by_role("switch", name="General access")
+        expect(general).to_be_checked()
+        # The ceiling is back at Read, so there is no role to pick.
+        expect(dialog.get_by_role("combobox", name="General access role")).to_have_count(0)
         page.screenshot(path=str(tmp_path / "public-sharing-mobile.png"))
         assert dialog.evaluate("(el) => el.scrollWidth <= el.clientWidth")
         general.click()
-        page.get_by_role("option", name="No access", exact=True).click()
         _wait_for(
             lambda: _PUBLIC_USER not in _permissions(base_url, session_id, headers=admin_headers)
         )

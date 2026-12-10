@@ -179,12 +179,14 @@ function optionNames(listbox: HTMLElement): string[] {
     .map((option) => computeAccessibleName(option));
 }
 
-async function chooseGeneralAccess(name: "No access" | "Viewer" | "Editor") {
-  const trigger = await screen.findByRole("combobox", { name: "General access" });
-  await waitFor(() => expect(trigger).toBeEnabled());
-  trigger.focus();
-  fireEvent.keyDown(trigger, { key: "Enter" });
-  fireEvent.click(await screen.findByRole("option", { name }));
+/** Flips the General access switch once the loaded grants show it in the other state. */
+async function setGeneralAccess(on: boolean) {
+  const toggle = await screen.findByRole("switch", { name: "General access" });
+  await waitFor(() => {
+    expect(toggle).toBeEnabled();
+    expect(toggle).toHaveAttribute("aria-checked", String(!on));
+  });
+  fireEvent.click(toggle);
 }
 
 beforeEach(() => {
@@ -209,7 +211,7 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("PermissionsModal", () => {
-  it.each(["General access", "New user permission", "Permission level for bob@example.com"])(
+  it.each(["New user permission", "Permission level for bob@example.com"])(
     "anchors the %s menu below the start of its trigger",
     async (label) => {
       listMock.mockResolvedValue(
@@ -373,7 +375,7 @@ describe("PermissionsModal", () => {
     const revokeButtons = screen.queryAllByRole("button", { name: /revoke/i });
     expect(revokeButtons).toHaveLength(1); // only bob's row is revocable
     // Exactly one editable permission dropdown (bob); owner has none.
-    expect(screen.getAllByRole("combobox")).toHaveLength(3); // general + bob + grant form
+    expect(screen.getAllByRole("combobox")).toHaveLength(2); // bob + grant form
   });
 
   it("toggles public access via grant/revoke of __public__ sentinel", async () => {
@@ -386,7 +388,7 @@ describe("PermissionsModal", () => {
 
     await waitFor(() => expect(listMock).toHaveBeenCalled());
 
-    await chooseGeneralAccess("Viewer");
+    await setGeneralAccess(true);
 
     await waitFor(() => {
       expect(grantMock).toHaveBeenCalledWith("conv_abc", "__public__", 1);
@@ -969,7 +971,7 @@ describe("PermissionsModal", () => {
         fireEvent.change(screen.getByLabelText("User ID"), { target: { value: "bob" } });
         expect(grantButton).toBeDisabled();
         fireEvent.click(grantButton);
-        expect(screen.getByRole("combobox", { name: "General access" })).toBeDisabled();
+        expect(screen.getByRole("switch", { name: "General access" })).toBeDisabled();
         await waitFor(() => expect(listMock).toHaveBeenCalledWith("conv_abc"));
         expect(grantMock).not.toHaveBeenCalled();
         if (filePath) {
@@ -1059,7 +1061,7 @@ describe("PermissionsModal", () => {
         );
         fireEvent.click(await screen.findByRole("button", { name: "Revoke access for bob" }));
         await waitFor(() => expect(revokeMock).toHaveBeenCalledWith("conv_abc", "bob"));
-        await chooseGeneralAccess("No access");
+        await setGeneralAccess(false);
         await waitFor(() => expect(revokeMock).toHaveBeenCalledWith("conv_abc", "__public__"));
         expect(grantMock).not.toHaveBeenCalled();
       },
@@ -1090,32 +1092,49 @@ describe("PermissionsModal", () => {
 
       await waitFor(() => expect(listMock).toHaveBeenCalledWith("conv_abc"));
       expect(screen.getByText("General access")).toBeInTheDocument();
-      expect(screen.getByRole("combobox", { name: "General access" })).toBeInTheDocument();
+      expect(screen.getByRole("switch", { name: "General access" })).toBeInTheDocument();
     });
 
-    it("grants public Edit only when the server explicitly permits it", async () => {
+    const publicViewer = { user_id: "__public__", conversation_id: "conv_abc", level: 1 };
+
+    it("turns general access on as Viewer, even where Editor is allowed", async () => {
       listMock.mockResolvedValue(grantList([]));
-      grantMock.mockResolvedValue({ user_id: "__public__", conversation_id: "conv_abc", level: 2 });
+      grantMock.mockResolvedValue(publicViewer);
       render(<PermissionsModal sessionId="conv_abc" open onOpenChange={() => {}} />, {
         wrapper: createInfoWrapper({ public_sharing_max_level: "edit" }),
       });
-      await chooseGeneralAccess("Editor");
+      // While it's off there is nothing to pick a role for.
+      await setGeneralAccess(true);
+      expect(screen.queryByRole("combobox", { name: "General access role" })).toBeNull();
+      await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "__public__", 1));
+    });
+
+    it("grants public Edit only when the server explicitly permits it", async () => {
+      listMock.mockResolvedValue(grantList([publicViewer]));
+      grantMock.mockResolvedValue({ ...publicViewer, level: 2 });
+      render(<PermissionsModal sessionId="conv_abc" open onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ public_sharing_max_level: "edit" }),
+      });
+      const role = await screen.findByRole("combobox", { name: "General access role" });
+      await waitFor(() => expect(role).toBeEnabled());
+      role.focus();
+      fireEvent.keyDown(role, { key: "Enter" });
+      const listbox = await screen.findByRole("listbox");
+      expect(optionNames(listbox)).toEqual(["Viewer", "Editor"]);
+      fireEvent.click(within(listbox).getByRole("option", { name: "Editor" }));
       await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "__public__", 2));
     });
 
     it.each([undefined, "read"] as const)(
-      "offers only No access and Viewer for a %s ceiling",
+      "offers no role menu for a %s ceiling, only the switch",
       async (level) => {
-        listMock.mockResolvedValue(grantList([]));
+        listMock.mockResolvedValue(grantList([publicViewer]));
         render(<PermissionsModal sessionId="conv_abc" open onOpenChange={() => {}} />, {
           wrapper: createInfoWrapper({ public_sharing_max_level: level }),
         });
-        const trigger = screen.getByRole("combobox", { name: "General access" });
-        await waitFor(() => expect(trigger).toBeEnabled());
-        trigger.focus();
-        fireEvent.keyDown(trigger, { key: "Enter" });
-        const listbox = await screen.findByRole("listbox");
-        expect(optionNames(listbox)).toEqual(["No access", "Viewer"]);
+        const toggle = await screen.findByRole("switch", { name: "General access" });
+        await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
+        expect(screen.queryByRole("combobox", { name: "General access role" })).toBeNull();
       },
     );
 
@@ -1127,7 +1146,7 @@ describe("PermissionsModal", () => {
       render(<PermissionsModal sessionId="conv_abc" open onOpenChange={() => {}} />, {
         wrapper: createInfoWrapper({ public_sharing_enabled: false }),
       });
-      await chooseGeneralAccess("No access");
+      await setGeneralAccess(false);
       await waitFor(() => expect(revokeMock).toHaveBeenCalledWith("conv_abc", "__public__"));
     });
   });
@@ -1513,7 +1532,7 @@ describe("PermissionsModal", () => {
           />,
           { wrapper: createWrapper() },
         );
-        await chooseGeneralAccess("Viewer");
+        await setGeneralAccess(true);
 
         if (succeeds) {
           await waitFor(() =>
@@ -1568,7 +1587,7 @@ describe("PermissionsModal", () => {
         if (sessionError) expect(screen.getByText(sessionError.message)).toBeInTheDocument();
         fireEvent.click(screen.getByRole("button", { name: "Revoke access for bob" }));
         await waitFor(() => expect(revokeMock).toHaveBeenCalledWith("conv_abc", "bob"));
-        await chooseGeneralAccess("No access");
+        await setGeneralAccess(false);
         await waitFor(() => expect(revokeMock).toHaveBeenCalledWith("conv_abc", "__public__"));
         expect(grantMock).not.toHaveBeenCalled();
         expect(updateSessionMock).not.toHaveBeenCalled();
@@ -1820,7 +1839,7 @@ describe("PermissionsModal", () => {
       level.focus();
       fireEvent.keyDown(level, { key: "Enter" });
       fireEvent.click(await screen.findByRole("option", { name: "Editor" }));
-      await chooseGeneralAccess("Viewer");
+      await setGeneralAccess(true);
 
       await waitFor(() => expect(fetchSessionMock).toHaveBeenCalledTimes(3));
       expect(grantMock).not.toHaveBeenCalled();

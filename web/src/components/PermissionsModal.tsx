@@ -104,13 +104,6 @@ const SESSION_ROLES: readonly RoleOption[] = [
   },
 ];
 
-/** General access off: only the people listed can open the session. */
-const NO_GENERAL_ACCESS: RoleOption = {
-  value: 0,
-  label: "No access",
-  description: "Only people added above can open it.",
-};
-
 /** The files setting's name, also used in messages that point to it. */
 const VIEWER_FILES_LABEL = "Viewers can see files";
 
@@ -864,41 +857,43 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                   They need the link; it won&apos;t appear in their sidebar.
                 </p>
               </div>
-              <Select
-                value={String(publicLevel)}
-                onValueChange={handlePublicLevel}
-                disabled={
-                  isLoading ||
-                  shareBusy ||
-                  ((workspaceBlocked || fileShareUnavailable) && !publicGrant)
-                }
-                componentId="diagnostics.permissions.public_level"
-                valueHasNoPii
-              >
-                <SelectTrigger className="h-8 w-32 shrink-0" aria-label="General access">
-                  <SelectValue>
-                    {publicLevel === 0 ? NO_GENERAL_ACCESS.label : roleLabel(publicLevel)}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent position="popper" align="start" className="w-72">
-                  <RoleSelectItem role={NO_GENERAL_ACCESS} />
-                  <RoleSelectItem
-                    role={SESSION_ROLES[0]}
-                    disabled={workspaceBlocked || fileShareUnavailable || !publicSharingEnabled}
-                  />
-                  {publicMaxLevel === 2 && (
-                    <RoleSelectItem
-                      role={SESSION_ROLES[1]}
-                      disabled={
-                        sharingReadOnly ||
-                        workspaceBlocked ||
-                        fileShareUnavailable ||
-                        !publicSharingEnabled
-                      }
-                    />
-                  )}
-                </SelectContent>
-              </Select>
+              <div className="flex shrink-0 items-center gap-2">
+                {/* A server that allows Editors through general access gets a role menu; with
+                    Viewer the only choice, the switch says it all. */}
+                {publicLevel > 0 && publicMaxLevel === 2 && (
+                  <Select
+                    value={String(publicLevel)}
+                    onValueChange={handlePublicLevel}
+                    disabled={isLoading || shareBusy || workspaceBlocked || fileShareUnavailable}
+                    componentId="diagnostics.permissions.public_role"
+                    valueHasNoPii
+                  >
+                    <SelectTrigger className="h-8 w-28" aria-label="General access role">
+                      <SelectValue>{roleLabel(publicLevel)}</SelectValue>
+                    </SelectTrigger>
+                    <SelectContent position="popper" align="start" className="w-72">
+                      <RoleSelectItem role={SESSION_ROLES[0]} disabled={!publicSharingEnabled} />
+                      <RoleSelectItem
+                        role={SESSION_ROLES[1]}
+                        disabled={sharingReadOnly || !publicSharingEnabled}
+                      />
+                    </SelectContent>
+                  </Select>
+                )}
+                <Switch
+                  aria-label="General access"
+                  checked={publicLevel > 0}
+                  onCheckedChange={(checked) => void handlePublicLevel(checked ? "1" : "0")}
+                  // Turning it off always works; turning it on follows the sharing policy.
+                  disabled={
+                    isLoading ||
+                    shareBusy ||
+                    (!publicGrant &&
+                      (workspaceBlocked || fileShareUnavailable || !publicSharingEnabled))
+                  }
+                  componentId="diagnostics.permissions.public_level"
+                />
+              </div>
             </div>
           </section>
         )}
