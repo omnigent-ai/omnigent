@@ -115,6 +115,9 @@ export function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
+/** The read-state PUT still out for each conversation, so a newer one can supersede it. */
+const readStateSyncs = new Map<string, AbortController>();
+
 /**
  * Pushes the calling user's read-state for one conversation to the server.
  * Best-effort and fire-and-forget: a failed PUT leaves the optimistic local
@@ -124,6 +127,11 @@ export function nowSeconds(): number {
 async function syncReadState(conversationId: string, failedAction?: string): Promise<void> {
   const lastSeen = lastSeenMap[conversationId];
   if (lastSeen === undefined) return;
+  // A newer sync supersedes one still out: a rate-limited PUT retries its own
+  // body, which would otherwise land after the newer choice and overwrite it.
+  readStateSyncs.get(conversationId)?.abort();
+  const sync = new AbortController();
+  readStateSyncs.set(conversationId, sync);
   try {
     const res = await authenticatedFetch(
       `/v1/sessions/${encodeURIComponent(conversationId)}/read-state`,
@@ -131,12 +139,16 @@ async function syncReadState(conversationId: string, failedAction?: string): Pro
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ last_seen: lastSeen, unread: explicitlyUnread.has(conversationId) }),
+        signal: sync.signal,
       },
     );
-    if (!res.ok && failedAction) showActionFailed(failedAction, res);
+    if (!res.ok && failedAction && !sync.signal.aborted) showActionFailed(failedAction, res);
   } catch (error) {
-    // Network/auth errors must not break the UI; local state stays.
-    if (failedAction) showActionFailed(failedAction, error);
+    // Superseded: the newer sync reports for itself. Network/auth errors must not
+    // break the UI; local state stays.
+    if (failedAction && !sync.signal.aborted) showActionFailed(failedAction, error);
+  } finally {
+    if (readStateSyncs.get(conversationId) === sync) readStateSyncs.delete(conversationId);
   }
 }
 
@@ -212,6 +224,8 @@ export function useSeedReadState(conversations: readonly ReadStateSeed[] | undef
  * Not used in production.
  */
 export function resetReadStateForTests(): void {
+  for (const sync of readStateSyncs.values()) sync.abort();
+  readStateSyncs.clear();
   lastSeenMap = {};
   explicitlyUnread.clear();
   seeded.clear();
