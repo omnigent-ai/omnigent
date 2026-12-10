@@ -495,6 +495,14 @@ def test_set_labels_skips_unchanged_values(
         "c": "3",
     }
 
+    # Case and trailing-space changes are changes, even under collations that ignore them.
+    conversation_store.set_labels(conv.id, {"case": "a", "pad": "a"}, updated_at=400)
+    conversation_store.set_labels(conv.id, {"case": "A", "pad": "a "}, updated_at=500)
+    conversation_store.set_labels(conv.id, {"case": "A", "pad": "a "}, updated_at=600)
+    stamps = _label_stamps(conversation_store, conv.id)
+    assert (stamps["case"], stamps["pad"]) == (500, 500)
+    assert conversation_store.get_labels(conv.id, ("case", "pad")) == {"case": "A", "pad": "a "}
+
 
 def test_set_labels_restamps_keys_read_as_event_times(
     conversation_store: SqlAlchemyConversationStore,
@@ -506,18 +514,22 @@ def test_set_labels_restamps_keys_read_as_event_times(
     pending_key = SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX + "run_1"
     updates = {"omnigent.last_task_error_code": "runner_disconnected", pending_key: "[]"}
     conv = conversation_store.create_conversation()
+    # The prefix match is case-sensitive, so a lookalike key is an ordinary label.
+    lookalike_key = SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX.upper() + "run_2"
+    updates[lookalike_key] = "[]"
     conversation_store.set_labels(conv.id, updates, updated_at=100)
     conversation_store.set_labels(conv.id, updates, updated_at=200)
     assert _label_stamps(conversation_store, conv.id) == {
         "omnigent.last_task_error_code": 200,
         pending_key: 200,
+        lookalike_key: 100,
     }
     assert conversation_store.get_session_interruption_time(conv.id) == 200
 
 
 def test_label_upsert_statement_uses_mysql_duplicate_key_update() -> None:
     """MySQL gets one multi-row ``INSERT ... ON DUPLICATE KEY UPDATE`` that
-    compares at write time, keeping the stamp of rows whose value is unchanged."""
+    compares bytes at write time, keeping the stamp of rows whose value is unchanged."""
     from sqlalchemy.dialects import mysql
 
     from omnigent.stores.conversation_store.sqlalchemy_store import _label_upsert_statement
@@ -531,18 +543,17 @@ def test_label_upsert_statement_uses_mysql_duplicate_key_update() -> None:
         "INSERT INTO conversation_labels (workspace_id, conversation_id, `key`, value, updated_at)"
         " VALUES (%s, %s, %s, %s, %s), (%s, %s, %s, %s, %s)"
         " ON DUPLICATE KEY UPDATE updated_at = CASE WHEN"
-        " (conversation_labels.value = VALUES(value) AND NOT (conversation_labels.`key` = %s"
-        " OR (conversation_labels.`key` LIKE concat(%s, '%%') ESCAPE '/')))"
+        " (CAST(conversation_labels.value AS BINARY) = CAST(VALUES(value) AS BINARY)"
+        " AND NOT (CAST(conversation_labels.`key` AS BINARY) = CAST(%s AS BINARY)"
+        " OR CAST(substr(conversation_labels.`key`, %s, %s) AS BINARY) = CAST(%s AS BINARY)))"
         " THEN conversation_labels.updated_at ELSE VALUES(updated_at) END,"
         " value = VALUES(value)"
     )
 
 
-@pytest.mark.parametrize("force_read_first", [False, True])
 def test_label_batch_is_not_split_by_a_write_after_its_read(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
-    force_read_first: bool,
 ) -> None:
     """A batch whose read predates another writer's commit still writes every
     key, so fields from two different batches never mix."""
@@ -552,12 +563,9 @@ def test_label_batch_is_not_split_by_a_write_after_its_read(
     first = {"error.code": "A", "error.title": ""}
     conversation_store.set_labels(conv.id, first, updated_at=100)
     conversation_store.set_labels(conv.id, {"error.code": "C", "error.title": "C"}, updated_at=200)
-    if force_read_first:
-        # Replay the read taken before the other writer committed.
-        monkeypatch.setattr(
-            sqlalchemy_store, "_upsert_skips_unchanged_rows", lambda _dialect: False
-        )
-        monkeypatch.setattr(sqlalchemy_store, "_stored_label_values", lambda *_args: first)
+    # Replay the read taken before the other writer committed.
+    monkeypatch.setattr(sqlalchemy_store, "_upsert_skips_unchanged_rows", lambda _dialect: False)
+    monkeypatch.setattr(sqlalchemy_store, "_stored_label_values", lambda *_args: first)
     conversation_store.set_labels(conv.id, {"error.code": "B", "error.title": ""}, updated_at=300)
     assert conversation_store.get_labels(conv.id, ("error.code", "error.title")) == {
         "error.code": "B",

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -14,6 +14,7 @@ from pathlib import PureWindowsPath
 from typing import Any, Literal, Protocol, cast
 
 from sqlalchemy import (
+    Cast,
     ColumnElement,
     LargeBinary,
     Select,
@@ -658,14 +659,23 @@ def _label_stamp_is_read(key: str) -> bool:
     )
 
 
-def _label_restamp_condition() -> Any:
-    """SQL form of :func:`_label_stamp_is_read` for conflict-time filters."""
+def _label_restamp_condition(exact: Callable[[Any], Any] = lambda expression: expression) -> Any:
+    """SQL form of :func:`_label_stamp_is_read` for conflict-time filters.
+
+    :param exact: Wraps each compared operand so the comparison is byte-exact
+        on dialects whose default collation is not.
+    """
+    prefix = SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX
+    # ``substr`` instead of ``LIKE``, which ignores ASCII case on SQLite.
     return or_(
-        SqlConversationLabel.key == _INTERRUPTION_ERROR_LABEL_KEY,
-        SqlConversationLabel.key.startswith(
-            SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX, autoescape=True
-        ),
+        exact(SqlConversationLabel.key) == exact(literal(_INTERRUPTION_ERROR_LABEL_KEY)),
+        exact(func.substr(SqlConversationLabel.key, 1, len(prefix))) == exact(literal(prefix)),
     )
+
+
+def _mysql_byte_exact(expression: Any) -> Any:
+    """Compare as bytes, since MySQL collations usually ignore case and trailing spaces."""
+    return Cast(expression, LargeBinary)
 
 
 def _upsert_skips_unchanged_rows(dialect: str) -> bool:
@@ -699,10 +709,11 @@ def _upsert_prepared_labels(
 ) -> None:
     """UPSERT label values already normalized for the persistence schema.
 
-    Unchanged values keep their row and timestamp. Every dialect decides that
-    at write time, so a batch is never split against a concurrent writer.
-    Dialects without a conflict-time filter first read the keys once and skip
-    the write entirely when the whole batch already matches.
+    Unchanged values keep their row and timestamp on SQLite, PostgreSQL and
+    MySQL, decided at write time so a batch is never split against a concurrent
+    writer. Dialects without a conflict-time filter first read the keys once and
+    skip the write entirely when the whole batch already matches; other
+    dialects' ``merge`` fallback restamps every key in a batch it writes.
     """
     if not updates:
         return
@@ -754,8 +765,9 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
 
         stmt = mysql_insert(SqlConversationLabel).values(rows)
         unchanged = and_(
-            SqlConversationLabel.value == stmt.inserted.value,
-            ~_label_restamp_condition(),
+            _mysql_byte_exact(SqlConversationLabel.value)
+            == _mysql_byte_exact(stmt.inserted.value),
+            ~_label_restamp_condition(_mysql_byte_exact),
         )
         # MySQL applies assignments left to right, so compare before ``value`` changes.
         return stmt.on_duplicate_key_update(
