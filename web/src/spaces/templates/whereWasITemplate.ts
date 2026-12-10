@@ -1316,7 +1316,7 @@ ${SPACE_KIT_HELPERS}
   function answerButton(sessionId) {
     // Only for a session Omnigent reports waiting: it shows the answer UI of those alone.
     if (preview || !live.pending || !owns(live.pending, sessionId) || !client.sessions.showPendingInput) return document.createDocumentFragment();
-    return el('button', { type: 'button', class: 'link-button answer', text: 'Answer', on: { click: function (event) {
+    return el('button', { type: 'button', class: 'link-button answer', 'data-answer-session': sessionId, text: 'Answer', on: { click: function (event) {
       client.sessions.showPendingInput(sessionId, { anchor: event.currentTarget }).then(function (result) {
         if (result && result.answered) pollSoon();
         schedule();
@@ -1486,6 +1486,10 @@ ${SPACE_KIT_HELPERS}
     $('guide').open = $('guide').open || empty;
     if (!viewDirty) return;
     viewDirty = false;
+    var focused = document.activeElement;
+    var focusSession = document.hasFocus() && focused && focused.getAttribute('data-answer-session');
+    var focusScope = focusSession && focused.closest('[id]');
+    var focusScopeId = focusScope && focusScope.id;
     renderLook(value);
     if (!value) { drawView(); return; }
     $('nothing').hidden = openTasks().length > 0;
@@ -1495,6 +1499,13 @@ ${SPACE_KIT_HELPERS}
     renderShipped();
     renderOthers();
     renderLearned();
+    if (focusScopeId && !focused.isConnected && document.activeElement === document.body) {
+      var scope = $(focusScopeId);
+      var replacement = scope && Array.prototype.find.call(scope.querySelectorAll('[data-answer-session]'), function (button) {
+        return button.getAttribute('data-answer-session') === focusSession;
+      });
+      if (replacement) replacement.focus({ preventScroll: true });
+    }
   }
 
   // Shipped work, kept by the kit so a design can't drop it: the viewer sees that a change they
