@@ -5903,6 +5903,27 @@ export async function retryConversationLoad(id: string): Promise<void> {
   await bindStream(id, entrySetter(entry), entryGetter(entry), true);
 }
 
+function loadRateLimited(id: string): boolean {
+  const error = conversationRegistry.peek(id)?.getState().conversationLoadError;
+  return error instanceof ApiError && error.status === 429;
+}
+
+/**
+ * Once a rate limit lifts, load again, one at a time, every open conversation whose
+ * load was rate limited. Resolves true when one is refused with 429 again; the rest
+ * wait for the next try.
+ */
+export async function retryRateLimitedConversationLoads(): Promise<boolean> {
+  for (const id of conversationRegistry.ids()) {
+    if (!loadRateLimited(id)) continue;
+    // Sequential by design: stop at the first load the server refuses again.
+    // eslint-disable-next-line no-await-in-loop
+    await retryConversationLoad(id);
+    if (loadRateLimited(id)) return true;
+  }
+  return false;
+}
+
 /**
  * Start the session SSE stream, kick off the pump in the background
  * once the stream connects, then fetch metadata plus the most recent

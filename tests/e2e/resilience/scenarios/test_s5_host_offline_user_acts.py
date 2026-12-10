@@ -80,12 +80,7 @@ def test_s5_host_offline_user_acts(
         ended = time.time()
         _check_outcome(report, lab, driver, entered, action, accepted)
         contract.check_settled_idle(report, lab, session_id)
-        next_turn = contract.eventually_round_trip(driver)
-        report.check(
-            "next_turn_round_trips",
-            next_turn is not None,
-            "" if next_turn else "a new message after recovery got no reply",
-        )
+        contract.eventually_round_trip(driver, report)
         if outage_s < contract.GRACE_S:
             contract.check_no_failure(
                 report, watcher, started, max(time.time(), ended + contract.SETTLE_S)

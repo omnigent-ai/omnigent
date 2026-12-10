@@ -520,7 +520,23 @@ export interface StageCount extends TicketCount {
 
 export interface TicketActions {
   needs?: "you" | "input";
-  owner?: string;
+  owner?: string | readonly string[];
+  onUnsupportedOwnerFilter?: () => void;
+}
+
+function ownerFiltered<T>(value: T, actions: TicketActions): T {
+  const owners = [...new Set(Array.isArray(actions.owner) ? actions.owner : [])];
+  const applied = (value as { applied_owners?: unknown }).applied_owners;
+  if (
+    owners.length > 1 &&
+    (!Array.isArray(applied) ||
+      applied.length !== owners.length ||
+      owners.some((owner) => !applied.includes(owner)))
+  ) {
+    actions.onUnsupportedOwnerFilter?.();
+    throw new ApiError("This server can filter by one owner at a time.", 409, null);
+  }
+  return value;
 }
 
 function actionParams(actions: TicketActions) {
@@ -991,10 +1007,10 @@ export function getTicketSummary(
   q?: string,
   signal?: AbortSignal,
 ): Promise<{ stages: StageCount[] }> {
-  return request(
+  return request<{ stages: StageCount[] }>(
     projectPath(projectId, `/tickets/summary${query({ ...actionParams(actions), q })}`),
     { signal },
-  );
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 /** Replace the project's stages, moving removed stages' tickets (Editor). */
@@ -1003,8 +1019,12 @@ export function editStages(projectId: string, edit: StageEdit): Promise<FactoryS
 }
 
 /** Renew live-state freshness only after a successful page read. */
-async function ticketPage(path: string, signal?: AbortSignal): Promise<Page<Ticket>> {
-  const page = await request<Page<Ticket>>(path, { signal });
+async function ticketPage(
+  path: string,
+  signal?: AbortSignal,
+  actions: TicketActions = {},
+): Promise<Page<Ticket>> {
+  const page = ownerFiltered(await request<Page<Ticket>>(path, { signal }), actions);
   const receivedAt = Date.now();
   return {
     ...page,
@@ -1030,6 +1050,7 @@ export function listTickets(
       `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
     ),
     signal,
+    actions,
   );
 }
 
@@ -1063,18 +1084,21 @@ export async function listCellTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
-  // An Owner lane and Yours intersect only when their exact owner ids match.
-  if (filter.group === "owner" && actions.owner !== undefined && filter.value !== actions.owner) {
+  const owners = typeof actions.owner === "string" ? [actions.owner] : actions.owner;
+  if (filter.group === "owner" && owners?.length && !owners.includes(filter.value)) {
     return { data: [], next_cursor: null };
   }
   const params = {
+    ...actionParams(actions),
     stage_id: stageId,
     [filter.group]: filter.value,
     after,
     limit: CELL_PAGE,
-    ...actionParams(actions),
   };
-  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal, {
+    ...actions,
+    owner: params.owner,
+  });
   if (filter.group === "kind") {
     const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
     if (applied.group !== "kind" || applied.value !== filter.value)
@@ -1108,7 +1132,7 @@ export function getTicketCounts(
     projectId,
     `/tickets/counts${query({ group, value: values, ...actionParams(actions) })}`,
   );
-  return request(path, { signal });
+  return request<TicketGroupCounts>(path, { signal }).then((page) => ownerFiltered(page, actions));
 }
 
 /** A capped count as shown: "100+" past the cap. */
@@ -1135,10 +1159,10 @@ export function searchTickets(
   signal?: AbortSignal,
   actions: TicketActions = {},
 ): Promise<Page<TicketSearchResult>> {
-  return request(
+  return request<Page<TicketSearchResult>>(
     projectPath(projectId, `/tickets/search${query({ q, after, ...actionParams(actions) })}`),
     { signal },
-  );
+  ).then((page) => ownerFiltered(page, actions));
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
