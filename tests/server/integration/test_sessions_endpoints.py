@@ -14900,3 +14900,25 @@ async def test_external_error_item_model_unavailable_card_live_and_after_reload(
         assert shown["message"] == item_data["message"]
         for field, value in card.items():
             assert shown.get(field) == value, (field, shown)
+
+
+@pytest.mark.parametrize("empty_cursor", ["after", "before"])
+async def test_session_items_empty_cursor_behaves_like_omitted(
+    client: httpx.AsyncClient,
+    empty_cursor: str,
+) -> None:
+    """``GET /items?after=`` and ``?before=`` (empty) match an unfiltered read.
+
+    :param client: The test HTTP client.
+    :param empty_cursor: Which cursor parameter to send empty.
+    """
+    agent = await create_test_agent(client, name="empty-cursor-items-agent")
+    session = (await client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
+    url = f"/v1/sessions/{session['id']}/items"
+
+    omitted = await client.get(url)
+    with_empty = await client.get(url, params={empty_cursor: ""})
+
+    assert omitted.status_code == 200, omitted.text
+    assert with_empty.status_code == 200, with_empty.text
+    assert with_empty.json()["data"] == omitted.json()["data"]
