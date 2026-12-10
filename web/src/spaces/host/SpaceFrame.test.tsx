@@ -53,6 +53,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import * as sessionsApi from "@/lib/sessionsApi";
 
+// The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
+const ticketRead = vi.hoisted(() => vi.fn(async () => ({ items: [], nextCursor: null })));
+vi.mock("./spaceTickets", () => ({ createSpaceTicketReader: () => ({ read: ticketRead }) }));
+
 vi.mock("../api/spaceApi", async (importActual) => ({
   ...(await importActual<typeof spaceApi>()),
   reportSpaceFrameError: vi.fn(() => Promise.resolve()),
@@ -399,6 +403,104 @@ describe("SpaceFrame", () => {
     const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(init.context.viewer).toEqual({ id: "u_opaque", displayName: "Ada" });
     expect(JSON.stringify(init)).not.toContain("viewer@example.com");
+  });
+
+  it("tells space code only that tickets can be read here, never which project", () => {
+    const initFor = (capabilities: string[], ticketsProject?: { id: string; name: string }) => {
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={{ ...CONTENT, capabilities }}
+            onRevisionChanged={() => {}}
+            ticketsProject={ticketsProject}
+          />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const { frameId, nonce } = mountOf(frame);
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+      const channel = FakeMessageChannel.created.at(-1) as FakeMessageChannel;
+      const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      view.unmount();
+      return init;
+    };
+    const project = { id: "project-1", name: "Payments" };
+    // Any frame code can read the raw init message, so the project must not be in it at all.
+    const namesProject = (init: unknown) => /project-1|Payments/.test(JSON.stringify(init));
+
+    const bound = initFor(["data.read", "tickets.read"], project);
+    expect(bound.context.ticketsAvailable).toBe(true);
+    expect(namesProject(bound)).toBe(false);
+
+    // Without the capability the frame is not even told a project is there.
+    const withoutCapability = initFor(["data.read"], project);
+    expect(withoutCapability.context).not.toHaveProperty("ticketsAvailable");
+    expect(namesProject(withoutCapability)).toBe(false);
+
+    const standalone = initFor(["data.read", "tickets.read"], undefined);
+    expect(standalone.context).not.toHaveProperty("ticketsAvailable");
+  });
+
+  it("reads tickets as the viewer known when the page asks, not when it connected", async () => {
+    ticketRead.mockClear();
+    const frameFor = (viewerId: string | null) => (
+      <MemoryRouter>
+        <SpaceFrame
+          app={{ ...APP, permissions: { ...APP.permissions, manage: true } }}
+          content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+          onRevisionChanged={() => {}}
+          ticketsProject={{ id: "project-1", name: "Payments" }}
+          ticketsViewerId={viewerId}
+          ticketsActive
+        />
+      </MemoryRouter>
+    );
+    // The frame connects before the viewer's identity has loaded.
+    const view = render(frameFor(null));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(async () => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+
+    await list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledOnce());
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: null },
+      expect.anything(),
+      expect.anything(),
+    );
+
+    // The identity arrives; the same connection's next read uses it.
+    view.rerender(frameFor("viewer@example.com"));
+    await list("t2");
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledTimes(2));
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: "viewer@example.com" },
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(FakeMessageChannel.created.at(-1)?.port1).toBe(port);
   });
 
   describe("watch cache hand-off", () => {
@@ -2128,6 +2230,192 @@ describe("watchSpaceTheme", () => {
 
     stop();
     expect(listeners.size).toBe(0);
+  });
+});
+
+describe("ticket read consent", () => {
+  const HOME_PROJECT = { id: "project-1", name: "Payments" };
+  const MANAGER_APP: Space = { ...APP, permissions: { ...APP.permissions, manage: true } };
+  const PROMPT = "Let this space read this project’s tickets?";
+
+  beforeEach(() => {
+    ticketRead.mockClear();
+    vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
+    FakeMessageChannel.created = [];
+    vi.stubGlobal("MessageChannel", FakeMessageChannel);
+  });
+
+  function connectTickets({
+    app = MANAGER_APP,
+    info = "loading",
+    active = true,
+  }: {
+    app?: Space;
+    info?: ServerInfo | "loading";
+    active?: boolean;
+  } = {}) {
+    const frameWith = (homeShown: boolean, parked = false) => (
+      <CapabilitiesProvider info={info}>
+        <MemoryRouter>
+          <SpaceFrame
+            app={app}
+            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+            onRevisionChanged={() => {}}
+            ticketsProject={HOME_PROJECT}
+            ticketsViewerId="viewer@example.com"
+            ticketsActive={homeShown}
+            parked={parked}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    );
+    const view = render(frameWith(active));
+    const showHome = (homeShown: boolean) => view.rerender(frameWith(homeShown));
+    const park = () => view.rerender(frameWith(active, true));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = FakeMessageChannel.created.at(-1)?.port1 as FakePort;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+    const responseFor = (id: string) =>
+      port.postMessage.mock.calls
+        .map(
+          ([message]) =>
+            message as { kind: string; id: string; ok?: boolean; error?: { code: string } },
+        )
+        .find((message) => message.kind === "response" && message.id === id);
+    return { list, responseFor, showHome, park };
+  }
+
+  it("asks before the first ticket read even when the viewer manages the space, and Allow lasts for the page load", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Nothing is read before the viewer answers.
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+
+    list("t2");
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("refuses for the page load after Don't allow, without asking again", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(spaceApi.reportSpaceFrameError).toHaveBeenCalledWith("app-1", {
+      category: "consent_declined",
+      detail: "tickets_read",
+    });
+
+    list("t2");
+    await waitFor(() =>
+      expect(responseFor("t2")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks again after Not now, which only dismisses the prompt", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } }),
+    );
+
+    list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks once for two first reads that arrive together", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    list("t2");
+    expect(await screen.findAllByText(PROMPT)).toHaveLength(1);
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(responseFor("t1")).toMatchObject({ ok: true });
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses reads while the project's Home is not on screen, before any prompt", async () => {
+    const { list, responseFor } = connectTickets({ active: false });
+
+    list("t1");
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "UNAVAILABLE" },
+      }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("refuses reads from a frame kept running off screen, without a prompt", async () => {
+    const { list, responseFor, park } = connectTickets();
+
+    park();
+    list("t1");
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("hides the question while the viewer is away from Home, and asks it again on return", async () => {
+    const { list, responseFor, showHome } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Away from Home the question is not shown over the other tab; it returns with Home.
+    showHome(false);
+    await waitFor(() => expect(screen.queryByText(PROMPT)).toBeNull());
+    showHome(true);
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
   });
 });
 

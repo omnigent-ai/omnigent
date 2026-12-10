@@ -75,6 +75,7 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -137,6 +138,13 @@ _TUNNEL_RECYCLE_HTTP_STATUSES = {502}
 # while staying far inside the server's 10-20s disconnect grace window.
 _RECYCLE_RECONNECT_MIN_S = 0.5
 _RECYCLE_RECONNECT_MAX_S = 3.0
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute with
+# jitter, waiting at least the server's hint plus up to 20%.
+_RATE_LIMIT_BACKOFF_BASE_S = 1.0
+_RATE_LIMIT_BACKOFF_CAP_S = 60.0
+_RATE_LIMIT_HINT_JITTER = 0.2
+# Longest server hint honored, so a bad header can't park a runner for hours.
+_RATE_LIMIT_MAX_HINT_S = 120.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 # In-flight requests can own inference; preserve their existing keepalive tolerance.
@@ -464,6 +472,8 @@ async def serve_tunnel(
         otherwise never returns during normal operation.
     """
     delay_s = _INITIAL_RECONNECT_DELAY_S
+    # Separate from delay_s: only a healthy connection resets it, not an unrelated failure.
+    rate_limit_delay_s = 0.0
     renewal_interval_s = _tunnel_renewal_interval_s()
     auth_prepared = False
     tunnel_url = _tunnel_url(server_url, runner_id)
@@ -675,10 +685,19 @@ async def serve_tunnel(
             # then returns here; stop looping instead of reconnecting.
             if shutdown_event is not None and shutdown_event.is_set():
                 return
-            delay_s = _INITIAL_RECONNECT_DELAY_S
+            # Any other clean close keeps the ladder; a healthy connection resets it below.
             if close_details is not None and close_details.scheduled_renewal:
+                delay_s = _INITIAL_RECONNECT_DELAY_S
                 recycle = True
                 retry_reason = f"{_TUNNEL_RENEWAL_REASON}; reconnecting promptly"
+            elif close_details is not None and close_details.code in _TUNNEL_RECYCLE_CLOSE_CODES:
+                delay_s = _INITIAL_RECONNECT_DELAY_S
+                recycle = True
+                server_recycle = True
+                retry_reason = (
+                    f"server recycled the tunnel (close {close_details.code}); "
+                    "reconnecting promptly"
+                )
         except asyncio.CancelledError as exc:
             disconnect_error = exc
             raise
@@ -879,7 +898,23 @@ async def serve_tunnel(
             # Reset the backoff so accumulated failures from previous sessions do
             # not delay a reconnect after an abrupt drop (e.g. close 1006).
             delay_s = _INITIAL_RECONNECT_DELAY_S
-        if server_recycle:
+            rate_limit_delay_s = 0.0
+        rate_limited, hint_s = websocket_rate_limit_hint(disconnect_error)
+        if rate_limited:
+            rate_limit_delay_s = min(
+                max(rate_limit_delay_s * 2, _RATE_LIMIT_BACKOFF_BASE_S),
+                _RATE_LIMIT_BACKOFF_CAP_S,
+            )
+            retry_reason = f"rate limited by the server ({retry_reason})"
+            jittered = rate_limit_delay_s * (1.0 + random.random()) / 2
+            if hint_s is not None:
+                # The hint is a floor: a repeated short hint still backs off.
+                jittered = max(
+                    jittered,
+                    min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                    * (1.0 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                )
+        elif server_recycle:
             # A rollout retires many tunnels within the same short window;
             # spread reconnects uniformly across it instead of the ±50%
             # jitter, which clusters them into a much narrower band.
@@ -902,7 +937,7 @@ async def serve_tunnel(
             "runner tunnel disconnected: %s; retrying in %.2fs (jittered from %.2fs)",
             retry_reason,
             jittered,
-            delay_s,
+            max(hint_s or 0.0, rate_limit_delay_s) if rate_limited else delay_s,
             extra=debug_event(
                 "runner_tunnel_disconnected",
                 session_id=runner_primary_session_id(),
@@ -928,6 +963,8 @@ async def serve_tunnel(
                 backoff_reset=backoff_reset,
                 delay_s=delay_s,
                 retry_in_s=round(jittered, 3),
+                rate_limited=rate_limited,
+                retry_after_hint_s=hint_s,
                 **diagnostics.snapshot(),
             ),
         )
@@ -937,7 +974,7 @@ async def serve_tunnel(
         # Match the host tunnel (connect.py): escalate the backoff only on
         # non-recycle failures. A routine ingress recycle keeps reconnecting
         # promptly at the base delay instead of doubling toward the cap.
-        if not recycle:
+        if not recycle and not rate_limited:
             delay_s = min(delay_s * 2, _MAX_RECONNECT_DELAY_S)
 
 

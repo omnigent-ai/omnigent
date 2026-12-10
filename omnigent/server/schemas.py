@@ -5532,8 +5532,8 @@ class SessionHeartbeatEvent(_SSEEventBase):
     client's SSE read-timeout can leave a half-open stream
     undetected for minutes after a network event (laptop sleep,
     Wi-Fi handoff). The heartbeat puts a regular byte on the wire
-    so the client's read-timeout and the server's
-    ``request.is_disconnected()`` check both fire promptly.
+    so the client's read-timeout and the server's disconnect
+    detection both fire promptly.
 
     Consumers MAY ignore the payload entirely (the bytes crossing
     the wire are sufficient). The optional ``server_time`` mirrors

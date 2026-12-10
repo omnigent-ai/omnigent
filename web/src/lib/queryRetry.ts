@@ -1,5 +1,5 @@
-import { WRONG_REPLICA_CODE } from "@/lib/identity";
-import { ApiError } from "@/lib/sessionsApi";
+import { ApiError, WRONG_REPLICA_CODE } from "@/lib/apiError";
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
 // Pacing for automatic query retries. The delay doubles from 1 s up to 30 s and
 // is jittered to 50–150% of that, so clients that failed together (a pod
@@ -40,9 +40,14 @@ export function isRetryableRequestError(error: unknown): boolean {
  *
  * @param failureCount - Failures so far, starting at 0.
  * @param error - The failure, whose Retry-After takes precedence.
- * @returns The jittered delay in milliseconds.
+ * @returns The jittered delay in milliseconds, never shorter than the page's
+ *   open rate-limit window.
  */
 export function queryRetryDelay(failureCount: number, error: unknown): number {
+  return Math.max(ownRetryDelay(failureCount, error), rateLimitWaitMs());
+}
+
+function ownRetryDelay(failureCount: number, error: unknown): number {
   if (error instanceof ApiError && error.retryAfterMs !== null) {
     // Every throttled client got the same hint; stretch it by up to a quarter
     // so they don't all return in the same second.

@@ -37,6 +37,8 @@ import click
 import httpx
 import psutil
 import websockets.asyncio.client
+import yaml
+from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed, InvalidStatus, InvalidURI
 
 from omnigent._platform import (
@@ -81,11 +83,15 @@ from omnigent.host.frames import (
     SERVER_CAP_DISK_STATUS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeCopySignInsFrame,
+    HostChromeCopySignInsResultFrame,
     HostChromeProfileResetFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupCancelResultFrame,
     HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupConfigFrame,
+    HostChromeProfileSetupConfigResultFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupSettingsFrame,
@@ -226,6 +232,7 @@ from omnigent.runner.chrome_browser_profile import (
     ChromeBrowserProfileSetup,
     configured_profile_setup,
     parse_profile_setup,
+    profile_setup_error,
 )
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
@@ -264,6 +271,7 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
@@ -278,6 +286,7 @@ from omnigent.version import VERSION
 if TYPE_CHECKING:
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
+    from omnigent.host.chrome_sign_in_copy import SignInCopier
     from omnigent.host.mcp_tools import HostMcpTools
     from omnigent.host.workspace_binding import WorkspaceSocketBinding
     from omnigent.host.workspace_service import WorkspaceSocket
@@ -581,6 +590,17 @@ _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
+# Server recycles spread over [base, base * factor] (0.5-3 s), like the runner
+# tunnel, so tunnels a rollout closes together don't all reconnect in one spike.
+_RECYCLE_SPREAD_FACTOR = 6.0
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute,
+# waiting at least the server's hint, and resets only once a tunnel works.
+_RATE_LIMIT_BACKOFF_BASE_S = 1.0
+_RATE_LIMIT_BACKOFF_CAP_S = 60.0
+# Hosts given the same hint spread over the following 20% instead of returning together.
+_RATE_LIMIT_HINT_JITTER = 0.2
+# Longest server hint honored, so a bad header can't park a host for hours.
+_RATE_LIMIT_MAX_HINT_S = 120.0
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -1427,6 +1447,7 @@ class HostProcess:
         """
         self._chrome_browser = chrome_browser
         self._chrome_profile_setup: ChromeProfileSetup | None = None
+        self._chrome_sign_in_copier: SignInCopier | None = None
         if chrome_browser is not None:
             from omnigent.host.chrome_profile_setup import ChromeProfileSetup
 
@@ -1434,6 +1455,18 @@ class HostProcess:
                 chrome_browser,
                 setting=self._current_chrome_profile_setup,
                 on_completed=self._report_chrome_profile_setup,
+                copying=lambda: (
+                    self._chrome_sign_in_copier is not None and self._chrome_sign_in_copier.copying
+                ),
+            )
+        if chrome_browser is not None and self._chrome_profile_setup is not None:
+            from omnigent.host.chrome_sign_in_copy import SignInCopier
+
+            setup = self._chrome_profile_setup
+            self._chrome_sign_in_copier = SignInCopier(
+                chrome_browser,
+                setting=self._current_copy_sign_in_domains,
+                busy=lambda: setup.busy,
             )
         self._identity = identity
         self._server_url = server_url.rstrip("/")
@@ -1454,8 +1487,14 @@ class HostProcess:
         self._runners: dict[str, _RunnerHandle] = {}
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
-        # it replaces the host's own environment value for new runners.
+        # it replaces the host's own values for new runners.
         self._chrome_profile_setup_json: str | None = None
+        # The host's own setting, saved from Settings; it beats the host's environment.
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import saved_profile_setup
+
+        self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
+        self._chrome_profile_setup_save_lock = asyncio.Lock()
         from omnigent.onboarding.provider_config import load_config
 
         host_config = load_config().get("host", {})
@@ -2361,8 +2400,20 @@ class HostProcess:
             inference_config=frame.inference_config,
             session_env=session_env,
         )
-        if self._chrome_profile_setup_json is not None:
+        # Only a setting with a sign-in start page guides the runner; one that just
+        # lists sites to copy never replaces the next one down.
+        server_setting = (
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None
+        )
+        saved_setting = self._saved_chrome_profile_setup
+        if self._chrome_profile_setup_json is not None and (
+            server_setting is None or server_setting.guides_sign_in
+        ):
             env[CHROME_BROWSER_PROFILE_SETUP_ENV] = self._chrome_profile_setup_json
+        elif saved_setting is not None and saved_setting.guides_sign_in:
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = json.dumps(saved_setting.to_json_object())
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -3969,11 +4020,78 @@ class HostProcess:
             harness_accounts=accounts,
         )
 
+    def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
+        """The server's profile setup setting, the host's saved one, then its env's."""
+        candidates = [
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None,
+            self._saved_chrome_profile_setup,
+            configured_profile_setup(),
+        ]
+        return [setting for setting in candidates if setting is not None]
+
     def _current_chrome_profile_setup(self) -> ChromeBrowserProfileSetup | None:
-        """The server's profile setup setting, else the host's own environment's."""
-        if self._chrome_profile_setup_json is not None:
-            return parse_profile_setup(self._chrome_profile_setup_json)
-        return configured_profile_setup()
+        """The first profile setup setting with a sign-in start page.
+
+        A setting that only lists sites to copy doesn't replace a guided one below it.
+        """
+        return next(
+            (setting for setting in self._chrome_profile_setups() if setting.guides_sign_in),
+            None,
+        )
+
+    def _current_copy_sign_in_domains(self) -> tuple[str, ...]:
+        """The copy sites of the first profile setup setting that lists any."""
+        return next(
+            (
+                tuple(setting.copy_sign_in_domains)
+                for setting in self._chrome_profile_setups()
+                if setting.copy_sign_in_domains
+            ),
+            (),
+        )
+
+    async def _handle_chrome_profile_setup_config(
+        self, frame: HostChromeProfileSetupConfigFrame
+    ) -> HostChromeProfileSetupConfigResultFrame:
+        """Read or save the host's own profile setup setting, for runners started afterwards."""
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import save_profile_setup
+
+        if frame.save:
+            try:
+                setting = (
+                    None
+                    if frame.profile_setup is None
+                    else ChromeBrowserProfileSetup.model_validate(frame.profile_setup)
+                )
+            except ValidationError as exc:
+                return HostChromeProfileSetupConfigResultFrame(
+                    request_id=frame.request_id,
+                    status="invalid",
+                    error=profile_setup_error(exc),
+                )
+            # One save at a time, so the file and the value runners get always agree.
+            async with self._chrome_profile_setup_save_lock:
+                try:
+                    await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser profile setup setting")
+                    return HostChromeProfileSetupConfigResultFrame(
+                        request_id=frame.request_id,
+                        status="failed",
+                        error="The host couldn't read or save its config.yaml.",
+                    )
+                self._saved_chrome_profile_setup = setting
+        saved = self._saved_chrome_profile_setup
+        environment = configured_profile_setup()
+        return HostChromeProfileSetupConfigResultFrame(
+            request_id=frame.request_id,
+            status="ok",
+            profile_setup=saved.to_json_object() if saved is not None else None,
+            environment=environment.to_json_object() if environment is not None else None,
+        )
 
     async def _report_chrome_profile_setup(self, outcome: SetupOutcome) -> None:
         """Tell the connected server how a Chrome browser setup ended."""
@@ -4016,12 +4134,15 @@ class HostProcess:
                 return HostChromeProfileSetupResultFrame(
                     request_id=frame.request_id, status="unavailable", error=unavailable
                 )
-            started = await setup.start(frame.setup_id, frame.session_id)
+            started = await setup.start(
+                frame.setup_id, frame.session_id, start_url=frame.start_url
+            )
             return HostChromeProfileSetupResultFrame(
                 request_id=frame.request_id,
                 status=started.status,
                 setup_id=started.setup_id,
                 error=started.error,
+                close_when_done=started.close_when_done,
             )
         if isinstance(frame, HostChromeProfileSetupStatusFrame):
             if setup is None:
@@ -4037,6 +4158,7 @@ class HostProcess:
                 started_by_session=state.setup.started_by_session,
                 message=state.setup.message,
                 setup_completed_at=state.setup_completed_at,
+                sign_in_available=await asyncio.to_thread(setup.sign_in_available),
             )
         if isinstance(frame, HostChromeProfileSetupCancelFrame):
             if setup is None or not await setup.cancel(frame.setup_id):
@@ -4055,6 +4177,37 @@ class HostProcess:
         status, error = await setup.reset(frame.session_id)
         return HostChromeProfileResetResultFrame(
             request_id=frame.request_id, status=status, error=error
+        )
+
+    async def _handle_chrome_copy_sign_ins(
+        self, frame: HostChromeCopySignInsFrame
+    ) -> HostChromeCopySignInsResultFrame:
+        """Copy the owner's cookies from their everyday Chrome, or preview the copy."""
+        copier = self._chrome_sign_in_copier
+        if copier is None:
+            return HostChromeCopySignInsResultFrame(
+                request_id=frame.request_id,
+                status="unavailable",
+                error=(
+                    "This host doesn't own its Chrome, so it can't copy cookies into it. Turn "
+                    "host-owned Chrome on with `omnigent host --chrome-browser`."
+                ),
+            )
+        result = await (
+            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+        )
+        return HostChromeCopySignInsResultFrame(
+            request_id=frame.request_id,
+            status=result.status,
+            error=result.error,
+            reason=result.reason,
+            copied=result.copied,
+            domains=list(result.domains),
+            domains_copied=list(result.domains_copied),
+            domains_without_cookies=list(result.domains_without_cookies),
+            domains_rejected=list(result.domains_rejected),
+            skipped=result.skipped,
+            source_profile=result.source_profile,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -5556,6 +5709,7 @@ class HostProcess:
                 name="host-zygote-prestart",
             )
         backoff = _RECONNECT_BASE_S
+        rate_limit_backoff = 0.0
         try:
             self._deferred_warmup_task = asyncio.create_task(
                 self._warm_up_after_first_dial(), name="host-deferred-warmup"
@@ -5567,6 +5721,7 @@ class HostProcess:
                 try:
                     await self._connect_and_serve()
                     backoff = _RECONNECT_BASE_S
+                    rate_limit_backoff = 0.0
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     break
                 except HostConnectError:
@@ -5706,7 +5861,31 @@ class HostProcess:
                             # gently instead of twice a second forever.
                             classified_recycle = False
                     recycle = woke or classified_recycle
-                    wait_s = _RECONNECT_BASE_S if recycle else backoff
+                    rate_limited, hint_s = websocket_rate_limit_hint(exc)
+                    if self._conn_frame_received:
+                        # A tunnel that carried frames worked, so a later limit starts over.
+                        rate_limit_backoff = 0.0
+                    if rate_limited:
+                        rate_limit_backoff = min(
+                            max(rate_limit_backoff * 2, _RATE_LIMIT_BACKOFF_BASE_S),
+                            _RATE_LIMIT_BACKOFF_CAP_S,
+                        )
+                        wait_s = rate_limit_backoff * (1 + random.random()) / 2
+                        if hint_s is not None:
+                            # The hint is a floor: a repeated short hint still backs off.
+                            wait_s = max(
+                                wait_s,
+                                min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                                * (1 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                            )
+                    elif woke:
+                        wait_s = _RECONNECT_BASE_S
+                    elif recycle:
+                        wait_s = random.uniform(
+                            _RECONNECT_BASE_S, _RECONNECT_BASE_S * _RECYCLE_SPREAD_FACTOR
+                        )
+                    else:
+                        wait_s = backoff * (1 + random.random() * _RECONNECT_JITTER)
                     log_level = logging.WARNING
                     if not recycle and self._refused_since is not None:
                         refused_window_s = (
@@ -5723,14 +5902,25 @@ class HostProcess:
                             if not first_refusal:
                                 # One warning per outage; the prompt retries would flood the log.
                                 log_level = logging.DEBUG
+                    if rate_limited:
+                        suffix = " (rate limited by the server)"
+                        if rate_limit_backoff == _RATE_LIMIT_BACKOFF_BASE_S:
+                            # Once per limit, so a foreground `omnigent host` isn't silent.
+                            _print_host_status(
+                                "⚠ The server is rate limiting this host's connection. "
+                                f"Retrying in {wait_s:.1f}s; this recovers automatically.",
+                                stderr=True,
+                            )
+                    elif woke:
+                        suffix = " (resumed from suspend — prompt reconnect)"
+                    else:
+                        suffix = " (recycle — prompt reconnect)" if recycle else ""
                     _logger.log(
                         log_level,
                         "Host tunnel disconnected: %s. Reconnecting in %.1fs%s",
                         exc,
                         wait_s,
-                        " (resumed from suspend — prompt reconnect)"
-                        if woke
-                        else (" (recycle — prompt reconnect)" if recycle else ""),
+                        suffix,
                     )
                     # Interruptible backoff: wake early if the lifecycle
                     # monitor loses ownership mid-backoff so the top-of-loop
@@ -5739,11 +5929,8 @@ class HostProcess:
                         await asyncio.wait_for(self._lifecycle_lost.wait(), timeout=wait_s)
                     if recycle:
                         backoff = _RECONNECT_BASE_S
-                    else:
-                        backoff = min(
-                            backoff * 2 * (1 + random.random() * _RECONNECT_JITTER),
-                            _RECONNECT_CAP_S,
-                        )
+                    elif not rate_limited:
+                        backoff = min(backoff * 2, _RECONNECT_CAP_S)
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
@@ -6759,6 +6946,14 @@ class HostProcess:
             )
         elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
             self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
+        elif isinstance(frame, HostChromeProfileSetupConfigFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_profile_setup_config(frame))
+            )
+        elif isinstance(frame, HostChromeCopySignInsFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_copy_sign_ins(frame))
+            )
         elif isinstance(
             frame,
             HostChromeProfileSetupFrame

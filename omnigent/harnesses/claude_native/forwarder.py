@@ -60,6 +60,12 @@ from omnigent.harnesses.claude_native.bridge import (
     write_active_session_id,
     write_resume_cost_baseline,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import (
+    compaction_snapshot_message,
+    compaction_summary_boundary,
+    preserved_compaction_snapshot,
+    read_transcript_records,
+)
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
@@ -92,6 +98,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
+from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -1251,10 +1258,14 @@ class _PostRetryTracker:
                 permanent=permanent,
             )
         exponent = min(max(0, entry.attempts - 1), _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
-        delay_s = min(
+        backoff_s = min(
             self._base_delay_s * (2**exponent),
             self._max_delay_s,
         )
+        # Honor a rate limit's Retry-After and jitter every wait, so sessions
+        # limited together don't retry together.
+        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+        delay_s = retry_wait_seconds(response, backoff=backoff_s)
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
@@ -7279,42 +7290,6 @@ async def _post_external_compaction_status(
     resp.raise_for_status()
 
 
-def _compaction_snapshot_message(
-    role: object, message: dict[object, object], content: object
-) -> dict[str, object]:
-    """
-    Build one snapshot entry from a Claude transcript record.
-
-    Claude Code writes one record per content block and rejoins records that
-    share ``message.id`` into one API message on resume, so that id travels
-    with the snapshot as ``message_id``.
-    """
-    snapshot: dict[str, object] = {"type": "message", "role": role, "content": content}
-    message_id = message.get("id")
-    if isinstance(message_id, str) and message_id:
-        snapshot["message_id"] = message_id
-    return snapshot
-
-
-def _compaction_summary_boundary(
-    records: Mapping[str, dict[str, object]], summary: Mapping[str, object]
-) -> dict[str, object] | None:
-    """Find the summary's boundary through optional Claude attachment records."""
-    parent_uuid = summary.get("parentUuid")
-    seen: set[str] = set()
-    while isinstance(parent_uuid, str) and parent_uuid not in seen:
-        seen.add(parent_uuid)
-        parent = records.get(parent_uuid)
-        if parent is None:
-            return None
-        if parent.get("type") == "system" and parent.get("subtype") == "compact_boundary":
-            return parent
-        if parent.get("type") != "attachment":
-            return None
-        parent_uuid = parent.get("parentUuid")
-    return None
-
-
 def _latest_compact_summary_uuid(
     transcript_path: Path,
     *,
@@ -7354,7 +7329,7 @@ def _latest_compact_summary_uuid(
         (
             summary["uuid"]
             for summary in reversed(summaries)
-            if _compaction_summary_boundary(records, summary) == boundary
+            if compaction_summary_boundary(records, summary) == boundary
         ),
         None,
     )
@@ -7378,110 +7353,13 @@ def _restore_preserved_compaction_messages(
 
     Visibility matches claude_agent_sdk._internal.sessions._is_visible_message.
     """
-    records: dict[str, dict[str, object]] = {}
-    with transcript_path.open(encoding="utf-8") as transcript:
-        for line in transcript:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict) or not isinstance(record.get("uuid"), str):
-                continue
-            records[record["uuid"]] = record
-    summary = records.get(expected_summary_uuid)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or not isinstance(summary.get("parentUuid"), str)
-    ):
-        raise ValueError("Claude compaction summary identity is not available")
-    boundary = _compaction_summary_boundary(records, summary)
-    if boundary is None:
-        raise ValueError("Claude compaction summary boundary is not available")
-    metadata = boundary.get("compactMetadata")
-    if not isinstance(metadata, dict):
-        return messages
-    if "preservedMessages" not in metadata and "preservedSegment" not in metadata:
-        return messages
-    preserved = metadata.get("preservedMessages")
-    segment = metadata.get("preservedSegment")
-    primary_is_valid = (
-        isinstance(preserved, dict)
-        and isinstance(preserved.get("anchorUuid"), str)
-        and isinstance(preserved.get("uuids"), list)
-        and all(isinstance(uid, str) for uid in preserved["uuids"])
+    preserved = preserved_compaction_snapshot(
+        read_transcript_records(transcript_path), expected_summary_uuid
     )
-    segment_is_valid = (
-        isinstance(segment, dict)
-        and isinstance(segment.get("anchorUuid"), str)
-        and isinstance(segment.get("headUuid"), str)
-        and isinstance(segment.get("tailUuid"), str)
-    )
-    if not primary_is_valid and not segment_is_valid:
-        raise ValueError("Invalid Claude preserved compaction metadata")
-
-    if primary_is_valid:
-        assert isinstance(preserved, dict)
-        anchor = preserved.get("anchorUuid")
-        retained_ids_value = preserved.get("uuids")
-        if not isinstance(retained_ids_value, list) or not all(
-            isinstance(uid, str) for uid in retained_ids_value
-        ):
-            raise ValueError("Invalid Claude preserved-message references")
-        retained_ids = retained_ids_value
-    else:
-        assert isinstance(segment, dict)
-        anchor = segment.get("anchorUuid")
-        head, cursor = segment.get("headUuid"), segment.get("tailUuid")
-        retained_ids = []
-        seen: set[str] = set()
-        while isinstance(cursor, str) and cursor not in seen:
-            seen.add(cursor)
-            retained_ids.append(cursor)
-            if cursor == head:
-                break
-            retained = records.get(cursor)
-            cursor = retained.get("parentUuid") if retained else None
-        else:
-            raise ValueError("Incomplete Claude preserved segment")
-        retained_ids.reverse()
-
-    if not isinstance(anchor, str):
-        raise ValueError("Invalid Claude compaction summary reference")
-    summary = records.get(anchor)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or _compaction_summary_boundary(records, summary) != boundary
-    ):
-        raise ValueError("Claude compaction summary is not available yet")
-    if anchor != expected_summary_uuid:
-        raise ValueError("Claude compaction summary does not match the active item")
-    snapshot: list[tuple[str, dict[str, object]]] = []
-    included: set[str] = set()
-    for uid in [anchor, *retained_ids]:
-        if uid in included:
-            continue
-        record = records.get(uid)
-        if record is None:
-            raise ValueError("Claude retained message is not available yet")
-        included.add(uid)
-        role, message = record.get("type"), record.get("message")
-        if record.get("isMeta") or record.get("isSidechain") or record.get("teamName"):
-            continue
-        if role not in ("user", "assistant"):
-            continue
-        if not isinstance(message, dict):
-            raise ValueError("Claude retained message has no content")
-        content = message.get("content")
-        if not isinstance(content, (str, list)):
-            raise ValueError("Claude retained message has no content")
-        if not content:
-            _logger.warning("Skipping empty Claude retained message")
-            continue
-        snapshot.append((uid, _compaction_snapshot_message(role, message, content)))
+    if preserved is None:
+        return messages
+    snapshot = list(preserved.entries)
+    included = preserved.covered
 
     # The SDK may have followed either the summary or the retained tail.
     # Replace that prefix while preserving turns that followed compaction.
@@ -7595,7 +7473,7 @@ async def _persist_native_compaction_item(
             if not isinstance(record_uuid, str) or not record_uuid:
                 record_uuid = f"native-message-{index}"
             native_messages.append(
-                (record_uuid, _compaction_snapshot_message(role, raw_message, content))
+                (record_uuid, compaction_snapshot_message(role, raw_message, content))
             )
         if not native_messages:
             raise ValueError("Claude session reader returned no usable messages")

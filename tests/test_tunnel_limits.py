@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import uvicorn
 import uvicorn.server
@@ -105,11 +106,14 @@ def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options() -> None:
         "ws_max_size": RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         "ws_ping_interval": TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ws_ping_timeout": TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        "timeout_keep_alive": 75,
     }
     config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **kwargs)
     assert config.ws_max_size == RUNNER_TUNNEL_MAX_MESSAGE_BYTES
     assert config.ws_ping_interval == TUNNEL_KEEPALIVE_PING_INTERVAL_S
     assert config.ws_ping_timeout == TUNNEL_KEEPALIVE_PING_TIMEOUT_S
+    # Equal idle deadlines can close a pooled connection while its next request starts.
+    assert config.timeout_keep_alive > httpx.Limits().keepalive_expiry
 
 
 def test_deprecated_runner_path_reexports_the_same_objects() -> None:

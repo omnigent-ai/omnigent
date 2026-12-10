@@ -123,7 +123,8 @@ export const SETTINGS_NOTE =
   "Saved. Running sessions keep their current settings until they’re restarted.";
 
 const NEW_ROLE = "new";
-const ROUTING = "routing";
+/** As `initialSelection`, opens the dialog on Routing, where the router and reviewers are set. */
+export const TEAM_ROUTING = "routing";
 
 /** Ownership comes from the caller's own project listing, never their share level. */
 export interface TeamAccess {
@@ -149,7 +150,7 @@ export function FactoryTeamDialog({
   access: TeamAccess;
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
-  /** The member the dialog opens on; the Lead unless a member was chosen. */
+  /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
   initialSelection?: string;
   /** Whether this project has an automatic review handoff stage. */
   reviewWorkflow: boolean;
@@ -161,7 +162,7 @@ export function FactoryTeamDialog({
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
   const [selected, setSelected] = useState<string>(initialSelection);
-  const [routingOpen, setRoutingOpen] = useState(false);
+  const [routingOpen, setRoutingOpen] = useState(initialSelection === TEAM_ROUTING);
   const select = (id: string) => {
     setSelected(id);
     setRoutingOpen(false);
@@ -179,12 +180,22 @@ export function FactoryTeamDialog({
   // A missing selection, such as a deleted role, falls back to the Lead.
   const current = all.find((identity) => identity.id === selected) ?? lead;
   const editorPane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
-  const pane = routingOpen ? ROUTING : editorPane;
+  const pane = routingOpen ? TEAM_ROUTING : editorPane;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
         className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl"
         data-testid="factory-team-dialog"
+        // Opened on Routing to choose a reviewer, the dialog starts at the reviewer picker.
+        onOpenAutoFocus={(event) => {
+          if (initialSelection !== TEAM_ROUTING) return;
+          const picker = (event.currentTarget as HTMLElement).querySelector<HTMLSelectElement>(
+            "[data-reviewer-picker]:not(:disabled)",
+          );
+          if (!picker) return;
+          event.preventDefault();
+          picker.focus();
+        }}
       >
         <DialogHeader>
           <DialogTitle>Team</DialogTitle>
@@ -261,7 +272,7 @@ export function FactoryTeamDialog({
                 </div>
               )}
               <div className="mt-2 flex flex-col border-t border-border/60 pt-2">
-                <TeamNavItem active={pane === ROUTING} onClick={() => setRoutingOpen(true)}>
+                <TeamNavItem active={pane === TEAM_ROUTING} onClick={() => setRoutingOpen(true)}>
                   Routing
                   <ChevronRightIcon className="ml-auto" />
                 </TeamNavItem>
@@ -271,8 +282,8 @@ export function FactoryTeamDialog({
               {/* Kept mounted while hidden, so a write's error outlives a visit elsewhere. */}
               <section
                 aria-labelledby={routingLabel}
-                hidden={pane !== ROUTING}
-                className={cn("flex flex-col gap-2", pane !== ROUTING && "hidden")}
+                hidden={pane !== TEAM_ROUTING}
+                className={cn("flex flex-col gap-2", pane !== TEAM_ROUTING && "hidden")}
               >
                 <h3 id={routingLabel} className="text-base font-medium">
                   Routing
@@ -439,6 +450,7 @@ function useIdentityWriteState(projectId: string, identityId: string) {
 }
 
 export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
+const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
 
 export function reviewerAssignmentSupported(page: IdentityPage | undefined): boolean {
   return (
@@ -1344,7 +1356,7 @@ function RoutingChoices({
           projectId={projectId}
           identities={identities}
           identityIds={reviewerIdentityIds}
-          owner={access.owner}
+          canManage={access.canManage}
           reviewWorkflow={reviewWorkflow}
         />
       ) : (
@@ -1355,9 +1367,10 @@ function RoutingChoices({
               Reviews changes
               <select
                 aria-label="Reviews changes"
+                data-reviewer-picker
                 className="rounded-md border bg-background p-2"
                 value={reviewerIdentityId ?? ""}
-                disabled={!access.owner || reviewerBusy}
+                disabled={!access.canManage || reviewerBusy}
                 onChange={(event) => {
                   if (queryClient.isMutating(reviewerFilter) === 0)
                     reviewer.mutate(event.target.value);
@@ -1371,6 +1384,8 @@ function RoutingChoices({
                 ))}
               </select>
             </label>
+            {!access.canManage && <p role="status">{REVIEWER_EDIT_ACCESS_MESSAGE}</p>}
+            {access.canManage && reviewerBusy && <p role="status">Saving reviewer…</p>}
           </div>
         )
       )}
@@ -1383,13 +1398,13 @@ function ReviewerChoices({
   projectId,
   identities,
   identityIds,
-  owner,
+  canManage,
   reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   identityIds: string[];
-  owner: boolean;
+  canManage: boolean;
   reviewWorkflow: boolean;
 }) {
   const { refresh, cacheReviewers } = useTeamCache(projectId);
@@ -1407,7 +1422,7 @@ function ReviewerChoices({
   });
   function choose(ids: string[]) {
     if (
-      owner &&
+      canManage &&
       ids.length <= FACTORY_REVIEWERS_MAX &&
       queryClient.isMutating(mutationFilter) === 0
     ) {
@@ -1420,8 +1435,17 @@ function ReviewerChoices({
       !identityIds.includes(identity.id) &&
       (identityIds.length === 0 || identity.created_by_session_id === null),
   );
+  const unavailableReason = !canManage
+    ? REVIEWER_EDIT_ACCESS_MESSAGE
+    : busy
+      ? "Saving reviewers…"
+      : identityIds.length >= FACTORY_REVIEWERS_MAX
+        ? "Reviewer limit reached. Remove a reviewer before adding another."
+        : available.length === 0
+          ? "No eligible roles are available to add."
+          : null;
   return (
-    <fieldset className="flex flex-col gap-2" disabled={!owner || busy}>
+    <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviews changes</legend>
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to the first role. Choose
@@ -1459,6 +1483,7 @@ function ReviewerChoices({
         Add reviewer
         <select
           aria-label="Add reviewer"
+          data-reviewer-picker
           className="rounded-md border bg-background p-2"
           value=""
           disabled={identityIds.length >= FACTORY_REVIEWERS_MAX || available.length === 0}
@@ -1476,7 +1501,7 @@ function ReviewerChoices({
           ))}
         </select>
       </label>
-      {busy && <p role="status">Saving reviewers…</p>}
+      {unavailableReason && <p role="status">{unavailableReason}</p>}
       <InlineError error={reviewer.error} />
     </fieldset>
   );

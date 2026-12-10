@@ -42,9 +42,12 @@ working context when importing:
   browse, and a short transcript may not have compacted at all.
 - **Transcript larger than 2 MB** — it has almost certainly been compacted at
   least once, so the import keeps only the items from the last compaction
-  boundary onward. This is what the agent itself would reconstruct on resume, and
-  it keeps a single import from replaying megabytes of pre-compaction records the
-  agent no longer holds.
+  boundary onward. When that compaction kept recent turns outside its summary
+  (the boundary's `compactMetadata.preservedMessages` or `preservedSegment`),
+  they are kept too, right after the summary. This is what the agent itself would
+  reconstruct on resume, and it keeps a single import from replaying megabytes of
+  pre-compaction records the agent no longer holds.
+  `omnigent import` says so in its output when it drops any records.
 
 The threshold is on the on-disk transcript byte size, not on the serialized item
 count, so it reflects roughly the same signal the harness uses to decide when to
@@ -75,8 +78,9 @@ The import API caps a session at 100,000 normalized items (`MAX_IMPORT_ITEMS` in
 `omnigent/session_import/models.py`), and the server reassembles at most
 512 Mi characters of JSON for one session from a host. A Codex thread whose
 full history exceeds either cap is trimmed to its last compaction item and
-everything after it. A thread with no compaction stays whole, and a trimmed
-suffix still over a cap is not cut further, so its import fails.
+everything after it, and `omnigent import` says so in its output. A thread with
+no compaction stays whole, and a trimmed suffix still over a cap is not cut
+further, so its import fails.
 
 A deployment can also cap request bodies below these limits, for example a
 proxy in front of the server. When `omnigent import` gets HTTP 413, or a

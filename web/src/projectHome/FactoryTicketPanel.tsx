@@ -71,6 +71,7 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
@@ -78,7 +79,7 @@ import {
   TicketLabelChips,
   TicketLabelEditor,
 } from "./FactoryTicketLabelControls";
-import { ASSIGNEE_LABEL } from "./factoryTicketLabels";
+import { ASSIGNEE_LABEL, personLabel, personName } from "./factoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import {
@@ -434,6 +435,7 @@ export function FactoryTicketPanel({
             <FactoryTicketOwner
               projectId={projectId}
               ticket={ticket}
+              viewerId={viewerId}
               canManage={canManageShares(permissionLevel ?? 0) && ownerHandoffsAvailable}
               write={ownerWrite}
             />
@@ -441,7 +443,16 @@ export function FactoryTicketPanel({
           {ticket.requested_by && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="text-muted-foreground">Requested by</dt>
-              <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
+              <dd
+                className="inline-flex min-w-0 items-center gap-1 break-words"
+                title={ticket.requested_by}
+              >
+                <FactoryAvatar
+                  name={personName(ticket.requested_by)}
+                  colorKey={ticket.requested_by}
+                />
+                <span className="truncate">{personLabel(ticket.requested_by, viewerId)}</span>
+              </dd>
             </div>
           )}
           <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
@@ -586,7 +597,7 @@ export function FactoryTicketPanel({
                 text={description}
                 updateText={updateDescriptionMedia}
                 media={descriptionMedia}
-                disabled={writePending}
+                disabled={editor.busy.description}
               >
                 {input}
               </FactoryTicketMediaEditor>

@@ -62,7 +62,8 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
-import { parseMentionPillTitle } from "@/lib/mentionPills";
+import { parseMentionPillTitle, type PersonMentionForm } from "@/lib/mentionPills";
+import { randomUUID } from "@/lib/randomUUID";
 import {
   useFileViewer,
   useFileViewerConversationId,
@@ -94,6 +95,7 @@ import {
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
+import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
 import { useFileCommandsForTarget } from "@/shell/fileCommands/useFileCommands";
@@ -974,6 +976,9 @@ function ZoomableMarkdownImage({
 /** Same pink as the composer's mention tokens, so a tag looks alike before and after send. */
 const MENTION_PILL_CLASS =
   "inline-flex max-w-full items-center gap-1 rounded-[4px] bg-brand-accent/10 px-1 align-baseline text-[0.95em] leading-snug text-brand-accent no-underline ring-2 ring-brand-accent/10 hover:bg-brand-accent/20";
+const PERSON_MENTION_ATTRIBUTE = "data-omnigent-person-mention";
+const PERSON_MENTION_TITLE_PREFIX = "omnigent-person-mention:";
+const NO_PERSON_MENTIONS: readonly PersonMentionForm[] = [];
 
 /** A tagged file in a sent message; opens it like a workspace file link. */
 function FileMentionPill({
@@ -1011,6 +1016,8 @@ function FileMentionPill({
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
 function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const personName = trustedPersonMentionName(props);
+  if (personName !== null) return <PersonMentionPill name={personName} />;
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
   if (target.kind === "file") {
@@ -1024,6 +1031,25 @@ function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) 
     <SessionMentionPill id={target.id} isSubagent={target.isSubagent}>
       {props.children}
     </SessionMentionPill>
+  );
+}
+
+function trustedPersonMentionName(
+  props: WithHastNode<React.ComponentPropsWithoutRef<"a">>,
+): string | null {
+  const direct = (props as Record<string, unknown>)[PERSON_MENTION_ATTRIBUTE];
+  if (typeof direct === "string" && direct) return direct;
+  const node = props.node as { properties?: Record<string, unknown> } | undefined;
+  const property = node?.properties?.[PERSON_MENTION_ATTRIBUTE];
+  return typeof property === "string" && property ? property : null;
+}
+
+/** A resolved person tagged in a ticket comment. */
+function PersonMentionPill({ name }: { name: string }) {
+  return (
+    <span data-testid="person-mention-pill" className={cn(MENTION_PILL_CLASS, "cursor-default")}>
+      <FactoryAvatar name={name} className="size-3.5" />@{name}
+    </span>
   );
 }
 
@@ -1247,12 +1273,100 @@ function PlainTextFallback({ text, className }: { text: string; className?: stri
 
 interface MarkdownNode {
   type: string;
+  tagName?: string;
+  properties?: Record<string, unknown>;
+  value?: string;
   children?: MarkdownNode[];
 }
 
 interface MarkdownTextNode extends MarkdownNode {
   value?: string;
-  data?: { hName?: string };
+  data?: { hName?: string; hProperties?: Record<string, string> };
+  url?: string;
+  title?: string | null;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function personMentionTitle(marker: string, label: string): string {
+  return `${marker}${label}`;
+}
+
+/** Turn trusted person forms into links tagged for the non-clickable person renderer. */
+function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: string) {
+  const orderedForms = [...forms].sort((left, right) => right.form.length - left.form.length);
+  const labels = orderedForms.map(({ form, label }) => ({
+    label,
+    pattern: new RegExp(`^${escapeRegExp(form)}$`, "iu"),
+  }));
+  const pattern = new RegExp(
+    `(?<![\\p{L}\\p{N}_@])@(${orderedForms
+      .map(({ form }) => escapeRegExp(form))
+      .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
+    "giu",
+  );
+  const mentionNodes = (value: string): MarkdownTextNode[] => {
+    const result: MarkdownTextNode[] = [];
+    let offset = 0;
+    for (const match of value.matchAll(pattern)) {
+      const index = match.index;
+      const form = match[1];
+      const label = form && labels.find((candidate) => candidate.pattern.test(form))?.label;
+      if (index === undefined || !label) continue;
+      if (index > offset) result.push({ type: "text", value: value.slice(offset, index) });
+      result.push({
+        type: "link",
+        url: "#mention",
+        title: personMentionTitle(marker, label),
+        children: [{ type: "text", value: `@${label}` }],
+      });
+      offset = index + match[0].length;
+    }
+    if (offset < value.length) result.push({ type: "text", value: value.slice(offset) });
+    return result;
+  };
+  const visit = (node: MarkdownTextNode) => {
+    if (["code", "inlineCode", "link", "linkReference", "definition", "html"].includes(node.type))
+      return;
+    if (!node.children) return;
+    for (let index = 0; index < node.children.length; index += 1) {
+      const child = node.children[index] as MarkdownTextNode;
+      if (child.type === "text" && child.value?.includes("@")) {
+        const replacements = mentionNodes(child.value);
+        node.children.splice(index, 1, ...replacements);
+        index += replacements.length - 1;
+      } else {
+        visit(child);
+      }
+    }
+  };
+  return visit;
+}
+
+/** Hand trusted mention links to the person renderer after sanitizing strips custom attributes. */
+function rehypePersonMentions(labels: readonly string[], marker: string) {
+  const titles = new Map(labels.map((label) => [personMentionTitle(marker, label), label]));
+  const visit = (node: MarkdownNode) => {
+    if (node.tagName === "a") {
+      const title = node.properties?.title;
+      const label = typeof title === "string" ? titles.get(title) : undefined;
+      const child = node.children?.[0] as MarkdownTextNode | undefined;
+      if (
+        label &&
+        node.properties?.href === "#mention" &&
+        node.children?.length === 1 &&
+        child?.type === "text" &&
+        child.value === `@${label}`
+      ) {
+        node.properties = { [PERSON_MENTION_ATTRIBUTE]: label };
+        return;
+      }
+    }
+    node.children?.forEach(visit);
+  };
+  return visit;
 }
 
 /** Tag the leading token in mdast, as sanitize strips classes from raw HTML. */
@@ -1310,12 +1424,15 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  personMentions = NO_PERSON_MENTIONS,
   components: componentOverrides,
+  rehypePluginsAfterSanitizing,
   ...props
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
   linkPullRequestRefs?: boolean;
+  personMentions?: readonly PersonMentionForm[];
   leadingCommand?: string;
 }) {
   const components = useMemo(() => {
@@ -1324,17 +1441,31 @@ export function FilePathAwareMessageResponse({
     return componentOverrides ? { ...defaults, ...componentOverrides } : defaults;
   }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
+  const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
   const remarkPlugins = useMemo(
     () =>
-      breaks || literalHtml || linkPullRequestRefs || leadingCommand !== undefined
+      breaks ||
+      literalHtml ||
+      linkPullRequestRefs ||
+      personMentions.length > 0 ||
+      leadingCommand !== undefined
         ? [
             ...Object.values(defaultRemarkPlugins),
             // Before the leading command split: PR splitting rebuilds text nodes, which
             // would drop its `kbd` tag, and its new nodes have no source position.
             ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
+            ...(personMentions.length > 0
+              ? [
+                  [remarkPersonMentions, personMentions, personMentionMarker] as [
+                    typeof remarkPersonMentions,
+                    readonly PersonMentionForm[],
+                    string,
+                  ],
+                ]
+              : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
             ...(leadingCommand !== undefined
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
@@ -1342,7 +1473,22 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, personMentions, personMentionMarker, leadingCommand],
+  );
+  const finalRehypePlugins = useMemo(
+    () => [
+      ...(personMentions.length > 0
+        ? [
+            [
+              rehypePersonMentions,
+              personMentions.map(({ label }) => label),
+              personMentionMarker,
+            ] as [typeof rehypePersonMentions, string[], string],
+          ]
+        : []),
+      ...(rehypePluginsAfterSanitizing ?? []),
+    ],
+    [personMentions, personMentionMarker, rehypePluginsAfterSanitizing],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -1378,10 +1524,11 @@ export function FilePathAwareMessageResponse({
       <MessageResponse
         // Streamdown's memo ignores plugin changes, so a command published after
         // the first render needs a fresh tree.
-        key={leadingCommand}
+        key={`${leadingCommand ?? ""}:${personMentions.map(({ form, label }) => `${form}:${label}`).join("|")}`}
         {...props}
         components={components}
         remarkPlugins={remarkPlugins}
+        rehypePluginsAfterSanitizing={finalRehypePlugins}
         markFileLinks
         // The shown text can trail the latest by one interval after the stream ends.
         isStreaming={isStreaming || throttledText !== normalizedText}
@@ -1413,11 +1560,13 @@ export function ProseMarkdown({
   className,
   components,
   allowWorkspaceImages,
+  personMentions,
 }: {
   children: string;
   className?: string;
   components?: React.ComponentProps<typeof MessageResponse>["components"];
   allowWorkspaceImages?: boolean;
+  personMentions?: readonly PersonMentionForm[];
 }) {
   return (
     <FilePathAwareMessageResponse
@@ -1426,6 +1575,7 @@ export function ProseMarkdown({
       literalHtml
       components={components}
       allowWorkspaceImages={allowWorkspaceImages}
+      personMentions={personMentions}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}
