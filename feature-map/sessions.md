@@ -329,6 +329,10 @@ the header menu), and each place is a separate entry point.
   list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
+  **Lead chat**, above Files on the board's rail, toggles the Lead's existing
+  in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  It's hidden without an active Lead session.
+  `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
   **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
