@@ -16,7 +16,8 @@ from omnigent_client import OmnigentError, RateLimitedError
 
 from omnigent import sdk_rate_limit
 from omnigent.cli_auth import open_sdk_client
-from omnigent.sdk_rate_limit import RATE_LIMIT_RETRY_BUDGET_S, quiet_context, retry_wait_seconds
+from omnigent.sdk_rate_limit import RATE_LIMIT_RETRY_BUDGET_S, quiet_context
+from omnigent.util import http_retry
 
 _SESSION = "11111111111111111111111111111111"
 _BAN_DETAIL = "Execution is temporarily disabled by an administrator."
@@ -121,7 +122,7 @@ async def test_the_backoff_doubles_across_requests_until_a_success(
     waits: list[float], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # At the top of its jitter, each wait is its full backoff step.
-    monkeypatch.setattr(sdk_rate_limit, "random", SimpleNamespace(random=lambda: 1.0))
+    monkeypatch.setattr(http_retry, "random", SimpleNamespace(random=lambda: 1.0))
     answers = iter([_rate_limited(), _rate_limited(), None, _rate_limited(), None])
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -179,24 +180,6 @@ async def test_a_streamed_body_that_cant_be_reread_gets_its_429(waits: list[floa
 
     assert response.status_code == 429
     assert (inner.sent, waits) == (1, [])
-
-
-@pytest.mark.parametrize(
-    ("headers", "low", "high"),
-    [
-        ({}, 2.0, 4.0),
-        ({"retry-after": "10"}, 10.0, 12.0),
-        ({"retry-after": "1"}, 2.0, 4.0),
-        ({"retry-after": "600"}, 120.0, 144.0),
-    ],
-    ids=["no_hint", "hint_above_backoff", "hint_below_backoff", "hint_capped"],
-)
-def test_a_wait_is_the_longer_of_the_hint_and_the_backoff(
-    headers: dict[str, str], low: float, high: float
-) -> None:
-    response = httpx.Response(429, headers=headers)
-    for _ in range(50):
-        assert low <= retry_wait_seconds(response, backoff=4.0) <= high
 
 
 _ROW = {"id": "5f0f4a3f7b0c4c05a6c81e2b6d5c0a11", "agent_id": "ag_1", "status": "idle"}

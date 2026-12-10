@@ -12,13 +12,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import math
-import random
 import sys
 import time
 
 import httpx
 
-from omnigent.util.http_retry import bounded_retry_after_seconds
+from omnigent.util.http_retry import retry_wait_seconds
 
 #: How long one request keeps being re-sent before its last 429 is returned.
 RATE_LIMIT_RETRY_BUDGET_S = 60.0
@@ -28,33 +27,6 @@ _MAX_BACKOFF_S = 30.0
 _quiet = contextvars.ContextVar("quiet_rate_limit_retries", default=False)
 _clock = time.monotonic
 _sleep = asyncio.sleep
-
-
-def retry_wait_seconds(
-    response: httpx.Response | None,
-    *,
-    backoff: float,
-    max_hint: float = 120.0,
-    hint_jitter: float = 0.2,
-) -> float:
-    """Return a jittered wait before re-sending a rate-limited request.
-
-    Half to all of *backoff*, or the response's ``Retry-After`` (capped at *max_hint*)
-    plus up to *hint_jitter* of it, whichever is longer.
-
-    :param response: The 429 response, or ``None``.
-    :param backoff: The current backoff step in seconds, e.g. ``4.0``.
-    :param max_hint: Longest server hint honored, in seconds.
-    :param hint_jitter: Fraction of the hint added at most, e.g. ``0.2``.
-    :returns: Seconds to wait.
-    """
-    wait = backoff * (1 + random.random()) / 2
-    hint = 0.0
-    if response is not None:
-        hint = bounded_retry_after_seconds(response, fallback=0.0, max_delay=max_hint)
-    if hint > 0:
-        wait = max(wait, hint * (1 + random.random() * hint_jitter))
-    return wait
 
 
 def quiet_context() -> contextvars.Context:
