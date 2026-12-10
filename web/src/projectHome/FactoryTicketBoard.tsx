@@ -112,8 +112,10 @@ import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
 import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
+  PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
   projectToolSearch,
   withLegacyFilesTool,
@@ -125,6 +127,8 @@ import {
   useFactoryProject,
 } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
+import { useFactoryLead } from "./useFactoryLead";
+import { isLeadChatOpen } from "./ProjectLeadButton";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -228,9 +232,17 @@ function FactoryProjectHome({
   const [searchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
+  const requestedLeadSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
+  const lead = useFactoryLead(projectId, requestedLeadSessionId !== null);
+  const leadSessionId =
+    lead.lead?.active_session_id && isLeadChatOpen(searchParams, lead.lead.active_session_id)
+      ? requestedLeadSessionId
+      : null;
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
+  const leadPanelRef = useRef<HTMLElement>(null);
   const previousTicket = useRef(ticketId);
+  const previousLeadSession = useRef<string | null>(null);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -253,7 +265,9 @@ function FactoryProjectHome({
     unavailableTools,
   );
   const selectedTool =
-    requestedTool === "files" && (ticketId !== null || composerOpen) ? null : requestedTool;
+    leadSessionId !== null || (requestedTool === "files" && (ticketId !== null || composerOpen))
+      ? null
+      : requestedTool;
   // The tool the page loads with leaves focus alone; one opened afterwards takes it.
   const [loadedTool, setLoadedTool] = useState(selectedTool);
   if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
@@ -289,19 +303,40 @@ function FactoryProjectHome({
       label: "Resize ticket panel",
     },
   );
+  const leadResize = useResizablePanel(
+    leadSessionId !== null && !phone,
+    40,
+    TICKET_MIN_WIDTH_PX,
+    "projectSessionPanelWidthPx",
+    {
+      containerRef: boardAndTicketRef,
+      minSiblingWidthPx: BOARD_MIN_WIDTH_PX,
+      maxWidthPx: 960,
+      defaultWidthPx: 448,
+      label: "Resize Lead panel",
+    },
+  );
   const queryClient = useQueryClient();
   const spacesEnabled = useSpacesEnabled();
   const homeSpaceId =
     owner && spacesEnabled && settings.data?.beta_available === true
       ? (settings.data.home_space_id ?? null)
       : null;
-  const homeOpen = homeSpaceId !== null && searchParams.get("tab") === "home" && !composerOpen;
+  const homeOpen =
+    leadSessionId === null &&
+    homeSpaceId !== null &&
+    searchParams.get("tab") === "home" &&
+    !composerOpen;
   const summaryOpen =
+    leadSessionId === null &&
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "summary" &&
     !composerOpen;
   const rulesOpen =
-    settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
+    leadSessionId === null &&
+    settings.data?.beta_available === true &&
+    searchParams.get("tab") === "rules" &&
+    !composerOpen;
   const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   // The member the Team dialog is open on, or null while it's closed.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
@@ -353,10 +388,21 @@ function FactoryProjectHome({
         !canManageShares(settings.data.permission_level)))
   )
     setRulesDialog(null);
-  const mainAreaVisible = !expanded && !(phone && (ticketId !== null || selectedTool !== null));
+  const mainAreaVisible =
+    !expanded && !(phone && (ticketId !== null || selectedTool !== null || leadSessionId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
   useLayoutEffect(() => {
     const active = document.activeElement;
+    if (phone && leadSessionId !== null && previousLeadSession.current === null) {
+      leadPanelRef.current?.focus();
+    }
+    if (
+      leadSessionId === null &&
+      previousLeadSession.current !== null &&
+      active === document.body
+    ) {
+      document.querySelector<HTMLElement>(`[${PROJECT_LEAD_TRIGGER_ATTRIBUTE}]`)?.focus();
+    }
     if (
       (phone || expanded) &&
       ticketId !== null &&
@@ -383,11 +429,15 @@ function FactoryProjectHome({
       }
     }
     previousTicket.current = ticketId;
-  }, [ticketId, phone, expanded, boardHidden]);
+    previousLeadSession.current = leadSessionId;
+  }, [ticketId, leadSessionId, phone, expanded, boardHidden]);
   function viewHref(view: "home" | "board" | "summary" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
-    else next.set("tab", view);
+    else {
+      next.set("tab", view);
+      next.delete(PROJECT_PANEL_SESSION_PARAM);
+    }
     return `?${next}`;
   }
   // An old `view=files` link opens the Files tool in place, keeping its folder.
@@ -450,6 +500,13 @@ function FactoryProjectHome({
     next.delete(PROJECT_PANEL_CHAT_PARAM);
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams, ticketId]);
+  const closeLeadPanel = useCallback(() => {
+    const returnTo = document.querySelector<HTMLElement>(`[${PROJECT_LEAD_TRIGGER_ATTRIBUTE}]`);
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_PANEL_SESSION_PARAM);
+    replaceSearchParams(next);
+    window.setTimeout(() => returnTo?.focus(), 0);
+  }, [searchParams, replaceSearchParams]);
   // Closing a chat returns focus to the role card that opened it.
   const [chatReturn, setChatReturn] = useState<{ ticketId: string; sessionId: string } | null>(
     null,
@@ -483,9 +540,14 @@ function FactoryProjectHome({
     replaceSearchParams(next);
   }, [ticketId, chatSessionId, searchParams, replaceSearchParams]);
   useEffect(() => {
-    if (ticketId === null && selectedTool === null) return;
+    if (ticketId === null && selectedTool === null && leadSessionId === null) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
+      if (leadSessionId !== null) {
+        event.preventDefault();
+        closeLeadPanel();
+        return;
+      }
       // A tool covering the ticket and its chat closes first.
       if (ticketId === null || toolCoversTicket) {
         if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
@@ -516,6 +578,8 @@ function FactoryProjectHome({
     selectedTool,
     toolCoversTicket,
     closeTool,
+    leadSessionId,
+    closeLeadPanel,
   ]);
   const reviewerSetupNeeded = useReviewerSetupNeeded(
     projectId,
@@ -702,6 +766,32 @@ function FactoryProjectHome({
         </CardStatusProvider>
         {composer}
       </div>
+      {leadSessionId !== null && lead.lead !== null && (
+        <aside
+          id="project-lead-panel"
+          ref={leadPanelRef}
+          tabIndex={-1}
+          aria-label={`${lead.lead.name} chat`}
+          data-escape-owner=""
+          className={cn(
+            "relative flex min-h-0 min-w-0 flex-col outline-none",
+            phone ? "w-full flex-1" : "shrink-0 pt-1 pr-4 pb-4",
+          )}
+          style={!phone ? { width: leadResize.panelWidth } : undefined}
+        >
+          {!phone && (
+            <div
+              {...leadResize.handleProps}
+              className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
+            />
+          )}
+          <ProjectSessionPanel
+            sessionId={leadSessionId}
+            panelTitle={lead.lead.name}
+            onClose={closeLeadPanel}
+          />
+        </aside>
+      )}
       {ticketId !== null && (
         <aside
           ref={ticketPanelRef}
