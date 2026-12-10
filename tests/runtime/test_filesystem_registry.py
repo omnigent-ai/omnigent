@@ -1452,6 +1452,40 @@ def test_git_list_changed_files_keeps_renames_when_skip_dirs_crowd_rename_detect
     assert [(r["path"], r["status"]) for r in changes] == [("renamed.txt", "modified")]
 
 
+def test_git_changes_fall_back_when_new_directory_pathspecs_get_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Long new-directory paths list in the single pass, under the directory-count cap.
+
+    A count alone doesn't bound the expansion's command length, and Windows caps
+    a whole command line at 32,767 characters, so the paths' length counts too.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    _init_git_with_commit(tmp_path, "tracked.txt", "original\n")
+    expected = []
+    for index in range(3):
+        directory = tmp_path / f"{'long-directory-name-' * 3}{index}"
+        directory.mkdir()
+        (directory / "new.txt").write_text("new\n")
+        expected.append((f"{directory.name}/new.txt", "created"))
+    monkeypatch.setattr(filesystem_registry_mod, "_MAX_EXPANDED_PATHSPEC_CHARACTERS", 100)
+    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    subcommands: list[str] = []
+    run_git = registry._run_git
+
+    def record(argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        subcommands.append(argv[1])
+        return run_git(argv)
+
+    monkeypatch.setattr(registry, "_run_git", record)
+    changes = registry.list_changed_files("any-conv", limit=100)
+
+    assert sorted((r["path"], r["status"]) for r in changes) == sorted(expected)
+    assert "ls-files" not in subcommands
+    assert subcommands.count("status") == 2
+
+
 @pytest.mark.parametrize(
     ("fault", "message"),
     [("timeout", "git ls-files timed out"), ("exit", "git ls-files exited 1")],

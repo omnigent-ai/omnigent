@@ -172,6 +172,9 @@ _SKIP_DIRS: frozenset[str] = frozenset(
 # Brand-new directories one changes listing expands with a single pathspec-limited
 # ``git ls-files``; past this, it lists the whole workspace in one pass instead.
 _MAX_EXPANDED_UNTRACKED_DIRECTORIES = 256
+# Characters of those pathspecs, which keeps the command well inside every
+# platform's limit (Windows allows 32,767 characters for a whole command line).
+_MAX_EXPANDED_PATHSPEC_CHARACTERS = 16_384
 
 # Caps on reading untracked files to count their lines, per changes listing.
 # Each read reserves the listed size plus one byte, which detects a grown file.
@@ -1389,7 +1392,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
         The result matches an ``--untracked-files=all`` status of the workspace
         with its skip directories excluded, but git walks only the new
         directories. A nested repository stays one ``?? dir/`` line, as there.
-        Past :data:`_MAX_EXPANDED_UNTRACKED_DIRECTORIES` new directories, when a
+        Past :data:`_MAX_EXPANDED_UNTRACKED_DIRECTORIES` new directories or
+        :data:`_MAX_EXPANDED_PATHSPEC_CHARACTERS` of their pathspecs, when a
         tracked or staged change has a side in a root skip directory, or when a
         name can't be passed back to git exactly, it lists the workspace in that
         single excluded pass instead.
@@ -1414,9 +1418,14 @@ class GitFilesystemRegistry(FilesystemRegistry):
             # A name that didn't decode can't be passed back as a pathspec.
             needs_single_pass |= "\ufffd" in parsed[0]
             directories.append(parsed[0])
-        if needs_single_pass or len(directories) > _MAX_EXPANDED_UNTRACKED_DIRECTORIES:
+        pathspecs = [f":(literal){directory}" for directory in directories]
+        if (
+            needs_single_pass
+            or len(directories) > _MAX_EXPANDED_UNTRACKED_DIRECTORIES
+            or sum(len(pathspec) + 1 for pathspec in pathspecs) > _MAX_EXPANDED_PATHSPEC_CHARACTERS
+        ):
             # Skip-dir entries change git's rename pairing, an undecodable name can't
-            # be a pathspec, and too many directories won't fit one argv.
+            # be a pathspec, and too many or too long directories won't fit one argv.
             return self._changes_git_lines(
                 [
                     "git",
@@ -1438,7 +1447,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 "--others",
                 "--exclude-standard",
                 "--",
-                *(f":(literal){directory}" for directory in directories),
+                *pathspecs,
                 *self._skip_dir_pathspecs(),
             ]
         )
@@ -1472,8 +1481,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
             ``git status`` reported as ``??``.
         :raises GitStatusUnavailable: When ``git status`` cannot answer.
         """
-        # Normal mode with only the workspace pathspec keeps git's untracked cache
-        # usable; the ``?? dir/`` lines it collapses are then listed file by file.
+        # At the repository root, normal mode without pathspecs keeps git's untracked
+        # cache usable; the ``?? dir/`` lines it collapses are then listed file by file.
         status_lines = self._changes_git_lines(
             [
                 "git",
