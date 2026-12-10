@@ -314,6 +314,10 @@ import { useSandboxLaunchSelectionCheck } from "@/hooks/useSandboxLaunchSelectio
 import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
+import {
+  ComposerPinnedLinks,
+  ComposerSessionLinksMenu,
+} from "@/components/composer/ComposerSessionLinks";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import {
   ComposerContextTray,
@@ -5147,7 +5151,12 @@ function ComposerImpl(
                   }
                   conversationId={composerSessionId ?? undefined}
                 />
+                <ComposerPinnedLinks conversationId={composerSessionId} />
                 <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
+                  <ComposerSessionLinksMenu
+                    conversationId={composerSessionId}
+                    pullRequests={composerGit.prs}
+                  />
                   <div
                     data-testid="composer-task-indicators"
                     className="flex items-center gap-0 empty:hidden"

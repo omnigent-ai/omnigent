@@ -368,6 +368,18 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   breakdown refreshes when a turn starts, when it ends, and when the measured
   total or the context window changes. A server without the breakdown route
   still shows the measured header.
+- `session-links`: the link button in the in-session workspace bar (left of the
+  task indicators) opens a Session links menu built from the loaded transcript:
+  links the agent's replies shared (named by their markdown text), local
+  addresses (`localhost`, `127.0.0.1`, `0.0.0.0`, `*.localhost`) printed by tool
+  output, files the agent created or overwrote, and the session's pull requests,
+  newest first. Any link or file can be pinned, and an address typed into "Paste
+  a link to pin" (`localhost:3000`, `example.com/path`) is pinned directly. Pins
+  show as chips after the PR link, in pin order (eight at most); a link chip opens
+  where links open and a file chip opens the file viewer. Pins are kept per
+  session in this browser's storage for the signed-in user; the menu lists only
+  loaded history and says so when older messages are not loaded. Desktop only,
+  like the rest of the workspace bar.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
   to the session composer. Hover previews the comment, click reveals it in
   Changes, and X deletes the saved comment. Failed deletion retains the chip.
@@ -755,6 +767,10 @@ the context ring at the right end of the workspace bar above the composer for
 the measured summary, then click its headline or the ring to open the Context
 usage tray above the composer.
 
+**Session links** (open any session at desktop width): click the link button
+left of the context ring above the composer, then pin a listed link or file, or
+paste an address and press Enter. The pins appear as chips beside the PR link.
+
 **Fork dialog** (Fork in the session header menu, or Fork from here on a
 message, with a native target): the same model, effort, and permission mode
 pickers, seeded from the source session when its harness family is kept.
@@ -859,6 +875,17 @@ composer with its prompt`).
   rows: `tests/server/test_context_breakdown.py`; instruction delivery:
   `tests/runtime/test_prompt.py`; read access and measured total:
   `tests/server/integration/test_sessions_permissions.py::test_context_breakdown_requires_read_access`.
+
+- **`session-links`:** in a session whose agent wrote a file and replied with a
+  local link (for example `[preview](http://localhost:3000/)`), open the link
+  button above the composer. Check the Links and Files sections, pin both, and
+  check that the chips open a new tab and the file viewer, that they survive a
+  reload, that another session has none, and that Unpin removes a chip. Typing
+  `not a link` explains the expected format. E2E coverage:
+  `tests/e2e_ui/composer/test_session_links.py`; component coverage:
+  `web/src/components/composer/ComposerSessionLinks.test.tsx`; extraction and
+  storage: `web/src/lib/sessionArtifacts.test.ts` and
+  `web/src/lib/pinnedSessionLinks.test.ts`.
 
 - **`blocked-start`:** on a fresh new-session page with no working directory,
   enter a prompt or attach a file. Hover disabled Start, click it, then move
@@ -1392,6 +1419,8 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
 - The context breakdown needs a finished turn: before one, the ring is hidden.
   Its estimates come from stored content, so they can exceed the measured total
   (Other then reads ~0) and do not track the harness's own trimming.
+- Session link pins live in this browser's storage, so another device or
+  browser shows none. The menu lists only loaded transcript history.
 
 - The launch action banner appears only on deployments whose launch code
   reports it; Omnigent's own sandbox providers never do. Its text comes from the
