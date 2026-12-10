@@ -2679,10 +2679,21 @@ async def _query_sessions_once(
         else:
             agent = agent or await _resolve_remote_agent(client, agent_name)
             harness = agent.harness
-        runner_id = await client.sessions.resolve_online_runner(
-            harness=harness,
-            canonicalize=lambda name: canonicalize_harness(name) or name,
-        )
+        resumed_host_id = getattr(resumed, "host_id", None)
+        resumed_runner_id = getattr(resumed, "runner_id", None)
+        if (
+            resumed_host_id
+            and resumed_runner_id
+            and await client.sessions.host_online(resumed_host_id)
+        ):
+            # The session's host is online and owns its runner: post to it, as the web does.
+            # The server holds the turn while the runner reconnects, or relaunches it.
+            runner_id = resumed_runner_id
+        else:
+            runner_id = await client.sessions.resolve_online_runner(
+                harness=harness,
+                canonicalize=lambda name: canonicalize_harness(name) or name,
+            )
         if runner_id is None and agent is not None:
             # No runner yet: have the server launch one on this machine's host.
             try:
@@ -2711,7 +2722,8 @@ async def _query_sessions_once(
         )
     elif resume_conversation_id is not None:
         bound = resumed or await client.sessions.get(resume_conversation_id)
-        await client.sessions.bind_runner(resume_conversation_id, runner_id=runner_id)
+        if getattr(bound, "runner_id", None) != runner_id:
+            await client.sessions.bind_runner(resume_conversation_id, runner_id=runner_id)
     else:
         # Record CLI cwd so the Web UI can show "ran locally in
         # <workspace>" for one-shot sessions; an adopted runner's session

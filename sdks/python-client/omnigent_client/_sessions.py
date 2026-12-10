@@ -29,6 +29,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from pydantic import TypeAdapter
@@ -741,6 +742,24 @@ class SessionsNamespace:
             if wanted & names:
                 return runner_id
         return unknown_harness
+
+    async def host_online(self, host_id: str) -> bool | None:
+        """
+        Return whether the caller's host *host_id* is connected to the server.
+
+        :param host_id: Host id, e.g. ``"host_abc123"``.
+        :returns: The host's reported status, or ``None`` when the server can't say:
+            no such host or route (404), or not the caller's host (403).
+        :raises ValueError: If *host_id* is not a single path segment.
+        :raises OmnigentError: If the lookup fails with another non-2xx status.
+        """
+        if not host_id or host_id in (".", "..") or "/" in host_id:
+            raise ValueError(f"invalid host id {host_id!r}")
+        resp = await self._http.get(f"{self._base}/v1/hosts/{quote(host_id, safe='')}")
+        if resp.status_code in (403, 404):
+            return None
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
+        return require_json_object(resp, "GET /v1/hosts/{host_id}").get("status") == "online"
 
     async def list_launch_hosts(
         self,
