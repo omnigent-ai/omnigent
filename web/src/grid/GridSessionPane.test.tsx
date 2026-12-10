@@ -35,7 +35,7 @@ import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { retrySession, updateSession } from "@/lib/sessionsApi";
 import { toast } from "sonner";
 import { revealFolderInFilesPanel } from "@/shell/FilesPanel";
-import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
+import { selectPullRequestInPanel } from "@/shell/classicPullRequestPanelView";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
@@ -135,7 +135,7 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/shell/PullRequestPanel", () => ({ selectPullRequestInPanel: vi.fn() }));
+vi.mock("@/shell/classicPullRequestPanelView", () => ({ selectPullRequestInPanel: vi.fn() }));
 vi.mock("@/shell/FilesPanel", async (original) => ({
   ...(await original<typeof FilesPanelModule>()),
   revealFolderInFilesPanel: vi.fn(),

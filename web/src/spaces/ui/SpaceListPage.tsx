@@ -39,14 +39,18 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { spaceSharingAvailable } from "@/lib/permissionsApi";
 import { useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import { type SharedSpace, type Space, getSpace } from "@/spaces/api/spaceApi";
+import {
+  MAX_SPACE_NAME_LENGTH,
+  type SharedSpace,
+  type Space,
+  getSpace,
+} from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt } from "@/spaces/host/spaceBuild";
 import { spaceBoardNewSessionUrl, spaceBoardPath } from "@/spaces/host/spacePages";
 import { markSpaceSessionPending } from "@/spaces/host/spaceSession";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SPACE_INTRO, SpaceStartDialog } from "./SpaceStart";
-import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl, spaceErrorMessage } from "./spaceNavigation";
 import {
   invalidateSpaces,

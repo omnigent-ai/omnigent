@@ -27,13 +27,14 @@ import {
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { copyText } from "@/lib/clipboard";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
+import { loadCodeViewer } from "./LazyCodeViewer";
 import { pendingWorkItems } from "@/lib/pendingWork";
 import { registerFindSurface } from "@/lib/findRouting";
 import { unloadBlocked } from "@/test/unloadBlocked";
@@ -513,10 +514,15 @@ function clearIOSViewport(): void {
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+// The viewer's code loads on the first file opened; load it once so each test opens files as it would.
+beforeAll(async () => {
+  await loadCodeViewer();
+});
+
 describe("FileViewer render failures", () => {
   it.each(["retry", "source", "another file"])(
     "contains a preview crash and recovers through %s",
-    (recovery) => {
+    async (recovery) => {
       const error = new Error("File preview failed");
       const suppressExpectedError = (event: ErrorEvent) => {
         if (event.error === error) event.preventDefault();
@@ -536,6 +542,8 @@ describe("FileViewer render failures", () => {
       );
       try {
         const view = render(tree());
+        // The viewer's code loads on the first file opened.
+        expect(await screen.findByTestId("code-viewer")).toBeInTheDocument();
         const draft = screen.getByRole("textbox", { name: "Chat draft" });
         fireEvent.change(draft, { target: { value: "Unsent message" } });
         broken = true;

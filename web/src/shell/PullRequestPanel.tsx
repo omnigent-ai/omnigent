@@ -155,6 +155,8 @@ import {
   type PullRequestLifecycle,
 } from "@/lib/pullRequestStatus";
 
+import type { PullRequestPanelView } from "./classicPullRequestPanelView";
+
 export { LARGE_DIFF_THRESHOLD } from "./PullRequestFileSection";
 
 /** Full-panel empty state: an icon, a title, optional hint and note lines, and
@@ -1095,14 +1097,6 @@ export function refreshSessionPullRequests(
   );
 }
 
-interface PullRequestPanelView {
-  selected?: string;
-  showingDetails: boolean;
-  subtab: PullRequestSubtab;
-  /** Unset shows every PR in the list. */
-  statusFilter?: PullRequestLifecycle;
-}
-
 /** Narrows the PR list to one lifecycle status; each option counts its PRs. */
 function PullRequestStatusFilter({
   value,
@@ -1219,17 +1213,6 @@ function PullRequestFieldMenu({
 }
 
 const DEFAULT_PANEL_VIEW: PullRequestPanelView = { showingDetails: false, subtab: "summary" };
-
-export function selectPullRequestInPanel(
-  queryClient: QueryClient,
-  conversationId: string,
-  prUrl: string,
-) {
-  queryClient.setQueryData<PullRequestPanelView>(
-    ["pull-request-panel-view", conversationId],
-    (current) => ({ ...current, selected: prUrl, showingDetails: true, subtab: "summary" }),
-  );
-}
 
 export function PullRequestPanel({
   conversationId,

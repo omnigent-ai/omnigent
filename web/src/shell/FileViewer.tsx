@@ -146,7 +146,7 @@ import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
 import { usePendingWork } from "@/hooks/usePendingWork";
 import { pendingFileName } from "@/lib/pendingWork";
-import { CodeViewer } from "./CodeViewer";
+import { LazyCodeViewer } from "./LazyCodeViewer";
 import {
   MONACO_SPLIT_BREAKPOINT,
   type SaveStatus,
@@ -2233,7 +2233,7 @@ function FileViewerBody({
                   )
                 )
               ) : (
-                <CodeViewer
+                <LazyCodeViewer
                   position={filePosition}
                   conversationId={conversationId}
                   path={path}

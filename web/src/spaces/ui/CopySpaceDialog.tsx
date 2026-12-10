@@ -10,11 +10,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import type { Space } from "@/spaces/api/spaceApi";
+import { MAX_SPACE_NAME_LENGTH, type Space } from "@/spaces/api/spaceApi";
 import { spaceBoardPath } from "@/spaces/host/spacePages";
 import { useNavigate } from "@/lib/routing";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
-import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, spaceErrorMessage } from "./spaceNavigation";
 import { useCopySpace } from "./spaceQueries";
 

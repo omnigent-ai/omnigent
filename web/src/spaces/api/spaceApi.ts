@@ -10,6 +10,9 @@ import type {
   SpaceViewerSession,
 } from "../sdk/spaceProtocol";
 
+/** The longest name the server takes. */
+export const MAX_SPACE_NAME_LENGTH = 120;
+
 const SPACES_PATH = "/v1/spaces";
 
 export interface SpacePermissions {

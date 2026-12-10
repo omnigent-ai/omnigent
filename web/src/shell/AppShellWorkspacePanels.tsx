@@ -8,7 +8,7 @@ import { FilesPanelDrawer } from "./FilesPanelDrawer";
 import type { ChangedSort } from "./FlatFileList";
 import { InlineTerminalsSection } from "./InlineTerminalsSection";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
-import { PullRequestPanel } from "./PullRequestPanel";
+import { LazyPullRequestPanel } from "./LazyPullRequestPanel";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { TasksPanel } from "./TasksPanel";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
@@ -169,7 +169,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           testId="github-panel-drawer"
         >
           <RenderErrorBoundary name="pull requests" resetKey={conversationId}>
-            <PullRequestPanel conversationId={conversationId} />
+            <LazyPullRequestPanel conversationId={conversationId} />
           </RenderErrorBoundary>
         </MobilePanelDrawer>
       )}
