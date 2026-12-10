@@ -846,21 +846,18 @@ async def _raise_if_interrupted_steer_unread(
     Report a steer its interrupted turn dropped before Codex read it.
 
     :raises _CodexSteerInterrupted: When the turn's items lack the input.
+    :raises InjectionDeliveryAmbiguous: When the turn's items are unavailable,
+        so a re-delivery could duplicate a message Codex read.
     """
     try:
         async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
             read_client_ids = await read_turn_user_message_client_ids(
                 client, thread_id=state.thread_id, turn_id=turn_id
             )
-    except (TimeoutError, OSError, RuntimeError, WebSocketException):
-        _logger.warning("Codex native could not read interrupted turn %s", turn_id, exc_info=True)
-        read_client_ids = None
+    except (TimeoutError, OSError, RuntimeError, WebSocketException) as exc:
+        raise InjectionDeliveryAmbiguous(f"interrupted turn {turn_id} unreadable") from exc
     if read_client_ids is None:
-        # Without the turn's items a re-delivery could duplicate a message Codex read.
-        _logger.warning(
-            "Codex native did not re-deliver a steer: turn %s items unavailable", turn_id
-        )
-        return
+        raise InjectionDeliveryAmbiguous(f"interrupted turn {turn_id} items unavailable")
     if client_message_id not in read_client_ids:
         raise _CodexSteerInterrupted(_CODEX_STEER_INTERRUPTED_FAILURE, preserve_session=True)
 

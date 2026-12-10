@@ -3466,19 +3466,20 @@ def test_steer_ack_does_not_restore_a_turn_completed_meanwhile(
     assert state.active_turn_id is None
 
 
-@pytest.mark.parametrize("read_before_interrupt", [False, True], ids=["dropped", "read"])
+@pytest.mark.parametrize("receipt", ["dropped", "read", "unlisted"])
 def test_steer_interrupted_before_its_acknowledgement_is_delivered_once(
-    read_before_interrupt: bool,
+    receipt: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     """The forwarder can handle Esc's interrupt before the steer's ack is recorded."""
     client_message_id = "c" * 32
-    listed_items = (
-        [{"type": "userMessage", "clientId": client_message_id, "content": []}]
-        if read_before_interrupt
-        else []
-    )
+    listed_turn = {
+        "id": "turn_0" if receipt == "unlisted" else "turn_a",
+        "items": [{"type": "userMessage", "clientId": client_message_id, "content": []}]
+        if receipt == "read"
+        else [],
+    }
 
     class _InterruptBeforeAckClient(_FakeCodexNativeClient):
         """Let the forwarder end the steered turn before acknowledging the steer."""
@@ -3486,7 +3487,7 @@ def test_steer_interrupted_before_its_acknowledgement_is_delivered_once(
         async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
             if method == "thread/turns/list":
                 type(self).requests.append((method, params))
-                return {"result": {"data": [{"id": "turn_a", "items": listed_items}]}}
+                return {"result": {"data": [listed_turn]}}
             if method != "turn/steer":
                 return await super().request(method, params)
             type(self).requests.append((method, params))
@@ -3522,14 +3523,18 @@ def test_steer_interrupted_before_its_acknowledgement_is_delivered_once(
         if method in {"turn/start", "turn/steer"}
     ]
     [event] = events
-    assert isinstance(event, TurnComplete) and event.native_acceptance is not None
     state = read_bridge_state(tmp_path)
     assert state is not None
-    if read_before_interrupt:
+    if receipt == "unlisted":
+        assert isinstance(event, ExecutorError) and event.code == "codex_delivery_unconfirmed"
+        assert [method for method, _params in deliveries] == ["turn/steer"]
+    elif receipt == "read":
+        assert isinstance(event, TurnComplete) and event.native_acceptance is not None
         assert [method for method, _params in deliveries] == ["turn/steer"]
         assert event.native_acceptance.response_id == "codex_turn_a"
         assert state.active_turn_id is None
     else:
+        assert isinstance(event, TurnComplete) and event.native_acceptance is not None
         (_, steer), (start_method, start) = deliveries
         assert start_method == "turn/start"
         assert start["input"] == steer["input"]

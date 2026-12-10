@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import shlex
+import textwrap
 import urllib.error
 import urllib.request
 from collections import deque
@@ -37,6 +38,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     client_for_transport,
     codex_rejects_request_method,
+    is_stale_active_turn_error,
     read_turn_user_message_client_ids,
 )
 from omnigent.harnesses.codex_native.bridge import (
@@ -5883,10 +5885,14 @@ async def _handle_terminal_turn_boundary_inner(
     if handled:
         await usage_coalescer.flush()
     if bridge_dir is not None and codex_client is not None:
-        await _redeliver_interrupted_steers(codex_client, bridge_dir=bridge_dir, params=params)
+        await _redeliver_interrupted_steers(
+            client, session_id, codex_client, bridge_dir=bridge_dir, params=params
+        )
 
 
 async def _redeliver_interrupted_steers(
+    client: httpx.AsyncClient,
+    session_id: str,
     codex_client: CodexAppServerClient,
     *,
     bridge_dir: Path,
@@ -5897,8 +5903,11 @@ async def _redeliver_interrupted_steers(
 
     Codex discards accepted ``turn/steer`` input it has not consumed when its turn
     is interrupted. Each such steer starts the next turn, or joins the one already
-    running, with its original client id, so the message is processed rather than lost.
+    running, with its original client id, so the message is processed rather than
+    lost. A steer that may not have been delivered gets a visible notice instead.
 
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param codex_client: Connected Codex app-server client.
     :param bridge_dir: Native Codex bridge directory.
     :param params: Codex terminal turn params.
@@ -5912,52 +5921,106 @@ async def _redeliver_interrupted_steers(
     if not steers or not interrupted:
         return
     thread_id = _thread_id_from_params(params)
+    steers = [steer for steer in steers if steer.turn_start_params.get("threadId") == thread_id]
     state = read_bridge_state(bridge_dir)
-    if thread_id is None or state is None or state.thread_id != thread_id:
-        return
-    try:
-        async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
-            read_client_ids = await read_turn_user_message_client_ids(
-                codex_client, thread_id=thread_id, turn_id=turn_id
+    read_client_ids: set[str] | None = None
+    if thread_id is not None and state is not None and state.thread_id == thread_id:
+        try:
+            async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
+                read_client_ids = await read_turn_user_message_client_ids(
+                    codex_client, thread_id=thread_id, turn_id=turn_id
+                )
+        except Exception:  # the interrupted turn's outcome is already published.
+            _logger.warning(
+                "Codex forwarder could not read interrupted turn %s", turn_id, exc_info=True
             )
-            if read_client_ids is None:
-                # Without the turn's items a re-send could duplicate a message Codex read.
-                _logger.warning(
-                    "Codex forwarder did not re-send steers: turn %s items unavailable",
-                    turn_id,
-                )
-                return
-            for steer in steers:
-                if (
-                    steer.client_message_id in read_client_ids
-                    or steer.turn_start_params.get("threadId") != thread_id
-                ):
-                    continue
-                sent_state = read_bridge_state(bridge_dir)
-                if sent_state is None or sent_state.thread_id != thread_id:
-                    return
+    for steer in steers:
+        if read_client_ids is not None and steer.client_message_id in read_client_ids:
+            continue
+        # Without the turn's items a re-send could duplicate a message Codex read.
+        if (
+            thread_id is None
+            or read_client_ids is None
+            or not await _redeliver_steer(codex_client, bridge_dir, steer, thread_id=thread_id)
+        ):
+            await _post_undelivered_steer_notice(client, session_id, steer)
+
+
+async def _redeliver_steer(
+    codex_client: CodexAppServerClient,
+    bridge_dir: Path,
+    steer: CodexSteeredInput,
+    *,
+    thread_id: str,
+) -> bool:
+    """
+    Deliver one dropped steer again and record it for the turn that receives it.
+
+    A steer rejected because the bridge's active turn just ended is retried once.
+
+    :param codex_client: Connected Codex app-server client.
+    :param bridge_dir: Native Codex bridge directory.
+    :param steer: The steer to deliver.
+    :param thread_id: Thread the steer belongs to, e.g. ``"thread_abc123"``.
+    :returns: Whether Codex acknowledged the steer.
+    """
+    for _attempt in range(2):
+        sent_state = read_bridge_state(bridge_dir)
+        if sent_state is None or sent_state.thread_id != thread_id:
+            return False
+        try:
+            async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
                 acknowledged_turn_id = await _resend_steer(codex_client, steer, sent_state)
-                if acknowledged_turn_id is None:
-                    continue
-                owner_turn_id = acknowledged_turn_id
-                if not record_acknowledged_turn_id(bridge_dir, sent_state, acknowledged_turn_id):
-                    # A turn/start that raced another turn may return an id that never starts.
-                    current_state = read_bridge_state(bridge_dir)
-                    if current_state is not None and current_state.active_turn_id is not None:
-                        owner_turn_id = current_state.active_turn_id
-                # A later turn may be interrupted before reading this input too.
-                record_steered_input(bridge_dir, replace(steer, turn_id=owner_turn_id))
-                _logger.info(
-                    "Codex forwarder re-sent a steer dropped by interrupted turn %s: turn_id=%s",
-                    turn_id,
-                    owner_turn_id,
-                )
-    except Exception:  # the interrupted turn's outcome is already published.
-        _logger.warning(
-            "Codex forwarder could not re-send interrupted steers: turn_id=%s",
-            turn_id,
-            exc_info=True,
-        )
+        except CodexAppServerResponseError as error:
+            if sent_state.active_turn_id is not None and is_stale_active_turn_error(error):
+                clear_active_turn_id_if_matches(bridge_dir, sent_state.active_turn_id)
+                continue
+            _logger.warning("Codex rejected a re-sent steer", exc_info=True)
+            return False
+        except Exception:  # a lost reply may have delivered it, so it is not sent again.
+            _logger.warning("Codex forwarder could not re-send a steer", exc_info=True)
+            return False
+        if acknowledged_turn_id is None:
+            return False
+        owner_turn_id = acknowledged_turn_id
+        if not record_acknowledged_turn_id(bridge_dir, sent_state, acknowledged_turn_id):
+            # A turn/start that raced another turn may return an id that never starts.
+            current_state = read_bridge_state(bridge_dir)
+            if current_state is not None and current_state.active_turn_id is not None:
+                owner_turn_id = current_state.active_turn_id
+        # A later turn may be interrupted before reading this input too.
+        record_steered_input(bridge_dir, replace(steer, turn_id=owner_turn_id))
+        _logger.info("Codex forwarder re-sent a dropped steer: turn_id=%s", owner_turn_id)
+        return True
+    return False
+
+
+async def _post_undelivered_steer_notice(
+    client: httpx.AsyncClient, session_id: str, steer: CodexSteeredInput
+) -> None:
+    """
+    Tell the user a steer dropped by an interrupted turn may not have reached Codex.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param steer: The steer that was not delivered again.
+    :returns: None.
+    """
+    input_items = steer.turn_start_params.get("input")
+    texts = [
+        item["text"]
+        for item in (input_items if isinstance(input_items, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("text"), str)
+    ]
+    preview = textwrap.shorten(" ".join(texts), width=80, placeholder="…")
+    message = f'Your message "{preview}"' if preview else "A message you sent"
+    await _post_assistant_notice(
+        client,
+        session_id,
+        marker=f"steer-undelivered-{steer.client_message_id}",
+        text=f"{message} may not have reached Codex after the turn was stopped. "
+        "Send it again if it isn't answered.",
+    )
 
 
 async def _resend_steer(
