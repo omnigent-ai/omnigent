@@ -44,6 +44,7 @@ from omnigent.harnesses.codex_native.bridge import (
     MCP_STARTUP_STARTING,
     MCP_STARTUP_STATES,
     CodexNativeBridgeState,
+    CodexSteeredInput,
     DeveloperInstructionsReadState,
     clear_active_turn_id_if_matches,
     clear_certificate_failure,
@@ -5896,8 +5897,8 @@ async def _redeliver_interrupted_steers(
     Re-send steers an interrupted turn dropped before Codex read them.
 
     Codex discards accepted ``turn/steer`` input it has not consumed when its turn
-    is interrupted. Each such steer starts (or joins) the next turn with its
-    original client id, so the sender's message is processed rather than lost.
+    is interrupted. Each such steer starts the next turn, or joins the one already
+    running, with its original client id, so the message is processed rather than lost.
 
     :param codex_client: Connected Codex app-server client.
     :param bridge_dir: Native Codex bridge directory.
@@ -5942,19 +5943,21 @@ async def _redeliver_interrupted_steers(
                 sent_state = read_bridge_state(bridge_dir)
                 if sent_state is None or sent_state.thread_id != thread_id:
                     return
-                response = await codex_client.request("turn/start", steer.turn_start_params)
-                result = response.get("result")
-                turn = result.get("turn") if isinstance(result, dict) else None
-                started_turn_id = turn.get("id") if isinstance(turn, dict) else None
-                if not isinstance(started_turn_id, str) or not started_turn_id:
+                acknowledged_turn_id = await _resend_steer(codex_client, steer, sent_state)
+                if acknowledged_turn_id is None:
                     continue
-                record_acknowledged_turn_id(bridge_dir, sent_state, started_turn_id)
+                owner_turn_id = acknowledged_turn_id
+                if not record_acknowledged_turn_id(bridge_dir, sent_state, acknowledged_turn_id):
+                    # A turn/start that raced another turn may return an id that never starts.
+                    current_state = read_bridge_state(bridge_dir)
+                    if current_state is not None and current_state.active_turn_id is not None:
+                        owner_turn_id = current_state.active_turn_id
                 # A later turn may be interrupted before reading this input too.
-                record_steered_input(bridge_dir, replace(steer, turn_id=started_turn_id))
+                record_steered_input(bridge_dir, replace(steer, turn_id=owner_turn_id))
                 _logger.info(
                     "Codex forwarder re-sent a steer dropped by interrupted turn %s: turn_id=%s",
                     turn_id,
-                    started_turn_id,
+                    owner_turn_id,
                 )
     except Exception:  # the interrupted turn's outcome is already published.
         _logger.warning(
@@ -5962,6 +5965,41 @@ async def _redeliver_interrupted_steers(
             turn_id,
             exc_info=True,
         )
+
+
+async def _resend_steer(
+    codex_client: CodexAppServerClient,
+    steer: CodexSteeredInput,
+    state: CodexNativeBridgeState,
+) -> str | None:
+    """
+    Deliver a dropped steer again, as a new turn or into the turn already running.
+
+    :param codex_client: Connected Codex app-server client.
+    :param steer: The steer to deliver.
+    :param state: Current bridge state; its active turn receives the steer.
+    :returns: The turn id Codex acknowledged, or ``None`` when the response had none.
+    """
+    if state.active_turn_id is None:
+        response = await codex_client.request("turn/start", steer.turn_start_params)
+        result = response.get("result")
+        turn = result.get("turn") if isinstance(result, dict) else None
+        acknowledged_turn_id = turn.get("id") if isinstance(turn, dict) else None
+    else:
+        response = await codex_client.request(
+            "turn/steer",
+            {
+                "threadId": state.thread_id,
+                "expectedTurnId": state.active_turn_id,
+                "input": steer.turn_start_params.get("input"),
+                "clientUserMessageId": steer.client_message_id,
+            },
+        )
+        result = response.get("result")
+        acknowledged_turn_id = result.get("turnId") if isinstance(result, dict) else None
+    if isinstance(acknowledged_turn_id, str) and acknowledged_turn_id:
+        return acknowledged_turn_id
+    return None
 
 
 def _turn_user_message_client_ids(response: CodexMessage, turn_id: str) -> set[str] | None:
