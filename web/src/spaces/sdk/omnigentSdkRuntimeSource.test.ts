@@ -1558,6 +1558,7 @@ describe("omnigent SDK runtime", () => {
         await vi.advanceTimersByTimeAsync(0);
         const request = client.agent.request("run_card", {});
         const staleRead = requestIdOf(hostPort, "agent.v1.progress");
+        const progressBeforeReceipt = requestsWithMethod(hostPort, "agent.v1.progress").length;
         respond(hostPort, {
           id: requestIdOf(hostPort, "agent.v1.request"),
           ok: true,
@@ -1566,8 +1567,16 @@ describe("omnigent SDK runtime", () => {
         const receipt = await request;
         expect(viewer[viewer.length - 1].items[0].status).toBe("queued");
         expect(single[single.length - 1].action?.status).toBe("queued");
-        respond(hostPort, { id: staleRead, ok: true, result: { items: [pending] } });
+        const viewerRead = requestsWithMethod(hostPort, "agent.v1.progress")
+          .slice(progressBeforeReceipt)
+          .filter((message) => (message.params as { actionIds: string[] }).actionIds.length === 0)
+          .at(-1);
+        expect(viewerRead).toBeDefined();
+        expect(viewerRead?.id).not.toBe(staleRead);
+        const viewerUpdates = viewer.length;
+        respond(hostPort, { id: viewerRead?.id, ok: true, result: { items: [pending] } });
         await vi.advanceTimersByTimeAsync(0);
+        expect(viewer).toHaveLength(viewerUpdates + 1);
         expect(viewer[viewer.length - 1].items[0].status).toBe("queued");
         const progress = client.agent.progress(["a1"]);
         respond(hostPort, {
@@ -1598,12 +1607,54 @@ describe("omnigent SDK runtime", () => {
           ok: true,
           result: { items: [pending] },
         });
-        expect((await afterConfirmation).items[0].status).toBe("pending");
+        expect((await afterConfirmation).items[0].status).toBe("queued");
         viewerWatch.dispose();
         singleWatch.dispose();
         receiptWatch.dispose();
       },
     );
+
+    it("keeps a delivered correction when overlapping watches observe different progress", async () => {
+      const pending = { ...RUNNING_ITEM, status: "pending" };
+      const firstUpdates: { action: { status: string } | null }[] = [];
+      const secondUpdates: { status: string; action: { status: string } | null }[] = [];
+      const first = client.agent.watch("a1", (snapshot) => firstUpdates.push(snapshot));
+      const firstRead = requestIdOf(hostPort, "agent.v1.progress");
+      const second = client.agent.watch("a1", (snapshot) => secondUpdates.push(snapshot));
+      const secondRead = requestIdOf(hostPort, "agent.v1.progress");
+      respond(hostPort, { id: firstRead, ok: true, result: { items: [pending] } });
+      respond(hostPort, { id: secondRead, ok: true, result: { items: [pending] } });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const progressBeforeReceipt = requestsWithMethod(hostPort, "agent.v1.progress").length;
+      const request = client.agent.request("run_card", {});
+      respond(hostPort, {
+        id: requestIdOf(hostPort, "agent.v1.request"),
+        ok: true,
+        result: { actionId: "a1", delivery: "sent" },
+      });
+      await request;
+      expect(secondUpdates.at(-1)?.action?.status).toBe("queued");
+      const refreshes = requestsWithMethod(hostPort, "agent.v1.progress").slice(
+        progressBeforeReceipt,
+      );
+      expect(refreshes).toHaveLength(2);
+      respond(hostPort, { id: refreshes[0].id, ok: true, result: { items: [RUNNING_ITEM] } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(firstUpdates.at(-1)?.action?.status).toBe("running");
+
+      const beforeReemit = secondUpdates.length;
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: true });
+      hostPort.postMessage({ v: 1, kind: "event", event: "agent.starting", starting: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(secondUpdates).toHaveLength(beforeReemit + 1);
+      expect(secondUpdates.at(-1)).toMatchObject({
+        status: "loading",
+        action: { status: "queued" },
+      });
+      first.dispose();
+      second.dispose();
+    });
 
     it("keeps pending progress for a starting receipt", async () => {
       const updates: { items: { status: string }[] }[] = [];
@@ -1625,7 +1676,7 @@ describe("omnigent SDK runtime", () => {
       watch.dispose();
     });
 
-    it("forgets the correction when an action finishes unreported", async () => {
+    it("keeps the correction when an action finishes unreported", async () => {
       const status = "finished_unreported";
       const request = client.agent.request("run_card", {});
       respond(hostPort, {
@@ -1647,7 +1698,7 @@ describe("omnigent SDK runtime", () => {
         ok: true,
         result: { items: [{ ...RUNNING_ITEM, status: "pending" }] },
       });
-      expect((await later).items[0].status).toBe("pending");
+      expect((await later).items[0].status).toBe("queued");
     });
 
     it("expires the sent-receipt correction", async () => {

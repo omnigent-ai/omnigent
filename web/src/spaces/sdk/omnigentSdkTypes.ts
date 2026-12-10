@@ -302,8 +302,8 @@ export interface OmnigentActionReceipt {
  * - `finished_unreported`: its sessions stopped without the agent reporting how it went.
  * - `interrupted`: a session failed, went offline or never started it; `reason` says which.
  * - `not_found`. Handle unknown statuses as finished.
- * A recently sent or merged receipt makes an older `pending` read appear `queued` until a later
- * non-pending read or the bounded correction expires.
+ * A sent or merged receipt makes an older `pending` read appear `queued` for a bounded time
+ * after the receipt.
  */
 export interface OmnigentActionProgress {
   id: string;

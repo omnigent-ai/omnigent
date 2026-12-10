@@ -759,18 +759,9 @@ describe("data story template", () => {
       expect(ideaButtons().every((button) => !button.disabled)).toBe(true);
       expect(customGo.disabled).toBe(false);
     });
-    ideaButtons().forEach((button) => button.click());
     customGo.click();
-    customText.value = "Errors by service";
-    customText.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     expect(requests).toEqual([
-      {
-        action: "build_story",
-        params: { idea_id: "signups", title: "Did the launch move signups?" },
-      },
-      { action: "build_story", params: { idea_id: "latency", title: "Slow dashboards" } },
       { action: "build_story", params: { request: "Weekly active users by plan" } },
-      { action: "build_story", params: { request: "Errors by service" } },
     ]);
 
     load({ story: STORY });

@@ -1094,7 +1094,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     deliveredActions.forEach(function (at, id) { if (now - at >= ACTION_WAKE_WINDOW_MS) deliveredActions.delete(id); });
     return items.map(function (item) {
       if (!item || typeof item.id !== 'string' || !deliveredActions.has(item.id)) return item;
-      if (item.status !== 'pending') { deliveredActions.delete(item.id); return item; }
+      if (item.status !== 'pending') return item;
       return Object.assign({}, item, { status: 'queued' });
     });
   }

@@ -345,8 +345,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   `done`, `failed`, `cancelled`: how the agent reported it ended. `finished_unreported`: its sessions stopped
   without a report. `interrupted`: a session failed or went offline (`reason` says which). `not_found`. Keep a
   spinner only for `pending`, `queued`, `running` and `needs_input`; treat any other status as ended. After a
-  `sent` or `merged` receipt, the SDK reports an older `pending` snapshot as `queued` until a non-pending read
-  or a bounded timeout.
+  `sent` or `merged` receipt, the SDK reports an older `pending` snapshot as `queued` for a bounded time
+  after the receipt.
 - **Session starting.** While the viewer's space session is being created, requests are refused with
   `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`. Show "Starting
   session…" while `agent.starting()` is true; `agent.onStarting(listener)` reports each change and returns an
