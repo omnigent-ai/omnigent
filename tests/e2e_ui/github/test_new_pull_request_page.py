@@ -52,6 +52,7 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
     push,
+    review_thread,
     slow_changes,
     slow_label_list,
     take_pull_request_off_branch,
@@ -124,6 +125,7 @@ def _pull_request_stack(
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
+    threads: list[dict[str, Any]] | None = None,
     host_env: dict[str, str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
@@ -142,6 +144,7 @@ def _pull_request_stack(
     :param head_ref: The head branch's name as GitHub reports it.
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments.
+    :param threads: The PR's review conversations.
     :param size: The diff size and update time the PR's overview reports.
     :param host_env: More environment for the host, such as a proxy for its HTTPS reads.
     """
@@ -182,6 +185,7 @@ def _pull_request_stack(
         body=body,
         comments=comments,
         size=size,
+        threads=threads,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -809,6 +813,38 @@ def test_a_label_added_once_shows_first_while_the_label_list_loads(
             "aria-checked", "true"
         )
         page.screenshot(path=str(tmp_path / f"recent-labels-{color_scheme}.png"))
+
+
+def test_a_files_conversation_count_comes_before_its_line_counts(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A file's conversation count sits before its line counts, so the counts line up."""
+    files = {"parser/split.py": "return text.split()", "parser/strip.py": "return text.strip()"}
+    threads = [
+        review_thread("T1", "parser/split.py", 2, "Why split here?"),
+        review_thread("T2", "parser/split.py", 2, "And on empty input?"),
+    ]
+    revisions = {HEAD: _revision(files)}
+    with _pull_request_stack(tmp_path, revisions=revisions, threads=threads) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        sidebar.get_by_role("button", name="Full screen").click()
+        sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+        review = sidebar.get_by_test_id("diff-review")
+        count = review.get_by_title("2 conversations")
+        expect(count).to_be_visible(timeout=60_000)
+        # The files' own line counts, in the diffs' headers, in file order.
+        additions = review.locator("[data-additions-count]")
+        expect(additions).to_have_count(2)
+        page.screenshot(path=str(tmp_path / "conversation-count.png"))
+        count_box = count.bounding_box()
+        split_box, strip_box = additions.nth(0).bounding_box(), additions.nth(1).bounding_box()
+        assert count_box and split_box and strip_box
+        assert count_box["x"] + count_box["width"] <= split_box["x"]
+        # With the count before them, both files' line counts end at the same place.
+        split_end = split_box["x"] + split_box["width"]
+        assert abs(split_end - (strip_box["x"] + strip_box["width"])) < 1
+        _assert_no_gh_call_failed(session.gh_binary)
 
 
 def _open_listed_pull_request(
