@@ -124,8 +124,33 @@ def test_static_shell_refuses_invalid_real_shell(shell_name: str, value: str) ->
 
 @pytest.mark.posix_only
 @pytest.mark.parametrize("managed_source", ["file", "drop-in"])
+@pytest.mark.parametrize(
+    ("arguments", "expected", "invocation_override"),
+    [
+        pytest.param([], "bash", False, id="all-sources"),
+        pytest.param(["--setting-sources=user"], "zsh", False, id="user-only"),
+        pytest.param(["--setting-sources", "user"], "zsh", True, id="invocation-wins"),
+        pytest.param(
+            ["--system-prompt", "--setting-sources=user"],
+            "bash",
+            False,
+            id="prompt-is-not-restriction",
+        ),
+        pytest.param(
+            ["--setting-sources", "user", "--system-prompt", "--setting-sources=project"],
+            "zsh",
+            False,
+            id="prompt-cannot-replace-restriction",
+        ),
+    ],
+)
 def test_shell_selection_respects_sources_and_invocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_source: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed_source: str,
+    arguments: list[str],
+    expected: str,
+    invocation_override: bool,
 ) -> None:
     # Controlled executables keep settings precedence independent of installed shell versions.
     shells = {}
@@ -144,14 +169,11 @@ def test_shell_selection_respects_sources_and_invocation(
         json.dumps({"env": {CLAUDE_SHELL_ENV: shells["bash"]}})
     )
     env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(config), "SHELL": shells["bash"]}
-    for arguments, flags, expected in (
-        ([], {}, "bash"),
-        (["--setting-sources=user"], {}, "zsh"),
-        (["--setting-sources=user"], {CLAUDE_SHELL_ENV: shells["bash"]}, "bash"),
-    ):
-        launch = claude_shell_launch_env(env, cwd=workspace, claude_args=arguments, flag_env=flags)
-        selected = claude_empty_stdin_env(launch, cwd=workspace)
-        assert selected[REAL_SHELL_ENV] == shells[expected]
+    # Flag-looking prompt text must neither disable sources nor undo a real restriction.
+    flags = {CLAUDE_SHELL_ENV: shells["bash"]} if invocation_override else {}
+    launch = claude_shell_launch_env(env, cwd=workspace, claude_args=arguments, flag_env=flags)
+    selected = claude_empty_stdin_env(launch, cwd=workspace)
+    assert selected[REAL_SHELL_ENV] == shells["bash" if invocation_override else expected]
     # Local settings must still beat project settings found at a parent repository root.
     (workspace / ".git").mkdir()
     nested = workspace / "nested"
@@ -175,6 +197,28 @@ def test_shell_selection_respects_sources_and_invocation(
     target.write_text(json.dumps({"env": {key: shells["zsh"]}}))
     monkeypatch.setattr(ambient, "CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
     assert claude_empty_stdin_env(env, cwd=workspace) == {}
+
+
+@pytest.mark.posix_only
+def test_shell_selection_preserves_symlink_invocation_name(tmp_path: Path) -> None:
+    # Canonicalizing rbash silently removes restricted mode despite selecting the same binary.
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed")
+    restricted = tmp_path / "rbash"
+    restricted.symlink_to(bash)
+    selected = claude_empty_stdin_env({"SHELL": str(restricted)}, cwd=tmp_path)
+    assert selected[REAL_SHELL_ENV] == str(restricted)
+    result = subprocess.run(
+        [selected[CLAUDE_SHELL_ENV], "--noprofile", "--norc", "-c", "cd /"],
+        env={**os.environ, **selected},
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "restricted" in result.stderr
 
 
 @pytest.mark.posix_only

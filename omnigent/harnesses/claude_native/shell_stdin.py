@@ -26,16 +26,29 @@ def claude_shell_launch_env(
     flag_env: Mapping[str, object],
 ) -> dict[str, str]:
     """Resolve shell variables from enabled disk settings, then invocation settings."""
-    from omnigent.harnesses.claude_native.bridge import _claude_setting_sources
-    from omnigent.harnesses.claude_native.caller_settings import _read_caller_settings
+    from omnigent.harnesses.claude_native.caller_settings import (
+        _CLAUDE_REQUIRED_VALUE_FLAGS,
+        _read_caller_settings,
+    )
     from omnigent.mcp_disabled_servers import _canonical_git_root
     from omnigent.onboarding.ambient import claude_user_settings_path
 
-    selected = _claude_setting_sources(claude_args)
+    selected = None
+    tokens = iter(claude_args)
+    for token in tokens:
+        if token == "--":
+            break
+        if token == "--setting-sources":
+            selected = next(tokens, "")
+        elif token.startswith("--setting-sources="):
+            selected = token.partition("=")[2]
+        elif token in _CLAUDE_REQUIRED_VALUE_FLAGS or token == "--settings":
+            # Required option values can look like source restrictions.
+            next(tokens, None)
     sources = (
         {"user", "project", "local"}
         if selected is None
-        else {source.strip() for source in selected}
+        else {source.strip() for source in selected.split(",")}
     )
     paths: list[Path] = []
     if cwd is not None:
@@ -96,18 +109,23 @@ def _real_shell(environ: Mapping[str, str], *, cwd: Path | None = None) -> str |
         if not path.is_absolute() or not any(name in path.name for name in ("bash", "zsh")):
             return None
         try:
-            path = path.resolve(strict=True)
-            if path.is_relative_to(_SHELLS) or not path.is_file() or not os.access(path, os.X_OK):
+            resolved = path.resolve(strict=True)
+            if (
+                resolved.is_relative_to(_SHELLS)
+                or not resolved.is_file()
+                or not os.access(resolved, os.X_OK)
+            ):
                 return None
             if any(
-                path.samefile(wrapper)
+                resolved.samefile(wrapper)
                 for wrapper in (_SHELLS / "bash", _SHELLS / "zsh")
                 if wrapper.is_file()
             ):
                 return None
         except (OSError, RuntimeError):
             return None
-        return str(path)
+        # Invocation names such as rbash carry shell restrictions.
+        return candidate
 
     for candidate in (environ.get(CLAUDE_SHELL_ENV), environ.get("SHELL")):
         if candidate and (found := usable(candidate)):
