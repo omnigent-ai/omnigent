@@ -1,3 +1,5 @@
+// The planned stream handoff in the store: proven handoffs, the reconnect a failed proof
+// becomes, rate-limit windows, the queue deadline and stream-slot use.
 import type * as IdentityModule from "@/lib/identity";
 
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
@@ -6,14 +8,17 @@ import { RATE_LIMIT_BASE_MS, resetRateLimitWindowForTests } from "@/lib/throttle
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HANDOFF_CATCHUP_TIMEOUT_MS,
+  HANDOFF_QUEUE_DEADLINE_MS,
   HANDOFF_READY_TIMEOUT_MS,
   SSE_MAX_STREAM_AGE_MS,
+  occupyHandoffQueueForTest,
   retryConversationLoad,
   startStreamPump,
   useChatStore,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import {
+  assistantMessage,
   client,
   defaultFetchHandler,
   fetchMock,
@@ -57,6 +62,7 @@ function abortError(): Error {
 }
 
 interface StreamOpen {
+  session: string;
   sink: StreamSink | null;
   idle: boolean;
   signal: AbortSignal | undefined;
@@ -71,12 +77,14 @@ function routeStreams(answer?: (index: number) => Response | null): StreamOpen[]
   const opens: StreamOpen[] = [];
   fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input.toString();
-    const match = /\/v1\/sessions\/[^/?]+\/stream(\?idle=true)?$/.exec(url);
+    const match = /\/v1\/sessions\/([^/?]+)\/stream(\?idle=true)?$/.exec(url);
     if (match) {
-      const idle = match[1] !== undefined;
+      const session = match[1]!;
+      const idle = match[2] !== undefined;
       const override = answer?.(opens.length);
       if (override) {
         opens.push({
+          session,
           sink: null,
           idle,
           signal: init?.signal ?? undefined,
@@ -86,7 +94,7 @@ function routeStreams(answer?: (index: number) => Response | null): StreamOpen[]
       }
       const sink = pushableStream();
       init?.signal?.addEventListener("abort", () => sink.error(abortError()));
-      opens.push({ sink, idle, signal: init?.signal ?? undefined, status: 200 });
+      opens.push({ session, sink, idle, signal: init?.signal ?? undefined, status: 200 });
       return mockResponse(null, { bodyStream: sink.stream });
     }
     const response = defaultFetchHandler(input, init);
@@ -140,6 +148,20 @@ async function startViewed(id: string, opens: StreamOpen[]) {
     await loop;
   };
   return { controller, loop, stop };
+}
+
+/** Keep every one of `sinks` alive past the stall guard while advancing `ms`. */
+async function advanceWithHeartbeatsAll(sinks: StreamSink[], ms: number): Promise<void> {
+  for (let elapsed = 0; elapsed < ms; elapsed += 15_000) {
+    for (const sink of sinks) sink.push(sse("session.heartbeat", {}));
+    // eslint-disable-next-line no-await-in-loop
+    await vi.advanceTimersByTimeAsync(Math.min(15_000, ms - elapsed));
+  }
+}
+
+/** Whether any rendered block carries `text`. */
+function rendered(text: string): boolean {
+  return useChatStore.getState().blocks.some((block) => JSON.stringify(block).includes(text));
 }
 
 /** Run the stream to its age cap; the handoff opens the replacement. */
@@ -239,29 +261,33 @@ describe("chatStore — planned stream handoff", () => {
   it("delivers a presence flip through the same handoff, then re-reports a flag that changed meanwhile", async () => {
     const id = "conv_handoff_presence";
     let hidden = false;
-    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    const hiddenSpy = vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
     const flip = async (nextHidden: boolean) => {
       hidden = nextHidden;
       document.dispatchEvent(new Event("visibilitychange"));
       await settle(1);
     };
-    const opens = routeStreams();
-    const { stop } = await startViewed(id, opens);
-    await flip(true);
-    await advanceWithHeartbeats(opens[0]!.sink!, PRESENCE_IDLE_AFTER_MS + 1_000);
-    expect(opens.map((open) => open.idle)).toEqual([false, true]);
-    // The tab is shown again before the idle replacement is ready.
-    await flip(false);
-    opens[1]!.sink!.push(ready(0));
-    await settle();
-    expect(opens[0]!.signal?.aborted).toBe(true);
-    // The adopted stream reports idle while the tab is visible, so it hands off again.
-    expect(opens.map((open) => open.idle)).toEqual([false, true, false]);
-    opens[2]!.sink!.push(ready(0));
-    await settle();
-    expect(opens[1]!.signal?.aborted).toBe(true);
-    expect(reads(id).items).toBe(0);
-    await stop();
+    try {
+      const opens = routeStreams();
+      const { stop } = await startViewed(id, opens);
+      await flip(true);
+      await advanceWithHeartbeats(opens[0]!.sink!, PRESENCE_IDLE_AFTER_MS + 1_000);
+      expect(opens.map((open) => open.idle)).toEqual([false, true]);
+      // The tab is shown again before the idle replacement is ready.
+      await flip(false);
+      opens[1]!.sink!.push(ready(0));
+      await settle();
+      expect(opens[0]!.signal?.aborted).toBe(true);
+      // The adopted stream reports idle while the tab is visible, so it hands off again.
+      expect(opens.map((open) => open.idle)).toEqual([false, true, false]);
+      opens[2]!.sink!.push(ready(0));
+      await settle();
+      expect(opens[1]!.signal?.aborted).toBe(true);
+      expect(reads(id).items).toBe(0);
+      await stop();
+    } finally {
+      hiddenSpy.mockRestore();
+    }
   });
 
   it("keeps the old stream when the replacement is rate limited and retries after the window", async () => {
@@ -306,32 +332,78 @@ describe("chatStore — planned stream handoff", () => {
     await stop();
   });
 
-  type Fallback = (opens: StreamOpen[]) => Promise<void>;
-  const fallbacks: [string, Fallback, ((index: number) => Response | null) | undefined][] = [
+  type Provoke = (opens: StreamOpen[]) => Promise<void>;
+  const childSummary = (id: string, status: string) =>
+    sse("session.child_session.updated", {
+      conversation_id: id,
+      child_session_id: "conv_child",
+      child: { id: "conv_child", title: "Child", current_task_status: status },
+    });
+  // An open replacement that can't prove continuity: each case pushes its first frame,
+  // then a summary, both before the proof gives up.
+  const unproven: [string, Provoke][] = [
     [
       "the replacement's first frame carries no position",
       async (opens) => {
         opens[1]!.sink!.push(sse("session.heartbeat", {}));
+        opens[1]!.sink!.push(childSummary(opens[1]!.session, "from the replacement"));
         await settle();
       },
-      undefined,
     ],
     [
       "the replacement joined another topic",
       async (opens) => {
         opens[1]!.sink!.push(ready(0, "other"));
+        opens[1]!.sink!.push(childSummary(opens[1]!.session, "from the replacement"));
         await settle();
       },
-      undefined,
     ],
     [
       "the old stream never reaches the replacement's joining position",
       async (opens) => {
         opens[1]!.sink!.push(ready(7));
+        opens[1]!.sink!.push(childSummary(opens[1]!.session, "from the replacement"));
         await settle(HANDOFF_CATCHUP_TIMEOUT_MS + 100);
       },
-      undefined,
     ],
+  ];
+
+  it.each(unproven)(
+    "reconnects on the replacement itself, from its first byte, with the full catch-up when %s",
+    async (name, provoke) => {
+      // Each case its own conversation and item, so nothing carries over between cases.
+      const id = `conv_handoff_unproven_${name.replace(/\W+/g, "_")}`;
+      const opens = routeStreams();
+      const { stop } = await startViewed(id, opens);
+      const before = reads(id);
+      // Committed on the server, never delivered by the old stream: a gap only a catch-up fills.
+      seedSession(id, [assistantMessage(`resp_${id}`, `Committed in the gap of ${id}`)]);
+      await reachAgeCap(opens[0]!.sink!);
+      await provoke(opens);
+      expect(opens[0]!.signal?.aborted).toBe(true);
+      await settle(200);
+      // One stream for the recycle, the replacement: no second open, so the server sets
+      // up one stream (and one connect snapshot), as a reopen would.
+      expect(opens).toHaveLength(2);
+      expect(opens[1]!.signal?.aborted).toBe(false);
+      // Read from its first byte: the summary it sent before the proof gave up applied.
+      expect(client.getQueryData(childSessionsQueryKey(id))).toEqual([
+        expect.objectContaining({ id: "conv_child", current_task_status: "from the replacement" }),
+      ]);
+      // The ordinary reconnect catch-up recovered the missed item.
+      expect(reads(id).items).toBeGreaterThan(before.items);
+      expect(rendered(`Committed in the gap of ${id}`)).toBe(true);
+      // And its status follow-ups run.
+      const slim = reads(id).slim;
+      await advanceWithHeartbeats(opens[1]!.sink!, 25_000);
+      expect(reads(id).slim - slim).toBeGreaterThanOrEqual(3);
+      expect(opens).toHaveLength(2);
+      await stop();
+    },
+  );
+
+  // A replacement that never answers: reopen, as before the handoff existed.
+  const dead: [string, Provoke, ((index: number) => Response | null) | undefined][] = [
     [
       "the replacement sends nothing",
       async () => {
@@ -348,22 +420,130 @@ describe("chatStore — planned stream handoff", () => {
     ],
   ];
 
-  it.each(fallbacks)("reopens with the full catch-up when %s", async (_name, provoke, answer) => {
-    const id = "conv_handoff_fallback";
+  it.each(dead)("reopens with the full catch-up when %s", async (name, provoke, answer) => {
+    const id = `conv_handoff_fallback_${name.replace(/\W+/g, "_")}`;
     const opens = routeStreams(answer);
     const { stop } = await startViewed(id, opens);
     const before = reads(id);
+    // Committed on the server, never delivered by the old stream: a gap only a catch-up fills.
+    seedSession(id, [assistantMessage(`resp_${id}`, `Committed in the gap of ${id}`)]);
     await reachAgeCap(opens[0]!.sink!);
     await provoke(opens);
     expect(opens[0]!.signal?.aborted).toBe(true);
     // The reconnect opens a stream of its own and backfills the gap.
     await settle(6_000);
+    expect(opens).toHaveLength(3);
     const reconnect = opens.at(-1)!;
     expect(reconnect.sink).not.toBeNull();
     reconnect.sink!.push(sse("session.heartbeat", {}));
     await settle(200);
     expect(reads(id).items).toBeGreaterThan(before.items);
+    expect(rendered(`Committed in the gap of ${id}`)).toBe(true);
     await stop();
+  });
+
+  it("cancels the replacement's unread copy as soon as the handoff is proven", async () => {
+    const tee = ReadableStream.prototype.tee;
+    const spares: ReadableStream<Uint8Array>[] = [];
+    const teeSpy = vi.spyOn(ReadableStream.prototype, "tee").mockImplementation(function (
+      this: ReadableStream<Uint8Array>,
+    ) {
+      const branches = tee.call(this) as [ReadableStream<Uint8Array>, ReadableStream<Uint8Array>];
+      spares.push(branches[1]);
+      return branches;
+    });
+    try {
+      const id = "conv_handoff_spare";
+      const opens = routeStreams();
+      const { stop } = await startViewed(id, opens);
+      await reachAgeCap(opens[0]!.sink!);
+      expect(spares).toHaveLength(1);
+      const cancel = vi.spyOn(spares[0]!, "cancel");
+      opens[1]!.sink!.push(ready(0));
+      await settle();
+      expect(opens[0]!.signal?.aborted).toBe(true);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      await stop();
+    } finally {
+      teeSpy.mockRestore();
+    }
+  });
+
+  it("keeps a queued handoff's old stream when another conversation's replacement opens a rate-limit window", async () => {
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const viewed = "conv_handoff_window_a";
+    const warm = "conv_handoff_window_b";
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const loops: Promise<void>[] = [];
+    try {
+      const opens = routeStreams();
+      const routed = fetchMock.getMockImplementation()!;
+      // The viewed conversation's replacement (the third stream open) stays unanswered until
+      // the warm conversation's handoff has queued behind it, then is refused with 429.
+      let refuse = (): void => {};
+      let streamOpens = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (!/\/stream(\?idle=true)?$/.test(url) || ++streamOpens !== 3) return routed(input, init);
+        opens.push({
+          session: viewed,
+          sink: null,
+          idle: false,
+          signal: init?.signal ?? undefined,
+          status: 429,
+        });
+        return new Promise<Response>((resolve) => {
+          refuse = () => {
+            const response = mockResponse(
+              { error: { code: "rate_limited" } },
+              { ok: false, status: 429 },
+            );
+            response.headers.set("retry-after", "10");
+            resolve(response);
+          };
+        });
+      });
+      seedSession(viewed, []);
+      seedSession(warm, []);
+      useChatStore.setState({ conversationId: viewed });
+      conversationRegistry.acquire(warm);
+      loops.push(startStreamPump(viewed, controllerA, setState, getState));
+      loops.push(startStreamPump(warm, controllerB, setState, getState));
+      await settle(1);
+      opens[0]!.sink!.push(ready(0));
+      opens[1]!.sink!.push(ready(0));
+      await settle();
+      const sinks = [opens[0]!.sink!, opens[1]!.sink!];
+      // Both reach the age cap together; the warm one is staggered, then queues behind the
+      // viewed one while its replacement is still unanswered. Then the server refuses it.
+      await advanceWithHeartbeatsAll(sinks, SSE_MAX_STREAM_AGE_MS + 3_000);
+      refuse();
+      await settle();
+      expect(opens.map((open) => [open.session, open.status])).toEqual([
+        [viewed, 200],
+        [warm, 200],
+        [viewed, 429],
+      ]);
+      // The warm conversation opened nothing inside the window and kept its stream.
+      expect(opens[1]!.signal?.aborted).toBe(false);
+      await advanceWithHeartbeatsAll(sinks, 5_000);
+      expect(opens).toHaveLength(3);
+      // Once the window passes, both try again: the viewed one first, then the warm one,
+      // queued behind it until its handoff completes.
+      await advanceWithHeartbeatsAll(sinks, 10_000);
+      expect(opens.slice(3).map((open) => open.session)).toEqual([viewed]);
+      opens[3]!.sink!.push(ready(0));
+      await advanceWithHeartbeatsAll([opens[3]!.sink!, opens[1]!.sink!], 3_000);
+      expect(opens[0]!.signal?.aborted).toBe(true);
+      expect(opens.slice(4).map((open) => open.session)).toEqual([warm]);
+    } finally {
+      random.mockRestore();
+      controllerA.abort();
+      controllerB.abort();
+      await settle(20);
+      await Promise.all(loops);
+    }
   });
 
   it("reopens instead of overlapping when no stream slot is free", async () => {
@@ -380,6 +560,41 @@ describe("chatStore — planned stream handoff", () => {
     await stop();
   });
 
+  it("reopens instead of waiting when the handoff queue stays busy past its deadline", async () => {
+    const id = "conv_handoff_queue_deadline";
+    const opens = routeStreams();
+    const { stop } = await startViewed(id, opens);
+    const before = reads(id);
+    let release = (): void => {};
+    occupyHandoffQueueForTest(
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    );
+    try {
+      await reachAgeCap(opens[0]!.sink!);
+      // Queued behind the busy turn: no replacement yet, and the old stream keeps delivering.
+      expect(opens).toHaveLength(1);
+      expect(opens[0]!.signal?.aborted).toBe(false);
+      await advanceWithHeartbeats(opens[0]!.sink!, HANDOFF_QUEUE_DEADLINE_MS + 100);
+      expect(opens[0]!.signal?.aborted).toBe(true);
+      // The reconnect opens a stream of its own and backfills the gap.
+      await settle(6_000);
+      expect(opens).toHaveLength(2);
+      opens[1]!.sink!.push(sse("session.heartbeat", {}));
+      await settle(200);
+      expect(reads(id).items).toBeGreaterThan(before.items);
+      // The queued turn, when it comes, opens nothing.
+      release();
+      await settle(100);
+      expect(opens).toHaveLength(2);
+      await stop();
+    } finally {
+      // Never leave the page-wide queue held for later tests.
+      release();
+    }
+  });
+
   it("opens no replacement once the old stream has ended", async () => {
     const id = "conv_handoff_ended";
     const opens = routeStreams();
@@ -394,15 +609,18 @@ describe("chatStore — planned stream handoff", () => {
     await settle();
     await advanceWithHeartbeats(opens[0]!.sink!, SSE_MAX_STREAM_AGE_MS - 1_000);
     const random = vi.spyOn(Math, "random").mockReturnValue(0.99);
-    await settle(1_000);
-    expect(opens).toHaveLength(1);
-    // The stream drops while the handoff is staggered.
-    opens[0]!.sink!.error(new Error("dropped"));
-    await settle(10_000);
-    // Exactly one new stream: the reconnect's.
-    expect(opens).toHaveLength(2);
-    expect(opens[1]!.signal?.aborted).toBe(false);
-    random.mockRestore();
+    try {
+      await settle(1_000);
+      expect(opens).toHaveLength(1);
+      // The stream drops while the handoff is staggered.
+      opens[0]!.sink!.error(new Error("dropped"));
+      await settle(10_000);
+      // Exactly one new stream: the reconnect's.
+      expect(opens).toHaveLength(2);
+      expect(opens[1]!.signal?.aborted).toBe(false);
+    } finally {
+      random.mockRestore();
+    }
     controller.abort();
     await settle(20);
     await loop;
