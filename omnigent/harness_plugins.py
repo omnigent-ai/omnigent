@@ -933,6 +933,12 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
     },
     model_env_keys={
         "acp": "HARNESS_ACP_MODEL",
+        # Catalog rows that forward a model share the generic ACP wrap's variable.
+        **{
+            name: "HARNESS_ACP_MODEL"
+            for name, row in ACP_CLI_HARNESSES.items()
+            if row.forwards_model
+        },
         "antigravity": "HARNESS_ANTIGRAVITY_MODEL",
         "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",
         "codex": "HARNESS_CODEX_MODEL",

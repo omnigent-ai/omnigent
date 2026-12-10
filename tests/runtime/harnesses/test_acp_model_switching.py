@@ -207,3 +207,52 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
     assert [switch[model_field] for switch in switches] == expected_switches
     assert len({switch["sessionId"] for switch in switches}) == 1
     assert sum(r.get("method") == "session/prompt" for r in requests) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the fake agy launcher is a POSIX shell script"
+)
+async def test_antigravity_acp_agent_model_edit_runs_the_next_turn_on_the_new_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Editing the agent's model between turns of one session reaches agy."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    script = tmp_path / "fake_acp.py"
+    script.write_text(_FAKE_ACP_AGENT)
+    record_path = tmp_path / "requests.jsonl"
+    agy = tmp_path / "agy"
+    agy.write_text(
+        "#!/bin/sh\nexec "
+        + shlex.join([sys.executable, str(script), str(record_path), "catalog"])
+        + "\n"
+    )
+    agy.chmod(0o755)
+    monkeypatch.setenv("OMNIGENT_ANTIGRAVITY_ACP_PATH", str(agy))
+
+    def spec(model: str) -> AgentSpec:
+        return AgentSpec(
+            spec_version=1,
+            name="test-agy",
+            instructions="Test agent",
+            executor=ExecutorSpec(
+                type="omnigent", model=model, config={"harness": "antigravity-acp"}
+            ),
+        )
+
+    with tempfile.TemporaryDirectory(prefix="agy-pm-", dir="/tmp") as socket_root:
+        manager = HarnessProcessManager(tmp_parent=Path(socket_root))
+        await manager.start(sweep_orphans=False)
+        try:
+            for model in ("model-b", "model-c"):
+                env = _build_spawn_env_from_spec(spec(model), "antigravity-acp")
+                client = await manager.get_client("conv_agy_model", "antigravity-acp", env=env)
+                response = await client.post(
+                    "/v1/sessions/conv_agy_model/events",
+                    json={"type": "message", "role": "user", "model": "test-agy", "content": "hi"},
+                )
+                response.raise_for_status()
+                assert "event: response.completed" in response.text
+                assert f"model={model}" in response.text
+        finally:
+            await manager.shutdown()

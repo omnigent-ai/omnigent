@@ -2227,13 +2227,16 @@ def test_overview_dispatches_to_correct_manager(
     Antigravity are covered by the add/remove/key tests), so a misrouted row is
     caught here.
     """
-    called: list[str] = []
+    called: list[tuple[str, tuple[object, ...]]] = []
     monkeypatch.setattr(
-        f"omnigent.cli_config.{manager_attr}", lambda *a, **k: called.append(manager_attr)
+        f"omnigent.cli_config.{manager_attr}", lambda *a, **k: called.append((manager_attr, a))
     )
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=f"{choice}\nq\n")
     assert result.exit_code == 0, result.output
-    assert called == [manager_attr]
+    assert [name for name, _ in called] == [manager_attr]
+    acp_rows = {"11": "antigravity-acp", "12": "grok", "13": "jcode"}
+    if choice in acp_rows:
+        assert called[0][1][:1] == (acp_rows[choice],)
 
 
 def test_overview_status_color_distinguishes_missing_from_unconfigured(

@@ -14,7 +14,11 @@ import yaml
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
-from omnigent.inner.antigravity_acp import ANTIGRAVITY_ACP_EXTENSION, configure_antigravity_acp
+from omnigent.inner.antigravity_acp import (
+    ANTIGRAVITY_ACP_EXTENSION,
+    antigravity_system_prompt_meta,
+    configure_antigravity_acp,
+)
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import ExecutorError, TextChunk, ToolCallRequest, TurnComplete
 from omnigent.onboarding import secrets
@@ -146,6 +150,23 @@ async def test_agy_wire_shapes_drive_auth_prompt_tools_and_errors(tmp_path: Path
     assert not [e for e in second if isinstance(e, (TextChunk, TurnComplete))]
     errors = [e for e in second if isinstance(e, ExecutorError)]
     assert [e.message for e in errors] == ["⚠ agent executor error: Error 404, Message: no model"]
+
+
+@pytest.mark.parametrize(
+    "agent_capabilities",
+    [
+        {},
+        {"_meta": {}},
+        {"_meta": {"antigravity": {"systemPrompt": {"append": False}}}},
+        {"_meta": {"antigravity": {"systemPrompt": "append"}}},
+        {"_meta": {"antigravity": []}},
+    ],
+)
+def test_without_the_append_capability_the_prompt_stays_in_the_first_turn(
+    agent_capabilities: dict[str, object],
+) -> None:
+    meta = antigravity_system_prompt_meta({"agentCapabilities": agent_capabilities}, "PROMPT")
+    assert meta is None
 
 
 @pytest.fixture
