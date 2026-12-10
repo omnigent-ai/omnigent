@@ -547,6 +547,12 @@ def test_covered_windows_keep_painting_so_every_session_streams(tmp_path: Path) 
     assert "--disable-backgrounding-occluded-windows" in command
 
 
+def test_chrome_renders_at_the_densest_viewer_scale(tmp_path: Path) -> None:
+    command = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
+    # Headless Chrome screencasts at its launch scale; viewers only scale frames down.
+    assert "--force-device-scale-factor=2" in command
+
+
 def _signed_in_profile(data_dir: Path) -> ChromeBrowserHost:
     chrome_host = _new_host(data_dir)
     chrome_host.prepare()

@@ -36,6 +36,7 @@ from pydantic import ValidationError
 
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
+    MAX_DEVICE_SCALE_FACTOR,
     connect_cdp,
     resolve_browser_websocket_url,
 )
@@ -229,6 +230,8 @@ def chrome_command(
         # Each session streams its own window; headless Chrome stops painting covered ones.
         "--disable-backgrounding-occluded-windows",
         f"--window-size={_WINDOW_SIZE}",
+        # A screencast never has more pixels than the window; each viewer scales it down.
+        f"--force-device-scale-factor={MAX_DEVICE_SCALE_FACTOR:g}",
     ]
     if profile_directory:
         command.append(f"--profile-directory={profile_directory}")

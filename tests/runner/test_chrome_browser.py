@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from PIL import Image
 
 from omnigent.runner import chrome_browser
 from omnigent.runner.chrome_browser import (
@@ -22,6 +24,7 @@ from omnigent.runner.chrome_browser import (
     TabOwnership,
     bridge_chrome_browser_to_websocket,
     browser_websocket_url,
+    clamp_device_scale_factor,
     clamp_viewport,
     configured_cdp_url,
     encode_frame,
@@ -29,6 +32,7 @@ from omnigent.runner.chrome_browser import (
     mouse_event_params,
     navigable_url,
     resolve_browser_websocket_url,
+    screencast_jpeg_quality,
     validate_cdp_url,
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup, ProfileStateReader
@@ -41,6 +45,7 @@ from omnigent.runner.chrome_browser_state import (
     write_state,
 )
 from tests._helpers.chrome_browser import FakeChromeBrowserViewer as _FakeViewer
+from tests._helpers.chrome_browser import decode_viewer_frame
 from tests._helpers.polling import poll_until_async
 
 _PAGE = {"targetId": "page-1", "type": "page", "title": "Home", "url": "https://example.com/"}
@@ -72,6 +77,11 @@ class _FakeChrome:
         self.unanswered: set[str] = set()
         # Tabs Target.closeTarget closed; attaching to one fails as it does in Chrome.
         self.closed: set[str] = set()
+        # Events Chrome sends just before replying to a command, by method.
+        self.events_before_reply: dict[str, list[dict[str, Any]]] = {}
+        # Commands whose replies wait for release_held().
+        self.held: set[str] = set()
+        self._held_replies: list[str] = []
         self._attached = 0
         self.history: dict[str, Any] = _HISTORY
         self._outbox: asyncio.Queue[str] = asyncio.Queue()
@@ -112,7 +122,18 @@ class _FakeChrome:
             if command["method"] == "Target.closeTarget":
                 self.closed.add(command["params"]["targetId"])
             reply["result"] = self._result(command["method"])
+        for event in self.events_before_reply.pop(command["method"], []):
+            self._outbox.put_nowait(json.dumps(event))
+        if command["method"] in self.held:
+            self._held_replies.append(json.dumps(reply))
+            return
         self._outbox.put_nowait(json.dumps(reply))
+
+    def release_held(self) -> None:
+        self.held = set()
+        for reply in self._held_replies:
+            self._outbox.put_nowait(reply)
+        self._held_replies = []
 
     async def recv(self) -> str:
         message = await self._outbox.get()
@@ -191,11 +212,6 @@ def _screencast_frame(jpeg: bytes = b"jpeg") -> dict[str, Any]:
     }
 
 
-def _decode_frame(frame: bytes) -> tuple[dict[str, Any], bytes]:
-    header_length = int.from_bytes(frame[:4], "big")
-    return json.loads(frame[4 : 4 + header_length]), frame[4 + header_length :]
-
-
 def test_configured_cdp_url_ignores_blank_values() -> None:
     assert configured_cdp_url({}) is None
     assert configured_cdp_url({"OMNIGENT_CHROME_BROWSER_CDP_URL": "  "}) is None
@@ -264,7 +280,7 @@ async def test_resolve_browser_websocket_url_reports_an_unreachable_chrome() -> 
 
 
 def test_encode_frame_round_trips() -> None:
-    header, jpeg = _decode_frame(encode_frame(5, 1280, 800, b"\xff\xd8image"))
+    header, jpeg = decode_viewer_frame(encode_frame(5, 1280, 800, b"\xff\xd8image"))
     assert header == {"seq": 5, "width": 1280, "height": 800}
     assert jpeg == b"\xff\xd8image"
 
@@ -328,6 +344,40 @@ def test_clamp_viewport_bounds_the_size() -> None:
     assert clamp_viewport(1280.4, 800) == (1280, 800)
     assert clamp_viewport(10, 99999) == (200, 2160)
     assert clamp_viewport("wide", 800) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "viewport", "expected"),
+    [
+        (2, (1000, 700), 2.0),
+        (1.25, (1000, 700), 1.25),
+        (3, (1000, 700), 2.0),
+        (0.5, (1000, 700), 1.0),
+        # Viewers that send no density, or a malformed one, get uncapped frames.
+        (None, (1000, 700), None),
+        ("2", (1000, 700), None),
+        (-2, (1000, 700), None),
+        # A pane this large would exceed a 4K screen's pixels at 2x.
+        (2, (2560, 1440), 1.5),
+        (2, (3840, 2160), 1.0),
+        # Rounded down, so the frame stays within the budget.
+        (2, (2500, 1500), 1.48),
+    ],
+)
+def test_clamp_device_scale_factor_bounds_the_frame_pixels(
+    value: object, viewport: tuple[int, int], expected: float | None
+) -> None:
+    assert clamp_device_scale_factor(value, viewport) == expected
+
+
+def test_denser_frames_are_compressed_harder() -> None:
+    assert [screencast_jpeg_quality(scale) for scale in (0.5, 1, 1.5, 2, 3)] == [
+        70,
+        70,
+        60,
+        50,
+        50,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -531,6 +581,256 @@ async def test_resizing_restarts_the_screencast_at_the_new_size() -> None:
     await _finish(viewer, task)
 
 
+async def test_a_viewer_caps_frames_at_its_pixel_density() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
+    await _settle()
+    # Only the density changes, which also needs the screencast restarted.
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
+
+    screencasts = chrome.sent("Page.startScreencast")[1:]
+    assert [
+        (screencast["maxWidth"], screencast["maxHeight"], screencast["quality"])
+        for screencast in screencasts
+    ] == [(1800, 1200, 50), (900, 600, 70)]
+    # Chrome keeps its own scale, so viewers of one page don't flip its devicePixelRatio.
+    assert {
+        override["deviceScaleFactor"]
+        for override in chrome.sent("Emulation.setDeviceMetricsOverride")
+    } == {0}
+    await _finish(viewer, task)
+
+
+async def test_jpeg_quality_follows_the_density_chrome_actually_sends() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["quality"] == 50
+
+    # A Chrome not launched at 2x sends one pixel per CSS pixel whatever the cap.
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # A frame of the corrected screencast keeps it.
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # A resize at the same density starts at the density measured, not the one asked for.
+    viewer.say(type="resize", width=1000, height=700, device_scale_factor=2)
+    await _settle()
+
+    assert [screencast["quality"] for screencast in chrome.sent("Page.startScreencast")] == [
+        70,
+        50,
+        70,
+        70,
+    ]
+    await _finish(viewer, task)
+
+
+async def test_returning_to_the_applied_size_after_a_refused_resize_keeps_it() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.refused = {"Emulation.setDeviceMetricsOverride"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
+    await _settle()
+    chrome.refused = set()
+
+    # Back to the size Chrome already has: nothing to apply, and it stays the size.
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert chrome.sent("Emulation.setDeviceMetricsOverride")[-1]["width"] == 1280
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"]) == (2560, 1600)
+    await _finish(viewer, task)
+
+
+async def test_a_restart_finishing_late_doesnt_hide_a_newer_refused_resize() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+
+    # A 1x frame restarts the screencast for its quality; the reply to its start is held up.
+    chrome.held = {"Page.startScreencast"}
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # Meanwhile the viewer resizes, and Chrome refuses the new page size.
+    chrome.refused = {"Emulation.setDeviceMetricsOverride"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
+    chrome.refused = set()
+    chrome.release_held()
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["maxWidth"] == 2560
+
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert chrome.sent("Emulation.setDeviceMetricsOverride")[-1]["width"] == 900
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"]) == (900, 600)
+    await _finish(viewer, task)
+
+
+async def test_a_frame_arriving_while_the_screencast_stops_doesnt_set_the_quality() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+    starts_before = len(chrome.sent("Page.startScreencast"))
+
+    # The viewer moves to a 1x screen; a 2x frame arrives while the old screencast stops.
+    chrome.held = {"Page.stopScreencast"}
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=1)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+    chrome.release_held()
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+
+    # One replacement screencast, at 1x quality from the start, and no correction after.
+    assert [
+        (screencast["maxWidth"], screencast["quality"])
+        for screencast in chrome.sent("Page.startScreencast")[starts_before:]
+    ] == [(1280, 70)]
+    await _finish(viewer, task)
+
+
+async def test_overlapping_restarts_run_one_after_the_other() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    restarts_from = len(chrome.commands)
+
+    # A 1x frame restarts the screencast for its quality; its stop is held up.
+    chrome.held = {"Page.stopScreencast"}
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
+    await _settle()
+    # The viewer's resize restarts it too, while the first restart is still waiting.
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=1)
+    await _settle()
+    chrome.release_held()
+    await _settle()
+
+    restarts = [
+        command
+        for command in chrome.commands[restarts_from:]
+        if command["method"] in {"Page.stopScreencast", "Page.startScreencast"}
+    ]
+    assert [command["method"] for command in restarts] == [
+        "Page.stopScreencast",
+        "Page.startScreencast",
+        "Page.stopScreencast",
+        "Page.startScreencast",
+    ]
+    last = restarts[-1]["params"]
+    assert (last["maxWidth"], last["maxHeight"], last["quality"]) == (1280, 800, 70)
+    await _finish(viewer, task)
+
+
+async def test_a_screencast_refused_mid_navigation_starts_once_the_page_arrives() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    # Chrome refuses commands while a navigation replaces the page.
+    chrome.refused = {"Page.startScreencast"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
+    await _settle()
+    chrome.refused = set()
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    methods = [command["method"] for command in chrome.commands]
+    assert methods[-4:] == [
+        "Emulation.setDeviceMetricsOverride",
+        "Page.stopScreencast",
+        "Page.startScreencast",
+        "Page.getNavigationHistory",
+    ]
+    assert chrome.sent("Page.startScreencast")[-1]["maxWidth"] == 1800
+    frames_before = len(viewer.frames)
+    chrome.emit("Page.screencastFrame", _screencast_frame())
+    await _settle()
+    assert len(viewer.frames) == frames_before + 1
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("recovery", ["same resize", "navigation"])
+async def test_a_refused_resize_keeps_its_frame_settings_until_they_apply(recovery: str) -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+
+    chrome.refused = {"Emulation.setDeviceMetricsOverride"}
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["maxWidth"] == 2560
+    chrome.refused = set()
+    if recovery == "same resize":
+        viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    else:
+        chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert chrome.sent("Emulation.setDeviceMetricsOverride")[-1]["width"] == 900
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"], screencast["quality"]) == (
+        900,
+        600,
+        70,
+    )
+    # Frames are measured again once the new screencast runs.
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+    assert chrome.sent("Page.startScreencast")[-1]["quality"] == 50
+    await _finish(viewer, task)
+
+
+async def test_frames_of_a_replaced_screencast_dont_set_the_quality() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    # A 1x frame from the screencast being replaced is still on its way.
+    stale_frame = {
+        "method": "Page.screencastFrame",
+        "params": _screencast_frame(_jpeg(1280, 800)),
+        "sessionId": "session-1",
+    }
+    chrome.events_before_reply["Page.startScreencast"] = [stale_frame]
+
+    viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
+    await _settle()
+    chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)))
+    await _settle()
+
+    assert [screencast["quality"] for screencast in chrome.sent("Page.startScreencast")] == [
+        70,
+        50,
+    ]
+    await _finish(viewer, task)
+
+
+def _jpeg(width: int, height: int) -> bytes:
+    image = io.BytesIO()
+    Image.new("RGB", (width, height)).save(image, "JPEG")
+    return image.getvalue()
+
+
 async def test_frames_wait_for_acknowledgement_and_the_newest_replaces_the_backlog() -> None:
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
@@ -541,11 +841,11 @@ async def test_frames_wait_for_acknowledgement_and_the_newest_replaces_the_backl
 
     # Chrome is acknowledged for every frame; the viewer holds two unacknowledged.
     assert len(chrome.sent("Page.screencastFrameAck")) == 4
-    assert [_decode_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two"]
+    assert [decode_viewer_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two"]
 
     viewer.say(type="frame_ack", seq=1)
     await _settle()
-    header, jpeg = _decode_frame(viewer.frames[-1])
+    header, jpeg = decode_viewer_frame(viewer.frames[-1])
     assert (header["seq"], header["width"], header["height"], jpeg) == (4, 1280, 800, b"four")
     assert len(viewer.frames) == 3
     await _finish(viewer, task)
@@ -568,7 +868,7 @@ async def test_a_frame_sent_after_an_ack_timeout_drops_the_older_queued_one(
     viewer.say(type="frame_ack", seq=4)
     await _settle()
 
-    assert [_decode_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two", b"four"]
+    assert [decode_viewer_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two", b"four"]
     await _finish(viewer, task)
 
 
@@ -588,6 +888,7 @@ async def test_viewer_input_and_navigation_reach_chrome() -> None:
     assert chrome.sent("Emulation.setDeviceMetricsOverride") == [
         {"width": 900, "height": 600, "deviceScaleFactor": 0, "mobile": False}
     ]
+    assert "maxWidth" not in chrome.sent("Page.startScreencast")[-1]
     assert chrome.sent("Input.dispatchMouseEvent")[0]["type"] == "mouseMoved"
     assert chrome.sent("Input.dispatchKeyEvent")[0]["type"] == "rawKeyDown"
     assert chrome.sent("Input.insertText") == [{"text": "pasted"}]
@@ -673,6 +974,9 @@ async def test_read_only_viewer_gets_frames_but_cannot_drive() -> None:
     viewer.say(type="close_tab", id="page-1")
     chrome.emit("Page.screencastFrame", _screencast_frame())
     await _settle()
+    # Its density caps its own frames, without resizing the page.
+    viewer.say(type="resize", width=900, height=600, device_scale_factor=1)
+    await _settle()
 
     assert viewer.of_type("ready") == [{"type": "ready", "read_only": True, "tab_controls": True}]
     assert len(viewer.frames) == 1
@@ -684,6 +988,8 @@ async def test_read_only_viewer_gets_frames_but_cannot_drive() -> None:
         "Target.closeTarget",
     ):
         assert chrome.sent(method) == []
+    screencast = chrome.sent("Page.startScreencast")[-1]
+    assert (screencast["maxWidth"], screencast["maxHeight"]) == (900, 600)
     await _finish(viewer, task)
 
 

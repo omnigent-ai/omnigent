@@ -83,7 +83,8 @@ export type ChromeBrowserServerMessage =
 
 export type ChromeBrowserClientMessage =
   | { type: "frame_ack"; seq: number }
-  | { type: "resize"; width: number; height: number }
+  /** Size in CSS pixels; runners that predate `device_scale_factor` ignore it. */
+  | { type: "resize"; width: number; height: number; device_scale_factor: number }
   | {
       type: "mouse";
       event: "move" | "down" | "up" | "wheel";
