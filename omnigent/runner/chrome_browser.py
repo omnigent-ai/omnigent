@@ -9,8 +9,8 @@ Wire protocol, viewer side:
 
 - Binary, runner to viewer: one frame, see :func:`encode_frame`.
 - Text JSON, runner to viewer: ``ready``, ``state``, ``notice``, ``profile``. A
-  ``notice`` about a ``select_tab`` the runner couldn't carry out names that tab
-  in ``refused_tab_id``.
+  ``notice`` about a ``select_tab``, ``new_tab`` or ``close_tab`` the runner
+  couldn't carry out says so in ``failed_tab_action``, with the tab's ``tab_id``.
 - Text JSON, viewer to runner: ``frame_ack``, ``resize``, ``mouse``, ``key``,
   ``text``, ``navigate``, ``back``, ``forward``, ``reload``, ``select_tab``,
   ``new_tab``, ``close_tab``.
@@ -112,6 +112,8 @@ _NAVIGABLE_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 # Chrome's answer to attaching to a page that policy blocks from debugging.
 _ATTACH_NOT_ALLOWED: Final[str] = "Not allowed"
 _WEB_ADDRESSES_ONLY: Final[str] = "Only http and https addresses can be opened."
+# Viewer messages whose failure notice names the action, so a viewer can tell it apart.
+_TAB_ACTIONS: Final[frozenset[str]] = frozenset({"select_tab", "new_tab", "close_tab"})
 
 
 class ChromeBrowserError(Exception):
@@ -124,6 +126,22 @@ class ChromeBrowserError(Exception):
 
 class CdpCommandError(Exception):
     """Chrome refused one command; the connection itself is still usable."""
+
+
+@dataclass(frozen=True)
+class _FailedTabAction:
+    """A tab action the runner couldn't carry out, as its notice names it."""
+
+    action: str
+    tab_id: str | None = None
+
+    @classmethod
+    def of(cls, kind: object, payload: Mapping[str, Any]) -> _FailedTabAction | None:
+        """The action a viewer message asks for, when it is a tab action."""
+        if not isinstance(kind, str) or kind not in _TAB_ACTIONS:
+            return None
+        tab_id = payload.get("id")
+        return cls(kind, tab_id if isinstance(tab_id, str) else None)
 
 
 class ViewerSocket(Protocol):
@@ -1019,16 +1037,15 @@ class ChromeBrowserSession:
             return
         if self._read_only:
             return
-        # A failed switch names the tab, so the viewer can tell it from other notices.
-        refused_tab = payload.get("id") if kind == "select_tab" else None
+        failed = _FailedTabAction.of(kind, payload)
         try:
             await self._handle_control(kind, payload)
         except CdpCommandError:
             # Chrome refuses commands while a page is being replaced; the viewer can retry.
-            await self._send_notice("The browser didn't accept that. Try again.", refused_tab)
+            await self._send_notice("The browser didn't accept that. Try again.", failed)
         except TimeoutError:
             # A slow page answers a navigation late; the stream keeps going meanwhile.
-            await self._send_notice("The browser is taking a while to respond.", refused_tab)
+            await self._send_notice("The browser is taking a while to respond.", failed)
 
     async def _handle_control(self, kind: object, payload: Mapping[str, Any]) -> None:
         if kind == "mouse":
@@ -1063,20 +1080,22 @@ class ChromeBrowserSession:
             tab_id = await self._pickable_tab(payload.get("id"))
             if tab_id is not None and tab_id != self._target_id:
                 if not await self._attach(tab_id):
-                    await self._send_refused_notice(tab_id)
+                    await self._send_refused_notice(_FailedTabAction("select_tab", tab_id))
         elif kind == "new_tab":
             await self._open_new_tab(payload.get("url"))
         elif kind == "close_tab":
             await self._close_tab(payload.get("id"))
 
-    async def _send_notice(self, message: str, refused_tab: object = None) -> None:
+    async def _send_notice(self, message: str, failed: _FailedTabAction | None = None) -> None:
         notice: dict[str, Any] = {"type": "notice", "message": message}
-        if isinstance(refused_tab, str):
-            notice["refused_tab_id"] = refused_tab
+        if failed is not None:
+            notice["failed_tab_action"] = failed.action
+            if failed.tab_id is not None:
+                notice["tab_id"] = failed.tab_id
         await self._send_json(notice)
 
-    async def _send_refused_notice(self, refused_tab: str | None = None) -> None:
-        await self._send_notice("Chrome doesn't allow showing that tab.", refused_tab)
+    async def _send_refused_notice(self, failed: _FailedTabAction) -> None:
+        await self._send_notice("Chrome doesn't allow showing that tab.", failed)
         await self._send_state()
 
     async def _open_new_tab(self, raw_url: object) -> None:
@@ -1085,10 +1104,10 @@ class ChromeBrowserSession:
         if raw_url is not None:
             url = navigable_url(raw_url)
             if url is None:
-                await self._send_notice(_WEB_ADDRESSES_ONLY)
+                await self._send_notice(_WEB_ADDRESSES_ONLY, _FailedTabAction("new_tab"))
                 return
         if not await self._show_new_tab():
-            await self._send_refused_notice()
+            await self._send_refused_notice(_FailedTabAction("new_tab"))
             return
         # Only once the tab is this session's: another session may claim a new tab first.
         if url is not None:
@@ -1143,13 +1162,15 @@ class ChromeBrowserSession:
         await self._send_state()
 
     async def _show_instead_of(self, closing_id: str, order: list[str]) -> None:
-        """Move the stream off *closing_id*: to the tab after it, else before it, else a new one.
+        """Move the stream off *closing_id*: to the tab before it, else after it, else a new one.
+
+        Before first, as the workspace's Browser pages do.
 
         :raises CdpCommandError: When Chrome won't show even a new blank tab; the
             stream stays on *closing_id*.
         """
         index = order.index(closing_id) if closing_id in order else len(order)
-        for target_id in [*order[index + 1 :], *reversed(order[:index])]:
+        for target_id in [*reversed(order[:index]), *order[index + 1 :]]:
             if target_id not in self._shown_tab_ids():
                 continue
             try:

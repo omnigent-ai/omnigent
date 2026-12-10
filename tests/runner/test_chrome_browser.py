@@ -458,7 +458,8 @@ async def test_selecting_a_tab_chrome_refuses_keeps_the_current_one() -> None:
         {
             "type": "notice",
             "message": "Chrome doesn't allow showing that tab.",
-            "refused_tab_id": "page-2",
+            "failed_tab_action": "select_tab",
+            "tab_id": "page-2",
         }
     ]
     state = viewer.of_type("state")[-1]
@@ -501,7 +502,8 @@ async def test_another_attach_failure_is_not_treated_as_a_refusal() -> None:
         {
             "type": "notice",
             "message": "The browser didn't accept that. Try again.",
-            "refused_tab_id": "page-2",
+            "failed_tab_action": "select_tab",
+            "tab_id": "page-2",
         }
     ]
     assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "page-2"]
@@ -723,7 +725,11 @@ async def test_a_new_tab_opens_blank_or_at_its_address_and_is_shown() -> None:
     assert chrome.sent("Page.navigate") == [{"url": "https://example.org/docs"}]
     assert viewer.of_type("state")[-1]["tab_id"] == "page-3"
     assert viewer.of_type("notice") == [
-        {"type": "notice", "message": "Only http and https addresses can be opened."}
+        {
+            "type": "notice",
+            "message": "Only http and https addresses can be opened.",
+            "failed_tab_action": "new_tab",
+        }
     ]
     await _finish(viewer, task)
 
@@ -739,7 +745,11 @@ async def test_a_new_tab_chrome_will_not_show_is_closed_again() -> None:
     assert chrome.sent("Target.closeTarget") == [{"targetId": "blocked"}]
     assert chrome.sent("Page.navigate") == []
     assert viewer.of_type("notice") == [
-        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+        {
+            "type": "notice",
+            "message": "Chrome doesn't allow showing that tab.",
+            "failed_tab_action": "new_tab",
+        }
     ]
     assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
     await _finish(viewer, task)
@@ -849,7 +859,12 @@ async def test_a_close_chrome_cannot_finish_leaves_the_tab_listed() -> None:
 
     assert chrome.sent("Target.closeTarget") == []
     assert viewer.of_type("notice") == [
-        {"type": "notice", "message": "The browser didn't accept that. Try again."}
+        {
+            "type": "notice",
+            "message": "The browser didn't accept that. Try again.",
+            "failed_tab_action": "close_tab",
+            "tab_id": "page-1",
+        }
     ]
     assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
     assert _picker(viewer) == ["page-1"]
@@ -879,6 +894,22 @@ async def test_a_tab_being_closed_cannot_be_selected_or_closed_again() -> None:
     assert chrome.sent("Target.closeTarget") == [{"targetId": "page-2"}]
     assert _attached_targets(chrome) == ["page-1"]
     assert _picker(viewer) == ["page-1"]
+    await _finish(viewer, task)
+
+
+async def test_closing_the_shown_tab_shows_the_one_before_it_first() -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE, _THIRD_PAGE])
+    viewer, task = await _start(chrome)
+    viewer.say(type="select_tab", id="page-2")
+    await _settle()
+
+    viewer.say(type="close_tab", id="page-2")
+    await poll_until_async(lambda: chrome.sent("Target.closeTarget"), timeout_s=5)
+    await _settle()
+
+    # As the workspace's Browser pages do.
+    assert _attached_targets(chrome)[-1] == "page-1"
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
     await _finish(viewer, task)
 
 
@@ -1202,10 +1233,16 @@ async def test_losing_every_new_tab_to_other_sessions_keeps_the_stream(tmp_path:
     await poll_until_async(lambda: viewer.frames, timeout_s=5)
 
     assert not task.done()
-    assert (
-        viewer.of_type("notice")
-        == [{"type": "notice", "message": "The browser didn't accept that. Try again."}] * 2
-    )
+    try_again = "The browser didn't accept that. Try again."
+    assert viewer.of_type("notice") == [
+        {
+            "type": "notice",
+            "message": try_again,
+            "failed_tab_action": "close_tab",
+            "tab_id": "page-1",
+        },
+        {"type": "notice", "message": try_again, "failed_tab_action": "new_tab"},
+    ]
     assert chrome.sent("Target.closeTarget") == []
     assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
     assert _picker(viewer) == ["page-1"]
