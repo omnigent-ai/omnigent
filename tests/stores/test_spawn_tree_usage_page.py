@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from typing import Any
+from dataclasses import replace
+from typing import Any, TypeVar
 
 import pytest
 from sqlalchemy import delete
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id, workspace_scope
+from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList
 from omnigent.errors import StaleCursorError
 from omnigent.stores.conversation_store import SpawnTreeUsage
@@ -380,7 +382,7 @@ def test_session_usage_restarts_when_the_cursor_leaves_the_tree_mid_walk(
 
     def read_page_then_drop_the_cursor(
         root_conversation_id: str, *, limit: int, after: str | None = None
-    ) -> PagedList[SpawnTreeUsage]:
+    ) -> PagedList[SpawnTreeUsage] | None:
         if after == CURSOR and cursors.count(CURSOR) == 0:
             assert asyncio.run(seeded.delete_conversation(CURSOR))
             if move:
@@ -428,3 +430,145 @@ def test_each_page_reads_ids_parents_and_usage_alone(
         *([cursor_check, member_page, usage_read] * 2),
     ], selects
     assert not any("conversation_labels" in source for _, source in projections)
+
+
+_StoreT = TypeVar("_StoreT", bound=SqlAlchemyConversationStore)
+
+
+class _ListingStore(SqlAlchemyConversationStore):
+    """Overrides ``list_conversations``, as a store that translates ids or filters rows does."""
+
+    def __init__(self, *uris: str) -> None:
+        super().__init__(*uris)
+        self.tree_listings = 0
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+class _ListingStoreWithItsOwnPages(_ListingStore):
+    """Also overrides the usage page read, delegating to the SQL store's."""
+
+    def __init__(self, *uris: str) -> None:
+        super().__init__(*uris)
+        self.pages = 0
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        self.pages += 1
+        return super().list_spawn_tree_usage_page(root_conversation_id, limit=limit, after=after)
+
+
+def _over_the_same_databases(
+    store: SqlAlchemyConversationStore, store_type: Callable[..., _StoreT]
+) -> _StoreT:
+    return store_type(
+        store._engine.url.render_as_string(hide_password=False),
+        store._conv_engine.url.render_as_string(hide_password=False),
+    )
+
+
+def test_a_subclass_overriding_list_conversations_keeps_the_full_row_roll_up(
+    seeded: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    The usage read declines for a subclass that overrides only ``list_conversations``.
+
+    Such a subclass may translate ids or filter rows there, which this read
+    would skip, so the roll-up lists full rows through it, with the same sums.
+    """
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    subclass = _over_the_same_databases(seeded, _ListingStore)
+
+    assert subclass.list_spawn_tree_usage_page(ROOT, limit=3) is None
+    usage = load_session_usage(ROOT, subclass, root_conversation_id=ROOT)
+    assert subclass.tree_listings > 0
+    assert usage == load_session_usage(ROOT, _FullRows(seeded))  # type: ignore[arg-type]
+    assert usage["total_cost_usd"] == sum(_COSTS.values())
+
+
+def test_a_subclass_overriding_the_usage_read_gets_its_own_pages(
+    seeded: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subclass that overrides the usage read itself keeps it, and may build on this one."""
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    subclass = _over_the_same_databases(seeded, _ListingStoreWithItsOwnPages)
+    assert isinstance(subclass, _ListingStoreWithItsOwnPages)
+
+    assert _as_listing(_walk(subclass, ROOT, limit=3)) == _full_listing(seeded, ROOT)
+    subclass.pages = 0
+    usage = load_session_usage(ROOT, subclass, root_conversation_id=ROOT)
+    # Eight members at three a page, and no full-row listing.
+    assert (subclass.pages, subclass.tree_listings) == (3, 0)
+    assert usage == load_session_usage(ROOT, _FullRows(seeded))  # type: ignore[arg-type]
+
+
+class _DecimalIdStore(SqlAlchemyConversationStore):
+    """
+    An adapter whose public session ids are decimal, translated in two reads only.
+
+    Like a deployment adapter over SQL persistence, it maps ids in
+    ``get_conversation`` and ``list_conversations`` and inherits every other
+    read unchanged.
+    """
+
+    @staticmethod
+    def public(stored: str) -> str:
+        return str(int(stored, 16))
+
+    @staticmethod
+    def stored(public: str) -> str:
+        return f"{int(public):032x}"
+
+    def _public_row(self, conv: Conversation | None) -> Conversation | None:
+        if conv is None:
+            return None
+        return replace(
+            conv,
+            id=self.public(conv.id),
+            root_conversation_id=self.public(conv.root_conversation_id),
+            parent_conversation_id=(
+                self.public(conv.parent_conversation_id) if conv.parent_conversation_id else None
+            ),
+        )
+
+    def get_conversation(self, conversation_id: str, **kwargs: Any) -> Conversation | None:
+        return self._public_row(super().get_conversation(self.stored(conversation_id), **kwargs))
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        root = kwargs.get("root_conversation_id")
+        if isinstance(root, str):
+            kwargs["root_conversation_id"] = self.stored(root)
+        page = super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+        page.data = [row for row in map(self._public_row, page.data) if row is not None]
+        return page
+
+
+def test_a_decimal_id_adapters_inherited_tree_reads_behave_as_before(
+    seeded: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A decimal-id adapter's inherited tree reads keep their behavior.
+
+    The capped ``list_spawn_tree_usage`` still binds the decimal root as given
+    and fails at the id bind rather than reading untranslated rows, and the
+    usage page read declines, so the roll-up lists rows through the adapter.
+    """
+    adapter = _over_the_same_databases(seeded, _DecimalIdStore)
+    deep_id = seeded.create_conversation().id
+    for public_root in (adapter.public(ROOT), adapter.public(deep_id)):
+        found = adapter.get_conversation(public_root)
+        assert found is not None and found.id == public_root
+        _raises_invalid_uuid(
+            lambda root=public_root: adapter.list_spawn_tree_usage(root, limit=10)
+        )
+        assert adapter.list_spawn_tree_usage_page(public_root, limit=10) is None

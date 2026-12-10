@@ -5258,13 +5258,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
         """Walk the root index for ids and parents, then read usage by those ids."""
-        return self._spawn_tree_usage(
-            "list_spawn_tree_usage", root_conversation_id, limit=limit, after=None
-        )
+        return self._spawn_tree_usage(root_conversation_id, limit=limit, after=None, paged=False)
 
     def list_spawn_tree_usage_page(
         self, root_conversation_id: str, *, limit: int, after: str | None = None
-    ) -> PagedList[SpawnTreeUsage]:
+    ) -> PagedList[SpawnTreeUsage] | None:
         """Page the tree's ids, parents and usage for the usage roll-up.
 
         Members are every row on the ``(workspace_id, root_conversation_id,
@@ -5273,24 +5271,40 @@ class SqlAlchemyConversationStore(ConversationStore):
         is still in this tree: a cursor deleted, or recreated under another
         root, raises, so the roll-up restarts its walk.
 
+        A subclass that overrides ``list_conversations`` (to translate ids or
+        filter rows, say) gets ``None``, so the roll-up keeps listing full
+        rows through it. To use this read it must override this method too,
+        doing the same translation; its override may call this one.
+
         :raises StaleCursorError: If *after* is no longer in the tree.
         """
-        return self._spawn_tree_usage(
-            "list_spawn_tree_usage_page", root_conversation_id, limit=limit, after=after
-        )
+        store_type = type(self)
+        if (
+            store_type.list_conversations is not SqlAlchemyConversationStore.list_conversations
+            and store_type.list_spawn_tree_usage_page
+            is SqlAlchemyConversationStore.list_spawn_tree_usage_page
+        ):
+            return None
+        return self._spawn_tree_usage(root_conversation_id, limit=limit, after=after, paged=True)
 
     def _spawn_tree_usage(
-        self, op: str, root_conversation_id: str, *, limit: int, after: str | None
+        self, root_conversation_id: str, *, limit: int, after: str | None, paged: bool
     ) -> PagedList[SpawnTreeUsage]:
         """Read up to *limit* tree members after *after*, in id order, with their usage.
 
-        :param op: Name the sessions are tagged with.
         :param root_conversation_id: Root of the spawn tree.
         :param limit: Maximum members to return.
         :param after: Id to resume strictly after, or ``None`` for the first page.
+        :param paged: Whether this serves :meth:`list_spawn_tree_usage_page`,
+            whose queries are named apart from the capped read's.
         :raises StaleCursorError: If *after* is no longer in the tree.
         """
-        with self._conv_session(op) as session:
+        member_session = (
+            self._conv_session("list_spawn_tree_usage_page")
+            if paged
+            else self._conv_session("list_spawn_tree_usage")
+        )
+        with member_session as session:
             if after is not None and (
                 session.execute(
                     select(SqlConversation.id).where(
@@ -5316,7 +5330,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         members = members[:limit]
         usage_by_id: dict[str, str | None] = {}
         if members:
-            with self._session(op) as session:
+            usage_session = (
+                self._session("list_spawn_tree_usage_page")
+                if paged
+                else self._session("list_spawn_tree_usage")
+            )
+            with usage_session as session:
                 usage_by_id = {
                     str(row.id): row.session_usage
                     for row in session.execute(
