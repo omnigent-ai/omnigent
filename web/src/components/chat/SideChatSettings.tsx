@@ -94,6 +94,8 @@ export function SideChatSettings({
       }));
     },
     onError: (cause) => {
+      if (acpSettings)
+        void queryClient.invalidateQueries({ queryKey: ["session", session.id], exact: true });
       const message =
         cause instanceof Error ? cause.message : "Couldn't update side chat settings.";
       setError(message);

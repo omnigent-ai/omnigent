@@ -15862,21 +15862,14 @@ async def _load_acp_model_options(
     )
     if spec is None:
         return []
-    from omnigent.models.model_catalog import _acp_launch_model, acp_curated_models
+    from omnigent.models.model_catalog import acp_curated_model_options
     from omnigent.runtime.workflow import _find_spec_by_name
 
     def resolve_options() -> list[dict[str, Any]]:
         resolved_spec = spec
         if conv.sub_agent_name:
             resolved_spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
-        curated = acp_curated_models(resolved_spec)
-        if not curated:
-            return []
-        default_model = _acp_launch_model(resolved_spec)
-        return [
-            {"id": model_id, "displayName": model_id, "isDefault": model_id == default_model}
-            for model_id in curated
-        ]
+        return acp_curated_model_options(resolved_spec)
 
     options = await asyncio.to_thread(resolve_options)
     _model_options_cache[session_id] = options

@@ -6719,7 +6719,7 @@ describe("automation harness settings", () => {
       "host_1",
       "acp:antigravity",
       false,
-      { poll: false },
+      { poll: false, agentId: "selected-agent" },
     );
     fireEvent.keyDown(screen.getByTestId("task-model-trigger"), { key: "Enter" });
     expect(hostsHook.useHostModelOptions).toHaveBeenLastCalledWith(
@@ -6728,6 +6728,7 @@ describe("automation harness settings", () => {
       true,
       {
         poll: false,
+        agentId: "selected-agent",
       },
     );
     expect(screen.getByTestId("task-model-trigger")).toBeInTheDocument();

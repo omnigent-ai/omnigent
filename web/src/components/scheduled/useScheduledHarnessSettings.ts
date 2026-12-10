@@ -44,7 +44,9 @@ export function useScheduledHarnessSettings(
   const nativeModelSettings = nativeAgentHasModelSettings(agent);
   const isAcp = !nativeModelSettings && isAcpHarnessAgent(agent) && harness !== null;
   const [fieldOpen, setFieldOpen] = useState(false);
-  const acpPollOpts: [] | [{ poll?: boolean }] = isAcp ? [{ poll: false }] : [];
+  const acpPollOpts: [] | [{ poll: false; agentId?: string }] = isAcp
+    ? [{ poll: false, agentId: agent?.id }]
+    : [];
   const hostModels = useHostModelOptions(
     sandbox ? null : (host?.host_id ?? null),
     harness ?? "",
@@ -66,12 +68,15 @@ export function useScheduledHarnessSettings(
     getCurrentUserId(),
     enabled && sandbox && sandboxCatalogOffered,
   );
-  const cacheKey = modelCatalogCacheKey(
-    sandbox ? "sandbox" : "host",
-    sandbox ? provider : (host?.host_id ?? null),
-    harness,
-    agent?.id ?? null,
-  );
+  const cacheKey =
+    isAcp && !sandbox
+      ? null
+      : modelCatalogCacheKey(
+          sandbox ? "sandbox" : "host",
+          sandbox ? provider : (host?.host_id ?? null),
+          harness,
+          agent?.id ?? null,
+        );
   const cached = sandbox && !sandboxCatalogOffered ? null : readModelCatalogCache(cacheKey);
   const sandboxData = sandboxModels.data;
   const sandboxAuthoritative =

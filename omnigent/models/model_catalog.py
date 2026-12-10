@@ -997,6 +997,13 @@ def acp_curated_models(spec: object) -> tuple[str, ...]:
     return curated if len(curated) > 1 else ()
 
 
+def acp_curated_model_options(spec: AgentSpec) -> list[dict[str, Any]]:
+    """Return picker rows in the agent's configured order without probing a worker."""
+    models = acp_curated_models(spec)
+    default = _acp_launch_model(spec) if models else None
+    return [{"id": model, "displayName": model, "isDefault": model == default} for model in models]
+
+
 def validate_acp_model(spec: object, model: str | None) -> None:
     """Reject a requested model outside the ACP agent's configured shortlist.
 

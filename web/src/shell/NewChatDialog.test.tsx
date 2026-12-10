@@ -5320,10 +5320,12 @@ describe("NewChatLandingScreen", () => {
 
       expect(useHostModelOptionsMock).not.toHaveBeenCalledWith("host_1", "acp:antigravity", true, {
         poll: false,
+        agentId: "a_ag",
       });
       openAgentModels("a_ag");
       expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "acp:antigravity", true, {
         poll: false,
+        agentId: "a_ag",
       });
 
       // Slow cold ACP probe must not block typing or starting a new chat.
@@ -5398,6 +5400,7 @@ describe("NewChatLandingScreen", () => {
     expect(body.reasoning_effort).toBeUndefined();
     expect(useHostModelOptionsMock).not.toHaveBeenCalledWith("host_1", "acp:traex", true, {
       poll: false,
+      agentId: "a_traex",
     });
     cleanup();
     useHostModelOptionsMock.mockReturnValue({
@@ -5408,6 +5411,7 @@ describe("NewChatLandingScreen", () => {
     openAgentModels("a_traex");
     expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "acp:traex", true, {
       poll: false,
+      agentId: "a_traex",
     });
     closeMenu();
     const emptyTrigger = screen.getByTestId("new-chat-landing-agent-select");

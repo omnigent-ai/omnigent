@@ -3874,6 +3874,7 @@ function NewChatLandingContent({
     error: hostAcpModelsError,
   } = useHostModelOptions(selectedHostId, selectedAcpHarness ?? "", canLoadAcpHostModels, {
     poll: false,
+    agentId: selectedAgent?.id,
   });
   // Keep this host's cached choices while requests wait for readiness.
   // A fetched catalog, including an empty one, takes precedence.

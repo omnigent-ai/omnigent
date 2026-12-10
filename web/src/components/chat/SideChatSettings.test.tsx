@@ -139,6 +139,28 @@ it("keeps the saved selection when the server rejects a change", async () => {
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
+it("reconciles the applied ACP model after the effort update fails", async () => {
+  const session = { ...child, harness: "acp:example", labels: {} };
+  vi.spyOn(sessionsApi, "getSessionSlim").mockResolvedValue({
+    ...session,
+    modelOverride: "model-b",
+  });
+  vi.mocked(sessionsApi.updateSession).mockRejectedValue(new Error("Effort unavailable"));
+  mount(session);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Side chat model and effort" }));
+  await user.click(screen.getByTestId("side-chat-model-edit"));
+  await user.click(screen.getByRole("menuitemcheckbox", { name: "Model B" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Effort unavailable");
+  await waitFor(() =>
+    expect(screen.getByRole("menuitemcheckbox", { name: "Model B" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    ),
+  );
+  expect(screen.getByRole("menuitemcheckbox", { name: "Max" })).toBeEnabled();
+});
+
 it.each([false, true])(
   "keeps the context variant's label and checked row consistent (draft=%s)",
   async (draft) => {

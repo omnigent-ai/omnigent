@@ -715,12 +715,18 @@ async def test_host_model_options_route_preserves_acp_slug() -> None:
         capabilities=["harness-setup"],
     )
 
+    agent_store = MagicMock()
+    agent_store.get.return_value = _agent_row("agent")
+    agent_cache = _acp_cache()
+    agent_cache.load_spec.return_value.executor.config["harness"] = "acp:antigravity"
     app = FastAPI()
     app.include_router(
         create_hosts_router(
             host_store=host_store,
             host_registry=host_registry,
             conversation_store=MagicMock(),
+            agent_store=agent_store,
+            agent_cache=agent_cache,
         ),
         prefix="/v1",
     )
@@ -729,6 +735,21 @@ async def test_host_model_options_route_preserves_acp_slug() -> None:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get(f"/v1/hosts/{host_id}/harnesses/acp:antigravity/model-options")
+            scoped = f"/v1/hosts/{host_id}/agents/agent/harnesses"
+            mismatch = await client.get(f"{scoped}/acp:other/model-options")
+            assert mismatch.status_code == 409
+            with (
+                patch(
+                    "omnigent.models.model_catalog.acp_curated_models",
+                    return_value=("second", "first"),
+                ),
+                patch("omnigent.models.model_catalog._acp_launch_model", return_value="second"),
+            ):
+                restricted = await client.get(f"{scoped}/acp:antigravity/model-options")
+            assert restricted.json()["models"] == [
+                {"id": "second", "displayName": "second", "isDefault": True},
+                {"id": "first", "displayName": "first", "isDefault": False},
+            ]
 
     assert resp.status_code == 200, resp.text
     assert proxied == ["acp:antigravity"]
