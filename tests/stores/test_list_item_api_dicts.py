@@ -237,6 +237,20 @@ def test_declines_when_a_subclass_overrides_list_items(db_uri: str) -> None:
     assert store.list_item_api_dicts(conversation.id) is None
 
 
+def test_declines_when_list_items_is_replaced_on_the_class(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wrapper set on the class (instrumentation, an injected fault) still sees every read."""
+    original = SqlAlchemyConversationStore.list_items
+
+    def wrapped(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_items", wrapped)
+    conversation = conversation_store.create_conversation()
+    assert conversation_store.list_item_api_dicts(conversation.id) is None
+
+
 class _EncodedDataStore(SqlAlchemyConversationStore):
     """Stores item data base64-encoded through the documented encode/decode hooks."""
 

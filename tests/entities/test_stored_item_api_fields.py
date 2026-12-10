@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import random
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel
@@ -21,44 +21,45 @@ from omnigent.entities.conversation import (
     FunctionCallOutputData,
     MessageData,
     ReasoningData,
+    StartupInputOptions,
     parse_item_data,
     stored_item_api_fields,
 )
 
 _COMMON_KEYS = ("id", "response_id", "type", "status", "created_at", "created_by")
 
-# (field, serialization alias, default, has exclude_if) in declaration order.
-_PINNED_FIELDS: dict[type[BaseModel], list[tuple[str, str | None, Any, bool]]] = {
+# (field, serialization alias, default, has exclude_if, annotation) in declaration order.
+_PINNED_FIELDS: dict[type[BaseModel], list[tuple[str, str | None, Any, bool, Any]]] = {
     MessageData: [
-        ("role", None, ..., False),
-        ("content", None, ..., False),
-        ("agent", "model", None, False),
-        ("is_meta", None, False, True),
-        ("user_authored", None, False, True),
-        ("origin", None, None, True),
-        ("subagent_return_id", None, None, True),
-        ("interrupted", None, False, True),
-        ("stream_message_id", None, None, False),
-        ("phase", None, None, True),
-        ("startup_options", None, None, True),
+        ("role", None, ..., False, Literal["user", "assistant"]),
+        ("content", None, ..., False, list[dict[str, Any]]),
+        ("agent", "model", None, False, str | None),
+        ("is_meta", None, False, True, bool),
+        ("user_authored", None, False, True, bool),
+        ("origin", None, None, True, str | None),
+        ("subagent_return_id", None, None, True, str | None),
+        ("interrupted", None, False, True, bool),
+        ("stream_message_id", None, None, False, str | None),
+        ("phase", None, None, True, str | None),
+        ("startup_options", None, None, True, StartupInputOptions | None),
     ],
     FunctionCallData: [
-        ("agent", "model", ..., False),
-        ("name", None, ..., False),
-        ("arguments", None, ..., False),
-        ("call_id", None, ..., False),
-        ("namespace", None, None, True),
+        ("agent", "model", ..., False, str),
+        ("name", None, ..., False, str),
+        ("arguments", None, ..., False, str),
+        ("call_id", None, ..., False, str),
+        ("namespace", None, None, True, str | None),
     ],
     FunctionCallOutputData: [
-        ("call_id", None, ..., False),
-        ("output", None, ..., False),
-        ("subagent_return_id", None, None, True),
+        ("call_id", None, ..., False, str),
+        ("output", None, ..., False, str),
+        ("subagent_return_id", None, None, True, str | None),
     ],
     ReasoningData: [
-        ("agent", "model", ..., False),
-        ("summary", None, ..., False),
-        ("content", None, None, False),
-        ("encrypted_content", None, None, False),
+        ("agent", "model", ..., False, str),
+        ("summary", None, ..., False, list[dict[str, str]]),
+        ("content", None, None, False, list[dict[str, str]] | None),
+        ("encrypted_content", None, None, False, str | None),
     ],
 }
 
@@ -89,10 +90,13 @@ def test_mapped_models_are_unchanged(model: type[BaseModel]) -> None:
             info.serialization_alias,
             ... if info.is_required() else info.default,
             info.exclude_if is not None,
+            info.annotation,
         )
         for name, info in model.model_fields.items()
     ]
     assert fields == _PINNED_FIELDS[model]
+    # A constraint such as ``max_length`` would make the model reject what the mapper passes.
+    assert not any(info.metadata for info in model.model_fields.values())
     decorators = model.__pydantic_decorators__
     assert (set(decorators.field_validators), set(decorators.model_validators)) == (
         _PINNED_VALIDATORS[model]

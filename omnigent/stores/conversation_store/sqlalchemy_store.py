@@ -1221,10 +1221,9 @@ def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
     )
 
 
-# The columns an item page reads, in row order: what _to_item reads plus position,
-# which stitches chunked reads. search_text is a wide Text column (roughly mirrors
-# the message body) that this read path never touches; on Postgres it is TOAST-ed,
-# so omitting it skips a detoast and roughly halves the bytes pulled per row.
+# What _to_item reads plus position (which stitches chunked reads), in row order. The
+# wide search_text column is left out: on Postgres it is TOAST-ed, so skipping it
+# saves a detoast and roughly halves the bytes pulled per row.
 _LISTED_ITEM_COLUMNS = (
     SqlConversationItem.id,
     SqlConversationItem.type,
@@ -3967,6 +3966,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 has_more=has_more,
             )
 
+    # The list_items that list_item_api_dicts stands in for; an override or a
+    # replacement of the method no longer matches it.
+    _api_dicts_list_items = list_items
+
     def list_item_api_dicts(
         self,
         conversation_id: str,
@@ -3980,11 +3983,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         List items like :meth:`list_items`, as their ``to_api_dict`` dicts.
 
         Maps the stored data of the common item types straight to the API shape
-        instead of building each item's models. Declines with ``None`` when a
-        subclass overrides :meth:`list_items`, so whatever that override does to
+        instead of building each item's models. Declines with ``None`` when
+        :meth:`list_items` is no longer this class's own method (a subclass
+        override, or a wrapper set on the class), so whatever that version does to
         ids or items still applies through the caller's :meth:`list_items` read.
         """
-        if self.__class__.list_items is not SqlAlchemyConversationStore.list_items:
+        if self.__class__.list_items is not SqlAlchemyConversationStore._api_dicts_list_items:
             return None
         with self._conv_session("list_items") as session:
             rows, has_more = self._list_item_rows(

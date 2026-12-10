@@ -1029,11 +1029,9 @@ def _validate_type_matches_data(item_type: str, data: ItemData) -> None:
 
 # ── Stored item data → API fields, without the data model ──
 #
-# Each mapper returns what ``model(**raw).model_dump(exclude_none=True, by_alias=True)``
-# would, in field order, or ``None`` whenever the model would coerce, normalize or
-# reject *raw*: only values of the exact JSON type a field declares pass, and every
-# other shape is left to the model. ``tests/entities/test_stored_item_api_fields.py``
-# pins each mapped model's fields and validators.
+# Each mapper returns the model's API dump of *raw*, or ``None`` to leave anything the
+# model would coerce, normalize or reject to the model. Their models are pinned in
+# tests/entities/test_stored_item_api_fields.py.
 
 
 def _optional_str(raw: dict[str, Any], key: str) -> tuple[bool, str | None]:
