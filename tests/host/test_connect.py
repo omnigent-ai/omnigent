@@ -11094,6 +11094,39 @@ async def test_run_prestarts_zygote_before_first_launch(
     assert zygote.stop_calls == 1
 
 
+def test_startup_begins_the_zygote_before_the_host_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The zygote's import overlaps startup's network waits, and the host adopts it."""
+    from omnigent.host import connect as host_connect
+    from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+
+    started = threading.Event()
+
+    class _StartingZygote(_FakeZygote):
+        def start(self) -> None:
+            super().start()
+            started.set()
+
+    monkeypatch.setattr(
+        host_connect, "ZygoteManager", lambda: _StartingZygote(fail_at="none", running=True)
+    )
+    # Disabled: nothing is started and the host builds none of its own.
+    assert host_connect._prestart_runner_zygote() is None
+
+    monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
+    zygote = host_connect._prestart_runner_zygote()
+
+    assert zygote is not None
+    assert started.wait(timeout=10)
+    host = HostProcess(
+        HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        "https://omnigent.example.com",
+        zygote=zygote,
+    )
+    assert host._zygote is zygote
+
+
 class _CollectingWs:
     """Duck-typed tunnel connection capturing every frame sent on it."""
 
