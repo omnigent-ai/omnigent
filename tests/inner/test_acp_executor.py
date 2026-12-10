@@ -3423,9 +3423,16 @@ async def test_apply_live_settings_noop_and_preserves_inflight_queue() -> None:
 
     ex._rpc = AsyncMock(side_effect=accept_rpc)  # type: ignore[assignment]
 
-    res = await ex.apply_live_settings(effort="high", apply_effort=True)
-    assert res["applied"] is True
-    assert res["active_effort"] == "high"
+    assert await ex.apply_live_settings(model="m1", apply_model=True) == {
+        "active_model": None,
+        "active_effort": "low",
+        "applied": False,
+    }
+    res = await ex.apply_live_settings(
+        model="m1", effort="high", apply_model=True, apply_effort=True
+    )
+    assert res == {"active_model": None, "active_effort": "high", "applied": True}
+    ex._rpc.assert_awaited_once()
     # Queued message chunk must remain in _queue for the active run_turn consumer.
     assert ex._queue.qsize() == 1
     assert ex._queue.get_nowait() is queued

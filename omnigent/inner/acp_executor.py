@@ -2186,13 +2186,12 @@ class AcpExecutor(Executor):
                 }
             if not self._prompt_in_flight:
                 await self._drain_stale_queue()
-            if apply_model:
-                if not (
-                    self._config.available_models
-                    or self._model_config_option_id
-                    or self._session_model_ids
-                ):
-                    return {"applied": False}
+            can_apply_model = apply_model and bool(
+                self._config.available_models
+                or self._model_config_option_id
+                or self._session_model_ids
+            )
+            if can_apply_model:
                 await self._apply_model_override(session_id, model, explicit=True)
             if apply_effort:
                 if effort and not self._effort_config_option_id:
@@ -2203,7 +2202,7 @@ class AcpExecutor(Executor):
             return {
                 "active_model": self._active_model,
                 "active_effort": self._active_effort,
-                "applied": True,
+                "applied": can_apply_model or apply_effort,
             }
 
     async def _set_model_via_catalog(
