@@ -8,6 +8,7 @@ wrongly, crashes or never answers.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import shutil
 import signal
@@ -127,6 +128,8 @@ def _matrix_repository(root: Path) -> dict[str, Any]:
     _repository(root)
     (root / "b.txt").write_text("b\n")
     (root / "binary.dat").write_bytes(b"\xff\xfe\x00")
+    (root / "empty.txt").write_bytes(b"")
+    (root / "link").symlink_to("a.txt")
     (root / "big.txt").write_text("x" * 5_000)
     (root / "dir").mkdir()
     (root / "dir" / "inner.txt").write_text("inner\n")
@@ -149,6 +152,8 @@ def _matrix_repository(root: Path) -> dict[str, Any]:
 _MATRIX = [
     "text",
     "binary",
+    "empty",
+    "a-symlink",
     "over-the-limit",
     "another-blob-at-the-path",
     "another-blob-and-the-requested-one-absent",
@@ -178,6 +183,10 @@ def _matrix_request(root: Path, names: dict[str, Any], case: str) -> tuple[Path,
             return root, at("a.txt")
         case "binary":
             return root, at("binary.dat")
+        case "empty":
+            return root, at("empty.txt")
+        case "a-symlink":
+            return root, at("link")
         case "over-the-limit":
             return root, at("big.txt", maximum_bytes=1_000)
         case "another-blob-at-the-path":
@@ -246,6 +255,8 @@ async def test_the_matrix_reads_differ_where_they_should(tmp_path: Path, started
 
     assert answers["text"][-1] == b"a\n"
     assert answers["binary"][3] != answers["text"][3]  # its encoding
+    assert answers["empty"][1:2] == (0,) and answers["empty"][-1] == b""
+    assert answers["a-symlink"][-1] == b"a.txt"  # the link's stored target
     assert answers["over-the-limit"][2] is True  # truncated
     assert answers["trailing-space"][-1] == b"'trail '\n"
     assert answers["a-subdirectory-session"][-1] == b"in sub\n"
@@ -416,6 +427,134 @@ async def test_a_repository_made_again_at_its_path_gets_a_new_process(
     # The old clone's process is gone, and the new clone's read ran on one started after it.
     await poll_until_async(lambda: started.batch[0].returncode is not None, timeout_s=10)
     assert started.batch[-1].returncode is None and len(started.batch) > 1
+
+
+def _prune_history(root: Path) -> ReadBaseFileRequest:
+    """Replace ``root``'s only branch with unrelated history and prune the old objects."""
+    _git(root, "checkout", "-q", "--orphan", "replacement")
+    (root / "a.txt").write_text("replacement\n")
+    commit = _commit_all(root, "replacement")
+    _git(root, "branch", "-D", "main")
+    _git(root, "reflog", "expire", "--expire=now", "--all")
+    _git(root, "-c", "gc.cruftPacks=false", "gc", "-q", "--prune=now")
+    return ReadBaseFileRequest(
+        commit=commit, path="a.txt", object=_object(root, f"{commit}:a.txt")
+    )
+
+
+async def _answers_as_spawning(
+    folder: Path, request: ReadBaseFileRequest, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, ...]:
+    answer = await _answer(folder, request)
+    with monkeypatch.context() as spawning:
+        _spawning_only(spawning)
+        assert answer == await _answer(folder, request)
+    return answer
+
+
+async def test_history_pruned_after_a_read_is_refused_as_the_spawning_path_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Started
+) -> None:
+    root = tmp_path / "repo"
+    old = _one_blob_repository(root, "pruned later\n")
+    # Packed, so the process that reads it keeps that pack after gc deletes it.
+    _git(root, "repack", "-a", "-d", "-q")
+    assert (await _answer(root, old))[-1] == b"pruned later\n"
+    replacement = _prune_history(root)
+
+    assert (await _answers_as_spawning(root, old, monkeypatch))[0] == "refused"
+    assert (await _answer(root, replacement))[-1] == b"replacement\n"
+    # The first process saw the old packs; the reads after the prune ran on a later one.
+    await poll_until_async(lambda: started.batch[0].returncode is not None, timeout_s=10)
+    assert started.batch[-1].returncode is None and len(started.batch) > 1
+
+
+async def test_a_process_started_after_the_store_changed_serves_it(
+    tmp_path: Path, started: Started
+) -> None:
+    root = tmp_path / "repo"
+    await _answer(root, _one_blob_repository(root))
+    await blob_reader.close_all()
+    _git(root, "repack", "-a", "-d", "-q")  # a new pack since the last check
+    request = _one_blob_repository_change(root)
+
+    assert (await _answer(root, request))[-1] == b"later\n"
+    # The store was checked afresh for the process this read started, so it was kept.
+    assert len(started.batch) == 2
+    assert len(blob_reader._registry().all()) == 1
+
+
+async def test_history_pruned_while_a_read_is_answered_isnt_believed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Started
+) -> None:
+    root = tmp_path / "repo"
+    old = _one_blob_repository(root, "pruned during the read\n")
+    _git(root, "repack", "-a", "-d", "-q")
+    real_read = blob_reader._BatchProcess.read
+
+    async def pruned_meanwhile(self: Any, *args: Any) -> blob_reader.BlobRead:
+        answered = await real_read(self, *args)
+        await asyncio.to_thread(_prune_history, root)
+        return answered
+
+    monkeypatch.setattr(blob_reader._BatchProcess, "read", pruned_meanwhile)
+    answer = await _answer(root, old)
+    monkeypatch.undo()
+
+    # The process answered from a pack deleted before its answer was used: the spawning
+    # path read again instead, after the prune.
+    assert answer[0] == "refused"
+    with monkeypatch.context() as spawning:
+        _spawning_only(spawning)
+        assert answer == await _answer(root, old)
+    await poll_until_async(lambda: started.batch[0].returncode is not None, timeout_s=10)
+
+
+@pytest.mark.parametrize("change", ["alternates-removed", "alternate-pruned"])
+async def test_objects_an_alternate_no_longer_gives_are_refused_as_the_spawning_path_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Started, change: str
+) -> None:
+    origin = tmp_path / "origin"
+    old = _one_blob_repository(origin, "only in the alternate\n")
+    _git(origin, "repack", "-a", "-d", "-q")
+    borrower = tmp_path / "borrower"
+    _git(tmp_path, "clone", "-q", "--shared", str(origin), str(borrower))
+    assert (await _answer(borrower, old))[-1] == b"only in the alternate\n"
+
+    if change == "alternates-removed":
+        (borrower / ".git" / "objects" / "info" / "alternates").unlink()
+    else:
+        _prune_history(origin)
+
+    assert (await _answers_as_spawning(borrower, old, monkeypatch))[0] == "refused"
+    await poll_until_async(lambda: started.batch[0].returncode is not None, timeout_s=10)
+
+
+async def test_alternates_git_wouldnt_follow_use_the_spawning_path(
+    tmp_path: Path, started: Started
+) -> None:
+    root = tmp_path / "repo"
+    request = _one_blob_repository(root)
+    alternates = root / ".git" / "objects" / "info" / "alternates"
+    for text in ('"/a quoted name"\n', "#" * (64 * 1024 + 1)):
+        alternates.write_text(text)
+        assert (await _answer(root, request))[-1] == b"a\n"
+        assert not started.batch
+
+    # Six alternates deep, one past the five Git follows.
+    chain = [tmp_path / f"alternate{index}" for index in range(6)]
+    for directory in chain:
+        (directory / "pack").mkdir(parents=True)
+    alternates.write_text(f"{chain[0]}\n")
+    for directory, following in itertools.pairwise(chain):
+        (directory / "info").mkdir()
+        (directory / "info" / "alternates").write_text(f"{following}\n")
+    assert (await _answer(root, request))[-1] == b"a\n"
+    assert not started.batch
+
+    (chain[-2] / "info" / "alternates").unlink()  # five deep: followed
+    assert (await _answer(root, request))[-1] == b"a\n"
+    assert started.batch
 
 
 async def test_git_version_is_read_once_and_only_at_the_first_read(

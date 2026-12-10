@@ -9,6 +9,10 @@ else, including a well-formed answer naming another object, kills the process an
 read to the caller's spawning path, which classifies refusals as it always has. A process
 that keeps failing sends its repository to that path for a while.
 
+A process keeps the packs it opened even once they're deleted, so it serves a repository only
+while the object store it started with is unchanged: the same packs, multi-pack index and
+alternates, checked after each reply. Loose objects are opened afresh for each read.
+
 At most :data:`PER_REPOSITORY` processes serve one repository and :data:`PER_HOST` the host.
 A process is closed after :data:`IDLE_S` idle and retired after :data:`LIFETIME_S` or
 :data:`LIFETIME_READS`. Nothing runs, and Git's version isn't read, before the first read.
@@ -52,6 +56,10 @@ BATCH_COMMAND_VERSION = (2, 36)
 _CONFIGURATION = ("core.deltaBaseCacheLimit=16m", "core.packedGitLimit=256m")
 # `<object> <type> <size>`, as `info` and `contents` answer for an object that exists.
 _HEADER = re.compile(rb"([0-9a-f]{40}|[0-9a-f]{64}) ([a-z]+) (0|[1-9][0-9]{0,15})\n")
+# Alternates followed at most this deep, from files up to this size; past either, a read
+# uses the spawning path.
+_ALTERNATES_DEPTH = 5
+_ALTERNATES_BYTES = 64 * 1024
 
 # Tests replace these: the clock the timers and the guard read, and how a process starts.
 clock: Callable[[], float] = time.monotonic
@@ -75,13 +83,21 @@ class _Broken(Exception):
 
 
 @dataclasses.dataclass(frozen=True)
+class _ObjectDirectory:
+    """What a process reads objects from in one objects directory, besides loose objects."""
+
+    path: Path
+    # The packs, pack indexes and multi-pack index; a pack's name is its contents' checksum.
+    packs: frozenset[str]
+
+
+@dataclasses.dataclass(frozen=True)
 class _Key:
-    """A repository's identity: its directories, and its objects directory on disk."""
+    """A repository's identity, and the object store a process for it started with."""
 
     git_directory: Path
     common_directory: Path
-    objects_device: int
-    objects_inode: int
+    object_store: tuple[_ObjectDirectory, ...]
 
     @property
     def place(self) -> tuple[Path, Path]:
@@ -199,6 +215,15 @@ class _Registry:
         # Reads waiting for a process to come free, woken whenever one does or closes.
         self.waiters: set[asyncio.Future[None]] = set()
         self._closing: set[asyncio.Task[None]] = set()
+        # Each repository's last store check, which picks a running process for its next read.
+        self.checked: collections.OrderedDict[tuple[Path, Path], _Key] = collections.OrderedDict()
+
+    def remember(self, place: tuple[Path, Path], key: _Key | None) -> None:
+        self.checked.pop(place, None)
+        if key is not None:
+            self.checked[place] = key
+            while len(self.checked) > GUARD_ENTRIES:
+                self.checked.popitem(last=False)
 
     def all(self) -> list[_BatchProcess]:
         return [process for group in self.processes.values() for process in group]
@@ -288,17 +313,61 @@ async def _supported(deadline: Deadline) -> bool:
     return _batch_command
 
 
-def _key(repository: GitRepository) -> _Key | None:
+def _object_directory(path: Path) -> tuple[_ObjectDirectory, list[Path]] | None:
+    """``path``'s packs, and the alternates it names; ``None`` if it can't be read."""
     try:
-        objects = os.stat(repository.common_directory / "objects")
+        with os.scandir(path / "pack") as entries:
+            packs = frozenset(
+                entry.name
+                for entry in entries
+                if entry.name.endswith((".pack", ".idx")) or entry.name == "multi-pack-index"
+            )
     except OSError:
         return None
-    return _Key(
-        repository.git_directory,
-        repository.common_directory,
-        objects.st_dev,
-        objects.st_ino,
-    )
+    try:
+        with open(path / "info" / "alternates", "rb") as file:
+            alternates: bytes | None = file.read(_ALTERNATES_BYTES + 1)
+    except FileNotFoundError:
+        alternates = None
+    except OSError:
+        return None
+    named: list[Path] = []
+    if alternates is not None:
+        if len(alternates) > _ALTERNATES_BYTES:
+            return None
+        for line in alternates.decode("utf-8", "surrogateescape").split("\n"):
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith('"'):
+                return None  # a quoted name: left to the spawning path rather than unquoted here
+            named.append(path / line)  # an absolute name replaces ``path``
+    return _ObjectDirectory(path, packs), named
+
+
+def _key(repository: GitRepository) -> _Key | None:
+    """The repository's identity and object store, or ``None`` for the spawning path.
+
+    Reads the file system, so it runs in a thread.
+    """
+    store: list[_ObjectDirectory] = []
+    seen: set[Path] = set()
+    level = [repository.common_directory / "objects"]
+    for _depth in range(_ALTERNATES_DEPTH + 1):
+        following: list[Path] = []
+        for path in level:
+            path = Path(os.path.normpath(path))
+            if path in seen:
+                continue
+            seen.add(path)
+            found = _object_directory(path)
+            if found is None:
+                return None
+            store.append(found[0])
+            following += found[1]
+        level = following
+    if level:
+        return None  # alternates deeper than Git follows
+    return _Key(repository.git_directory, repository.common_directory, tuple(store))
 
 
 def _argv(repository: GitRepository) -> list[str]:
@@ -415,14 +484,29 @@ async def read_blob(
         return None
     if not await _supported(deadline):
         return None
-    key = _key(repository)
     registry = _registry()
-    if key is None or registry.falls_back(key.place):
+    place = (repository.git_directory, repository.common_directory)
+    if registry.falls_back(place):
         return None
+    # A running process's store is checked after its reply; one about to start gets a fresh check.
+    key = registry.checked.get(place) if registry.processes.get(place) else None
+    if key is None:
+        key = await asyncio.to_thread(_key, repository)
+        registry.remember(place, key)
+        if key is None:
+            return None
     for attempt in range(2):
         process = await _acquire(repository, key, deadline)
         try:
-            return await process.read(commit, top_path, object_name, limit, deadline)
+            read = await process.read(commit, top_path, object_name, limit, deadline)
+            # Checked after the reply, against the store the process started with: an answer
+            # from a pack deleted since then, or an alternate dropped, isn't used.
+            now = await asyncio.to_thread(_key, repository)
+            registry.remember(place, now)
+            if now != process.key:
+                registry.discard(process)
+                return None
+            return read
         except _Broken as broken:
             registry.discard(process)
             if not broken.crashed:
