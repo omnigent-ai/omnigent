@@ -1665,16 +1665,30 @@ def create_runner_app(
 
     async def _resolve_session_claude_launch_config(
         session_id: str,
-        spec: AgentSpec | None = None,
     ) -> ClaudeNativeUcodeConfig | None:
         if session_id in _session_claude_launch_configs:
             return _session_claude_launch_configs[session_id]
+        return await asyncio.shield(_start_session_claude_launch_config(session_id))
+
+    def _start_session_claude_launch_config(
+        session_id: str, spec: AgentSpec | None = None
+    ) -> asyncio.Task[Any]:
+        """
+        Start a session's single-flight launch-config resolution, or join the running one.
+
+        The task is registered before this returns, so an agent-cache reset always
+        finds, and cancels, a resolution it retires.
+
+        :param session_id: Session whose launch config to resolve.
+        :param spec: The agent spec session init just resolved, before it is cached.
+            ``None`` reads the session's spec.
+        :returns: The resolution task.
+        """
         task = _session_claude_launch_config_tasks.get(session_id)
         if task is None:
             from omnigent.harnesses.claude_native.main import resolve_native_claude_config
 
-            async def _load() -> ClaudeNativeUcodeConfig | None:
-                # Session init passes the spec it just resolved, before it is cached.
+            async def _load() -> Any:
                 resolved = spec
                 if resolved is None:
                     resolved = await _resolve_session_agent_spec(session_id)
@@ -1685,38 +1699,32 @@ def create_runner_app(
             task = asyncio.create_task(_load())
             _session_claude_launch_config_tasks[session_id] = task
 
-            def _forget_completed(
-                completed: asyncio.Task[ClaudeNativeUcodeConfig | None],
-                sid: str = session_id,
-            ) -> None:
+            def _forget_completed(completed: asyncio.Task[Any], sid: str = session_id) -> None:
                 if _session_claude_launch_config_tasks.get(sid) is completed:
                     _session_claude_launch_config_tasks.pop(sid, None)
 
             task.add_done_callback(_forget_completed)
-        return await asyncio.shield(task)
+        return task
 
-    def _prefetch_session_claude_launch_config(session_id: str, spec: AgentSpec) -> None:
+    def _prefetch_session_claude_launch_config(
+        session_id: str, spec: AgentSpec, generation: int
+    ) -> None:
         """
-        Start resolving a claude-native session's launch config while init continues.
+        Start launch-config resolution during init.
 
-        The resolution can query the provider over the network, and the terminal
-        launch waits for it before starting tmux. Starting it here overlaps it with
-        the rest of init; the launch then joins the same single-flight task, so the
-        calls and their result are unchanged.
+        The resolution can be a live provider lookup, and the terminal launch waits for
+        it before starting tmux; started here, it overlaps the rest of init. Consumers
+        share the in-flight work, and a failed prefetch is retried by the next consumer.
+        An init that ends up reusing or skipping a terminal still pays the lookup. A spec
+        an agent-cache reset already retired (a changed *generation*) starts nothing.
         """
-        if (
-            session_id in _session_claude_launch_configs
-            or session_id in _session_claude_launch_config_tasks
+        if session_id in _session_claude_launch_configs or not (
+            _session_cache_generation_is_current(session_id, generation)
         ):
             return
-        prefetch = asyncio.create_task(
-            _resolve_session_claude_launch_config(session_id, spec),
-            name=f"claude-launch-config-prefetch:{session_id}",
-        )
-        prefetch.add_done_callback(_background_tasks.discard)
-        # Nothing awaits this task: a failure resurfaces when the launch resolves again.
-        prefetch.add_done_callback(lambda done: done.cancelled() or done.exception())
-        _background_tasks.add(prefetch)
+        task = _start_session_claude_launch_config(session_id, spec)
+        # Nothing awaits this task yet: a failure resurfaces when the launch resolves again.
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
 
     def _drop_session_claude_launch_config(session_id: str) -> None:
         _session_claude_launch_configs.pop(session_id, None)
@@ -3523,7 +3531,7 @@ def create_runner_app(
                 return _agent_start_policy_failure(exc)
             spec_entry = _rewrap_like(spec_entry, spec, _resolved_spec_workdir(spec_entry))
             if harness_name == "claude-native":
-                _prefetch_session_claude_launch_config(session_id, spec)
+                _prefetch_session_claude_launch_config(session_id, spec, spec_cache_generation)
             await _ensure_session_subagent_router(
                 session_id,
                 harness_name,

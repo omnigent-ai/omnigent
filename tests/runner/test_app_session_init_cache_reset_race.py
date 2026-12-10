@@ -861,3 +861,115 @@ async def test_session_init_fences_reset_during_harness_spawn() -> None:
         f"(resolver consulted {resolver_calls} time(s), expected 2)"
     )
     assert "marker-v2" in names, f"post-reset spec not served; skills = {sorted(names)}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset_during", ["spec-resolution", "provider-lookup"])
+async def test_session_init_does_not_reinstate_claude_launch_config_superseded_by_reset(
+    reset_during: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reset during claude-native init also wins over the launch config init resolves early.
+
+    Init starts the session's launch-config resolution as soon as it has the agent spec.
+    A reset can land before that start, while init still resolves the spec, or during the
+    provider lookup itself, before the launch asks for the config. Either way, the terminal
+    launch must get the config resolved from the post-reset spec.
+    """
+    import threading
+    from types import SimpleNamespace
+
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.terminals import TerminalRegistry
+
+    session_id = "cachelaunch_2d7c1e5b9a8f4c3e6b0d1a2f3e4c5b6a"
+    resolver_paused = asyncio.Event()
+    release_resolver = asyncio.Event()
+    lookup_paused = threading.Event()
+    release_lookup = threading.Event()
+    launch_may_resolve = asyncio.Event()
+    resolver_calls = 0
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        nonlocal resolver_calls
+        del agent_id, session_id
+        resolver_calls += 1
+        version = "v1" if resolver_calls == 1 else "v2"
+        if version == "v1" and reset_during == "spec-resolution":
+            resolver_paused.set()
+            await release_resolver.wait()
+        spec = _spec(version)
+        spec.executor.config["harness"] = "claude-native"
+        return spec
+
+    def _resolve_launch_config(*, spec: AgentSpec | None, refresh_models: bool = True) -> Any:
+        del refresh_models
+        assert spec is not None
+        if reset_during == "provider-lookup" and spec.name.endswith("v1"):
+            lookup_paused.set()
+            release_lookup.wait(timeout=30)
+        return SimpleNamespace(resolved_from=spec.name)
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.resolve_native_claude_config",
+        _resolve_launch_config,
+    )
+    launched: list[Any] = []
+    launch_waiting = asyncio.Event()
+
+    async def _launch(ctx: Any) -> SessionResourceView:
+        launch_waiting.set()
+        await launch_may_resolve.wait()
+        launched.append(await ctx.resolve_launch_config())
+        return SessionResourceView(
+            id="terminal_claude_main",
+            type="terminal",
+            session_id=ctx.session_id,
+            name="claude:main",
+        )
+
+    monkeypatch.setattr("omnigent.runner.native._launch_claude", _launch)
+
+    class _SpawnYieldsProcessManager(_FakeProcessManager):
+        """A harness spawn that yields to the loop, as a real one does."""
+
+        async def get_client(
+            self, conversation_id: str, harness: str, env: Any = None
+        ) -> _ScriptedHarnessClient:
+            await asyncio.sleep(0)
+            return await super().get_client(conversation_id, harness, env)
+
+    app = create_runner_app(
+        process_manager=_SpawnYieldsProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=_SwitchableSnapshotServerClient(session_id, _AGENT_ID),  # type: ignore[arg-type]
+        terminal_registry=TerminalRegistry(),
+    )
+
+    async with _runner_client(app) as client:
+        init_task = asyncio.create_task(
+            client.post("/v1/sessions", json={"session_id": session_id, "agent_id": _AGENT_ID})
+        )
+        if reset_during == "spec-resolution":
+            await asyncio.wait_for(resolver_paused.wait(), timeout=10)
+        else:
+            # The reset lands while init's early lookup is in flight; without one, while
+            # the launch waits to ask for its config.
+            async def _lookup_or_launch_waiting() -> None:
+                while not (lookup_paused.is_set() or launch_waiting.is_set()):
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(_lookup_or_launch_waiting(), timeout=10)
+        reset_resp = await client.post(
+            f"/v1/sessions/{session_id}/agent-cache/reset", json={"agent_id": _AGENT_ID}
+        )
+        assert reset_resp.status_code == 200
+        assert reset_resp.json()["reset"] is True
+        release_resolver.set()
+        release_lookup.set()
+        launch_may_resolve.set()
+        init_resp = await asyncio.wait_for(init_task, timeout=30)
+
+    assert init_resp.status_code == 201, init_resp.text
+    assert [config.resolved_from for config in launched] == ["cache-reset-race-v2"], (
+        "the claude launch got a launch config resolved from the spec the reset retired"
+    )

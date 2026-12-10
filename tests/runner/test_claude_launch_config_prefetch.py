@@ -65,8 +65,12 @@ async def test_claude_native_init_starts_the_launch_config_resolution_before_the
         while not resolving.is_set() and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
         seen["resolving_before_launch_asked"] = resolving.is_set()
+        consumer = asyncio.ensure_future(ctx.resolve_launch_config())
+        await asyncio.sleep(0)
+        # Still blocked in the lookup: the launch joined the in-flight resolution.
+        seen["joined_in_flight"] = not consumer.done()
         release.set()
-        seen["config"] = await ctx.resolve_launch_config()
+        seen["config"] = await consumer
         return SessionResourceView(
             id="terminal_claude_main",
             type="terminal",
@@ -91,5 +95,6 @@ async def test_claude_native_init_starts_the_launch_config_resolution_before_the
     assert seen["resolving_before_launch_asked"], (
         "the claude launch had to start its own launch-config resolution"
     )
+    assert seen["joined_in_flight"]
     assert seen["config"] is resolved
     assert resolutions == [spec]

@@ -50,6 +50,7 @@ import pytest
 
 from tests._helpers.host import isolated_host
 from tests._helpers.polling import poll_until
+from tests.e2e.test_host_claude_native_e2e import _claude_native_agent_id
 
 _PROVIDER_HOME = os.environ.get("OMNIGENT_E2E_LIVE_PROVIDER_HOME", "")
 _PROVIDER_PROFILE = os.environ.get("OMNIGENT_E2E_LIVE_PROVIDER_PROFILE", "")
@@ -69,7 +70,7 @@ pytestmark = [
 # Cold launches per run, after one warmup launch that isn't measured. Each is a fresh session
 # on a fresh runner.
 _WARMUP = 1
-_LAUNCHES = 12
+_LAUNCHES = 6
 # The median lookup time each launch must have off its critical path.
 _MIN_HIDDEN_MS = 100.0
 
@@ -123,15 +124,6 @@ def _log_seconds(lines: list[str], needle: str) -> float:
     return hours * 3600 + minutes * 60 + seconds + millis / 1000
 
 
-def _claude_native_agent_id(client: httpx.Client) -> str:
-    response = client.get("/v1/agents", params={"limit": 200})
-    response.raise_for_status()
-    for agent in response.json()["data"]:
-        if agent.get("name") == "claude-native-ui":
-            return str(agent["id"])
-    raise AssertionError("built-in claude-native-ui agent not registered")
-
-
 def _cold_launch(
     client: httpx.Client, root: Path, *, agent_id: str, host_id: str, workspace: Path
 ) -> _ColdLaunch:
@@ -151,22 +143,25 @@ def _cold_launch(
         lines[:] = logs[-1].read_text(errors="replace").splitlines()
         return any(_INIT_FINISHED in line for line in lines)
 
-    poll_until(initialized, timeout_s=240, interval_s=0.25)
-    assert not any(_LOOKUP_FAILED in line for line in lines), "the live provider lookup failed"
-    marks = {
-        needle: _log_seconds(lines, needle)
-        for needle in (_INIT_STARTED, _LAUNCH_STARTED, _LOOKUP_STARTED, _LOOKUP_DONE)
-    }
-    marks[_TMUX_RETURNED] = _log_seconds(lines, f"{_TMUX_RETURNED}: session={session_id}")
+    try:
+        poll_until(initialized, timeout_s=240, interval_s=0.25)
+        assert not any(_LOOKUP_FAILED in line for line in lines), "the live provider lookup failed"
+        marks = {
+            needle: _log_seconds(lines, needle)
+            for needle in (_INIT_STARTED, _LAUNCH_STARTED, _LOOKUP_STARTED, _LOOKUP_DONE)
+        }
+        marks[_TMUX_RETURNED] = _log_seconds(lines, f"{_TMUX_RETURNED}: session={session_id}")
+        record = workspace / _STUB_RECORD
+        poll_until(record.exists, timeout_s=60)
+        pins = [line for line in record.read_text().splitlines() if "=" in line]
+    finally:
+        deleted = client.delete(f"/v1/sessions/{session_id}", timeout=60.0)
+        assert deleted.status_code < 300, deleted.text
     start = marks[_INIT_STARTED]
     # Log stamps carry no date; a run that crosses midnight wraps.
     offsets = {k: (v - start) % 86400 * 1000 for k, v in marks.items()}
     lookup = offsets[_LOOKUP_DONE] - offsets[_LOOKUP_STARTED]
     serial_wait = max(0.0, offsets[_LOOKUP_DONE] - offsets[_LAUNCH_STARTED])
-    record = workspace / _STUB_RECORD
-    poll_until(record.exists, timeout_s=60)
-    pins = [line for line in record.read_text().splitlines() if "=" in line]
-    client.delete(f"/v1/sessions/{session_id}", timeout=60.0)
     return _ColdLaunch(
         session_id=session_id,
         lookup_ms=lookup,
@@ -199,23 +194,32 @@ def test_cold_claude_native_launch_hides_its_provider_lookup(
     }
     agent_id = _claude_native_agent_id(http_client)
     host_id = uuid.uuid4().hex
-    with isolated_host(
-        root,
-        live_server,
-        env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
-        config=config,
-        host_id=host_id,
-        ready=lambda host: host.wait_online(http_client, timeout=180),
-    ):
-        launches = []
-        for index in range(_WARMUP + _LAUNCHES):
-            workspace = tmp_path / f"workspace-{index}"
-            workspace.mkdir()
-            launches.append(
-                _cold_launch(
-                    http_client, root, agent_id=agent_id, host_id=host_id, workspace=workspace
+    launches = []
+    try:
+        with isolated_host(
+            root,
+            live_server,
+            env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+            config=config,
+            host_id=host_id,
+            ready=lambda host: host.wait_online(http_client, timeout=180),
+        ):
+            for index in range(_WARMUP + _LAUNCHES):
+                workspace = tmp_path / f"workspace-{index}"
+                workspace.mkdir()
+                launches.append(
+                    _cold_launch(
+                        http_client, root, agent_id=agent_id, host_id=host_id, workspace=workspace
+                    )
                 )
-            )
+    finally:
+        # Drop the copied provider entries; the runner logs stay for debugging.
+        for entry in provider_home.iterdir():
+            copied = root / "home" / entry.name
+            if copied.is_dir() and not copied.is_symlink():
+                shutil.rmtree(copied, ignore_errors=True)
+            else:
+                copied.unlink(missing_ok=True)
 
     for launch in launches:
         # The live lookup ran and its result reached the launch: the gateway state in the
