@@ -1813,6 +1813,8 @@ ${SPACE_KIT_HELPERS}
     // A newer revision means the session published a look; Omnigent loads it in a moment.
     if (snapshot.status === 'stale' && snapshot.error && snapshot.error.code === 'REVISION_CHANGED') notice('Loading the new look…');
     else if (snapshot.status === 'stale' && snapshot.error) notice('Could not load your work: ' + message(snapshot.error), 'error');
+    // A failed first read says nothing about the records, so the page keeps waiting for one.
+    if (!radarLoaded && snapshot.status !== 'live' && !(snapshot.items || []).length) return;
     var current = (snapshot.items || []).filter(function (doc) { return doc.id === 'current'; })[0] || null;
     var key = stamp(current ? [current] : []);
     if (radarLoaded && key === seen.radar) return;

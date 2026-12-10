@@ -170,6 +170,12 @@ function startStory({
   const emit = (name: string, items: Doc[], nextCursor: string | null = null) =>
     listeners[name]?.({ status: "live", items, nextCursor } as never);
   const emitActions = (items: unknown[], status = "live") => actionListener?.({ status, items });
+  const emitFailure = (name: string) =>
+    listeners[name]?.({
+      status: "stale",
+      items: [],
+      error: { code: "UNAVAILABLE", message: "The server is unreachable." },
+    } as never);
   /** Loads the page with these records, as the first polls answer. */
   const load = ({ ideas = null, story = null, series = {}, layout = null }: Records = {}) => {
     emit("ideas", ideas ? [{ id: "current", version: "v1", value: ideas }] : []);
@@ -183,6 +189,7 @@ function startStory({
   return {
     emit,
     emitActions,
+    emitFailure,
     load,
     pages,
     failing,
@@ -195,6 +202,12 @@ function startStory({
 }
 
 const byId = (elementId: string) => document.getElementById(elementId) as HTMLElement;
+
+/** Lets the page draw what it queued: it renders on the next animation frame or timer. */
+const afterRender = () =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 50);
+  });
 
 /** jsdom does no layout: gives one element the width the page would measure for it. */
 function measureAs(element: HTMLElement | null, width: number) {
@@ -391,6 +404,56 @@ describe("data story template", () => {
     expect(byId("window-label").hidden).toBe(true);
     expect(document.body.textContent).not.toContain("Other stories");
     expect(byId("refresh").hidden).toBe(false);
+  });
+
+  it("shows none of the ways to pick a story while a built story loads", async () => {
+    const { emit, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    const builderHidden = () => {
+      expect(byId("window-label").hidden).toBe(true);
+      expect(byId("guide").hidden).toBe(true);
+      expect(byId("empty").hidden).toBe(true);
+    };
+    await afterRender();
+    builderHidden();
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("title").textContent).toBe(STORY.title));
+    builderHidden();
+    emit("ideas", []);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    builderHidden();
+  });
+
+  it("keeps the ideas, picker and guide hidden when the ideas arrive before the built story", async () => {
+    const { emit, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("ideas", [{ id: "current", version: "v1", value: IDEAS }]);
+    await afterRender();
+    expect(byId("ideas").hidden).toBe(true);
+    expect(byId("find").hidden).toBe(true);
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    expect(byId("ideas").hidden).toBe(true);
+  });
+
+  it("keeps the ways to pick a story hidden when the first story read fails", async () => {
+    const { emit, emitFailure, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("ideas", []);
+    emitFailure("story");
+    await waitFor(() => expect(byId("notice").getAttribute("data-kind")).toBe("error"));
+    await afterRender();
+    expect(byId("empty").hidden).toBe(true);
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    expect(byId("loading").hidden).toBe(false);
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("empty").hidden).toBe(true);
   });
 
   it("shows a build's stages, then that it is designing once the story is written", async () => {
