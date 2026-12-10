@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -78,6 +82,34 @@ def test_every_lookalike_tag_a_person_types_is_defused(forged: str) -> None:
 def test_unrelated_angle_brackets_are_left_alone() -> None:
     content = [{"type": "input_text", "text": "a < b and <project_mandate> stays"}]
     assert neutralize_person_text(content) == content
+
+
+@pytest.mark.parametrize("seen", ["", "0123"], ids=["empty", "partial"])
+def test_a_key_file_still_being_written_never_gives_the_empty_key_nonce(
+    tmp_path: Path, seen: str
+) -> None:
+    # What a process starting at the same moment could read while another wrote the key.
+    (tmp_path / "project-instructions.key").write_text(seen, encoding="ascii")
+    nonce = session_nonce("session-a", tmp_path)
+    assert nonce != hmac.new(b"", b"session-a", hashlib.sha256).hexdigest()[:32]
+    assert len(bytes.fromhex((tmp_path / "project-instructions.key").read_text())) == 32
+    assert session_nonce("session-a", tmp_path) == nonce
+
+
+def test_sessions_starting_together_on_a_fresh_data_dir_agree_on_one_key(tmp_path: Path) -> None:
+    for attempt in range(20):
+        data_dir = tmp_path / str(attempt)
+        start = threading.Barrier(12)
+
+        def nonce(data_dir: Path = data_dir, start: threading.Barrier = start) -> str:
+            start.wait()
+            return session_nonce("session-a", data_dir)
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            nonces = set(pool.map(lambda _: nonce(), range(12)))
+        assert len(nonces) == 1
+        assert len(bytes.fromhex((data_dir / "project-instructions.key").read_text())) == 32
+        assert not [path for path in data_dir.iterdir() if path.name.startswith(".")]
 
 
 def test_the_nonce_is_per_session_and_stable_across_restarts(tmp_path: Path) -> None:

@@ -19,11 +19,13 @@ restarted runner derives the same one its running sessions were launched with.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import os
 import re
 import secrets
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
 _TAG = "omnigent-project-instructions"
 _CLOSE = f"</{_TAG}>"
 _KEY_FILE = "project-instructions.key"
+_KEY_BYTES = 32
 # Invisible characters a lookalike tag could hide between its letters.
 _INVISIBLE = "[­᠎​-‏‪-‮⁠-⁤﻿]*"
 
@@ -54,22 +57,41 @@ _LEADING_OMNIGENT_BLOCK = re.compile(
 )
 
 
+def _read_key(path: Path) -> bytes | None:
+    """The key at *path*, or ``None`` when it's missing or not a whole key."""
+    try:
+        key = bytes.fromhex(path.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+    return key if len(key) == _KEY_BYTES else None
+
+
 def _secret(data_dir: Path) -> bytes:
     path = data_dir / _KEY_FILE
-    try:
-        return bytes.fromhex(path.read_text(encoding="ascii").strip())
-    except (OSError, ValueError):
-        pass
+    key = _read_key(path)
+    if key is not None:
+        return key
     data_dir.mkdir(parents=True, exist_ok=True)
-    key = secrets.token_hex(32)
+    # Publish the key whole: write a private temp file, then link it into place, so
+    # a process starting at the same moment never reads a missing or partial key.
+    descriptor, temp_name = tempfile.mkstemp(dir=data_dir, prefix=f".{_KEY_FILE}.")
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        # Another process created it first; use theirs.
-        return bytes.fromhex(path.read_text(encoding="ascii").strip())
-    with os.fdopen(descriptor, "w", encoding="ascii") as handle:
-        handle.write(key)
-    return bytes.fromhex(key)
+        with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+            handle.write(secrets.token_hex(_KEY_BYTES))
+        try:
+            os.link(temp_name, path)
+        except FileExistsError:
+            # Another process published first; use theirs, unless the file is damaged.
+            if (key := _read_key(path)) is not None:
+                return key
+            os.replace(temp_name, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp_name)
+    key = _read_key(path)
+    if key is None:
+        raise OSError(f"could not keep a project-instructions key at {path}")
+    return key
 
 
 def session_nonce(session_id: str, data_dir: Path | None = None) -> str:
