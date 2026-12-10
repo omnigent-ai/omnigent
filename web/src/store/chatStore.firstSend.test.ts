@@ -307,6 +307,41 @@ describe("chatStore — send (first-send ordering)", () => {
     expect(eventBodies.map(textOf)).toEqual(["first", "second"]);
   });
 
+  it("keeps a new chat's second message behind its rate-limited first", async () => {
+    // Both sends start before the new chat's session exists, so neither knows its id yet.
+    const eventBodies: string[] = [];
+    seedSession("conv_new");
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_new/events" && init?.method === "POST") {
+        eventBodies.push(init.body as string);
+        if (eventBodies.length === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+              { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "1" } },
+            ),
+          );
+        }
+        return mockResponse({ queued: true, item_id: "ci_mock" });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const textOf = (body: string): string =>
+      (JSON.parse(body).data.content[0] as { text: string }).text;
+
+    await Promise.all([
+      useChatStore.getState().send("first", "agent_xyz"),
+      useChatStore.getState().send("second", "agent_xyz"),
+    ]);
+
+    expect(eventBodies.map(textOf)).toEqual(["first"]);
+    expect(useChatStore.getState().queuedMessages.map((m) => [m.text, m.conversationId])).toEqual([
+      ["first", "conv_new"],
+      ["second", "conv_new"],
+    ]);
+  });
+
   it("keeps three sends ordered across a new chat's id publication", async () => {
     // The chain has to migrate as ONE unit, carrying its already-queued
     // followers. Send 2 queues under the new-session key (before the id exists);

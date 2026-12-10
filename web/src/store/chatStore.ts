@@ -3342,17 +3342,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       await waitForPrior();
       opts?.signal?.throwIfAborted();
       if (initialDraft && !initialSendPending()) return;
-      // An earlier send refused for a rate limit while this one waited: wait behind it.
-      if (
-        !opts?.external &&
-        rateLimitHoldsQueue(
-          get().queuedMessages,
-          submitConversationId,
-          opts?.rateLimitRetries?.order,
-        )
-      ) {
-        throw new QueueHeldError();
-      }
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
       // before the new id is published — a send issued during the bind would
       // otherwise resolve that id, find an empty chain, and overtake this POST.
@@ -3365,6 +3354,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         text,
       );
       postedSessionId = sessionId;
+      // An earlier send to this session (the one a new chat just created included) was
+      // refused for a rate limit while this one waited its turn: wait behind it.
+      if (
+        !opts?.external &&
+        rateLimitHoldsQueue(get().queuedMessages, sessionId, opts?.rateLimitRetries?.order)
+      ) {
+        throw new QueueHeldError();
+      }
       // Until this send settles, the server may hold the message without persisting
       // it, so keep its text where a reload can find it (see `unsentSendToRestore`).
       // Only once identity names the sender: unlike `getCurrentAuthorId`, this id
