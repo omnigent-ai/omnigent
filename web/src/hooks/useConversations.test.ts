@@ -3345,6 +3345,42 @@ describe("useBulkArchiveConversations", () => {
     });
   });
 
+  it("still archives the rest of a large batch whose first eight archives fail", async () => {
+    const failing = new Set([
+      "conv_0",
+      "conv_1",
+      "conv_2",
+      "conv_3",
+      "conv_4",
+      "conv_5",
+      "conv_6",
+      "conv_7",
+      "conv_15",
+    ]);
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const id = url.split("/").pop()!.split("?")[0]!;
+      if (init?.method === "PATCH" && failing.has(id)) {
+        return mockResponse({}, { ok: false, status: 500 });
+      }
+      return mockResponse({ id, object: "conversation", created_at: 0, updated_at: 1 });
+    });
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+
+    const { rendered } = renderBulkArchiveHook();
+    rendered.result.current.mutate({ ids, archived: true });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    const patched = (fetchMock.mock.calls as [string, RequestInit | undefined][])
+      .filter(([, init]) => init?.method === "PATCH")
+      .map(([url]) => url.split("/").pop()!.split("?")[0]);
+    expect([...patched].sort()).toEqual([...ids].sort());
+    expect(rendered.result.current.error).toMatchObject({
+      message: "Failed to archive 9 of 20 conversations",
+      failed: ids.filter((id) => failing.has(id)),
+      total: 20,
+    });
+  });
+
   it("keeps successful archives and reverts only failed ids on partial failure", async () => {
     // conv_a archives OK; conv_b fails.
     fetchMock.mockImplementation((url: string) =>
@@ -5625,6 +5661,55 @@ describe("useDeleteProject", () => {
     expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe("PATCH");
     expect(fetchMock.mock.calls[2][0]).toBe("/v1/projects/p_1");
     expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe("DELETE");
+  });
+
+  it("settles a large partly failing delete member by member, families through their representative", async () => {
+    const singles = Array.from({ length: 9 }, (_, index) => ({ id: `s${index}` }));
+    const failed = { id: "f_rep", representative_id: "r1", pinned: false };
+    const kept = { id: "k_rep", representative_id: "r2", pinned: false };
+    const members = [
+      ...singles.slice(0, 8),
+      { id: "p1a", family: failed },
+      { id: "r1", family: failed },
+      { id: "p1b", family: failed },
+      { id: "r2", family: kept },
+      { id: "p2a", family: kept },
+      singles[8]!,
+    ];
+    const failing = new Set(["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "r1"]);
+    const patched: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        const id = url.split("/").pop()!.split("?")[0]!;
+        patched.push(id);
+        return failing.has(id) ? mockResponse({}, { ok: false, status: 500 }) : archivedConv(id);
+      }
+      if (init?.method === "DELETE") return mockResponse({ deleted: true });
+      return mockResponse({ data: members, has_more: false });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    // A failed representative's peers are never archived; everyone else is, once.
+    expect([...patched].sort()).toEqual(
+      members
+        .map((member) => member.id)
+        .filter((id) => id !== "p1a" && id !== "p1b")
+        .sort(),
+    );
+    expect(patched.indexOf("p2a")).toBeGreaterThan(patched.indexOf("r2"));
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    expect(result.current.error).toMatchObject({
+      message: "Failed to archive and unfile 11 of 14 conversations",
+      failed: ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "p1a", "r1", "p1b"],
+      succeeded: ["r2", "p2a", "s8"],
+      total: 14,
+    });
   });
 
   it("throws with succeeded/failed split when some archives fail", async () => {
