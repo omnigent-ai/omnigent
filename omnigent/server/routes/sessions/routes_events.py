@@ -1140,7 +1140,7 @@ def register_events_routes(
         [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
     ]
     | None = None,
-    register_role_session_stop: Callable[[Callable[[Request, str], Awaitable[None]]], None]
+    register_role_session_stop: Callable[[Callable[[Request, str, str], Awaitable[None]]], None]
     | None = None,
 ) -> None:
     """Register the events, stream, and delete routes on router.
@@ -1190,9 +1190,10 @@ def register_events_routes(
         *,
         external_transcript: bool = False,
         label_keys: tuple[str, ...] | None = None,
+        acting_user_id: str | None = None,
     ) -> tuple[str | None, Any]:
         """Authorize event writes, reserving transcripts for owners and bound runners."""
-        user_id = (
+        user_id = acting_user_id or (
             request.user_id
             if isinstance(request, (_RunnerEventContext, StartupInputContext))
             else _get_user_id(request, auth_provider)
@@ -1550,6 +1551,7 @@ def register_events_routes(
         scope_checked: bool = False,
         manager_alias: bool = False,
         delta_authorization: tuple[str | None, Any] | None = None,
+        acting_user_id: str | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1662,6 +1664,7 @@ def register_events_routes(
                     _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
                 ),
                 label_keys=() if body.type in _STREAM_DELTA_EVENT_TYPES else None,
+                acting_user_id=acting_user_id,
             )
         if not scope_checked:
             await require_session_events(request, session_id, [body])
@@ -4523,22 +4526,23 @@ def register_events_routes(
     if register_startup_dispatch is not None:
         register_startup_dispatch(_post_event_impl)
 
+    if register_role_session_stop is not None:
+
+        async def stop_role_session(request: Request, session_id: str, user_id: str) -> None:
+            await _post_event_impl(
+                request,
+                session_id,
+                SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
+                acting_user_id=user_id,
+            )
+
+        register_role_session_stop(stop_role_session)
+
     # ── GET /sessions/{session_id}/stream ────────────────────────
 
     # Live-tail only. Clients reconnect via GET /v1/sessions/{id}
     # for snapshot, then open a new stream; events that fire
     # between are deduped client-side by item id (see API.md).
-    if register_role_session_stop is not None:
-
-        async def stop_role_session(request: Request, session_id: str) -> None:
-            await _post_event_impl(
-                request,
-                session_id,
-                SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
-            )
-
-        register_role_session_stop(stop_role_session)
-
     @router.get(
         "/sessions/{session_id}/stream",
         # response_model=None: returns StreamingResponse, not a model.

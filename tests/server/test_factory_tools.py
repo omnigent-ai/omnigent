@@ -93,6 +93,7 @@ async def _rpc(
         endpoint,
         headers={
             **HEADERS,
+            "X-Forwarded-Email": headers.get("X-Forwarded-Email", ALICE),
             "X-Omnigent-Session-Id": session_id,
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         },
@@ -773,6 +774,7 @@ async def test_the_identity_start_tool_works_like_its_route(
         "stale-prompt-state",
         "stale-index-prompt",
         "provider-retry",
+        "manager",
         "archive",
         "cancelled",
     ],
@@ -786,6 +788,7 @@ async def test_the_identity_start_tool_works_like_its_route(
         "stale-prompt-state",
         "stale-index-prompt",
         "provider-retry",
+        "manager-request-principal",
         "archive-failure",
         "cancelled-waiting-for-claim",
     ],
@@ -844,6 +847,18 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
     failed, started = await _call(client, lead, "identity_session", identity_id=identity_id)
     assert not failed and started["created"] is True, started
     source_id = started["session_id"]
+    if failure == "manager":
+        _share(db_uri, project_id, LEVEL_MANAGE)
+        # The runner owns its Lead session, but not the project or target session.
+        SqlAlchemyPermissionStore(db_uri).grant(BOB, lead_session_id, LEVEL_OWNER)
+        _as(db_uri, lead, BOB)
+        lead["X-Forwarded-Email"] = BOB
+        refused_stop = await client.post(
+            f"/v1/sessions/{source_id}/events",
+            headers={"X-Forwarded-Email": BOB},
+            json={"type": "stop_session", "data": {}},
+        )
+        assert refused_stop.status_code == 403, refused_stop.text
     bind_to_host(conversations, source_id, "/work/reviewer", "feature/review")
     conversations.replace_runner_id(source_id, _RUNNER_ID)
     monkeypatch.setitem(_session_status_cache, source_id, "running")
@@ -939,10 +954,10 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
             stop_entered = asyncio.Event()
             continue_stop = asyncio.Event()
 
-            async def blocking_stop(request: Any, session_id: str) -> None:
+            async def blocking_stop(request: Any, session_id: str, user_id: str) -> None:
                 stop_entered.set()
                 await continue_stop.wait()
-                await stop(request, session_id)
+                await stop(request, session_id, user_id)
 
             monkeypatch.setattr(app.state, "role_session_stop", blocking_stop)
             restart_task = asyncio.create_task(
@@ -1094,6 +1109,9 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
     }
     replacement = conversations.get_conversation(replacement_id)
     assert replacement is not None
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    assert permissions.get_permission_level(ALICE, replacement_id) == LEVEL_OWNER
+    assert permissions.get_permission_level(BOB, replacement_id) != LEVEL_OWNER
     assert active.active_session_id == replacement_id
     assert (replacement.host_id, replacement.workspace, replacement.git_branch) == (
         source.host_id,
@@ -1104,6 +1122,9 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
     assert message_texts(conversations, replacement_id) == ["Continue this review."]
     assert message_texts(conversations, source_id)[0] == "Continue this review."
     assert source.archived is (failure != "archive")
+    assert source.runner_id is None
+    assert replacement.runner_id == _RUNNER_ID
+    assert runner.superseded == [(source_id, replacement_id, "role_restart")]
     assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in source.labels
     stop_index = next(
         index

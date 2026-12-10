@@ -4510,10 +4510,11 @@ def register_core_routes(
         live_change: _LiveSettingsChange | None = None,
         *,
         suppress_recovery_turn: bool = False,
+        acting_user_id: str | None = None,
     ) -> SessionResponse:
         """Apply the PATCH that :func:`update_session` documents."""
         began = live_change.position() if live_change is not None else 0
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         if body.delete_worktree and body.archived is not True:
             raise OmnigentError(
                 "delete_worktree is only valid with archived=true",
@@ -5819,6 +5820,7 @@ def register_core_routes(
         validate_only: bool = False,
         copied_files: dict[str, str] | None = None,
         kept_title: str | None = None,
+        acting_user_id: str | None = None,
     ) -> SessionResponse | None:
         """Fork *source_id* as :func:`fork_session` documents.
 
@@ -5845,7 +5847,7 @@ def register_core_routes(
             place of ``body.title``, which a caller writes and is size-limited;
             ``""`` leaves the fork untitled.
         """
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, source_id, LEVEL_READ, permission_store, conversation_store
         )
@@ -7089,6 +7091,7 @@ def register_core_routes(
                     "copy_history": copy_history,
                     "continue_source": True,
                     "continuation_identity_id": identity_id,
+                    "acting_user_id": acting_user_id,
                 }
                 if prepare is not None:
                     # Refuse before the source's live client is freed, so a clear
@@ -7182,6 +7185,7 @@ def register_core_routes(
                                 # Copied history is context, even when its last item
                                 # looks like an interrupted turn to crash recovery.
                                 suppress_recovery_turn=True,
+                                acting_user_id=acting_user_id,
                             )
                         except Exception:
                             if runner_router.runner_is_online(source.runner_id):
@@ -7217,6 +7221,7 @@ def register_core_routes(
                                 source.id,
                                 UpdateSessionRequest(runner_id=""),
                                 include_usage=False,
+                                acting_user_id=acting_user_id,
                             )
                         except OmnigentError as exc:
                             # A source deleted meanwhile has nothing left to detach.
@@ -7324,7 +7329,7 @@ def register_core_routes(
                     "Restart isn't available without the in-process session lifecycle",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
-            await stop(request, source.id)
+            await stop(request, source.id, user_id)
 
         async def replace() -> tuple[str, bool]:
             claimed = False
