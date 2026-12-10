@@ -196,6 +196,31 @@ describe("authenticatedFetch rate-limited writes", () => {
       expect(sent).toEqual(["alpha", "beta", "alpha"]);
     });
 
+    it("drops a refused project icon change once a newer config write (removing it) lands", async () => {
+      // A project's config is replaced whole, so the removal sends a config without `icon`.
+      const sent: string[] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push(String(init?.body));
+        return Promise.resolve(
+          sent.length === 1
+            ? refused()
+            : new Response(JSON.stringify({ id: "p1", name: "P", config: {} }), { status: 200 }),
+        );
+      });
+      const { updateProjectConfig } = await import("./projectsApi");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      const iconChange = updateProjectConfig("p1", { icon: "rocket" }).catch(
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      await updateProjectConfig("p1", {});
+      await vi.runAllTimersAsync();
+
+      expect(isSupersededWrite(await iconChange)).toBe(true);
+      // The icon change is never sent again to bring the icon back.
+      expect(sent).toEqual(['{"config":{"icon":"rocket"}}', '{"config":{}}']);
+    });
+
     it("stops one whose last try was in flight when the newer one went out", async () => {
       // A's first retry is held in flight while B goes out, then refused too.
       const sent: [number, string][] = [];

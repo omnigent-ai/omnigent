@@ -152,6 +152,8 @@ export async function createProject(
 export async function renameProject(id: string, name: string): Promise<Project> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // A newer rename supersedes this one's rate-limited retry, which would undo it.
+    replaces: `project:${id}:name`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name }),
   });
@@ -167,6 +169,9 @@ export async function renameProject(id: string, name: string): Promise<Project> 
 export async function updateProjectConfig(id: string, config: ProjectConfig): Promise<Project> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // `config` is replaced whole, so any newer config write supersedes this one's
+    // rate-limited retry: removing the icon after changing it must not bring it back.
+    replaces: `project:${id}:config`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ config }),
   });
