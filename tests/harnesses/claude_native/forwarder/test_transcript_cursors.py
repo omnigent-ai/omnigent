@@ -1476,25 +1476,27 @@ def test_validated_transcript_state_preserves_seen_source_ids_on_stale_reset(
     assert str(transcript_path) not in caplog.text
 
 
+def _assistant_lines(indexes: range) -> str:
+    """Return one assistant transcript line per index, with uuid ``a-<index>``."""
+    return "".join(
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": f"a-{index}",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": f"item {index}"}],
+                },
+            }
+        )
+        + "\n"
+        for index in indexes
+    )
+
+
 def _assistant_transcript(path: Path, count: int) -> forwarder.TranscriptForwardState:
     """Write *count* assistant lines to *path* and return a cursor at its start."""
-    path.write_text(
-        "".join(
-            json.dumps(
-                {
-                    "type": "assistant",
-                    "uuid": f"a-{index}",
-                    "message": {
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": f"item {index}"}],
-                    },
-                }
-            )
-            + "\n"
-            for index in range(count)
-        ),
-        encoding="utf-8",
-    )
+    path.write_text(_assistant_lines(range(count)), encoding="utf-8")
     return forwarder.TranscriptForwardState(
         transcript_path=path,
         line_cursor=0,
@@ -1504,14 +1506,30 @@ def _assistant_transcript(path: Path, count: int) -> forwarder.TranscriptForward
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rate_limited", [False, True])
+@pytest.mark.parametrize(
+    ("rate_limited", "count", "seen_window", "expected_per_poll"),
+    [
+        (False, 3, None, [3, 0, 0, 0, 0]),
+        (True, 3, None, [0, 1, 1, 1, 0]),
+        # A backlog larger than the seen-id window posts in one pass, each item once.
+        (True, 5, 3, [0, 5, 0, 0, 0]),
+    ],
+)
 async def test_a_rate_limited_backlog_drains_one_item_per_poll(
-    tmp_path: Path, rate_limited: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rate_limited: bool,
+    count: int,
+    seen_window: int | None,
+    expected_per_poll: list[int],
 ) -> None:
     """A backlog posts in one poll, but one built up by a 429 drains one item per poll."""
+    if seen_window is not None:
+        monkeypatch.setattr(forwarder, "_MAX_SEEN_SOURCE_IDS", seen_window)
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
-    state = _assistant_transcript(tmp_path / "sid.jsonl", 3)
+    transcript = tmp_path / "sid.jsonl"
+    state = _assistant_transcript(transcript, count)
     limited = rate_limited
     posted: list[str] = []
 
@@ -1527,9 +1545,13 @@ async def test_a_rate_limited_backlog_drains_one_item_per_poll(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handle_request), base_url="http://test"
     ) as client:
-        for poll in range(5):
+        for poll in range(6):
             if poll == 1:
                 limited = False
+            if poll == 5:
+                # Once the backlog is drained, new output posts in one poll again.
+                with transcript.open("a", encoding="utf-8") as fh:
+                    fh.write(_assistant_lines(range(count, count + 2)))
             before = len(posted)
             state = await forwarder._forward_available_items(
                 client=client,
@@ -1542,6 +1564,7 @@ async def test_a_rate_limited_backlog_drains_one_item_per_poll(
             )
             per_poll.append(len(posted) - before)
 
-    assert posted == ["a-0:0:message", "a-1:0:message", "a-2:0:message"]
-    assert per_poll == ([0, 1, 1, 1, 0] if rate_limited else [3, 0, 0, 0, 0])
+    assert posted == [f"a-{index}:0:message" for index in range(count + 2)]
+    assert per_poll == [*expected_per_poll, 2]
     assert tracker.draining is False
+    assert state.byte_offset == transcript.stat().st_size

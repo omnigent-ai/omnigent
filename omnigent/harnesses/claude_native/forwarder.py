@@ -5975,8 +5975,9 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
-        if retry_tracker.draining:
-            # The rest waits for the next poll; seen source ids skip what was posted.
+        if retry_tracker.draining and len(items) <= _MAX_SEEN_SOURCE_IDS:
+            # The rest waits for the next poll; seen source ids skip what was posted. A batch
+            # larger than that window posts in one pass, or evicted ids would be re-posted.
             return updated
     # Nothing was left to post, so a rate limit's backlog is drained.
     retry_tracker.draining = False
