@@ -5258,12 +5258,58 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
         """Walk the root index for ids and parents, then read usage by those ids."""
-        with self._conv_session("list_spawn_tree_usage") as session:
+        return self._spawn_tree_usage(
+            "list_spawn_tree_usage", root_conversation_id, limit=limit, after=None
+        )
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage]:
+        """Page the tree's ids, parents and usage for the usage roll-up.
+
+        Reads the same members as ``list_conversations(kind=None,
+        root_conversation_id=..., include_archived=True)``: every row on the
+        ``(workspace_id, root_conversation_id, id)`` index, archived and
+        every kind included. Pages run in id order and resume strictly after
+        *after*. Like the full-row listing, a cursor that has left the tree
+        (deleted, or recreated under another root) raises rather than paging
+        on, so the roll-up restarts its walk.
+
+        :raises StaleCursorError: If *after* is no longer in the tree.
+        """
+        return self._spawn_tree_usage(
+            "list_spawn_tree_usage_page", root_conversation_id, limit=limit, after=after
+        )
+
+    def _spawn_tree_usage(
+        self, op: str, root_conversation_id: str, *, limit: int, after: str | None
+    ) -> PagedList[SpawnTreeUsage]:
+        """Read up to *limit* tree members after *after*, in id order, with their usage.
+
+        :param op: Name the sessions are tagged with.
+        :param root_conversation_id: Root of the spawn tree.
+        :param limit: Maximum members to return.
+        :param after: Id to resume strictly after, or ``None`` for the first page.
+        :raises StaleCursorError: If *after* is no longer in the tree.
+        """
+        with self._conv_session(op) as session:
+            if after is not None and (
+                session.execute(
+                    select(SqlConversation.id).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == after,
+                        SqlConversation.root_conversation_id == root_conversation_id,
+                    )
+                ).first()
+                is None
+            ):
+                raise StaleCursorError(after)
             members = session.execute(
                 select(SqlConversation.id, SqlConversation.parent_conversation_id)
                 .where(
                     SqlConversation.workspace_id == current_workspace_id(),
                     SqlConversation.root_conversation_id == root_conversation_id,
+                    *([SqlConversation.id > after] if after is not None else []),
                 )
                 .order_by(SqlConversation.id)
                 .limit(limit + 1)
@@ -5272,7 +5318,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         members = members[:limit]
         usage_by_id: dict[str, str | None] = {}
         if members:
-            with self._session("list_spawn_tree_usage") as session:
+            with self._session(op) as session:
                 usage_by_id = {
                     str(row.id): row.session_usage
                     for row in session.execute(
