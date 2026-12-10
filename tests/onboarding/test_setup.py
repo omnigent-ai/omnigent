@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from omnigent.onboarding.setup import (
     _existing_profile_hosts,
     detect_conflicting_env_vars,
     find_databricks_cli,
+    list_cli_profile_hosts,
     login_databricks_workspace,
     maybe_run_onboarding,
 )
@@ -76,6 +78,7 @@ class _RecordedRun:
         )
 
 
+@pytest.mark.usefixtures("databricks_config_file")
 def test_existing_profile_hosts_parses_cli_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -106,6 +109,61 @@ def test_existing_profile_hosts_empty_when_cli_missing(
 
     monkeypatch.setattr(setup_mod.subprocess, "run", _explode)
     assert _existing_profile_hosts() == {}
+
+
+@pytest.mark.usefixtures("databricks_config_file")
+def test_list_cli_profile_hosts_skips_validation_when_asked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``skip_validate`` adds ``--skip-validate``, as Genie's own profile listing does."""
+    monkeypatch.setattr(setup_mod, "find_databricks_cli", lambda: "/usr/bin/databricks")
+    recorder = _RecordedRun(returncode=0, stdout=json.dumps({"profiles": []}))
+    monkeypatch.setattr(setup_mod.subprocess, "run", recorder)
+    assert list_cli_profile_hosts(skip_validate=True) == {}
+    assert recorder.calls == [
+        ["/usr/bin/databricks", "auth", "profiles", "--skip-validate", "--output", "json"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [(1, ""), (0, "not json"), (0, "[]")],
+    ids=["command-failed", "unreadable", "not-an-object"],
+)
+@pytest.mark.usefixtures("databricks_config_file")
+def test_list_cli_profile_hosts_is_none_when_the_listing_fails(
+    monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str
+) -> None:
+    """A failed listing is ``None``, not "no profiles", so callers can't mistake it for none."""
+    monkeypatch.setattr(setup_mod, "find_databricks_cli", lambda: "/usr/bin/databricks")
+    monkeypatch.setattr(setup_mod.subprocess, "run", _RecordedRun(returncode, stdout))
+    assert list_cli_profile_hosts(skip_validate=True) is None
+
+
+@pytest.mark.usefixtures("databricks_config_file")
+def test_list_cli_profile_hosts_is_empty_for_null_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``{"profiles": null}`` is a successful listing with no profile that has a host."""
+    monkeypatch.setattr(setup_mod, "find_databricks_cli", lambda: "/usr/bin/databricks")
+    monkeypatch.setattr(
+        setup_mod.subprocess, "run", _RecordedRun(0, json.dumps({"profiles": None}))
+    )
+    assert list_cli_profile_hosts(skip_validate=True) == {}
+
+
+def test_list_cli_profile_hosts_is_empty_without_a_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A machine with no config file has no profiles; the CLI, which fails there, isn't run."""
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "missing.databrickscfg"))
+    monkeypatch.setattr(setup_mod, "find_databricks_cli", lambda: "/usr/bin/databricks")
+
+    def _explode(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("listed profiles without a config file")
+
+    monkeypatch.setattr(setup_mod.subprocess, "run", _explode)
+    assert list_cli_profile_hosts(skip_validate=True) == {}
 
 
 def test_find_databricks_cli(monkeypatch: pytest.MonkeyPatch) -> None:
