@@ -2732,6 +2732,37 @@ describe("chatStore — stop", () => {
       expect(useChatStore.getState().stopRequested).toBe(false);
     });
 
+    it("doesn't carry a stop pressed after its turn ended into another client's turn", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      // Reopened after its turn ended: only background work is left, with no turn id.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: null,
+        status: "idle",
+        sessionStatus: "waiting",
+        backgroundTaskCount: 1,
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      // Another client starts the next turn while the stop waits out its limit.
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_2",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
     it("leaves a newer stop alone when an older interrupt fails late", async () => {
       const failed = vi.spyOn(toast, "error");
       onTestFinished(() => failed.mockRestore());

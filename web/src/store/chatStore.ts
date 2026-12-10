@@ -1724,10 +1724,13 @@ class QueueHeldError extends Error {}
 /** Thrown inside `send` when an automatic resend's rate-limit time budget ran out first. */
 class RateLimitBudgetSpentError extends Error {}
 
-/** Each session's Interrupt still waiting for the server to take it, with the turn it stops. */
+/**
+ * Each session's Interrupt still waiting for the server to take it, with the turn it stops.
+ * `adoptsTurn`: pressed on a turn whose id hadn't arrived yet, so it takes the next one reported.
+ */
 const pendingInterrupts = new Map<
   string,
-  { request: AbortController; responseId: string | null }
+  { request: AbortController; responseId: string | null; adoptsTurn: boolean }
 >();
 
 /** Whether a status ends the turn; a turn parked on `waiting` can still resume. */
@@ -1751,7 +1754,7 @@ export function resetPendingInterruptsForTests(): void {
 /** A stop sent before its turn's id was known takes the first id its live stream reports. */
 function adoptPendingStopTurn(conversationId: string, responseId: string | null | undefined): void {
   const pending = pendingInterrupts.get(conversationId);
-  if (pending !== undefined && pending.responseId === null && responseId) {
+  if (pending !== undefined && pending.responseId === null && pending.adoptsTurn && responseId) {
     pending.responseId = responseId;
   }
 }
@@ -1761,15 +1764,14 @@ function pendingStopTurnUnknown(conversationId: string): boolean {
   return pendingInterrupts.get(conversationId)?.responseId === null;
 }
 
-/** Whether a turn now running is a later one than the turn a waiting stop was for. */
+/**
+ * Whether a turn now running is a later one than the turn a waiting stop was for. A stop
+ * pressed after its turn ended (only background work left) is for no turn, so any is later.
+ */
 function supersedesPendingStop(conversationId: string, responseId: string | null | undefined) {
   const pending = pendingInterrupts.get(conversationId);
-  return (
-    pending !== undefined &&
-    pending.responseId !== null &&
-    Boolean(responseId) &&
-    responseId !== pending.responseId
-  );
+  if (pending === undefined || !responseId) return false;
+  return pending.responseId === null ? !pending.adoptsTurn : responseId !== pending.responseId;
 }
 
 /**
@@ -4269,9 +4271,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       get().conversationId === sessionId ? setActive(patch) : setterFor(sessionId)(patch);
     // The interrupt isn't tied to a turn: a resend after this one ends could stop the next.
     const request = new AbortController();
+    const responseId = state.activeResponse?.responseId ?? null;
     pendingInterrupts.set(sessionId, {
       request,
-      responseId: state.activeResponse?.responseId ?? null,
+      responseId,
+      adoptsTurn:
+        responseId === null && (state.status === "streaming" || state.sessionStatus === "running"),
     });
     const owns = () => pendingInterrupts.get(sessionId)?.request === request;
     settle({ stopRequested: true });
@@ -7050,12 +7055,11 @@ function reconnectStatusPatch(
   patch.sessionStatus = session.status;
   // A turn settled while the stream was away, or replaced by a later one, ends the stop.
   // A stop this snapshot can't tie to its turn ends too, but it may never have landed.
-  const stopTurnUnknown = session.status === "running" && pendingStopTurnUnknown(session.id);
-  if (
-    endsTurn(session.status) ||
-    stopTurnUnknown ||
-    (session.status === "running" && supersedesPendingStop(session.id, session.activeResponseId))
-  ) {
+  const superseded =
+    session.status === "running" && supersedesPendingStop(session.id, session.activeResponseId);
+  const stopTurnUnknown =
+    session.status === "running" && !superseded && pendingStopTurnUnknown(session.id);
+  if (endsTurn(session.status) || stopTurnUnknown || superseded) {
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
     if (stopTurnUnknown) {
