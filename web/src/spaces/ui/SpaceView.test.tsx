@@ -101,11 +101,14 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     uninstall();
   });
 
-  const page = (space: Space | null, onReload = vi.fn()) => (
+  // `place` names where the space shows: another name is another place for the same space, as
+  // when a layout change moves it from one to the other.
+  const page = (space: Space | null, onReload = vi.fn(), place = "panel") => (
     <>
       <SpaceFrameCacheHost />
       {space && (
         <SpaceView
+          key={place}
           space={space}
           sessionId="conv_1"
           onReloadSpace={onReload}
@@ -149,21 +152,7 @@ describe("a space whose frame is kept when the viewer leaves", () => {
 
   it("still asks when the page that used it is replaced by another in the same step", async () => {
     const onReload = vi.fn();
-    // Two places for the same space, as when a layout change moves it from one to the other.
-    const placed = (place: string, space: Space = BOARD) => (
-      <>
-        <SpaceFrameCacheHost />
-        <SpaceView
-          key={place}
-          space={space}
-          sessionId="conv_1"
-          onReloadSpace={onReload}
-          toolbarTarget={null}
-          renderToolbar={(commentsButton) => commentsButton}
-        />
-      </>
-    );
-    const { rerender } = renderWithSpaces(placed("panel"));
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
     await screen.findByTestId("space-frame");
     const input = await useFrame();
     fireEvent.change(input, { target: { value: "half written" } });
@@ -171,7 +160,7 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     act(() => frameProps?.onRevisionChanged());
 
     // The new place renders before the old one lets the frame go.
-    rerender(placed("drawer"));
+    rerender(page(BOARD, onReload, "drawer"));
     await waitFor(() =>
       expect(
         screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
@@ -181,7 +170,7 @@ describe("a space whose frame is kept when the viewer leaves", () => {
     // It took the page's notes with the frame: used, and with a newer version waiting.
     expect(screen.getByText(/New version available\./)).toBeVisible();
 
-    rerender(placed("drawer", { ...BOARD, published_revision: "rev-2" }));
+    rerender(page({ ...BOARD, published_revision: "rev-2" }, onReload, "drawer"));
     expect(onReload).not.toHaveBeenCalled();
     expect(screen.getByLabelText("Frame input")).toBe(input);
     expect(input).toHaveValue("half written");
@@ -191,21 +180,8 @@ describe("a space whose frame is kept when the viewer leaves", () => {
 
   it("keeps a used page of the older revision when another place takes over with the newer one known", async () => {
     const onReload = vi.fn();
-    const placed = (place: string, space: Space) => (
-      <>
-        <SpaceFrameCacheHost />
-        <SpaceView
-          key={place}
-          space={space}
-          sessionId="conv_1"
-          onReloadSpace={onReload}
-          toolbarTarget={null}
-          renderToolbar={(commentsButton) => commentsButton}
-        />
-      </>
-    );
     const newer = { ...BOARD, published_revision: "rev-2" };
-    const { rerender } = renderWithSpaces(placed("panel", BOARD));
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
     await screen.findByTestId("space-frame");
     const input = await useFrame();
     fireEvent.change(input, { target: { value: "half written" } });
@@ -216,11 +192,11 @@ describe("a space whose frame is kept when the viewer leaves", () => {
       sdk_version: SPACE_SDK_VERSION,
       capabilities: ["data.read"],
     });
-    rerender(placed("panel", newer));
+    rerender(page(newer, onReload));
     expect(screen.getByText(/New version available\./)).toBeVisible();
 
     // Another place takes the space over in the same step, knowing only the newer version.
-    rerender(placed("drawer", newer));
+    rerender(page(newer, onReload, "drawer"));
     await act(async () => {
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 20);

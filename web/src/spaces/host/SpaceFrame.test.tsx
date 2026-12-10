@@ -1009,7 +1009,7 @@ describe("SpaceFrame", () => {
 
     function connectWithPendingInput(initial: Counts) {
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      function Tree({ sidebar }: { sidebar: never }) {
+      function Tree({ sidebar, parked = false }: { sidebar: never; parked?: boolean }) {
         return (
           <QueryClientProvider client={queryClient}>
             <SidebarDataContext.Provider value={sidebar}>
@@ -1018,12 +1018,19 @@ describe("SpaceFrame", () => {
                   app={APP}
                   content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
                   onRevisionChanged={() => {}}
+                  parked={parked}
                 />
               </MemoryRouter>
             </SidebarDataContext.Provider>
           </QueryClientProvider>
         );
       }
+      // What the tree last showed, so one of the two can change alone.
+      const shown = { counts: initial, parked: false };
+      const rerender = (next: Partial<typeof shown>) => {
+        Object.assign(shown, next);
+        view.rerender(<Tree sidebar={sidebarFor(shown.counts)} parked={shown.parked} />);
+      };
       const view = render(<Tree sidebar={sidebarFor(initial)} />);
       const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
       const frameWindow = frame.contentWindow as Window;
@@ -1077,7 +1084,9 @@ describe("SpaceFrame", () => {
         allow,
         show,
         queryClient,
-        setCounts: (counts: Counts) => view.rerender(<Tree sidebar={sidebarFor(counts)} />),
+        setCounts: (counts: Counts) => rerender({ counts }),
+        /** Takes the frame off screen, kept running, or shows it again. */
+        park: (parked: boolean) => rerender({ parked }),
       };
     }
 
@@ -1114,6 +1123,42 @@ describe("SpaceFrame", () => {
       expect(eventsOf("sessions.pendingInput")).toEqual([
         expect.objectContaining({ items: [], answered: ["sess_1"] }),
       ]);
+    });
+
+    it("reads no prompts and tells the frame nothing while it is kept off screen, then both at once", async () => {
+      const { eventsOf, allow, setCounts, park } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      await waitFor(() => expect(sessionsApi.getSession).toHaveBeenCalled());
+
+      park(true);
+      const readsBefore = vi.mocked(sessionsApi.getSession).mock.calls.length;
+      // Another session starts waiting while nobody sees the space.
+      setCounts({
+        local: { sess_1: 1, sess_2: 1 },
+        server: { sess_1: 1, sess_2: 1 },
+        serverUpdatedAt: 1_700_000_500,
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      expect(vi.mocked(sessionsApi.getSession).mock.calls).toHaveLength(readsBefore);
+      expect(eventsOf("sessions.pendingInput")).toEqual([]);
+
+      park(false);
+      // Shown again: its sessions' prompts load, and the frame hears who waits now.
+      await waitFor(() =>
+        expect(vi.mocked(sessionsApi.getSession).mock.calls.length).toBeGreaterThan(readsBefore),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "sess_2" })]),
+        }),
+      );
     });
 
     it("asks the frame to return focus when the viewer closes the sheet with Escape", async () => {
