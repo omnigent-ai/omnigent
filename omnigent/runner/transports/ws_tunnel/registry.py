@@ -859,36 +859,29 @@ class TunnelRegistry:
             are forwarded from the owner loop.
         """
         requested_at = session.diagnostics.timestamp()
+        if asyncio.get_running_loop() is session.loop:
+            # Same-loop callers enqueue inline: no Future, no loop wakeup.
+            self._enqueue_outbound_frame(
+                session,
+                data,
+                requested_at=requested_at,
+                app_ping_ts=app_ping_ts,
+                request_id=request_id,
+            )
+            return
+
         ack: concurrent.futures.Future[None] = concurrent.futures.Future()
 
         def _enqueue() -> None:
             """Run on ``session.loop`` and enqueue the outbound frame."""
             try:
-                with self._lock:
-                    if self._sessions.get(session.runner_id) is not session:
-                        raise ConnectionError(f"runner {session.runner_id!r} tunnel was replaced")
-                    frame = OutboundFrame(
-                        data, queued_at=session.diagnostics.timestamp(), app_ping_ts=app_ping_ts
-                    )
-                    if request_id is not None:
-                        request = session.in_flight.get(request_id)
-                        if request is None:
-                            # Closed before it was queued: nothing is left to send it for.
-                            raise ConnectionError(f"request {request_id!r} already closed")
-                        request.request_frame = frame
-                    session.outbound_queue.put_nowait(frame)
-                    # Recording or logging failures cannot undo an accepted frame.
-                    with contextlib.suppress(Exception):
-                        try:
-                            session.diagnostics.enqueued(
-                                frame, session.outbound_queue.qsize(), requested_at
-                            )
-                        except Exception:  # recording failures are best-effort.
-                            _logger.debug(
-                                "Runner %s outbound queue diagnostics failed",
-                                session.runner_id,
-                                exc_info=True,
-                            )
+                self._enqueue_outbound_frame(
+                    session,
+                    data,
+                    requested_at=requested_at,
+                    app_ping_ts=app_ping_ts,
+                    request_id=request_id,
+                )
             except Exception as error:  # noqa: BLE001 — forward failures across loops.
                 if not ack.done():
                     ack.set_exception(error)
@@ -898,6 +891,50 @@ class TunnelRegistry:
 
         _call_session_soon_threadsafe(session, _enqueue)
         await asyncio.wrap_future(ack)
+
+    def _enqueue_outbound_frame(
+        self,
+        session: RunnerSession,
+        data: str,
+        *,
+        requested_at: float,
+        app_ping_ts: int | None,
+        request_id: str | None,
+    ) -> None:
+        """Append one outbound frame to ``session``; must run on ``session.loop``.
+
+        :param session: Session generation that should send the frame.
+        :param data: Encoded tunnel frame JSON.
+        :param requested_at: Timestamp taken when the caller requested the send.
+        :param app_ping_ts: Application ping token, only for heartbeat diagnostics.
+        :param request_id: In-flight request this frame opens, if any.
+        :returns: None once the frame is on the outbound queue.
+        :raises ConnectionError: If ``session`` was replaced or ``request_id``
+            was already closed.
+        """
+        with self._lock:
+            if self._sessions.get(session.runner_id) is not session:
+                raise ConnectionError(f"runner {session.runner_id!r} tunnel was replaced")
+            frame = OutboundFrame(
+                data, queued_at=session.diagnostics.timestamp(), app_ping_ts=app_ping_ts
+            )
+            if request_id is not None:
+                request = session.in_flight.get(request_id)
+                if request is None:
+                    # Closed before it was queued: nothing is left to send it for.
+                    raise ConnectionError(f"request {request_id!r} already closed")
+                request.request_frame = frame
+            session.outbound_queue.put_nowait(frame)
+        # Recording or logging failures cannot undo an accepted frame.
+        with contextlib.suppress(Exception):
+            try:
+                session.diagnostics.enqueued(frame, session.outbound_queue.qsize(), requested_at)
+            except Exception:  # recording failures are best-effort.
+                _logger.debug(
+                    "Runner %s outbound queue diagnostics failed",
+                    session.runner_id,
+                    exc_info=True,
+                )
 
     # ── Routing incoming frames ──────────────────────────
 

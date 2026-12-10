@@ -491,3 +491,85 @@ async def test_online_runner_ids_returns_insertion_order() -> None:
     assert reg.online_runner_ids() == ["r1", "r2", "r3"]
     reg.deregister("r2")
     assert reg.online_runner_ids() == ["r1", "r3"]
+
+
+# ── send_text same-loop fast path ───────────────────────
+
+
+@pytest.mark.asyncio
+async def test_send_text_same_loop_enqueues_without_loop_wakeup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same-loop callers enqueue inline: no call_soon_threadsafe wakeup."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    wakeups: list[object] = []
+    monkeypatch.setattr(session.loop, "call_soon_threadsafe", lambda *a, **k: wakeups.append(a))
+    reg.open_request("r1", "req1")
+
+    # Driving the coroutine by hand: the fast path finishes without suspending on a Future.
+    with pytest.raises(StopIteration):
+        reg.send_text(session, "payload", request_id="req1").send(None)
+
+    assert wakeups == []
+    frame = session.outbound_queue.get_nowait()
+    assert frame is not None
+    assert frame.data == "payload"
+    request = session.in_flight["req1"]
+    assert request.request_frame is frame
+
+
+@pytest.mark.asyncio
+async def test_send_text_same_loop_raises_on_replaced_session() -> None:
+    reg = TunnelRegistry()
+    old_session = reg.register("r1", _NoopWS(), _hello())
+    reg.register("r1", _NoopWS(), _hello())
+
+    with pytest.raises(ConnectionError, match="replaced"):
+        await reg.send_text(old_session, "data")
+    # Only the replacement's shutdown sentinel may remain; no data frame was queued.
+    leftovers = [
+        old_session.outbound_queue.get_nowait() for _ in range(old_session.outbound_queue.qsize())
+    ]
+    assert all(item is None for item in leftovers)
+
+
+@pytest.mark.asyncio
+async def test_send_text_same_loop_raises_on_closed_request() -> None:
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    reg.open_request("r1", "req1")
+    reg.close_request("r1", "req1")
+
+    with pytest.raises(ConnectionError, match="already closed"):
+        await reg.send_text(session, "data", request_id="req1")
+    assert session.outbound_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_send_text_cross_loop_uses_threadsafe_handoff_and_forwards_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Callers on another loop still hand off via call_soon_threadsafe."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    original = session.loop.call_soon_threadsafe
+    handoffs: list[object] = []
+
+    def spy(callback: Callable[..., object], *args: object) -> object:
+        if getattr(callback, "__name__", "") == "_enqueue":
+            handoffs.append(callback)
+        return original(callback, *args)
+
+    monkeypatch.setattr(session.loop, "call_soon_threadsafe", spy)
+
+    await asyncio.to_thread(lambda: asyncio.run(reg.send_text(session, "payload")))
+    assert len(handoffs) == 1
+    frame = session.outbound_queue.get_nowait()
+    assert frame is not None
+    assert frame.data == "payload"
+
+    replacement = reg.register("r1", _NoopWS(), _hello())
+    with pytest.raises(ConnectionError, match="replaced"):
+        await asyncio.to_thread(lambda: asyncio.run(reg.send_text(session, "stale")))
+    assert replacement.outbound_queue.empty()
