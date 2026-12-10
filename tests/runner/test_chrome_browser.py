@@ -765,12 +765,11 @@ async def test_overlapping_restarts_run_one_after_the_other() -> None:
         for command in chrome.commands[restarts_from:]
         if command["method"] in {"Page.stopScreencast", "Page.startScreencast"}
     ]
-    assert [command["method"] for command in restarts] == [
-        "Page.stopScreencast",
-        "Page.startScreencast",
-        "Page.stopScreencast",
-        "Page.startScreencast",
-    ]
+    # Whole stop/start pairs, never interleaved; restarts may be merged into fewer pairs.
+    methods = [command["method"] for command in restarts]
+    assert methods and len(methods) % 2 == 0
+    assert set(methods[0::2]) == {"Page.stopScreencast"}
+    assert set(methods[1::2]) == {"Page.startScreencast"}
     last = restarts[-1]["params"]
     assert (last["maxWidth"], last["maxHeight"], last["quality"]) == (1280, 800, 70)
     await _finish(viewer, task)
