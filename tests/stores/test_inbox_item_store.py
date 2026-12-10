@@ -1,0 +1,501 @@
+"""Tests for :class:`SqlAlchemyInboxItemStore` against a migrated SQLite database."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from functools import partial
+from typing import TypeVar
+
+import pytest
+
+from omnigent.stores.inbox_item_store import (
+    INBOX_ITEMS_PER_SESSION,
+    SERVER_CARD_KEY_PREFIX,
+    DuplicateInboxItemError,
+    InboxItemTooLargeError,
+    InboxSessionCapError,
+    NewInboxItem,
+)
+from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+
+_SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
+_Result = TypeVar("_Result")
+
+
+@pytest.fixture()
+def store(db_uri: str) -> SqlAlchemyInboxItemStore:
+    return SqlAlchemyInboxItemStore(db_uri)
+
+
+def _new(dedupe_key: str = "v1:aaa", user_id: str = "alice", **overrides: object) -> NewInboxItem:
+    fields = {
+        "user_id": user_id,
+        "source_session_id": _SESSION,
+        "agent_id": "a" * 32,
+        "kind": "followup",
+        "title": "Ramp up the flag",
+        "body_md": "The PR merged yesterday.",
+        "links": [{"type": "pr", "ref": "https://github.com/acme/app/pull/7"}],
+        "actions": [{"label": "Ramp it up", "prompt": "Ramp up the flag"}],
+        "media": [],
+        "primary_link": "github.com/acme/app/pull/7",
+        "topic": "rampup-flag",
+        "dedupe_key": dedupe_key,
+    }
+    fields.update(overrides)
+    return NewInboxItem(**fields)  # type: ignore[arg-type]
+
+
+def test_create_and_read_back(store: SqlAlchemyInboxItemStore) -> None:
+    chart = {"type": "chart", "chart": {"title": "Errors", "x": ["a"], "series": []}}
+    created = store.create(_new(media=[chart]))
+
+    assert (created.status, created.resolution, created.resolution_action) == (
+        "unread",
+        "none",
+        None,
+    )
+    assert (created.kind, created.feedback_text, created.resolved_at) == ("followup", None, None)
+    assert created.actions == [{"label": "Ramp it up", "prompt": "Ramp up the flag"}]
+    assert created.links == [{"type": "pr", "ref": "https://github.com/acme/app/pull/7"}]
+    assert created.media == [chart]
+    assert store.get(created.id, "alice") == created
+    assert store.get_by_dedupe_key("alice", "v1:aaa") == created
+
+
+def test_items_are_scoped_to_their_owner(store: SqlAlchemyInboxItemStore) -> None:
+    created = store.create(_new())
+
+    assert store.get(created.id, "bob") is None
+    assert store.get_by_dedupe_key("bob", "v1:aaa") is None
+    assert store.update(created.id, "bob", status="read", now=10) is None
+    assert store.list_for_user("bob") == ([], None)
+
+
+def test_same_key_for_another_owner_is_allowed(store: SqlAlchemyInboxItemStore) -> None:
+    store.create(_new())
+    store.create(_new(user_id="bob"))
+
+
+def test_duplicate_key_raises(store: SqlAlchemyInboxItemStore) -> None:
+    store.create(_new())
+
+    with pytest.raises(DuplicateInboxItemError):
+        store.create(_new())
+
+
+def test_session_cap_is_enforced_in_the_insert(store: SqlAlchemyInboxItemStore) -> None:
+    for n in range(INBOX_ITEMS_PER_SESSION):
+        store.create(_new(dedupe_key=f"v1:{n}"))
+
+    with pytest.raises(InboxSessionCapError):
+        store.create(_new(dedupe_key="v1:over"))
+    # A full session reports a repeat of one of its items as a duplicate, not the cap.
+    with pytest.raises(DuplicateInboxItemError):
+        store.create(_new(dedupe_key="v1:0"))
+    store.create(_new(dedupe_key="v1:other-session", source_session_id="f" * 32))
+
+
+def test_server_cards_count_toward_but_are_never_refused_by_the_session_cap(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    # A long-lived Lead: server notices, then its own cards, ten in all, the own ones done.
+    for n in range(3):
+        store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:early-{n}"))
+    for n in range(INBOX_ITEMS_PER_SESSION - 3):
+        item = store.create(_new(dedupe_key=f"v1:{n}"))
+        store.update(item.id, "alice", status="done", now=1)
+
+    # Server cards take places, so the session's own next card is refused.
+    with pytest.raises(InboxSessionCapError):
+        store.create(_new(dedupe_key="v1:over"))
+    # A server card still posts, and its duplicate rule still holds.
+    store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:notice"))
+    with pytest.raises(DuplicateInboxItemError):
+        store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:notice"))
+
+
+def test_replacing_an_expired_item_in_a_full_session_reports_the_cap(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    expired = store.create(_new(dedupe_key="v1:k", expires_at=1))
+    for n in range(INBOX_ITEMS_PER_SESSION - 1):
+        store.create(_new(dedupe_key=f"v1:{n}"))
+
+    # The expired item permits a fresh one; the cap, not a duplicate, refuses it.
+    with pytest.raises(InboxSessionCapError):
+        store.create(_new(dedupe_key="v1:k"), retire_item_id=expired.id)
+
+
+def test_content_and_answer_are_stored_in_envelopes(store: SqlAlchemyInboxItemStore) -> None:
+    """What the agent posted and how the owner answered are plaintext envelopes in the database."""
+    from sqlalchemy import text
+
+    from omnigent.db.envelope import ENVELOPE_FORMAT
+
+    created = store.create(_new(title="Private title"))
+    with store._engine.connect() as conn:
+        content, resolution = conn.execute(
+            text("SELECT content, resolution FROM inbox_items")
+        ).one()
+    assert bytes(content)[:2] == bytes((ENVELOPE_FORMAT, 0x00))
+    assert resolution is None
+
+    store.update(created.id, "alice", feedback_text="Private comment", now=1)
+    with store._engine.connect() as conn:
+        resolution = conn.execute(text("SELECT resolution FROM inbox_items")).scalar_one()
+    assert bytes(resolution)[:2] == bytes((ENVELOPE_FORMAT, 0x00))
+    read = store.get(created.id, "alice")
+    assert read is not None
+    assert (read.title, read.feedback_text, read.resolution) == (
+        "Private title",
+        "Private comment",
+        "none",
+    )
+
+
+def test_oversized_text_is_rejected(store: SqlAlchemyInboxItemStore) -> None:
+    incompressible = "".join(chr(0x4E00 + (n * 7919) % 20000) for n in range(9000))
+
+    with pytest.raises(InboxItemTooLargeError):
+        store.create(_new(body_md=incompressible))
+    created = store.create(_new())
+    with pytest.raises(InboxItemTooLargeError):
+        store.update(created.id, "alice", feedback_text=incompressible, now=1)
+
+
+def test_create_refreshes_expired_collision_after_stale_preflight(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    """A post whose duplicate check missed a newer expired same-key item replaces it."""
+    winner = store.create(_new(expires_at=1))
+
+    replacement = store.create(_new(source_session_id="b" * 32))
+
+    assert replacement.dedupe_key == "v1:aaa"
+    retired = store.get(winner.id, "alice")
+    assert retired is not None
+    assert retired.dedupe_key == f"v1:aaa#{winner.id}"
+
+
+def test_a_live_replacement_that_wins_the_retry_is_reported_as_a_duplicate(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A competitor retires the expired holder and inserts first; the post sees its item."""
+    from sqlalchemy.exc import IntegrityError
+
+    expired = store.create(_new(expires_at=1))
+    real_insert = store._insert
+    calls = {"n": 0}
+
+    def lose_twice(item: NewInboxItem, retire: str | None) -> object:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # The post's duplicate check missed the expired item.
+            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+        if calls["n"] == 2:
+            # A competitor replaced the expired item between the attempts.
+            real_insert(_new(source_session_id="c" * 32), expired.id)
+            raise IntegrityError("INSERT", {}, Exception("duplicate key"))
+        return real_insert(item, retire)
+
+    monkeypatch.setattr(store, "_insert", lose_twice)
+
+    with pytest.raises(DuplicateInboxItemError):
+        store.create(_new(source_session_id="b" * 32))
+    assert calls["n"] == 2
+
+
+def test_retiring_an_expired_item_frees_its_key(store: SqlAlchemyInboxItemStore) -> None:
+    expired = store.create(_new(expires_at=5))
+
+    fresh = store.create(_new(), retire_item_id=expired.id)
+
+    retired = store.get(expired.id, "alice")
+    assert retired is not None
+    assert retired.dedupe_key == f"v1:aaa#{expired.id}"
+    assert store.get_by_dedupe_key("alice", "v1:aaa") == fresh
+
+
+def test_list_pages_newest_first_and_filters(store: SqlAlchemyInboxItemStore) -> None:
+    items = [store.create(_new(dedupe_key=f"v1:{n}")) for n in range(4)]
+    store.update(items[0].id, "alice", status="dismissed", resolution="not_relevant", now=10)
+    store.update(items[1].id, "alice", status="read", now=10)
+    newest_first = sorted(items, key=lambda i: (i.created_at, i.id), reverse=True)
+
+    first, cursor = store.list_for_user("alice", limit=3)
+    second, end = store.list_for_user("alice", after=cursor, limit=3)
+    assert [item.id for item in first + second] == [item.id for item in newest_first]
+    assert end is None
+
+    open_first, open_cursor = store.list_for_user(
+        "alice", statuses=frozenset({"unread", "read"}), limit=2
+    )
+    open_rest, open_end = store.list_for_user(
+        "alice", statuses=frozenset({"unread", "read"}), after=open_cursor, limit=2
+    )
+    expected_open = [item.id for item in newest_first if item.id != items[0].id]
+    assert [item.id for item in open_first + open_rest] == expected_open
+    assert open_end is None
+    assert store.list_for_user("alice", created_after=items[0].created_at + 3600) == ([], None)
+
+
+def test_list_keeps_an_item_once_when_its_status_moves_between_the_reads(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each status is a separate read; a status change in between must not duplicate."""
+    items = [store.create(_new(dedupe_key=f"v1:{n}")) for n in range(3)]
+    newest, moving, oldest = sorted(items, key=lambda i: (i.created_at, i.id), reverse=True)
+    store.update(moving.id, "alice", status="read", now=10)
+    page = store._page
+
+    def reread_after_the_status_moves(session: object, user_id: str, **kwargs: object) -> list:
+        rows = page(session, user_id, **kwargs)  # type: ignore[arg-type]
+        if kwargs["status"] == "read":
+            # Another writer reopens the item after the ``read`` page was taken.
+            SqlAlchemyInboxItemStore(
+                store._engine.url.render_as_string(hide_password=False)
+            ).update(moving.id, "alice", status="unread", now=20)
+        return rows
+
+    monkeypatch.setattr(store, "_page", reread_after_the_status_moves)
+
+    listed, end = store.list_for_user("alice", statuses=frozenset({"unread", "read"}), limit=3)
+    assert [item.id for item in listed] == [newest.id, moving.id, oldest.id]
+    assert end is None
+    reopened = store.get(moving.id, "alice")
+    assert reopened is not None and reopened.status == "unread"
+
+
+def test_unread_count_is_bounded(store: SqlAlchemyInboxItemStore) -> None:
+    for n in range(3):
+        store.create(_new(dedupe_key=f"v1:{n}"))
+
+    assert store.count_unread("alice", limit=100) == 3
+    assert store.count_unread("alice", limit=2) == 2
+
+
+def _status(store: SqlAlchemyInboxItemStore, item_id: str, user_id: str = "alice") -> str:
+    item = store.get(item_id, user_id)
+    assert item is not None
+    return item.status
+
+
+def _ticking_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give each created item its own second, so newest-first order is creation order."""
+    ticks = iter(range(1_000, 2_000))
+    monkeypatch.setattr(
+        "omnigent.stores.inbox_item_store.sqlalchemy_store.now_epoch", lambda: next(ticks)
+    )
+
+
+def _mark_all(
+    store: SqlAlchemyInboxItemStore, user_id: str, *, agent_id: str | None = None, limit: int
+) -> list[list[str]]:
+    """Run batches until the cursor runs out; each batch's marked ids, in order."""
+    batches: list[list[str]] = []
+    cursor = None
+    for _ in range(20):
+        marked, cursor = store.mark_read_batch(
+            user_id, agent_id=agent_id, after=cursor, limit=limit
+        )
+        batches.append(marked)
+        if cursor is None:
+            return batches
+    raise AssertionError("mark_read_batch kept returning a cursor")
+
+
+def test_mark_read_batches_are_bounded_and_newest_first(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticking_clock(monkeypatch)
+    ids = [store.create(_new(dedupe_key=f"v1:{n}")).id for n in range(5)]
+
+    batches = _mark_all(store, "alice", limit=2)
+
+    assert batches == [[ids[4], ids[3]], [ids[2], ids[1]], [ids[0]]]
+    assert store.count_unread("alice", limit=100) == 0
+    assert store.mark_read_batch("alice", limit=2) == ([], None)
+
+
+def test_mark_read_batches_reach_a_sparse_agent_match(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticking_clock(monkeypatch)
+    oldest = store.create(_new(dedupe_key="v1:old", agent_id="b" * 32))
+    for n in range(4):
+        store.create(_new(dedupe_key=f"v1:{n}"))
+
+    # Each batch reads two unread items; only the last one holds agent b's item.
+    assert _mark_all(store, "alice", agent_id="b" * 32, limit=2) == [[], [], [oldest.id]]
+    assert _status(store, oldest.id) == "read"
+    assert store.count_unread("alice", limit=100) == 4
+
+
+def test_mark_read_batch_changes_only_the_owners_unread_items(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    first = store.create(_new(dedupe_key="v1:first"))
+    dismissed = store.create(_new(dedupe_key="v1:dismissed"))
+    store.update(dismissed.id, "alice", status="dismissed", resolution="not_now", now=100)
+    bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
+
+    assert store.mark_read_batch("alice", limit=10) == ([first.id], None)
+    # A resolved item stays closed, and another owner's item is untouched.
+    assert _status(store, dismissed.id) == "dismissed"
+    assert _status(store, bobs.id, "bob") == "unread"
+
+
+def test_update_records_the_answer_and_when_it_was_given(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    created = store.create(_new())
+
+    read = store.update(created.id, "alice", status="read", now=100)
+    assert read is not None and (read.status, read.resolved_at) == ("read", None)
+
+    acted = store.update(
+        created.id,
+        "alice",
+        status="done",
+        resolution="action_taken",
+        resolution_action=0,
+        feedback_text="thanks",
+        now=200,
+    )
+    assert acted is not None
+    assert (acted.status, acted.resolution, acted.resolution_action) == ("done", "action_taken", 0)
+    assert (acted.resolved_at, acted.feedback_text) == (200, "thanks")
+    assert store.get(created.id, "alice") == acted
+
+    # Reopening clears the action but keeps the comment; a late read mark changes nothing.
+    reopened = store.update(created.id, "alice", status="read", resolution="none", now=300)
+    assert reopened is not None
+    assert (reopened.status, reopened.resolution, reopened.resolution_action) == (
+        "read",
+        "none",
+        None,
+    )
+    assert (reopened.feedback_text, reopened.resolved_at) == ("thanks", 200)
+    dismissed = store.update(
+        created.id, "alice", status="dismissed", resolution="not_now", now=400
+    )
+    assert dismissed is not None and dismissed.resolved_at == 400
+    late_read = store.update(created.id, "alice", status="read", now=500)
+    assert late_read is not None and (late_read.status, late_read.resolution) == (
+        "dismissed",
+        "not_now",
+    )
+
+
+def _seed_mysql_plan_rows(store: SqlAlchemyInboxItemStore, *, per_second: int = 10) -> None:
+    """Seed 10,000 rows for one owner, ``per_second`` to a second, alternating unread and read."""
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlInboxItem
+
+    rows = [
+        {
+            "workspace_id": 0,
+            "id": f"{index:032x}",
+            "user_id": "plan-owner",
+            "source_session_id": f"{index // 10:032x}",
+            "agent_id": "a" * 32,
+            "dedupe_key": f"v1:{index}",
+            "status": 1 + index % 2,
+            "content": {
+                "kind": "info",
+                "title": "t",
+                "body_md": "b",
+                "links": [],
+                "actions": [],
+                "topic": "t",
+                "primary_link": None,
+                "media": [],
+            },
+            "resolution": None,
+            "created_at": index // per_second,
+        }
+        for index in range(10_000)
+    ]
+    with store._engine.begin() as connection:
+        connection.execute(insert(SqlInboxItem), rows)
+        connection.exec_driver_sql("ANALYZE TABLE inbox_items").all()
+
+
+def _explained_reads(
+    store: SqlAlchemyInboxItemStore, call: Callable[[], _Result]
+) -> tuple[_Result, list[str]]:
+    """Run ``call``; return its result and the EXPLAIN ANALYZE plan of each Inbox read it made."""
+    from sqlalchemy import event
+
+    plans: list[str] = []
+
+    def explain(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("SELECT inbox_items."):
+            plans.append(
+                conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, parameters).scalar_one()
+            )
+
+    event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        result = call()
+    finally:
+        event.remove(store._engine, "before_cursor_execute", explain)
+    return result, plans
+
+
+def _assert_one_bounded_read(plans: list[str]) -> None:
+    # One page query per call; a prefix that stopped matching would skip the check.
+    assert len(plans) == 1, plans
+    for plan in plans:
+        # Rows each step actually read; the planner's estimates are not bounded.
+        examined = [int(n) for n in re.findall(r"actual time=[\d.]+\.\.[\d.]+ rows=(\d+)", plan)]
+        assert max(examined) <= 200, plan
+
+
+# 2,000 items to a second put many entries on both sides of a cursor inside that second.
+_ITEMS_PER_SECOND = pytest.mark.parametrize("per_second", [10, 2_000])
+
+
+@_ITEMS_PER_SECOND
+def test_mysql_deep_pages_seek_to_the_cursor(
+    store: SqlAlchemyInboxItemStore, per_second: int
+) -> None:
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL execution-plan regression")
+    _seed_mysql_plan_rows(store, per_second=per_second)
+    after = (5005 // per_second, f"{5005:032x}")
+
+    for statuses in (None, frozenset({"unread"})):
+        (page, _), plans = _explained_reads(
+            store,
+            partial(store.list_for_user, "plan-owner", statuses=statuses, after=after, limit=50),
+        )
+        assert len(page) == 50
+        _assert_one_bounded_read(plans)
+
+
+@_ITEMS_PER_SECOND
+def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
+    store: SqlAlchemyInboxItemStore, per_second: int
+) -> None:
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL execution-plan regression")
+    _seed_mysql_plan_rows(store, per_second=per_second)
+
+    # No seeded row belongs to agent b, so the batch matches nothing and
+    # must still stop after one batch of the owner's unread range.
+    (marked, cursor), plans = _explained_reads(
+        store,
+        partial(
+            store.mark_read_batch,
+            "plan-owner",
+            agent_id="b" * 32,
+            after=(5005 // per_second, f"{5005:032x}"),
+            limit=50,
+        ),
+    )
+    assert marked == [] and cursor is not None
+    _assert_one_bounded_read(plans)

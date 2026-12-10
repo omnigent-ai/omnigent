@@ -1,0 +1,61 @@
+import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { factoryKeys } from "@/lib/factoryApi";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
+
+interface PushState {
+  key: string;
+  position: number | null;
+  live: boolean;
+  removed: boolean;
+}
+
+/** A socket is healthy for a ticket only after that ticket's watch is acknowledged. */
+export function useTicketActivityPush(projectId: string, ticketId: string, enabled: boolean) {
+  const client = useQueryClient();
+  const key = `${projectId}:${ticketId}`;
+  const [state, setState] = useState<PushState>({
+    key,
+    position: null,
+    live: false,
+    removed: false,
+  });
+  useEffect(() => {
+    setState({ key: `${projectId}:${ticketId}`, position: null, live: false, removed: false });
+    if (!enabled) return;
+    const stopStatus = factoryUpdatesSocket.subscribeStatus(() => {
+      if (!factoryUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
+    });
+    const stopWatch = watchTicketActivity(
+      { project_id: projectId, ticket_id: ticketId },
+      (frame) => {
+        if (frame.type === "snapshot" || frame.type === "ticket_subscriptions_reset") {
+          setState((current) => ({ ...current, live: false }));
+        } else if (
+          (frame.type === "ticket_activity" || frame.type === "ticket_removed") &&
+          frame.project_id === projectId &&
+          frame.ticket_id === ticketId
+        ) {
+          if (frame.type === "ticket_removed") {
+            // Activity can be mounted without the ticket panel.
+            client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
+            setState((current) => ({ ...current, live: false, removed: true }));
+          } else if (Number.isSafeInteger(frame.position) && frame.position >= 0) {
+            setState((current) => ({
+              ...current,
+              position: Math.max(current.position ?? -1, frame.position),
+              live: true,
+              removed: false,
+            }));
+          }
+        }
+      },
+    );
+    return () => {
+      stopWatch();
+      stopStatus();
+    };
+  }, [projectId, ticketId, enabled, client]);
+  return state.key === key ? state : { key, position: null, live: false, removed: false };
+}

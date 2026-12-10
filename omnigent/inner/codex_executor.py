@@ -32,7 +32,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -69,9 +69,12 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_MODEL_DEFAULT_EFFORT,
     EXTENDED_MODEL_EFFORTS,
     EXTENDED_MODEL_INPUT_MODALITIES,
+    comparable_model_id,
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
+from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native import _native_forwarder_health as native_forwarder_health
+from omnigent.onboarding.ambient import codex_config_uses_databricks_gateway
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
@@ -133,6 +136,11 @@ from .model_signer import (
     SignerReadiness,
     SignerStartError,
     SubprocessModelSigner,
+)
+from .sandbox import (
+    HarnessSandboxPreparationError,
+    HarnessSandboxValidationError,
+    harness_sandbox_preparation,
 )
 
 logger = logging.getLogger(__name__)
@@ -600,11 +608,12 @@ def _find_codex_cli() -> str | None:
     return resolve_cli_binary("codex", env_var=_CODEX_PATH_ENV)
 
 
-async def _codex_cli_version_text(codex_path: str) -> str | None:
+async def _codex_cli_version_text(codex_path: str, *leading_args: str) -> str | None:
     """Return the exact version token reported by ``codex --version``."""
     try:
         proc = await _create_subprocess_exec(
             codex_path,
+            *leading_args,
             "--version",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -615,12 +624,16 @@ async def _codex_cli_version_text(codex_path: str) -> str | None:
         stdout, _ = await asyncio.wait_for(
             proc.communicate(), timeout=_CODEX_VERSION_PROBE_TIMEOUT_SECONDS
         )
-    except TimeoutError:
-        with suppress(ProcessLookupError):
-            proc.kill()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=1)
-        close_subprocess_transport(proc)
+    except (TimeoutError, asyncio.CancelledError) as error:
+        try:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=1)
+        finally:
+            close_subprocess_transport(proc)
+        if isinstance(error, asyncio.CancelledError):
+            raise
         return None
     match = re.fullmatch(
         r"\s*codex-cli\s+(\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.-]+)?)\s*",
@@ -629,7 +642,7 @@ async def _codex_cli_version_text(codex_path: str) -> str | None:
     return match.group(1) if match is not None else None
 
 
-async def _codex_cli_version(codex_path: str) -> tuple[int, int, int] | None:
+async def _codex_cli_version(codex_path: str, *leading_args: str) -> tuple[int, int, int] | None:
     """
     Return the codex CLI version as a ``(major, minor, patch)`` tuple.
 
@@ -640,12 +653,14 @@ async def _codex_cli_version(codex_path: str) -> tuple[int, int, int] | None:
 
     :param codex_path: Path to the codex CLI, e.g.
         ``"/usr/local/bin/codex"``.
+    :param leading_args: Args placed before ``--version``, such as a
+        configured wrapper's prefix, e.g. ``("codex", "--")``.
     :returns: The parsed version, e.g. ``(0, 136, 0)``, or ``None`` if
         the command cannot be run, times out, or its output has no
         ``X.Y.Z`` token (caller treats ``None`` as "version unknown", not
         "too old").
     """
-    raw = await _codex_cli_version_text(codex_path)
+    raw = await _codex_cli_version_text(codex_path, *leading_args)
     if raw is None:
         return None
     match = re.match(r"(\d+)\.(\d+)\.(\d+)", raw)
@@ -1905,6 +1920,7 @@ _CODEX_OMNIGENT_LAUNCH_ENV_VARS: tuple[str, ...] = (
 # Catalog file written into the private codex-home, naming the models the
 # session's ``spawn_agent`` may target. See :func:`extended_model_catalog`.
 _CODEX_MODEL_CATALOG_FILENAME = "model_catalog.json"
+_CODEX_LAUNCH_MODEL_CATALOG_FILENAME = "launch_model_catalog.json"
 _BROKERED_MODEL_CATALOG_MAX_BYTES = 4 * 1024 * 1024
 _BROKERED_MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 _BROKERED_DISABLED_FEATURES = (
@@ -1982,6 +1998,49 @@ def extended_model_catalog(
     if not added:
         return None
     return {**catalog, "models": [*models, *added]}
+
+
+_UNITY_CATALOG_MODEL_RE = re.compile(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([^.\s]+)")
+
+
+def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, Any] | None:
+    """
+    Give a Unity Catalog model id the entry codex lists for that model under another name.
+
+    Codex matches catalog slugs literally, so ``system.ai.gpt-6-1-sol`` gets its
+    generic fallback metadata (a 272k window) when the catalog lists the model
+    only as ``<catalog>.<schema>.gpt-6-1-sol``. The copy is hidden, so the
+    picker still shows one row for the model.
+
+    :param catalog: ``codex debug models`` output.
+    :param model: The model the session launches with.
+    :returns: A new catalog including the alias, or ``None`` when *model* is
+        not a Unity Catalog id, is already listed, or matches no listed entry.
+    """
+    match = _UNITY_CATALOG_MODEL_RE.fullmatch(model)
+    models = catalog.get("models")
+    if match is None or not isinstance(models, list):
+        return None
+    wanted = comparable_model_id(match.group(1))
+    source: dict[str, Any] | None = None
+    for entry in models:
+        slug = entry.get("slug") if isinstance(entry, dict) else None
+        if not isinstance(slug, str):
+            continue
+        if slug == model:
+            return None
+        listed = _UNITY_CATALOG_MODEL_RE.fullmatch(slug)
+        if (
+            source is None
+            and listed is not None
+            and comparable_model_id(listed.group(1)) == wanted
+        ):
+            source = entry
+    if source is None:
+        return None
+    alias = copy.deepcopy(source)
+    alias.update({"slug": model, "visibility": "hide", "availability_nux": None, "upgrade": None})
+    return {**catalog, "models": [*models, alias]}
 
 
 # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
@@ -2109,14 +2168,29 @@ def _probe_codex_model_catalog(
     timeout: float,
 ) -> dict[str, Any] | None:
     """Run ``codex debug models``, returning ``None`` on any failure."""
+    return _run_codex_debug_models(
+        [codex_path, "debug", "models"],
+        env={**os.environ, "CODEX_HOME": str(source_home)},
+        timeout=timeout,
+    )
+
+
+def _run_codex_debug_models(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+    cwd: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
     try:
-        completed = subprocess.run(
-            [codex_path, "debug", "models"],
+        completed = _proc.run_isolated(
+            list(argv),
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "CODEX_HOME": str(source_home)},
-            check=False,
+            env=dict(env),
+            cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("could not read the codex model catalog (%s)", exc)
@@ -2173,6 +2247,51 @@ def write_codex_model_catalog(
     path = target_dir / _CODEX_MODEL_CATALOG_FILENAME
     try:
         path.write_text(json.dumps(extended), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not write %s (%s)", path, exc)
+        return None
+    return path
+
+
+def write_launch_model_catalog(
+    codex_home: Path,
+    model: str,
+    *,
+    command: Sequence[str],
+    env: Mapping[str, str],
+    cwd: Path,
+    timeout: float = 10.0,
+) -> Path | None:
+    """
+    Write a catalog for one launch in which *model* has the metadata codex lists for it.
+
+    Reads the catalog codex would use for this launch, provider-listed models
+    included, then adds the alias from :func:`model_catalog_with_alias`. Every
+    failure returns ``None`` and leaves codex on its own catalog.
+
+    :param codex_home: The session's private ``CODEX_HOME``.
+    :param model: The model the session launches with.
+    :param command: The codex invocation before its subcommand: the binary or
+        wrapper, its arguments and the launch's ``-c`` overrides.
+    :param env: The launch environment.
+    :param cwd: The launch working directory.
+    :param timeout: Seconds to wait for codex.
+    :returns: The written catalog path, or ``None`` when nothing was written.
+    """
+    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
+        return None
+    catalog = _run_codex_debug_models(
+        [*command, "debug", "models"],
+        env={**env, "CODEX_HOME": str(codex_home)},
+        timeout=timeout,
+        cwd=cwd,
+    )
+    aliased = model_catalog_with_alias(catalog, model) if catalog is not None else None
+    if aliased is None:
+        return None
+    path = codex_home / _CODEX_LAUNCH_MODEL_CATALOG_FILENAME
+    try:
+        path.write_text(json.dumps(aliased), encoding="utf-8")
     except OSError as exc:
         logger.warning("could not write %s (%s)", path, exc)
         return None
@@ -2468,7 +2587,6 @@ def _databricks_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Databricks",'
@@ -2554,7 +2672,6 @@ def _brokered_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Brokered",'
@@ -3206,7 +3323,11 @@ class _CodexAppServerSession:
         self._codex_home_identity = (home_stat.st_dev, home_stat.st_ino)
         os.chmod(self._codex_home_dir, 0o700)
         home_stat = self._codex_home_dir.lstat()
-        if not stat.S_ISDIR(home_stat.st_mode) or stat.S_IMODE(home_stat.st_mode) != 0o700:
+        # Windows chmod cannot set POSIX modes; unsigned homes rely on per-user temp ACLs.
+        require_private_mode = hasattr(os, "getuid") or self._signer is not None
+        if not stat.S_ISDIR(home_stat.st_mode) or (
+            require_private_mode and stat.S_IMODE(home_stat.st_mode) != 0o700
+        ):
             raise OSError("unsafe signer CODEX_HOME")
         # The runner grants only this session's skills directory to its tools.
         # Keep its inode stable so cached sandbox mounts survive worker restarts.
@@ -3252,6 +3373,11 @@ class _CodexAppServerSession:
             if skip_reason is not None:
                 logger.warning("%s", skip_reason)
                 router_bridge_dir = None
+        sandbox_requested = self._os_env_spec is not None and (
+            self._os_env_spec.sandbox is None or self._os_env_spec.sandbox.type != "none"
+        )
+        with harness_sandbox_preparation() if sandbox_requested else nullcontext():
+            process_cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
         # Off the loop: this copies/symlinks a home AND (on the routing path)
         # shells out to ``codex debug models`` with a 10s timeout. Run inline it
         # stalled every other session sharing this event loop for that long.
@@ -3269,33 +3395,20 @@ class _CodexAppServerSession:
             required_brokered_probe=(
                 (
                     self._codex_path,
-                    Path(self._cwd or os.getcwd()).resolve(strict=False),
+                    process_cwd,
                     self._os_env_spec,
                 )
                 if (self._signer is not None or brokered_gateway) and self._os_env_spec is not None
                 else None
             ),
         )
-        if self._signer is None and not brokered_gateway:
-            from omnigent.harnesses.codex_native.app_server import prepare_codex_provider_config
-
-            self._codex_config_overrides = await prepare_codex_provider_config(
-                self._codex_home_dir,
-                self._codex_config_overrides,
-                codex_path=self._codex_path,
-                cwd=Path(self._cwd or os.getcwd()),
-                env=self._env,
-                retry_policy=self._retry_policy,
-                client_surface=harness_client_surface(),
-            )
-        else:
+        if self._signer is not None or brokered_gateway:
             # The signer replaces gateway attribution from its own launch metadata.
             self._codex_config_overrides = materialize_codex_provider_config(
                 self._codex_home_dir,
                 self._codex_config_overrides,
                 retry_policy=self._retry_policy,
             )
-        if self._signer is not None or brokered_gateway:
             self._codex_config_overrides.extend(
                 [
                     f"sqlite_home={json.dumps(str(self._codex_home_dir))}",
@@ -3324,7 +3437,6 @@ class _CodexAppServerSession:
             for name in ("TMPDIR", "TMP", "TEMP"):
                 proc_env[name] = str(self._codex_home_dir)
         try:
-            process_cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
             # Active egress rules start a parent-side proxy and wait for its
             # thread readiness. Keep that bounded synchronous setup off the
             # shared executor loop, just like CODEX_HOME population above.
@@ -3349,6 +3461,21 @@ class _CodexAppServerSession:
                 await asyncio.to_thread(worker_launch.close)
                 raise RuntimeError("Codex session closed during worker preparation")
             self._worker_launch = worker_launch
+            if self._signer is None and not brokered_gateway:
+                from omnigent.harnesses.codex_native.app_server import (
+                    prepare_codex_provider_config,
+                )
+
+                self._codex_config_overrides = await prepare_codex_provider_config(
+                    self._codex_home_dir,
+                    self._codex_config_overrides,
+                    codex_path=worker_launch.launch_path,
+                    cwd=process_cwd,
+                    env=proc_env,
+                    retry_policy=self._retry_policy,
+                    client_surface=harness_client_surface(),
+                    allow_discovery=worker_launch.allow_network,
+                )
             from omnigent.mcp_disabled_servers import (
                 RELAUNCH_WITHOUT_OVERRIDES_EVENT,
                 plan_codex_launch,
@@ -5453,14 +5580,19 @@ class CodexExecutor(Executor):
             self._brokered_version_identity = validated_identity
         session_key = _session_key(messages)
         state = self._session_states.setdefault(session_key, _CodexSessionState())
-        # cfg.model (per-request /model override) wins over the spec default.
-        # On the cli-config path (model_provider_override set) and on codex's
-        # own login (ChatGPT account / API key), codex owns its model list, so
-        # an unset model reaches thread/start as null and codex starts on its
-        # own configured or catalog default.
+        # Per-request selection wins over the spec default. Native aliases on
+        # CLI-config providers still defer to the CLI's configured model.
         model = cfg.model or self._model_override
         if self._model_provider_override is not None:
-            model = None
+            if not (
+                model is not None
+                and is_databricks_model_id(model)
+                and codex_config_uses_databricks_gateway(
+                    _codex_home_config_source_from_env() / "config.toml",
+                    self._model_provider_override,
+                )
+            ):
+                model = None
         elif model is None and self._gateway_uses_databricks_profile:
             resolution = await run_sync_on_thread(
                 model_catalog.resolve_catalog_model,
@@ -5492,8 +5624,6 @@ class CodexExecutor(Executor):
             effective_cwd=effective_cwd,
         )
         sandbox_mode = _sandbox_mode(self._os_env_spec)
-        if tools and sandbox_mode == "read-only":
-            sandbox_mode = "workspace-write"
 
         try:
             async for event in app_session.run_turn(
@@ -5506,7 +5636,12 @@ class CodexExecutor(Executor):
                 reasoning_effort=reasoning_effort,
             ):
                 yield event
-        except (HarnessTransportClosedError, ProviderAuthRequired):
+        except (
+            HarnessTransportClosedError,
+            ProviderAuthRequired,
+            HarnessSandboxPreparationError,
+            HarnessSandboxValidationError,
+        ):
             raise
         except Exception as exc:  # noqa: BLE001 — executor boundary converts any error into an ExecutorError event
             yield ExecutorError(message=f"Codex executor error: {exc}")

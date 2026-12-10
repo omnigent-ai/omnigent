@@ -583,19 +583,30 @@ def test_subagent_delivery_not_confirmed_503_exhausts_after_budget() -> None:
     assert tracker.record_failure("k", exc, session_id="conv_retry").exhausted is True
 
 
-def test_generic_503_without_not_confirmed_body_never_exhausts() -> None:
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": "internal_error"},
+        {"error": {"code": "runner_unavailable", "message": "Could not reach runner"}},
+    ],
+)
+def test_generic_503_without_not_confirmed_body_never_exhausts(body: object) -> None:
     tracker = forwarder._PostRetryTracker(max_not_confirmed_attempts=3)
-    exc = _http_status_error(503, {"error": "internal_error"})
+    exc = _http_status_error(503, body)
     for _ in range(10):
         assert tracker.record_failure("k", exc, session_id="conv_retry").exhausted is False
 
 
-def test_unbounded_transient_retries_keep_delay_capped_without_overflow() -> None:
+def test_unbounded_transient_retries_keep_delay_capped_without_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A transport-level failure is neither permanent nor not-confirmed, so it
     # retries with no give-up budget and `attempts` grows without bound. The
     # backoff exponent must be clamped before `2 ** n` is evaluated: min()
     # computes both operands, so an unclamped exponent overflows float at
     # attempt ~1025 and raises OverflowError out of record_failure.
+    # The top of the jitter range is the unjittered schedule.
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
     tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0)
     exc = httpx.RequestError("Databricks token refresh returned no token")
     for _ in range(2000):
@@ -606,11 +617,53 @@ def test_unbounded_transient_retries_keep_delay_capped_without_overflow() -> Non
     assert decision.delay_s == 30.0
 
 
-def test_backoff_schedule_unchanged_below_the_cap() -> None:
+def test_backoff_schedule_unchanged_below_the_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
     tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0)
     exc = httpx.RequestError("boom")
     delays = [tracker.record_failure("k", exc, session_id="conv_retry").delay_s for _ in range(6)]
     assert delays == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+
+
+def test_rate_limited_posts_wait_for_retry_after_and_spread_out() -> None:
+    """A 429's Retry-After sets the wait; every wait is jittered so sessions don't sync."""
+    request = httpx.Request("POST", "http://omnigent/v1/sessions/conv_x/events")
+    limited = httpx.HTTPStatusError(
+        "rate limited",
+        request=request,
+        response=httpx.Response(429, request=request, headers={"Retry-After": "6"}),
+    )
+    waits = [
+        forwarder._PostRetryTracker().record_failure("k", limited, session_id="conv_retry").delay_s
+        for _ in range(20)
+    ]
+    assert all(6.0 <= wait_s <= 7.2 for wait_s in waits)
+    assert len(set(waits)) > 1
+    transport = [
+        forwarder._PostRetryTracker(base_delay_s=1.0)
+        .record_failure("k", httpx.ConnectError("boom"), session_id="conv_retry")
+        .delay_s
+        for _ in range(20)
+    ]
+    assert all(0.5 <= wait_s <= 1.0 for wait_s in transport)
+    assert len(set(transport)) > 1
+
+
+def test_a_repeated_short_retry_after_still_backs_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short Retry-After is a floor: repeated 429s keep backing off past it."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 0.0)
+    request = httpx.Request("POST", "http://omnigent/v1/sessions/conv_x/events")
+    limited = httpx.HTTPStatusError(
+        "rate limited",
+        request=request,
+        response=httpx.Response(429, request=request, headers={"Retry-After": "1"}),
+    )
+    tracker = forwarder._PostRetryTracker(base_delay_s=1.0, max_delay_s=30.0)
+    delays = [
+        tracker.record_failure("k", limited, session_id="conv_retry").delay_s for _ in range(6)
+    ]
+    # The larger of the 1 s hint and half the doubling step (1, 2, 4, 8, 16, 30 s).
+    assert delays == [1.0, 1.0, 2.0, 4.0, 8.0, 15.0]
 
 
 def test_permanent_4xx_still_exhausts_at_three() -> None:
@@ -625,9 +678,18 @@ def test_is_subagent_delivery_not_confirmed_classifier() -> None:
     yes = _http_status_error(503, {"error": "subagent_delivery_not_confirmed"})
     no_status = _http_status_error(500, {"error": "subagent_delivery_not_confirmed"})
     no_body = _http_status_error(503, {"error": "something_else"})
+    relayed_error = {
+        "code": "runner_unavailable",
+        "message": "Runner rejected external_session_status 'idle' with status 503: "
+        '{"error":"subagent_delivery_not_confirmed","reason":"missing_parent_inbox"}',
+    }
+    relayed = _http_status_error(503, {"error": relayed_error})
+    other_code = _http_status_error(503, {"error": {**relayed_error, "code": "internal_error"}})
     assert forwarder._is_subagent_delivery_not_confirmed(yes) is True
+    assert forwarder._is_subagent_delivery_not_confirmed(relayed) is True
     assert forwarder._is_subagent_delivery_not_confirmed(no_status) is False
     assert forwarder._is_subagent_delivery_not_confirmed(no_body) is False
+    assert forwarder._is_subagent_delivery_not_confirmed(other_code) is False
     assert forwarder._is_subagent_delivery_not_confirmed(httpx.ConnectError("boom")) is False
 
 

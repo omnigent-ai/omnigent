@@ -1641,6 +1641,7 @@ def test_load_codex_session_trims_to_the_last_compaction_only_above_the_item_cap
     imported = load_codex_session(session_id, codex_home=tmp_path)
 
     assert _codex_item_texts(imported) == (post if trimmed else pre + post)
+    assert imported.trimmed is trimmed
     assert imported.items[0].type == ("compaction" if trimmed else "message")
     baseline = [["compaction summary baseline"]] if compacted else []
     assert _codex_compaction_baselines(imported) == baseline

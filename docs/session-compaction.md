@@ -75,8 +75,9 @@ The import API caps a session at 100,000 normalized items (`MAX_IMPORT_ITEMS` in
 `omnigent/session_import/models.py`), and the server reassembles at most
 512 Mi characters of JSON for one session from a host. A Codex thread whose
 full history exceeds either cap is trimmed to its last compaction item and
-everything after it. A thread with no compaction stays whole, and a trimmed
-suffix still over a cap is not cut further, so its import fails.
+everything after it, and `omnigent import` says so in its output. A thread with
+no compaction stays whole, and a trimmed suffix still over a cap is not cut
+further, so its import fails.
 
 A deployment can also cap request bodies below these limits, for example a
 proxy in front of the server. When `omnigent import` gets HTTP 413, or a

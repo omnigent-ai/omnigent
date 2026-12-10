@@ -8,7 +8,7 @@ import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -206,6 +206,47 @@ def test_import_command_retries_from_the_last_compaction_when_rejected_as_too_la
     assert resent["external_session_id"] == session_id
 
 
+@pytest.mark.parametrize("batch", [False, True], ids=["session", "batch"])
+@respx.mock
+def test_import_command_notes_a_session_cut_to_fit_the_import_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch: bool
+) -> None:
+    """A thread the loader cuts to fit the item cap gets the same note as a refused body."""
+    from omnigent.session_import import local as local_import
+
+    monkeypatch.setattr(local_import, "MAX_IMPORT_ITEMS", 4)
+    session_id = "019e96aa-0be2-7343-8d3b-6f914d60936c"
+    rollout = CodexRollout(session_id, cwd="/repo")
+    rollout.turn(1, "before compaction", "answer 1")
+    rollout.append(
+        "compacted",
+        {"message": "summary", "replacement_history": [codex_message("user", "summary")]},
+    )
+    rollout.turn(2, "after compaction", "answer 2")
+    rollout.write(
+        tmp_path / ".codex" / "sessions" / "2026" / "10" / "02" / f"rollout-x-{session_id}.jsonl"
+    )
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_cut", "status": "imported", "item_count": 3}
+        )
+    )
+
+    selector = ["--last", "1"] if batch else ["--session", session_id]
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "codex", *selector],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "only its history from the last compaction onward" in result.output
+    posted = json.loads(route.calls.last.request.content)["items"]
+    assert [item["type"] for item in posted] == ["compaction", "message", "message"]
+
+
 @respx.mock
 def test_import_command_sends_force_override(tmp_path: Path) -> None:
     """The force flag asks the server to replace the previous source import."""
@@ -228,6 +269,53 @@ def test_import_command_sends_force_override(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert json.loads(route.calls.last.request.content)["force"] is True
     assert "conv_replaced" in result.output
+
+
+@respx.mock
+def test_import_command_names_and_files_the_imported_session(tmp_path: Path) -> None:
+    """``--title`` replaces the harness title and ``--project`` files the import."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def01234567d"
+    transcript = _write_claude_transcript(tmp_path, session_id, text="fix the login page")
+    with transcript.open("a", encoding="utf-8") as handle:
+        title_record = {"type": "custom-title", "customTitle": "Harness title"}
+        handle.write(json.dumps(title_record) + "\n")
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_filed", "status": "imported", "item_count": 1}
+        )
+    )
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "import",
+                "--harness",
+                "claude",
+                "--session",
+                session_id,
+                "--title",
+                "Fix login",
+                "--project",
+                "proj_1",
+            ],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(route.calls.last.request.content)
+    assert payload["title"] == "Fix login"
+    assert payload["project_id"] == "proj_1"
+
+
+def test_import_command_title_requires_a_single_session() -> None:
+    """One title can't name every session of a batch."""
+    result = CliRunner().invoke(
+        cli, ["import", "--harness", "claude", "--last", "2", "--title", "Fix login"]
+    )
+
+    assert result.exit_code == 2
+    assert "--title requires --session" in result.output
 
 
 @respx.mock
@@ -264,6 +352,37 @@ def test_import_command_binds_local_host_when_configured(tmp_path: Path) -> None
     assert json.loads(route.calls.last.request.content)["host_id"] == (
         "a1b2c3d4e5f67890abcdef1234567890"
     )
+
+
+@respx.mock
+def test_import_command_no_host_skips_binding(tmp_path: Path) -> None:
+    """``--no-host`` leaves the imported session unbound even on a registered host."""
+    from omnigent.host.identity import HostIdentity
+
+    session_id = "a1b2c3d4-1234-5678-9abc-def01234567c"
+    _write_claude_transcript(tmp_path, session_id, text="stay unbound")
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201,
+            json={"session_id": "conv_unbound", "status": "imported", "item_count": 1},
+        )
+    )
+
+    identity = HostIdentity(host_id="a1b2c3d4e5f67890abcdef1234567890", name="my-box")
+    identity_read = MagicMock(return_value=identity)
+    with (
+        patch("omnigent.cli._resolve_attach_server", return_value=_BASE),
+        patch("omnigent.host.identity.load_host_identity_if_present", identity_read),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id, "--no-host"],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    identity_read.assert_not_called()
+    assert "host_id" not in json.loads(route.calls.last.request.content)
 
 
 @respx.mock
@@ -404,7 +523,7 @@ def test_import_command_reports_opencode_discovery_failure() -> None:
 def test_import_command_imports_last_sessions_oldest_first_and_skips_duplicates(
     tmp_path: Path,
 ) -> None:
-    """A batch preserves source recency and treats duplicate imports as skips."""
+    """A batch preserves source recency, files each session, and treats duplicates as skips."""
     session_ids = (
         "a1b2c3d4-1234-5678-9abc-def012345671",
         "a1b2c3d4-1234-5678-9abc-def012345672",
@@ -433,14 +552,16 @@ def test_import_command_imports_last_sessions_oldest_first_and_skips_duplicates(
     with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
         result = CliRunner().invoke(
             cli,
-            ["import", "--harness", "claude", "--last", "2"],
+            ["import", "--harness", "claude", "--last", "2", "--project", "proj_1"],
             env={"HOME": str(tmp_path)},
         )
 
     assert result.exit_code == 0, result.output
+    payloads = [json.loads(call.request.content) for call in route.calls]
     # Both most-recent sessions were posted (order-independent under concurrency).
-    posted = {json.loads(call.request.content)["external_session_id"] for call in route.calls}
-    assert posted == set(session_ids[1:])
+    assert {payload["external_session_id"] for payload in payloads} == set(session_ids[1:])
+    assert [payload["project_id"] for payload in payloads] == ["proj_1", "proj_1"]
+    assert [payload["title"] for payload in payloads] == [None, None]
     # Reported oldest-first regardless of which worker finished first.
     assert result.output.index(session_ids[1]) < result.output.index(session_ids[2])
     assert "Imported: 1" in result.output

@@ -16,6 +16,7 @@ import logging
 import re
 import secrets
 import time
+import traceback
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -26,6 +27,7 @@ from fastapi import Response
 from omnigent.debug_logging import phase_scope
 from omnigent.errors import ElicitationDeclinedError, ErrorPhase
 from omnigent.harnesses.codex_native.shell_input import native_shell_authorization
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.inner.executor import (
     CompactionComplete,
     CompactionStarted,
@@ -158,6 +160,22 @@ def _is_host_tool(tool_name: str) -> bool:
     return _strip_mcp_tool_prefix(tool_name).startswith(_HOST_TOOL_PREFIX)
 
 
+def _keep_turn_usage(event: ExecutorEvent, ctx: TurnContext) -> None:
+    """
+    Keep the usage that an interrupted turn's event reports, for its terminal event.
+
+    An interrupted executor can still end its turn with the usage of the model
+    calls it made, such as the Claude CLI's final result. The server counts the
+    usage on ``response.cancelled`` too, so the session's cost includes them.
+
+    :param event: An event of the interrupted turn.
+    :param ctx: The turn's context, whose ``provider_usage`` the terminal event reads.
+    """
+    if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)) and event.usage is not None:
+        ctx.provider_usage = event.usage
+        ctx.runtime_connection = event.runtime_connection
+
+
 class InnerExecutorError(RuntimeError):
     """
     An executor-reported failure with a code or explicit delivery evidence.
@@ -203,9 +221,13 @@ class ExecutorAdapter(HarnessApp):
         executor_factory: Callable[[], Executor],
         session_key: str | None = None,
         harness_label: str = "Claude",
+        executor_factory_on_thread: bool = False,
     ) -> None:
         super().__init__()
         self._executor_factory = executor_factory
+        self._executor_factory_on_thread = executor_factory_on_thread
+        self._executor_factory_lock = asyncio.Lock()
+        self._shutdown_started = False
         self._session_key = session_key or uuid.uuid4().hex
         # Harness label used in elicitation messages, e.g. "Claude wants to call **Bash**".
         self._harness_label = harness_label
@@ -252,7 +274,7 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
-        executor = self._ensure_executor()
+        executor = await self._ensure_executor_for_turn()
         messages = _translate_input_to_messages(
             request.input,
             include_tool_history=executor.replays_tool_history(),
@@ -309,6 +331,11 @@ class ExecutorAdapter(HarnessApp):
             )
         if getattr(executor, "_policy_evaluator", None) is None:
             executor._policy_evaluator = self._stable_policy_evaluator  # type: ignore[attr-defined]
+        # The claude-sdk executor reports retries it waits out inside the harness.
+        if (
+            hasattr(executor, "_tool_retry_notifier") and executor._tool_retry_notifier is None  # type: ignore[attr-defined]
+        ):
+            executor._tool_retry_notifier = self._stable_tool_retry_notifier  # type: ignore[attr-defined]
         self._current_ctx = ctx
         self._current_agent = request.model
         # Clear per-turn state so stale entries from an errored prior turn don't bleed through.
@@ -421,8 +448,9 @@ class ExecutorAdapter(HarnessApp):
                         # the finally's _safe_interrupt fallback still fires.
                         await executor.interrupt_session(self._session_key)
                         _turn_outcome = "cancelled"
+                        _keep_turn_usage(event, ctx)
                         clean_exit = (
-                            await self._settle_interrupted_turn(event, turn_events)
+                            await self._settle_interrupted_turn(event, turn_events, ctx)
                             if executor.resumes_after_interrupt()
                             else True
                         )
@@ -490,6 +518,7 @@ class ExecutorAdapter(HarnessApp):
                         clean_exit = True
                         return
                     if isinstance(event, TurnCancelled):
+                        _keep_turn_usage(event, ctx)
                         log_input_event(
                             _logger,
                             "native_input_execution_finished",
@@ -530,8 +559,7 @@ class ExecutorAdapter(HarnessApp):
                         # ctx.provider_usage, so the response.failed event still
                         # carries context_tokens and the occupancy meter doesn't
                         # freeze at the previous turn's value.
-                        if event.usage is not None:
-                            ctx.provider_usage = event.usage
+                        _keep_turn_usage(event, ctx)
                         # Guard: empty message surfaces as "inner executor error: " with no detail.
                         detail = event.message or "no detail reported (see runner/harness logs)"
                         if event.code or event.undelivered:
@@ -657,16 +685,18 @@ class ExecutorAdapter(HarnessApp):
         cleanup.add_done_callback(self._bg_tasks.discard)
 
     async def _settle_interrupted_turn(
-        self, event: ExecutorEvent, turn_events: AsyncIterator[ExecutorEvent]
+        self, event: ExecutorEvent, turn_events: AsyncIterator[ExecutorEvent], ctx: TurnContext
     ) -> bool:
         """Discard an interrupted turn's events, from *event* on, until its harness ends it.
 
+        Keeps the usage that the turn reports as it ends, as its model calls were spent.
         Returns ``False`` when the turn does not end in time or reports a session-ending
         error, so the caller drops the executor instead of resuming its native session.
         """
         try:
             async with asyncio.timeout(_INTERRUPT_SETTLE_TIMEOUT_S):
                 while True:
+                    _keep_turn_usage(event, ctx)
                     if isinstance(event, ExecutorError) and not event.preserve_session:
                         _logger.warning(
                             "interrupted turn of inner session %s ended with an error: %s",
@@ -1142,6 +1172,36 @@ class ExecutorAdapter(HarnessApp):
         # Dismissing a question is an answer, not a cancel: the turn continues.
         return "The user dismissed the question without answering."
 
+    def _stable_tool_retry_notifier(
+        self,
+        tool_name: str,
+        attempt: int,
+        max_attempts: int,
+        delay_seconds: float,
+        code: str,
+        message: str,
+    ) -> None:
+        """Stable bridge that shows a harness-internal tool retry as ``response.retry``.
+
+        Reads ``_current_ctx`` at call time; a retry with no active turn is not shown.
+        """
+        ctx = self._current_ctx
+        if ctx is None:
+            return
+        from omnigent.server.schemas import RetryErrorDetail, RetryEvent
+
+        ctx.emit(
+            RetryEvent(
+                type="response.retry",
+                source="tool",
+                tool_name=tool_name,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                delay_seconds=delay_seconds,
+                error=RetryErrorDetail(code=code, message=message),
+            )
+        )
+
     async def _stable_policy_evaluator(
         self,
         phase: str,
@@ -1201,13 +1261,52 @@ class ExecutorAdapter(HarnessApp):
 
         :returns: The per-conversation inner :class:`Executor`.
         """
+        if self._shutdown_started:
+            raise RuntimeError("Executor adapter is shutting down")
         if self._executor is None:
             self._executor = self._executor_factory()
         return self._executor
 
+    async def _ensure_executor_for_turn(self) -> Executor:
+        if self._shutdown_started:
+            raise RuntimeError("Executor adapter is shutting down")
+        if not self._executor_factory_on_thread:
+            return self._ensure_executor()
+        async with self._executor_factory_lock:
+            if self._shutdown_started:
+                raise RuntimeError("Executor adapter is shutting down")
+            if self._executor is not None:
+                return self._executor
+            build_task = asyncio.create_task(asyncio.to_thread(self._executor_factory))
+            try:
+                executor = await asyncio.shield(build_task)
+            except BaseException:
+                # A cancelled turn still owns any proxy and launcher the factory created.
+                try:
+                    await await_cleanup_task(build_task)
+                except BaseException:
+                    pass
+                else:
+                    cleanup_task = asyncio.create_task(build_task.result().close())
+                    try:
+                        await await_cleanup_task(cleanup_task)
+                    except BaseException:
+                        _logger.exception("Failed to close executor built for a cancelled turn")
+                raise
+            if self._shutdown_started:
+                cleanup_task = asyncio.create_task(executor.close())
+                try:
+                    await await_cleanup_task(cleanup_task)
+                except BaseException:
+                    _logger.exception("Failed to close executor built during shutdown")
+                raise RuntimeError("Executor adapter is shutting down")
+            self._executor = executor
+            return executor
+
     def _translate_event(self, event: ExecutorEvent, ctx: TurnContext) -> None:
         """Translate one inner ExecutorEvent into Omnigent SSE events via ``ctx.emit``."""
         if isinstance(event, ExecutorWait):
+            ctx._input_held = True
             if ctx._hold_idle_watchdog is not None:
                 ctx._hold_idle_watchdog()
         elif isinstance(event, TextChunk):
@@ -1348,8 +1447,8 @@ class ExecutorAdapter(HarnessApp):
             if event.response is not None:
                 pass
             # Capture provider-reported usage for the response.completed payload.
-            if event.usage is not None:
-                ctx.provider_usage = event.usage
+            _keep_turn_usage(event, ctx)
+            ctx.native_acceptance = event.native_acceptance
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 
@@ -1416,12 +1515,22 @@ class ExecutorAdapter(HarnessApp):
         """
         from omnigent.errors import OmnigentError
         from omnigent.inner.model_auth import ProviderAuthRequired
+        from omnigent.inner.sandbox import (
+            HarnessSandboxPreparationError,
+            HarnessSandboxValidationError,
+        )
         from omnigent.runner.launch_failure import (
             diagnose_client_update_required,
             diagnose_model_unavailable,
         )
         from omnigent.server.schemas import ErrorDetail
 
+        if isinstance(exception, (HarnessSandboxPreparationError, HarnessSandboxValidationError)):
+            # Launcher task frames can retain the entire worker state; omit locals.
+            _logger.warning(
+                "Harness sandbox setup failed:\n%s", "".join(traceback.format_exception(exception))
+            )
+            return ErrorDetail(code=type(exception).__name__, message=exception.client_message)
         if isinstance(exception, ProviderAuthRequired):
             return ErrorDetail(
                 code=exception.code,
@@ -1472,13 +1581,42 @@ class ExecutorAdapter(HarnessApp):
 
     async def on_shutdown(self) -> None:
         """Drain background interrupt tasks, then close the executor session and executor."""
-        if self._bg_tasks:
-            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
-            self._bg_tasks.clear()
-        if self._executor is not None:
-            await self._executor.close_session(self._session_key)
-            await self._executor.close()
-            self._executor = None
+        self._shutdown_started = True
+
+        async def release_owned_resources() -> None:
+            first_error: BaseException | None = None
+            if self._bg_tasks:
+                try:
+                    await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+                except BaseException as exc:
+                    first_error = exc
+                finally:
+                    self._bg_tasks.clear()
+            async with self._executor_factory_lock:
+                executor, self._executor = self._executor, None
+            if executor is not None:
+                try:
+                    await executor.close_session(self._session_key)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                try:
+                    await executor.close()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+
+        cleanup_task = asyncio.create_task(release_owned_resources())
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await await_cleanup_task(cleanup_task)
+            except BaseException:
+                _logger.warning("Executor adapter cleanup failed after cancellation")
+            raise
 
 
 def _classify_openai_exception(exception: BaseException) -> str | None:

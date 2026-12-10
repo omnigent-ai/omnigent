@@ -18,6 +18,8 @@ import { sessionVisibility } from "@/lib/sessionVisibility";
 /** Cache value shape for a `useConversations` infinite query. */
 export type ConversationsInfiniteData = InfiniteData<ConversationsPage, string | undefined>;
 
+export const sessionReadPatches = new WeakMap<object, Partial<Conversation> | undefined>();
+
 /**
  * The reserved `conversation_labels` key that stores a session's project
  * membership. Namespaced (`omni_*`) so it never collides with the user-facing
@@ -431,6 +433,50 @@ export function unmarkRecentlyCreated(id: string): void {
 }
 
 /**
+ * Sidebar row from a session snapshot; snapshots carry no `owner`, so it reads as viewer-owned.
+ */
+export function conversationRowFromSession(session: Session): Conversation {
+  return {
+    id: session.id,
+    object: "conversation",
+    title: session.title,
+    created_at: session.createdAt,
+    updated_at: session.updatedAt ?? session.createdAt,
+    labels: session.labels ?? {},
+    permission_level: session.permissionLevel,
+    agent_id: session.agentId,
+    agent_name: session.agentName,
+    harness: session.harness,
+    family: session.family,
+    runner_id: session.runnerId ?? null,
+    host_id: session.hostId ?? null,
+    workspace: session.workspace ?? null,
+    git_branch: session.gitBranch ?? null,
+    archived: session.archived,
+    parent_session_id: session.parentSessionId,
+    project_id: session.projectId ?? null,
+  };
+}
+
+/**
+ * Insert a just-created session into the cached sidebar lists it belongs to and arm the keep-alive.
+ */
+export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conversation): void {
+  markRecentlyCreated(row);
+  const candidates = new Map([[row.id, row]]);
+  for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+    queryKey: ["conversations"],
+  })) {
+    const { data: next } = insertNewRowsIntoPages(
+      data,
+      candidates,
+      filtersFromConversationQueryKey(key),
+    );
+    if (next !== data) queryClient.setQueryData(key, next);
+  }
+}
+
+/**
  * Prepend brand-new rows (a create here or elsewhere, a share) to page 0 so the
  * sidebar shows them the instant the push lands, instead of after the debounced
  * refetch (which lags the search index). A new row sorts newest-first, so page 0
@@ -661,11 +707,39 @@ export function overlayArchivedIntoCaches(
 }
 
 /**
+ * Write a server-confirmed `updated_at` onto the session's cached list rows,
+ * keeping any newer one, so recency-sorted lists (⌘K's recent sessions) see an
+ * archive the push stream hasn't delivered.
+ */
+export function settleUpdatedAtIntoCaches(
+  queryClient: QueryClient,
+  id: string,
+  updatedAt: number,
+): void {
+  const itemsById = new Map<string, SessionListWireItem>([[id, { id, updated_at: updatedAt }]]);
+  const isOlder = (data: ConversationsInfiniteData | undefined): boolean =>
+    data?.pages.some((page) =>
+      page.data.some((row) => row.id === id && (row.updated_at ?? 0) < updatedAt),
+    ) ?? false;
+  for (const [root, filtersFromKey] of [
+    ["conversations", filtersFromConversationQueryKey],
+    ["project-sessions", filtersFromProjectQueryKey],
+  ] as const) {
+    for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: [root],
+    })) {
+      if (!isOlder(data)) continue;
+      const { data: next } = mergeItemsIntoPages(data, itemsById, filtersFromKey(key));
+      if (next !== data) queryClient.setQueryData(key, next);
+    }
+  }
+}
+
+/**
  * Settle server-known fields on the open session's fetched sidebar row, merged
  * as the lists merge a streamed row but keeping the fetched owner and access
- * level, which a streamed shared row may not carry. A detail request in flight
- * may have been served before they changed, so it is cancelled and restarted
- * rather than left to land.
+ * level, which a streamed shared row may not carry. Card validations retain
+ * streamed fields when they finish; other in-flight reads are restarted.
  *
  * @param queryClient - The app QueryClient.
  * @param id - The session whose fields are known.
@@ -677,20 +751,22 @@ export function settleOpenSessionRow(
   fields: Omit<SessionListWireItem, "id">,
 ): void {
   const queryKey = ["conversation-backfill", id];
-  if (queryClient.getQueryState(queryKey) === undefined) return;
+  const query = queryClient.getQueryCache().find({ queryKey, exact: true });
+  if (!query) return;
   const fetching = queryClient.isFetching({ queryKey, exact: true }) > 0;
-  // invalidateQueries only joins a first fetch (no data yet), so cancel explicitly.
-  if (fetching) void queryClient.cancelQueries({ queryKey, exact: true });
+  const validating = fetching && sessionReadPatches.get(query);
+  if (fetching && !validating) void queryClient.cancelQueries({ queryKey, exact: true });
+  const wire: SessionListWireItem = { ...fields, id };
+  delete wire.owner;
+  delete wire.permission_level;
+  if (validating) Object.assign(validating, wire);
   const row = queryClient.getQueryData<Conversation | null>(queryKey);
   if (row) {
-    const wire: SessionListWireItem = { ...fields, id };
-    delete wire.owner;
-    delete wire.permission_level;
     // A fetched row keeps the detail response's nulls, which wire items carry as undefined.
     if (changedWireFields(nullsToUndefined(row) as Conversation, wire).size > 0) {
       const settledRow: Conversation = { ...row, ...wire };
       queryClient.setQueryData<Conversation | null>(queryKey, settledRow);
     }
   }
-  if (fetching) void queryClient.invalidateQueries({ queryKey, exact: true });
+  if (fetching && !validating) void queryClient.invalidateQueries({ queryKey, exact: true });
 }
