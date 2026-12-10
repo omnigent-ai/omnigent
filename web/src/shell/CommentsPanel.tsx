@@ -40,7 +40,13 @@ export interface CommentsPanelProps {
     level: number;
     selectionTooLong: boolean;
     selectionUnavailable?: boolean;
-    paging?: { hasMore: boolean; loading: boolean; load: () => void };
+    paging?: {
+      hasMore: boolean;
+      loading: boolean;
+      error?: Error | null;
+      retry: () => void;
+      load: () => void;
+    };
     unanchoredIds?: ReadonlySet<string>;
     onStatus: (comment: Comment) => void;
     onReply: (comment: Comment) => void;
@@ -146,9 +152,11 @@ export function CommentsPanel({
   const activeAnchor = activeSelection?.anchor_content;
   // Counts selections, so a save that finishes after the viewer moved on leaves the new text.
   const selectionGeneration = useRef(0);
+  const bodyRevision = useRef(0);
   useEffect(
     () => () => {
       selectionGeneration.current += 1;
+      bodyRevision.current += 1;
     },
     [],
   );
@@ -183,14 +191,16 @@ export function CommentsPanel({
     )
       return;
     const outcome = onAddComment(body.trim());
-    if (outcome instanceof Promise) {
+    if (outcome && typeof outcome.then === "function") {
       const generation = selectionGeneration.current;
+      const revision = bodyRevision.current;
       setSaving(true);
       void outcome.then(
         (saved) => {
-          if (selectionGeneration.current !== generation) return;
-          setSaving(false);
-          if (saved) clear();
+          const sameSelection = selectionGeneration.current === generation;
+          if (sameSelection) setSaving(false);
+          if (saved && (projectComment ? bodyRevision.current === revision : sameSelection))
+            clear();
         },
         () => {
           if (selectionGeneration.current === generation) setSaving(false);
@@ -413,6 +423,7 @@ export function CommentsPanel({
                 readOnly={saving}
                 aria-busy={saving || undefined}
                 onChange={(e) => {
+                  bodyRevision.current += 1;
                   setBody(e.target.value);
                   if (pendingBodyRef) pendingBodyRef.current = e.target.value;
                 }}
@@ -447,6 +458,14 @@ export function CommentsPanel({
             </Composer>
           ) : null)}
 
+        {projectOptions?.paging?.error && (
+          <div role="alert" className="p-3 text-sm text-destructive">
+            {projectOptions.paging.error.message}
+            <Button disabled={projectOptions.paging.loading} onClick={projectOptions.paging.retry}>
+              Retry comments
+            </Button>
+          </div>
+        )}
         {projectOptions?.paging?.hasMore && (
           <Button disabled={projectOptions.paging.loading} onClick={projectOptions.paging.load}>
             Load more comments
@@ -467,7 +486,7 @@ export function CommentsPanel({
         {tab === "open" ? (
           comments.length === 0 ? (
             <div className="flex items-center justify-center p-8 text-sm text-muted-foreground">
-              No open comments.
+              {projectOptions?.paging?.error ? null : "No open comments."}
             </div>
           ) : (
             <div className="space-y-2 p-3">
@@ -646,7 +665,7 @@ function CommentCard({
     }
     if (!onEdit || !editBody.trim() || editSaving) return;
     const result = onEdit(editBody.trim());
-    if (result instanceof Promise) {
+    if (result && typeof result.then === "function") {
       setEditSaving(true);
       const generation = editGeneration.current;
       void result.then((saved) => {

@@ -10,6 +10,7 @@ import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import {
   holdRequest,
@@ -559,11 +560,136 @@ describe("Factory files", () => {
     await screen.findByText(/Other route|earlier/);
   });
 
+  // Read failures must remain distinct from an empty list, including after a loaded page.
+  it("retries failed comment reads without losing loaded pages", async () => {
+    const state = await serve();
+    let phase = "initial";
+    state.onRequest = (r) => {
+      if (r.method !== "GET" || !r.url.pathname.endsWith("/comments")) return undefined;
+      if (
+        phase === "initial" ||
+        phase === "reload" ||
+        (phase === "page" && r.url.searchParams.has("after"))
+      )
+        return json({ error: { code: "unavailable", message: "Comments offline" } }, 500);
+      return json(
+        r.url.searchParams.has("after")
+          ? page([{ ...comment, id: "second", body: "Second page" }])
+          : page(
+              state.comments.length ? state.comments : [comment],
+              phase === "posted" ? null : "next",
+            ),
+      );
+    };
+    mount();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comments offline");
+    expect(screen.queryByText("No open comments.")).toBeNull();
+    phase = "page";
+    click("Retry comments");
+    await screen.findByText("Review this");
+    click("Load more comments");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comments offline");
+    expect(screen.getByText("Review this")).toBeVisible();
+    phase = "done";
+    click("Retry comments");
+    await screen.findByText("Second page");
+    expect(screen.getByText("Review this")).toBeVisible();
+    phase = "reload";
+    fill("File comment", "Saved before reload failed");
+    click("Post comment");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comments offline");
+    expect(screen.getByText("Saved before reload failed")).toBeVisible();
+    phase = "posted";
+    click("Retry comments");
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(screen.queryByText("Second page")).toBeNull();
+    expect(screen.getByText("Saved before reload failed")).toBeVisible();
+  });
+
+  // All comment writes share their failure presentation; a refusal must keep editable text.
+  it.each(["add", "edit", "resolve", "reopen", "delete"])(
+    "shows refused comment writes and keeps their drafts: %s",
+    async (action) => {
+      const state = await serve();
+      state.comments =
+        action === "add"
+          ? []
+          : [{ ...comment, status: action === "reopen" ? "addressed" : "draft" }];
+      state.writeStatus = action === "add" ? 403 : 500;
+      if (action === "add" || action === "edit") {
+        const NativePromise = globalThis.Promise;
+        vi.stubGlobal("Promise", class<T> extends NativePromise<T> {});
+      }
+      mount();
+      await screen.findByLabelText("File comment");
+      if (action === "reopen") fireEvent.click(button(/^Resolved/));
+      if (action === "add") {
+        fill("File comment", "Keep new draft");
+        click("Post comment");
+      } else if (action === "edit") {
+        click("Edit comment");
+        fill("Edit file comment", "Keep edited draft");
+        click("Save comment");
+      } else
+        click(action === "resolve" ? "Resolve" : action === "reopen" ? "Reopen" : "Delete comment");
+      expect(await screen.findByRole("alert")).toHaveTextContent("Request refused");
+      if (action === "add")
+        expect(screen.getByLabelText("File comment")).toHaveValue("Keep new draft");
+      else if (action === "edit")
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep edited draft");
+      else expect(screen.getByText("Review this")).toBeVisible();
+    },
+  );
+
+  // A selection change does not make the submitted body a new draft; a real edit does.
+  it.each([false, true])(
+    "clears only the submitted body when selection changes during a post: newer=%s",
+    async (newer) => {
+      const state = await serve();
+      const client = mount();
+      const finish = holdRequest(state, "POST", "/comments");
+      await select(0, 7);
+      fill("File comment", "Submitted body");
+      click("Post comment");
+      await select(18, 24);
+      if (newer) fill("File comment", "Newer body");
+      await act(async () => finish());
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      expect(screen.getByLabelText("File comment")).toHaveValue(newer ? "Newer body" : "");
+    },
+  );
+
+  // The replacement endpoint must accept deleting every character without creating another file.
+  it("saves an empty document as a replacement", async () => {
+    const state = await serve();
+    mount();
+    const current = await edit();
+    act(() => void current.commands.clearContent());
+    await waitFor(() => expect(state.content).toBe(""));
+    const form = writes(state).at(-1)!.body as FormData;
+    expect(form.get("replace_id")).toBe("file");
+    expect((form.get("file") as File).size).toBe(0);
+  });
+
   it("routes same-project links in real Markdown Edit before the session-file fallback", async () => {
     const state = await serve();
     state.content =
-      "[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)";
+      "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)";
     paths.length = 0;
+    const embedded: string[] = [];
+    const external: string[] = [];
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      browserOpenOrNavigate: async (id: string) => {
+        embedded.push(id);
+        return { ok: true };
+      },
+    });
+    vi.spyOn(window, "open").mockImplementation((url) => {
+      external.push(String(url));
+      return null;
+    });
+    writeOpenLinksInApp(true);
     mount(
       <FileViewerContext.Provider value={navigation}>
         <URLState />
@@ -573,6 +699,9 @@ describe("Factory files", () => {
       ["/?artifact=file&comment=comment"],
     );
     await mode("Edit");
+    fireEvent.click(await screen.findByText("External guide"));
+    await waitFor(() => expect(external).toEqual(["https://example.com/guide"]));
+    expect(embedded).toEqual([]);
     fireEvent.click(await screen.findByText("Relative notes"));
     expect(paths).toEqual([]);
     expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");

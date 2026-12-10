@@ -130,6 +130,8 @@ export async function serve(owner: string | null = OWNER) {
     if (path.endsWith("/files") && row.method === "POST") {
       if (state.writeStatus !== 200) return failure(state.writeStatus);
       const upload = (row.body as FormData).get("file") as File;
+      if (!upload.size && (row.body as FormData).get("replace_id") !== state.file.id)
+        return failure(400);
       state.savedName = upload.name;
       state.content = await upload.text();
       return json(state.file);
@@ -231,6 +233,7 @@ export const writes = (state: Awaited<ReturnType<typeof serve>>) =>
   state.requests.filter((r) => r.method !== "GET");
 beforeEach(() => {
   window.sessionStorage.clear();
+  window.localStorage.removeItem("omnigent:open-links-in-app");
   window.localStorage.removeItem("omnigent:file-view-preferences");
   window.history.replaceState({ idx: 0 }, "", "/");
   Object.defineProperty(Range.prototype, "getBoundingClientRect", {

@@ -104,7 +104,13 @@ export async function fetchComments(
  * Disabled when `sessionId` is falsy.
  */
 type FileCommentsQuery = UseQueryResult<Comment[]> & {
-  projectPaging?: { hasMore: boolean; loading: boolean; load: () => void };
+  projectPaging?: {
+    hasMore: boolean;
+    loading: boolean;
+    error?: Error | null;
+    retry: () => void;
+    load: () => void;
+  };
 };
 const receiptKey = (scope: string) => ["comments", scope, "project-receipts"];
 type CommentReceipts = Record<string, Comment | null>;
@@ -200,7 +206,11 @@ export function useComments(sessionId: string | undefined, path?: string): FileC
     ...pages,
     projectPaging: {
       hasMore: pages.hasNextPage,
-      loading: pages.isFetchingNextPage,
+      loading: pages.isFetching,
+      error: pages.error,
+      retry: () => {
+        void (pages.isFetchNextPageError ? pages.fetchNextPage() : pages.refetch());
+      },
       load: () => {
         void pages.fetchNextPage();
       },

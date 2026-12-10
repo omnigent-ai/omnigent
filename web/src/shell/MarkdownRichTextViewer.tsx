@@ -534,7 +534,7 @@ function MarkdownRichTextViewerInner({
             if (filePath) openFile?.(filePath);
             return;
           }
-          followLinkWithPopupFallback(event, href, conversationId);
+          followLinkWithPopupFallback(event, href, project ? undefined : conversationId);
           // Contenteditable anchors have no native navigation, including
           // modified clicks and the desktop shell's external-browser path.
           if (!event.defaultPrevented) {

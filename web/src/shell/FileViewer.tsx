@@ -636,6 +636,18 @@ function FileViewerBody({
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);
   const deleteComment = useDeleteComment(conversationId);
+  const [projectCommentError, setProjectCommentError] = useState<Error | null>(null);
+  useEffect(() => setProjectCommentError(null), [conversationId, path]);
+  const writeProjectComment = async (write: () => Promise<unknown>): Promise<boolean> => {
+    setProjectCommentError(null);
+    try {
+      await write();
+      return true;
+    } catch (error) {
+      setProjectCommentError(error instanceof Error ? error : new Error(String(error)));
+      return false;
+    }
+  };
   const rereadProjectFile = project?.onReadDenied;
   const readRecoveryPending = project?.readRecoveryPending ?? false;
   useEffect(() => {
@@ -2406,6 +2418,7 @@ function FileViewerBody({
           {projectDownloadError && !projectReadDenied && (
             <p role="alert">{projectDownloadError.message}</p>
           )}
+          {project && projectCommentError && <p role="alert">{projectCommentError.message}</p>}
           {commentsOpen && !projectReadDenied && (
             <CommentsPanel
               comments={openComments}
@@ -2424,11 +2437,14 @@ function FileViewerBody({
                           anchor_content: comment.anchor_content ?? "",
                           comment_id: comment.id,
                         }),
-                      onStatus: (comment) =>
-                        updateComment.mutate({
-                          commentId: comment.id,
-                          status: comment.status === "draft" ? "addressed" : "draft",
-                        }),
+                      onStatus: (comment) => {
+                        void writeProjectComment(() =>
+                          updateComment.mutateAsync({
+                            commentId: comment.id,
+                            status: comment.status === "draft" ? "addressed" : "draft",
+                          }),
+                        );
+                      },
                     }
                   : undefined
               }
@@ -2439,18 +2455,15 @@ function FileViewerBody({
                 if (project) {
                   if ((activeSelection?.anchor_content.length ?? 0) > 2000)
                     return Promise.resolve(false);
-                  return addComment
-                    .mutateAsync({
+                  return writeProjectComment(() =>
+                    addComment.mutateAsync({
                       path,
                       body,
                       start_index: activeSelection?.start_index ?? 0,
                       end_index: activeSelection?.end_index ?? 0,
                       anchor_content: activeSelection?.anchor_content || null,
-                    })
-                    .then(
-                      () => true,
-                      () => false,
-                    );
+                    }),
+                  );
                 }
                 if (activeSelection == null) return undefined;
                 addComment.mutate(
@@ -2497,15 +2510,15 @@ function FileViewerBody({
               }}
               onEditComment={(id, body) => {
                 if (project)
-                  return updateComment.mutateAsync({ commentId: id, body }).then(
-                    () => true,
-                    () => false,
+                  return writeProjectComment(() =>
+                    updateComment.mutateAsync({ commentId: id, body }),
                   );
                 updateComment.mutate({ commentId: id, body });
                 return undefined;
               }}
               onDeleteComment={(id) => {
-                deleteComment.mutate(id);
+                if (project) void writeProjectComment(() => deleteComment.mutateAsync(id));
+                else deleteComment.mutate(id);
                 const deleted = [...openComments, ...addressedComments].find((c) => c.id === id);
                 if (
                   deleted &&
