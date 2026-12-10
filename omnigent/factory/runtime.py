@@ -1448,11 +1448,18 @@ class FactoryRuntime:
             return False
         if project.user_id != user_id:
             return True
+        return self.project_has_other_editors(project)
+
+    def project_has_other_editors(self, project: Project) -> bool:
+        """Whether anyone but the owner of *project* holds Edit or Manage on it.
+
+        Reads at most ``SHARES_INPUT_MAX_PAGES`` grant pages, ``MAX_LEVELS_BATCH`` each.
+        """
         after: str | None = None
         for _ in range(SHARES_INPUT_MAX_PAGES):
             page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
             if any(
-                grant.user_id != user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
+                grant.user_id != project.user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
                 for grant in page.items
             ):
                 return True

@@ -413,6 +413,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
+- `rate-limited-send`: a message the server refuses with a rate limit (429)
+  stays in the transcript as the user's own pending message, with a spinner and
+  "Rate limited, retrying in N s", and sends again by itself after the server's
+  wait. Messages sent after it wait behind it, in order. If the limit outlasts
+  its resends (about a minute), it reads "Rate limited: not sent." with Retry.
+  Remove drops it at any point. The session isn't marked as errored. The same
+  holds in side chats and grid panes.
 - `offline-draft`: while a session is unreachable (host offline or runner
   stranded, and not a host that reconnects on send), the message box stays
   editable and keeps its draft; only Send is disabled, and Enter, Mod+Enter and

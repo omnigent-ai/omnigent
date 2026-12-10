@@ -1881,44 +1881,12 @@ def _validate_agent_policy_functions(  # type: ignore[explicit-any]  # spec type
                 ) from exc
 
 
-def _format_version() -> str:
-    """Render the version line shown by ``--version`` and ``version``.
-
-    Always includes the package version. When the build hook in
-    ``setup.py`` wrote ``omnigent/_build_info.py``, the line is
-    additionally annotated with the short commit SHA and the build
-    time in ISO-8601 UTC. For source checkouts that have never
-    been built, only the bare version prints — matching the
-    behavior before this feature shipped.
-
-    :returns: Either ``"omnigent 0.1.0"`` (no build info), or
-        ``"omnigent 0.1.0 (010cf77c, built 2026-05-21T14:34:45Z)"``.
-    """
-    import datetime
-
-    from omnigent.update_check import _read_build_info
-    from omnigent.version import VERSION
-
-    version_str = VERSION
-    info = _read_build_info()
-    if info is None:
-        return f"omnigent {version_str}"
-    epoch, sha = info
-    when = datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if sha:
-        # Short SHA (first 8 chars) — enough to disambiguate in bug
-        # reports without making the line unwieldy.
-        return f"omnigent {version_str} ({sha[:8]}, built {when})"
-    # _build_info exists but has no SHA (built without git available).
-    return f"omnigent {version_str} (built {when})"
-
-
 def _print_version_callback(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
     """Click callback that lazily renders the version line and exits.
 
     We deliberately do NOT use ``@click.version_option(version=...)``
     here: that decorator evaluates its ``version`` argument at module
-    import time, which would call ``_format_version()`` — and through
+    import time, which would call ``format_version()`` — and through
     it ``_read_build_info()`` — during ``omnigent.cli`` import. The
     successful sub-import would then set ``omnigent._build_info`` as
     an attribute on the ``omnigent`` package object. Once that
@@ -1928,12 +1896,14 @@ def _print_version_callback(ctx: click.Context, _param: click.Parameter, value: 
     update_check tests pick up live values from disk.
 
     Doing the work in a callback keeps the import side-effect-free:
-    ``_format_version`` runs only when the user actually passes
+    ``format_version`` runs only when the user actually passes
     ``--version`` on the command line.
     """
     if not value or ctx.resilient_parsing:
         return
-    click.echo(_format_version())
+    from omnigent.update_check import format_version
+
+    click.echo(format_version())
     ctx.exit()
 
 
@@ -12454,7 +12424,9 @@ def host_reset_id(yes: bool) -> None:
 @cli.command(hidden=True)
 def version() -> None:
     """Print the installed Omnigent version."""
-    print(_format_version())
+    from omnigent.update_check import format_version
+
+    print(format_version())
 
 
 def _parse_config_settings(

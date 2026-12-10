@@ -12,7 +12,9 @@ import {
   noteRateLimited,
   rateLimitRemainingMs,
   rateLimitWaitMs,
+  registerRateLimitRecovery,
   resetRateLimitWindowForTests,
+  runRateLimitRecoveries,
   subscribePageRateLimit,
 } from "./throttleWindow";
 
@@ -197,6 +199,33 @@ describe("whether the page is rate limited", () => {
     for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
       noteRateLimited(null);
     expect(heard).toEqual([]);
+  });
+});
+
+describe("reads recovered after a rate limit", () => {
+  afterEach(() => resetRateLimitWindowForTests());
+
+  it("are retried one at a time until one is refused again, and not once unregistered", async () => {
+    const tried: string[] = [];
+    const recovered = registerRateLimitRecovery(() => {
+      tried.push("recovered");
+      return Promise.resolve(false);
+    });
+    registerRateLimitRecovery(() => {
+      tried.push("refused");
+      return Promise.resolve(true);
+    });
+    registerRateLimitRecovery(() => {
+      tried.push("after the refusal");
+      return Promise.resolve(false);
+    });
+    expect(await runRateLimitRecoveries()).toBe(true);
+    expect(tried).toEqual(["recovered", "refused"]);
+
+    recovered();
+    tried.length = 0;
+    expect(await runRateLimitRecoveries()).toBe(true);
+    expect(tried).toEqual(["refused"]);
   });
 });
 
