@@ -83,7 +83,7 @@ from omnigent.models.pi_model_compatibility import (
 )
 from omnigent.onboarding.provider_config import CHAT_WIRE_API, RESPONSES_WIRE_API
 from omnigent.pi_prompt import pi_prompt_args
-from omnigent.runner.identity import OMNIGENT_SESSION_ENV_VAR
+from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, OMNIGENT_SESSION_ENV_VAR
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
@@ -798,6 +798,7 @@ _PI_ENV_ALLOW_EXACT: frozenset[str] = frozenset(
         "SHELL",
         "TZ",
         OMNIGENT_SESSION_ENV_VAR,  # "inside Omnigent" marker (CLAUDE_CODE/CODEX analog)
+        EXECUTION_SOURCE_ENV_VAR,  # server-derived provenance, set per launch
     }
 )
 _STREAM_READ_CHUNK_SIZE = 65536

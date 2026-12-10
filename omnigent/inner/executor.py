@@ -124,7 +124,8 @@ class ExecutorWait(ExecutorEvent):
 
     Yield after each successful prerequisite check to refresh only the idle
     watchdog. This is neither model progress nor user-visible output, and must
-    not extend the absolute turn limit or acknowledge delivery.
+    not extend the absolute turn limit or acknowledge delivery. The next turn
+    heartbeat reports the input held, so the server's receipt deadline waits.
     """
 
 
@@ -177,6 +178,15 @@ class ToolCallRequest(ExecutorEvent):
 
 
 @dataclass(frozen=True)
+class ExecutorRuntimeConnection:
+    """A connected client lifetime, separate from provider attestation and admission."""
+
+    id: str
+    harness: str
+    session_key: str
+
+
+@dataclass(frozen=True)
 class NativeTurnAcceptance:
     """Native RPC acceptance, scoped to the real session and thread.
 
@@ -217,6 +227,7 @@ class TurnComplete(ExecutorEvent):
     continue_turn: bool = False
     usage: ExecutorUsage | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 class ToolCallStatus(str, enum.Enum):
@@ -357,6 +368,7 @@ class TurnCancelled(ExecutorEvent):
     reason: str = "user_cancelled"
     phase: str = "model"
     usage: ExecutorUsage | None = None
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 @dataclass
@@ -403,6 +415,7 @@ class ExecutorError(ExecutorEvent):
     title: str | None = None
     remediation: str | None = None
     undelivered: bool = False
+    runtime_connection: ExecutorRuntimeConnection | None = None
 
 
 def _close_stream_quietly(stream: Iterator[ProviderStreamItem]) -> None:

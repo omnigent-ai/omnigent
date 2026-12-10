@@ -166,7 +166,7 @@ class SessionFilesNamespace:
                 files={"file": (p.name, f, content_type)},
                 timeout=30.0,
             )
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return self._resource_to_file(
             require_json_object(resp, "POST /v1/sessions/{session_id}/resources/files")
         )
@@ -191,7 +191,7 @@ class SessionFilesNamespace:
         if after is not None:
             params["after"] = after
         resp = await self._http.get(self._path, params=params)
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         page = PaginatedList.from_dict(
             require_json_object(resp, "GET /v1/sessions/{session_id}/resources/files")
         )
@@ -205,7 +205,7 @@ class SessionFilesNamespace:
         :returns: File metadata.
         """
         resp = await self._http.get(self._file_path(file_id))
-        raise_for_status(resp.status_code, response_body(resp))
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return self._resource_to_file(
             require_json_object(resp, "GET /v1/sessions/{session_id}/resources/files/{file_id}")
         )
@@ -219,7 +219,7 @@ class SessionFilesNamespace:
         """
         resp = await self._http.get(self._file_path(file_id, "content"), timeout=30.0)
         if resp.status_code >= 400:
-            raise_for_status(resp.status_code, response_body(resp))
+            raise_for_status(resp.status_code, response_body(resp), resp.headers)
         return resp.content
 
     async def download(self, file_id: str, to_path: str | pathlib.Path) -> pathlib.Path:
@@ -245,4 +245,4 @@ class SessionFilesNamespace:
         """
         resp = await self._http.delete(self._file_path(file_id))
         if resp.status_code >= 400:
-            raise_for_status(resp.status_code, response_body(resp))
+            raise_for_status(resp.status_code, response_body(resp), resp.headers)

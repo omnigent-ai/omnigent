@@ -104,7 +104,7 @@ export const PEER_SESSION_MESSAGING_ENTRY = settingsEntry({
   section: "sharing",
   label: "Message other sessions",
   description:
-    "Let agents send messages to other sessions owned by the same user. Changes apply immediately; child-session messaging is unchanged.",
+    "Let agents message sessions their user owns or has been directly invited to edit. Changes apply immediately; child-session messaging is unchanged.",
   keywords: ["peer messaging", "agent messaging", "send message", "sessions", "server"],
 });
 

@@ -1,4 +1,6 @@
+import { Code, ConnectError } from "@connectrpc/connect";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 
 import {
   ChangedFileProblem,
@@ -32,6 +34,10 @@ import {
   fetchBranchPointListing,
   fetchComparisonFileText,
   fetchRepositoryRefs,
+  comparisonProblemMessage,
+  FOLDER_NOT_SERVED,
+  hostListing,
+  FOLDER_REFUSED,
   RECONNECTING,
   forgetListedComparisons,
   resetListedComparisonsForTests,
@@ -212,6 +218,51 @@ describe("effectiveComparison", () => {
       base: "branch-point",
       comparison,
       status: { kind: "reconnecting", message: RECONNECTING },
+    });
+  });
+});
+
+describe("effectiveComparison in a repository folder", () => {
+  const LAST_COMMIT = { base: "HEAD", head: "" };
+  const lastCommitListing: BranchPointComparison = {
+    ...comparison,
+    id: "cmp_head",
+    revisions: { spec: LAST_COMMIT, baseDisplay: "HEAD", headDisplay: "", headIsWorkingCopy: true },
+  };
+  const atFolder = (overrides: Partial<EffectiveComparisonInput>) =>
+    input({ lastCommitSpec: LAST_COMMIT, revisionSupport: AVAILABLE, ...overrides });
+
+  it("shows the last commit from the host's listing, never the runner's", () => {
+    expect(effectiveComparison(atFolder({ intent: "head" }))).toEqual({
+      base: "pending",
+      message: COMPARING,
+    });
+    const shown = effectiveComparison(atFolder({ intent: "head", established: lastCommitListing }));
+    expect(shown).toMatchObject({ base: "head", listing: { id: "cmp_head" } });
+    expect(hostListing(shown)?.id).toBe("cmp_head");
+    // The workspace's last commit is the runner's, with no listing of the host's.
+    expect(hostListing(effectiveComparison(input({ intent: "head" })))).toBeNull();
+  });
+
+  it("never falls back from the branch point to uncommitted changes", () => {
+    expect(effectiveComparison(atFolder({ connectTimedOut: true }))).toEqual({
+      base: "pending",
+      message: COMPARING,
+    });
+    expect(
+      effectiveComparison(atFolder({ problem: { reason: "no_default_branch", transient: false } })),
+    ).toMatchObject({ base: "unavailable", retry: false });
+  });
+
+  it("says why a folder can't be listed in place of its last commit", () => {
+    expect(
+      effectiveComparison(
+        atFolder({ intent: "head", problem: { reason: FOLDER_NOT_SERVED, transient: false } }),
+      ),
+    ).toEqual({
+      base: "unavailable",
+      message: "Update Omnigent on this session's machine to see Diffs for this folder.",
+      retry: false,
     });
   });
 });
@@ -554,13 +605,18 @@ describe("comparison fetchers", () => {
   it("asks the host for the branch point, or exactly the typed base and head", async () => {
     const asked = vi.fn(async () => listing([]));
     serving({ listWorkingCopyChanges: asked });
-    await expect(fetchBranchPointListing(SESSION, { refresh: true })).resolves.toMatchObject({
-      kind: "comparison",
-    });
+    await expect(
+      fetchBranchPointListing(SESSION, {
+        refresh: true,
+        nestedRepositories: NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
+      }),
+    ).resolves.toMatchObject({ kind: "comparison" });
     expect(asked).toHaveBeenLastCalledWith(
       SESSION,
       { kind: ComparisonKind.BRANCH_POINT },
       undefined,
+      "",
+      NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
     );
     asked.mockResolvedValue(listing([], { kind: ComparisonKind.REVISIONS }));
     const spec = { base: "v1 & more", head: "feature" };
@@ -568,6 +624,8 @@ describe("comparison fetchers", () => {
     expect(asked).toHaveBeenLastCalledWith(
       SESSION,
       { kind: ComparisonKind.REVISIONS, baseRevision: "v1 & more", headRevision: "feature" },
+      undefined,
+      "",
       undefined,
     );
   });
@@ -620,8 +678,159 @@ describe("comparison fetchers", () => {
       SESSION,
       { commit: BASE.base, path: "src/a b.ts", object: "base-src/a b.ts" },
       undefined,
+      "",
     );
     expect(readFile).toHaveBeenCalledWith(SESSION, "src/a b.ts", undefined);
+  });
+
+  it("reads a snapshot listing's head side from the snapshot's blob, never the working file", async () => {
+    const readBaseFile = vi.fn(async (_session: string, file: { object: string }) =>
+      text(file.object.startsWith("base-") ? "old\n" : "captured\n"),
+    );
+    const readFile = vi.fn(async () => text("live\n"));
+    serving({ readBaseFile, readFile });
+    const snapshot = {
+      commit: "s".repeat(40),
+      capturedAtUnix: 1n,
+      capturing: false,
+      skippedFiles: 0,
+    };
+    const file = changedFile("a.ts", { committed: { object: "snap-a.ts" } });
+    const listed = branchPointListingFrom(SESSION, listing([file], { snapshot }), 0);
+    const id = listed?.kind === "comparison" ? listed.comparison.id : "";
+    await expect(fetchComparisonFileText(SESSION, id, "a.ts")).resolves.toMatchObject({
+      before: "old\n",
+      after: "captured\n",
+    });
+    expect(readBaseFile).toHaveBeenLastCalledWith(
+      SESSION,
+      { commit: snapshot.commit, path: "a.ts", object: "snap-a.ts" },
+      undefined,
+      "",
+    );
+    expect(readFile).not.toHaveBeenCalled();
+    // A newer snapshot of the same base is a new comparison, so nothing stale is reused.
+    const newer = branchPointListingFrom(
+      SESSION,
+      listing([file], { snapshot: { ...snapshot, commit: "t".repeat(40) } }),
+      1,
+    );
+    expect(newer?.kind === "comparison" && newer.comparison.id).not.toBe(id);
+  });
+
+  it("keeps the count of changed files a capture left out, even when it left out every one", () => {
+    const snapshot = {
+      commit: "s".repeat(40),
+      capturedAtUnix: 1n,
+      capturing: false,
+      skippedFiles: 3,
+    };
+    const file = changedFile("a.ts", { committed: { object: "snap-a.ts" } });
+    const captured = branchPointListingFrom(SESSION, listing([file], { snapshot }), 0);
+    // Only a file over the size limit changed: the capture has no commit, but still says so.
+    const allLeftOut = branchPointListingFrom(
+      SESSION,
+      listing([], { snapshot: { ...snapshot, commit: "" } }),
+      0,
+    );
+    const live = branchPointListingFrom(SESSION, listing([file]), 0);
+    expect(captured?.kind === "comparison" && captured.comparison.snapshotSkippedFiles).toBe(3);
+    expect(allLeftOut?.kind === "comparison" && allLeftOut.comparison).toMatchObject({
+      snapshotSkippedFiles: 3,
+      snapshotPending: false,
+    });
+    expect(live?.kind === "comparison" && live.comparison.snapshotSkippedFiles).toBe(0);
+  });
+
+  it("reads HEAD's listed blob before the first capture, and says the capture is pending", async () => {
+    const readBaseFile = vi.fn(async (_session: string, file: { object: string }) =>
+      text(file.object.startsWith("base-") ? "old\n" : "at head\n"),
+    );
+    const readFile = vi.fn(async () => {
+      throw new Error("deleted from the working tree");
+    });
+    serving({ readBaseFile, readFile });
+    const pending = { commit: "", capturedAtUnix: 0n, capturing: true, skippedFiles: 0 };
+    const file = changedFile("a.ts", { committed: { object: "head-a.ts" } });
+    const listed = branchPointListingFrom(SESSION, listing([file], { snapshot: pending }), 0);
+    const id = listed?.kind === "comparison" ? listed.comparison.id : "";
+
+    expect(listed?.kind === "comparison" && listed.comparison.snapshotPending).toBe(true);
+    await expect(fetchComparisonFileText(SESSION, id, "a.ts")).resolves.toMatchObject({
+      after: "at head\n",
+    });
+    expect(readBaseFile).toHaveBeenLastCalledWith(
+      SESSION,
+      expect.objectContaining({ object: "head-a.ts" }),
+      undefined,
+      "",
+    );
+    expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it("lists and reads a worktree's files in its folder, apart from the workspace's", async () => {
+    const asked = vi.fn(async () => listing([changedFile("a.ts")]));
+    const readBaseFile = vi.fn(async () => text("old\n"));
+    const readFile = vi.fn(async () => text("new\n"));
+    serving({ listWorkingCopyChanges: asked, readBaseFile, readFile });
+    const folder = await fetchBranchPointListing(SESSION, { repository: ".worktrees/feature" });
+    const workspace = await fetchBranchPointListing(SESSION);
+    expect(asked).toHaveBeenNthCalledWith(
+      1,
+      SESSION,
+      { kind: ComparisonKind.BRANCH_POINT },
+      undefined,
+      ".worktrees/feature",
+      undefined,
+    );
+    const folderId = folder.kind === "comparison" ? folder.comparison.id : "";
+    const workspaceId = workspace.kind === "comparison" ? workspace.comparison.id : "";
+    // A worktree shares its commits with the workspace, yet each keeps its own files.
+    expect(folderId).not.toBe(workspaceId);
+
+    await expect(fetchComparisonFileText(SESSION, folderId, "a.ts")).resolves.toMatchObject({
+      before: "old\n",
+      after: "new\n",
+    });
+    expect(readBaseFile).toHaveBeenLastCalledWith(
+      SESSION,
+      { commit: BASE.base, path: "a.ts", object: "base-a.ts" },
+      undefined,
+      ".worktrees/feature",
+    );
+    expect(readFile).toHaveBeenLastCalledWith(SESSION, ".worktrees/feature/a.ts", undefined);
+  });
+
+  it("says why a folder can't be listed: an older host, or one the host refuses", async () => {
+    serving({
+      listWorkingCopyChanges: async () => {
+        throw new WorkspaceMethodUnavailableError("listWorkingCopyChanges");
+      },
+    });
+    await expect(
+      fetchBranchPointListing(SESSION, { repository: ".worktrees/feature" }),
+    ).resolves.toEqual({
+      kind: "unavailable",
+      problem: { reason: FOLDER_NOT_SERVED, transient: false },
+    });
+    // The workspace's own listing still says no route serves it.
+    await expect(fetchBranchPointListing(SESSION)).rejects.toBeInstanceOf(
+      WorkspaceMethodUnavailableError,
+    );
+    serving({
+      listWorkingCopyChanges: async () => {
+        throw new ConnectError("escapes the workspace", Code.InvalidArgument);
+      },
+    });
+    const refused = await fetchBranchPointListing(SESSION, { repository: "link-out" });
+    expect(refused).toEqual({
+      kind: "unavailable",
+      problem: { reason: FOLDER_REFUSED, transient: false },
+    });
+    if (refused.kind !== "unavailable") throw new Error("expected the folder to be refused");
+    expect(comparisonProblemMessage(refused.problem)).toBe(
+      "Diffs can't show this folder. Choose a folder inside the workspace.",
+    );
   });
 
   it("keeps each session's listing when two sessions compare the same commits", async () => {

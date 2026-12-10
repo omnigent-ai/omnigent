@@ -584,6 +584,7 @@ export function MainTerminalView({
                           terminalId={terminal.id}
                           readOnly={readOnly}
                           active={visible && active && focused}
+                          shown={visible && active}
                           directAttachUrl={terminal.directAttachUrl}
                           onResume={
                             runnerOffline && onResume && !showLoading && !showResumeError

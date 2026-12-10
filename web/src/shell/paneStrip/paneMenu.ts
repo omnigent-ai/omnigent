@@ -3,7 +3,7 @@
 
 import type { PaneStripCommands, PaneStripPane } from "./PaneTitleStrip";
 
-/** One choice in a pane menu's list, such as a Swap with Pane direction or a Move Pane spot. */
+/** One choice in a pane menu's list, such as a Swap with pane direction or a Move pane spot. */
 export interface PaneMenuChoice {
   id: string;
   label: string;
@@ -14,14 +14,14 @@ export interface PaneMenuChoice {
 
 /** A pane's own commands while its split has more than one pane. */
 export interface SplitPaneCommands {
-  /** A pane of the split is maximized: the menu offers Restore Panes. */
+  /** A pane of the split is maximized: the menu offers Restore panes. */
   zoomed: boolean;
   toggleZoom: () => void;
   /** Absent for a pane that can't close here, such as the agent's. */
   close?: () => void;
-  /** Swap with Pane toward each direction that has a pane; none while a pane is maximized. */
+  /** Swap with pane toward each direction that has a pane; none while a pane is maximized. */
   swaps?: readonly PaneMenuChoice[];
-  /** Move Pane's spots, read as its submenu opens; absent while no pane can move. */
+  /** Move pane's spots, read as its submenu opens; absent while no pane can move. */
   moveOptions?: () => readonly PaneMenuChoice[];
 }
 
@@ -35,7 +35,7 @@ export interface SessionPaneMenu {
 }
 
 /**
- * A session terminal pane's row: its name, and Split Right, Split Down, Maximize or Restore and
+ * A session terminal pane's row: its name, and Split right, Split down, Maximize or Restore and
  * Close. A lone pane that can split offers Split as ⌘K does; one that can't shows its name.
  */
 export function sessionPaneStrip(

@@ -11,6 +11,25 @@ from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent
 
 
+def test_runner_connect_wait_metric_respects_telemetry_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from opentelemetry import metrics
+
+    meter = Mock()
+    monkeypatch.setattr(metrics, "get_meter", lambda _name: meter)
+    monkeypatch.delenv("OMNIGENT_TELEMETRY_ENABLED", raising=False)
+    creation_logging.record_runner_connect_wait(1.5, "connected")
+    meter.create_histogram.assert_not_called()
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    creation_logging.record_runner_connect_wait(1.5, "connected")
+    meter.create_histogram.return_value.record.assert_called_once_with(
+        1.5, {"outcome": "connected"}
+    )
+
+
 def test_creation_stage_accumulates_repeated_measurements(monkeypatch: pytest.MonkeyPatch) -> None:
     """Repeated work in one stage is reported as one accumulated duration."""
     debug_logging.reset_request_audit_attrs()

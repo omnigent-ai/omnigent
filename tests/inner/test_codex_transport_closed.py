@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.errors import HarnessTransportClosedError
+from omnigent.inner import _proc
 from omnigent.inner.codex_executor import (
     CodexExecutor,
     _CodexAppServerSession,
@@ -578,6 +579,7 @@ async def test_cancelled_native_close_kills_and_reaps_sigterm_ignoring_child(
         codex_path="/bin/echo", cwd=str(tmp_path), env={}, tool_executor=None
     )
     session._proc = child
+    _proc.remember_process_group(child)
     session._codex_home_dir = tmp_path / "codex-home"
     session._codex_home_dir.mkdir()
     home_stat = session._codex_home_dir.stat()

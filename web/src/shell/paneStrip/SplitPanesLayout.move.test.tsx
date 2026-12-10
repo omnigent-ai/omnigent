@@ -12,6 +12,7 @@ import { createPaneDividerDrag } from "@/shell/paneDividerDrag";
 import { SplitPanesLayout } from "@/shell/SplitPanesLayout";
 
 import { resetAppPanes, setPendingAppPaneDrop } from "../appPanes";
+import { PANE_STRIP_GRIP_ATTRIBUTE } from "./paneStripGrip";
 import { PANE_DRAG_THRESHOLD_PX, type PaneDragOutside } from "./usePaneMoveDrag";
 
 const SPLIT: TerminalSplitState = {
@@ -33,11 +34,18 @@ vi.mock("@/shell/paneDividerDrag", async (importOriginal) => {
   };
 });
 
+// Floating panes split a row into its title, the grip, and the rest; off, the whole row does both.
+const floating = vi.hoisted(() => ({ on: false }));
+vi.mock("../useFloatingPanes", () => ({ useFloatingPanes: () => floating.on }));
+
 function setup({
   single = false,
   zoomedKey = null as string | null,
   movable = true,
   outside = undefined as PaneDragOutside | undefined,
+  toggleZoom = undefined as (() => void) | undefined,
+  tabDropTarget = true,
+  tabDropPreview = true,
 } = {}) {
   const onMovePane = vi.fn();
   const refocusPane = vi.fn();
@@ -59,13 +67,15 @@ function setup({
         strip={{
           paneOf: (key) => ({
             name: `shell ${key}`,
-            commands: null,
+            commands: toggleZoom ? { toggleZoom } : null,
             focus: focus[key as "a" | "b"],
           }),
         }}
         onMovePane={movable ? onMovePane : undefined}
         refocusPane={refocusPane}
         paneDragOutside={outside}
+        tabDropTarget={tabDropTarget}
+        tabDropPreview={tabDropPreview}
       />
     </TooltipProvider>
   );
@@ -84,21 +94,27 @@ const dropShown = () => document.querySelector("[data-pane-drop]")?.getAttribute
 
 const press = (key: string, x: number, y = 10) =>
   fireEvent.pointerDown(row(key), { button: 0, pointerId: 1, clientX: x, clientY: y });
+/** A row's title, the grip a movable pane is dragged by. */
+const grip = (key: string) => row(key).querySelector<HTMLElement>(`[${PANE_STRIP_GRIP_ATTRIBUTE}]`);
+const pressGrip = (key: string, x: number, y = 10) =>
+  fireEvent.pointerDown(grip(key)!, { button: 0, pointerId: 1, clientX: x, clientY: y });
 const moveTo = (x: number, y: number) =>
   act(() => void fireEvent.pointerMove(window, { pointerId: 1, clientX: x, clientY: y }));
 const release = (x: number, y: number) =>
   act(() => void fireEvent.pointerUp(window, { pointerId: 1, clientX: x, clientY: y }));
 
 beforeEach(() => {
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-    ...VIEW,
-    x: 0,
-    y: 0,
-    toJSON: () => ({}),
-  } as DOMRect);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    // The window's controls take no room in the corner row, so each row shows its title.
+    const width = this.hasAttribute("data-pane-strip-window-inset") ? 0 : VIEW.width;
+    return { ...VIEW, width, right: width, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+  });
 });
 
 afterEach(() => {
+  floating.on = false;
   resetAppPanes();
   cleanup();
   // A title bar a failed case left would shift every later case's rows.
@@ -108,27 +124,34 @@ afterEach(() => {
 });
 
 describe("SplitPanesLayout: dragging a pane by its row", () => {
-  it("marks a split's rows movable with a drag handle, and not a lone or maximized pane's, nor without a mover", () => {
-    const handle = (key: string) => row(key).querySelector("[data-pane-strip-drag-handle]");
+  it("makes a split's titles their drag grips, and not a lone or maximized pane's, nor without a mover", () => {
     setup();
     for (const key of ["a", "b"]) {
       expect(row(key).hasAttribute("data-pane-strip-movable")).toBe(true);
-      expect(handle(key)).not.toBeNull();
+      // The grip holds the pane's name, which screen readers still read as the title.
+      expect(grip(key)).not.toBeNull();
+      expect(grip(key)!.querySelector("[data-testid=pane-strip-name]")).toHaveTextContent(
+        `shell ${key}`,
+      );
     }
-    // Only a hint, shown while the pointer is over the row: presses go through it to the row.
-    expect(handle("a")!.className).toMatch(/pointer-events-none/);
-    expect(handle("a")!.className).toMatch(/(^|\s)opacity-0(\s|$)/);
-    expect(handle("a")!.className).toMatch(/group-hover\/pane-strip:opacity-100/);
-    expect(row("a").className).toMatch(/group\/pane-strip/);
-    // Movable, it looks and points as any row: no grip dots, no grab cursor.
-    expect(row("a").querySelector("[data-pane-strip-grip]")).toBeNull();
-    expect(row("a").className).not.toMatch(/cursor-grab/);
+    // No centred placeholder over the row's content: the title itself shows as the grip, as a
+    // pill with the move icon, while the pointer is over it.
+    expect(row("a").querySelector("[data-pane-strip-drag-handle]")).toBeNull();
+    expect(grip("a")!.className).toMatch(/hover:bg-muted/);
+    const moveIcon = grip("a")!.querySelector("[data-pane-strip-grip-icon]")!;
+    expect(moveIcon).toHaveAttribute("aria-hidden");
+    expect(moveIcon.className).toMatch(/(^|\s)hidden(\s|$)/);
+    expect(moveIcon.className).toMatch(/group-hover\/pane-grip:flex/);
+    // The row points as any row; the grab cursor shows only over the grip.
+    expect(row("a").className).not.toMatch(/(^|\s)cursor-grab(\s|$)/);
+    expect(row("a").className).toMatch(/data-\[pane-strip-over-grip\]:cursor-grab/);
     // A lone pane, a maximized one, and a shell that can't move panes: the row as it was.
     for (const options of [{ single: true }, { zoomedKey: "a" }, { movable: false }]) {
       cleanup();
       setup(options);
       expect(row("a").hasAttribute("data-pane-strip-movable")).toBe(false);
-      expect(handle("a")).toBeNull();
+      expect(grip("a")).toBeNull();
+      expect(row("a").querySelector("[data-pane-strip-grip-icon]")).toBeNull();
       // Nor does a press lift it.
       press("a", 200);
       expect(row("a").hasAttribute("data-pane-strip-held")).toBe(false);
@@ -137,15 +160,19 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
   });
 
   it("lifts the pane from the press, before it drags, until the drag ends", () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(1000);
     const { onMovePane } = setup();
     const card = (key: string) => row(key).parentElement!;
-    const handle = () => row("a").querySelector<HTMLElement>("[data-pane-strip-drag-handle]")!;
+    const moveIconShownWhileHeld = () =>
+      grip("a")!
+        .querySelector("[data-pane-strip-grip-icon]")!
+        .className.includes("group-data-[pane-strip-held]/pane-strip:flex");
     const lifted = (key: string) =>
       card(key).hasAttribute("data-pane-held") && row(key).hasAttribute("data-pane-strip-held");
     expect(lifted("a")).toBe(false);
     expect(card("a").className).not.toMatch(/shadow-lg|ring-primary/);
 
-    // Pressed and not yet moved: lifted, with the handle shown, stretched in the accent.
+    // Pressed and not yet moved: lifted, its grip showing the move icon in the accent.
     press("a", 200);
     expect(lifted("a")).toBe(true);
     expect(lifted("b")).toBe(false);
@@ -154,9 +181,8 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     expect(card("a").className).toMatch(/shadow-lg/);
     expect(card("a").className).toMatch(/ring-primary/);
     expect(card("a").parentElement!.className).toMatch(/z-\[5\]/);
-    expect(handle().className).toMatch(/bg-primary/);
-    expect(handle().className).toMatch(/w-12/);
-    expect(handle().className).not.toMatch(/opacity-0/);
+    expect(moveIconShownWhileHeld()).toBe(true);
+    expect(grip("a")!.className).toMatch(/group-data-\[pane-strip-held\]\/pane-strip:bg-muted/);
 
     // Still lifted through the drag, and set down where it lands.
     moveTo(780, 300);
@@ -164,7 +190,6 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     release(780, 300);
     expect(onMovePane).toHaveBeenCalledTimes(1);
     expect(lifted("a")).toBe(false);
-    expect(handle().className).toMatch(/opacity-0/);
 
     // A plain click sets it down as it lets go.
     press("a", 200);
@@ -172,9 +197,12 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     release(200, 10);
     expect(lifted("a")).toBe(false);
 
-    // Escape mid-drag, or a cancelled pointer, sets it down unmoved.
+    // Escape mid-drag, or a cancelled pointer, sets it down unmoved. Well after the click, so
+    // the press isn't taken as a double-click's second.
+    now.mockReturnValue(3000);
     press("a", 200);
     moveTo(780, 300);
+    expect(lifted("a")).toBe(true);
     act(() => void fireEvent.keyDown(window, { key: "Escape" }));
     expect(lifted("a")).toBe(false);
     press("a", 200);
@@ -230,10 +258,9 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     expect(onMovePane).toHaveBeenCalledExactlyOnceWith({ key: "b", targetKey: "a", side: "left" });
   });
 
-  it("starts a drag from a press on the drag handle", () => {
+  it("starts a drag from a press on the title, its grip", () => {
     const { onMovePane } = setup();
-    const handle = row("a").querySelector<HTMLElement>("[data-pane-strip-drag-handle]")!;
-    fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientX: 200, clientY: 4 });
+    pressGrip("a", 200, 4);
     moveTo(780, 300);
     expect(dropShown()).toBe("b:right");
     release(780, 300);
@@ -338,7 +365,7 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     expect(onMovePane).not.toHaveBeenCalled();
   });
 
-  it("shows where the pane would land, and moves it there once on the drop", () => {
+  it("previews the half of the pane it splits, and moves it there once on the drop", () => {
     vi.useFakeTimers();
     const { onMovePane, refocusPane } = setup();
     press("a", 100);
@@ -348,13 +375,13 @@ describe("SplitPanesLayout: dragging a pane by its row", () => {
     expect(dividerDrag.dragging()).toBe(true);
     // Over a itself: nowhere to drop.
     expect(dropShown()).toBeUndefined();
-    // Near b's right edge: a would leave its place and take the right half, edged where it
-    // meets b.
+    // Near b's right edge: the preview covers b's right half, edged where it meets b, though a
+    // ends up taking the whole right half once it leaves its place.
     moveTo(780, 300);
     expect(dropShown()).toBe("b:right");
     const drop = document.querySelector<HTMLElement>("[data-pane-drop]")!;
-    expect(drop.style.left).toBe("50%");
-    expect(drop.style.width).toBe("50%");
+    expect(drop.style.left).toBe("75%");
+    expect(drop.style.width).toBe("25%");
     expect(drop.className).toContain("border-l-2");
     expect(drop.className).toContain("bg-primary/15");
     // A slow drag still drops on release.
@@ -625,5 +652,166 @@ describe("SplitPanesLayout: off the split", () => {
     expect(dropShown()).toBe("b:bottom");
     act(() => setPendingAppPaneDrop("c1", null));
     expect(dropShown()).toBeUndefined();
+  });
+  it("stays the drop's target while hidden, leaving its preview to the chat shown over it", () => {
+    setup({ tabDropPreview: false });
+    expect(document.querySelector('[data-split-panes="c1"]')).not.toBeNull();
+    act(() =>
+      setPendingAppPaneDrop("c1", {
+        targetKey: "b",
+        side: "bottom",
+        area: { left: 50, top: 50, width: 50, height: 50 },
+      }),
+    );
+    expect(dropShown()).toBeUndefined();
+  });
+
+  it("leaves a sidebar tab's drop to the main split, showing none in the sidebar's panes", () => {
+    setup({ tabDropTarget: false });
+    expect(document.querySelector("[data-split-panes]")).toBeNull();
+    act(() =>
+      setPendingAppPaneDrop("c1", {
+        targetKey: "b",
+        side: "bottom",
+        area: { left: 50, top: 50, width: 50, height: 50 },
+      }),
+    );
+    expect(dropShown()).toBeUndefined();
+  });
+});
+
+describe("SplitPanesLayout: a floating pane's title grip", () => {
+  const held = (key: string) => row(key).hasAttribute("data-pane-strip-held");
+
+  beforeEach(() => {
+    floating.on = true;
+  });
+
+  it("lifts and drags the pane from a press on its title", () => {
+    const { onMovePane } = setup();
+    pressGrip("a", 20);
+    expect(held("a")).toBe(true);
+    moveTo(20 + PANE_DRAG_THRESHOLD_PX + 1, 10);
+    moveTo(700, 300);
+    release(700, 300);
+    expect(onMovePane).toHaveBeenCalledOnce();
+  });
+
+  it("only focuses the pane from a press beside its title, never lifting or dragging it", () => {
+    const { onMovePane, focus } = setup();
+    press("a", 300);
+    fireEvent.mouseDown(row("a"), { button: 0, clientX: 300, clientY: 10 });
+    expect(held("a")).toBe(false);
+    moveTo(700, 300);
+    release(700, 300);
+    expect(onMovePane).not.toHaveBeenCalled();
+    expect(dropShown()).toBeUndefined();
+    expect(focus.a).toHaveBeenCalled();
+  });
+
+  it("maximizes on a double-click beside the title, and not on it", () => {
+    const toggleZoom = vi.fn();
+    setup({ toggleZoom });
+    fireEvent.doubleClick(grip("a")!, { button: 0, clientX: 20, clientY: 10 });
+    expect(toggleZoom).not.toHaveBeenCalled();
+    fireEvent.doubleClick(row("a"), { button: 0, clientX: 300, clientY: 10 });
+    expect(toggleZoom).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a compact row's icon as its grip, the name left for screen readers", () => {
+    // Too narrow for its title: the strip folds to its controls.
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const width = this.hasAttribute("data-pane-strip-window-inset") ? 0 : 100;
+      return { ...VIEW, width, right: width, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    const toggleZoom = vi.fn();
+    setup({ toggleZoom });
+    expect(row("a").hasAttribute("data-pane-strip-compact")).toBe(true);
+    // The icon still shows, as the grip; the name stays for screen readers only.
+    expect(grip("a")).not.toBeNull();
+    const icon = grip("a")!.querySelector("[aria-hidden]:not([data-pane-strip-grip-icon])")!;
+    expect(icon.className).not.toMatch(/(^|\s)hidden(\s|$)/);
+    expect(grip("a")!.querySelector("[data-testid=pane-strip-name]")!.className).toContain(
+      "sr-only",
+    );
+    pressGrip("a", 8);
+    expect(held("a")).toBe(true);
+    release(8, 10);
+    // Beside the grip a press only focuses, and a double-click maximizes.
+    press("a", 60);
+    expect(held("a")).toBe(false);
+    release(60, 10);
+    fireEvent.doubleClick(row("a"), { button: 0, clientX: 60, clientY: 10 });
+    expect(toggleZoom).toHaveBeenCalledOnce();
+  });
+
+  it("shows the grab cursor over the title only", () => {
+    setup();
+    fireEvent.pointerMove(grip("a")!, { pointerId: 1, clientX: 20, clientY: 10 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
+    fireEvent.pointerMove(row("a"), { pointerId: 1, clientX: 300, clientY: 10 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(false);
+    fireEvent.pointerMove(grip("a")!, { pointerId: 1, clientX: 20, clientY: 10 });
+    fireEvent.pointerLeave(row("a"), { pointerId: 1 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(false);
+  });
+
+  it("keeps the grabbing cursor through a hold, though the row's pointer capture retargets moves to it", () => {
+    setup();
+    fireEvent.pointerMove(grip("a")!, { pointerId: 1, clientX: 20, clientY: 10 });
+    pressGrip("a", 20);
+    expect(held("a")).toBe(true);
+    // Captured, the pointer's moves land on the row itself, wherever the pointer is.
+    fireEvent.pointerMove(row("a"), { pointerId: 1, clientX: 24, clientY: 10 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
+    expect(row("a").className).toMatch(
+      /data-\[pane-strip-held\]:data-\[pane-strip-over-grip\]:cursor-grabbing/,
+    );
+    moveTo(700, 300);
+    fireEvent.pointerMove(row("a"), { pointerId: 1, clientX: 700, clientY: 300 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
+    release(700, 300);
+    // Set down, the next move reads where the pointer is again.
+    fireEvent.pointerMove(row("a"), { pointerId: 1, clientX: 300, clientY: 10 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(false);
+  });
+
+  it("drops the icon grip from a compact row with no room for it, moving from anywhere instead", () => {
+    // Narrower than the icon beside the row's padding: only the controls fit.
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const width = this.hasAttribute("data-pane-strip-window-inset") ? 0 : 40;
+      return { ...VIEW, width, right: width, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    setup();
+    expect(row("a").hasAttribute("data-pane-strip-compact")).toBe(true);
+    expect(grip("a")).toBeNull();
+    // A press on the row's blank space lifts the pane, so it can still be dragged.
+    press("a", 10);
+    expect(held("a")).toBe(true);
+    release(10, 10);
+    expect(held("a")).toBe(false);
+  });
+
+  it("keeps the whole row for moving and maximizing without floating panes, its title the grip shown", () => {
+    floating.on = false;
+    const toggleZoom = vi.fn();
+    const { onMovePane } = setup({ toggleZoom });
+    // The title still shows as the grip, under the grab cursor.
+    fireEvent.pointerMove(grip("a")!, { pointerId: 1, clientX: 20, clientY: 10 });
+    expect(row("a").hasAttribute("data-pane-strip-over-grip")).toBe(true);
+    // Without floating panes a press beside the title also lifts and drags the pane.
+    press("a", 300);
+    expect(held("a")).toBe(true);
+    moveTo(300 + PANE_DRAG_THRESHOLD_PX + 1, 10);
+    moveTo(700, 300);
+    release(700, 300);
+    expect(onMovePane).toHaveBeenCalledOnce();
+    // And a double-click on the title still maximizes.
+    fireEvent.doubleClick(grip("a")!, { button: 0, clientX: 20, clientY: 10 });
+    expect(toggleZoom).toHaveBeenCalledOnce();
   });
 });

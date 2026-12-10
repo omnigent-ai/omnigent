@@ -19,6 +19,7 @@ from omnigent.entities import (
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import (
@@ -542,8 +543,9 @@ class SysSessionListTool(Tool):
             "parent/siblings) — use their conversation_id to read "
             "history, get info, or close. 'sessions': a global list of "
             "the sessions you own (visibility 'mine', the default), each "
-            "with status, runner connectivity and "
-            "created_by_session_id (creation origin for independent workers). "
+            "with status, runner connectivity, created_at and last_activity_at "
+            "(Unix seconds), and created_by_session_id (creation origin for "
+            "independent workers). "
             "Match that field to your session ID to find workers you created, or "
             "pass created_by_this_session true to list only those. "
             "Pass visibility 'shared' for sessions other users shared with you, "
@@ -710,8 +712,9 @@ class SysSessionGetInfoTool(Tool):
     linkage, workspace / git branch, project, persisted last-activity time, and
     the count of outstanding approval prompts. Comparing
     ``last_activity_at`` across polls distinguishes a running session that
-    is advancing from one whose persisted output has stalled. For the
-    conversation transcript, use
+    is advancing from one whose persisted output has stalled. With
+    ``include_usage`` it also reports cost and token usage so far, the same
+    totals the session's cost badge shows. For the conversation transcript, use
     ``sys_session_get_history`` instead.
 
     ``session_id`` is optional — when omitted, the caller's own
@@ -743,7 +746,18 @@ class SysSessionGetInfoTool(Tool):
             "harness has no permission modes or the mode is unknown), "
             "parent session, workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
-            "prompts. Global read — any "
+            "prompts. pending_input_ids and failed_input_ids contain receipt IDs only "
+            f"(null when unavailable), capped at {MAX_PENDING_INPUTS} each with "
+            "*_ids_truncated flags. "
+            "Match a send's pending_id to check whether it is "
+            "awaiting a receipt or failed. Absence alone does not prove consumption or "
+            "work started; use ticket-specific history or acknowledgement. "
+            "Pass include_usage: true to add a usage object with "
+            "cost so far (total_cost_usd) and token totals, overall and per "
+            "model. Usage counts the session and the sub-agents it started; "
+            "total_cost_usd is null when the session is unpriced or the "
+            "server hides cost, and for some harnesses it is an estimate. "
+            "Global read — any "
             "session you can access. Pass session_id to target another "
             "session; omit it to describe your own. Metadata only — "
             "use sys_session_get_history for the conversation transcript."
@@ -754,7 +768,8 @@ class SysSessionGetInfoTool(Tool):
         Return the OpenAI-format tool schema.
 
         :returns: Dict with ``"type": "function"`` and a
-            ``"function"`` sub-dict; ``session_id`` is optional.
+            ``"function"`` sub-dict; ``session_id`` and ``include_usage``
+            are optional.
         """
         return {
             "type": "function",
@@ -772,6 +787,14 @@ class SysSessionGetInfoTool(Tool):
                                 "from sys_session_list or a prior "
                                 "sys_session_send handle. Omit to "
                                 "describe the calling session itself."
+                            ),
+                        },
+                        "include_usage": {
+                            "type": "boolean",
+                            "description": (
+                                "Also return the session's cost and token "
+                                "usage so far. Off by default because it sums "
+                                "usage over the session's sub-agents."
                             ),
                         },
                     },

@@ -42,6 +42,8 @@
 //     stream, fetches the items snapshot, and merges into blocks
 //     deduping by item id.
 
+import { startVisibleInterval } from "@/lib/visibleInterval";
+import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import type {
@@ -49,16 +51,29 @@ import type {
   ElicitationBlock,
   ErrorBlock,
   MessageContentBlock,
+  ReasoningStartBlock,
   TextDone,
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
+import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
-import { LIVE_ITEM_PREFIX, PENDING_FILE_PREFIX, structuredErrorFields } from "@/lib/blocks";
+import {
+  itemIdsShownBy,
+  LIVE_ITEM_PREFIX,
+  orderedTranscriptItemIds,
+  PENDING_FILE_PREFIX,
+  structuredErrorFields,
+} from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
-import { isMessageItem, type ConversationItem, type MessageItem } from "@/lib/conversationItems";
+import {
+  isMessageItem,
+  isTerminalCommandItem,
+  type ConversationItem,
+  type MessageItem,
+} from "@/lib/conversationItems";
 import { buildBubbles } from "@/lib/renderItems";
 import { emitBrowserActionRequest } from "@/lib/browserActionBus";
 import {
@@ -88,10 +103,12 @@ import {
   type SessionItemsPage,
   updateSession,
 } from "@/lib/sessionsApi";
+import { runSessionTimerMutation, stopSupersededSessionLoop } from "@/lib/sessionTimersApi";
 import { isStaleCursorError } from "@/lib/staleCursor";
 import type {
   McpServerStartup,
   SessionInputConsumedEvent,
+  TerminalCommandEvent,
   SessionViewer,
   StreamEvent,
 } from "@/lib/events";
@@ -99,7 +116,13 @@ import { createPresenceIdleTracker } from "@/lib/presenceIdle";
 import { randomUUID } from "@/lib/randomUUID";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
 import { describeSendFailure } from "@/lib/sendFailure";
+import {
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitedRetryAt,
+  type RateLimitedRetries,
+} from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
 import {
@@ -211,6 +234,12 @@ import {
   onResponseEnd,
   onResponseStart,
 } from "./interactionTelemetry";
+import {
+  beginSessionCreation,
+  noteSessionCreatedHere,
+  noteSessionCreationFailed,
+  noteFirstInputAccepted,
+} from "@/lib/sessionCreations";
 import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
 import {
   isClaudeAgentMessageContent,
@@ -290,6 +319,11 @@ export interface SendOptions {
   external?: boolean;
   /** An external send resending one the server refused, so an item under its id proves nothing. */
   retriesRefused?: boolean;
+  /**
+   * A queued message's resends after 429s. With `onError` set, a 429 still holds
+   * the send for an automatic resend only when this is given.
+   */
+  rateLimitRetries?: RateLimitedRetries & { order?: number };
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
   /**
@@ -459,25 +493,7 @@ export function beginLocalConversation(
   recordOptimisticTitle(tempConvId, text);
   upsertConvRow(makeConvRow(tempConvId, true, project));
 
-  const fileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
-    const filename = file.name || "image.png";
-    const fileId = `pending:${attachmentKey(file)}`;
-    return file.type.startsWith("image/")
-      ? { type: "input_image" as const, file_id: fileId, filename }
-      : { type: "input_file" as const, file_id: fileId, filename };
-  });
-  const content: MessageContentBlock[] = [
-    ...fileBlocks,
-    ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
-  ];
-  const selfAuthor = getCurrentAuthorId();
-  const bubble: PendingUserMessage = {
-    tempId: pendingMsgTempId,
-    content,
-    initialDraft: { text, files: files ?? [] },
-    createdAtS: Math.floor(Date.now() / 1000),
-    ...(selfAuthor !== null ? { author: selfAuthor } : {}),
-  };
+  const bubble = initialDraftBubble(pendingMsgTempId, text, files);
 
   // Seed the model/agent identity so the optimistic composer shows the selected
   // model (with the caller's pending spinner) instead of the previous session's
@@ -516,6 +532,33 @@ export function beginLocalConversation(
   conversationRegistry.setActive(tempConvId);
   mirrorActiveEntry();
   return { tempConvId, pendingMsgTempId, createToken };
+}
+
+/** A first message's optimistic bubble, held on screen until the message is sent. */
+function initialDraftBubble(
+  tempId: string,
+  text: string,
+  files: File[] | undefined,
+): PendingUserMessage {
+  const fileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
+    const filename = file.name || "image.png";
+    const fileId = `pending:${attachmentKey(file)}`;
+    return file.type.startsWith("image/")
+      ? { type: "input_image" as const, file_id: fileId, filename }
+      : { type: "input_file" as const, file_id: fileId, filename };
+  });
+  const content: MessageContentBlock[] = [
+    ...fileBlocks,
+    ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
+  ];
+  const selfAuthor = getCurrentAuthorId();
+  return {
+    tempId,
+    content,
+    initialDraft: { text, files: files ?? [] },
+    createdAtS: Math.floor(Date.now() / 1000),
+    ...(selfAuthor !== null ? { author: selfAuthor } : {}),
+  };
 }
 
 /** Whether a temporary conversation still owns its unsent first message. */
@@ -673,6 +716,9 @@ export function removeLocalConversation(tempConvId: string): boolean {
  */
 export interface PendingUserMessage {
   tempId: string;
+  origin?: string;
+  /** Client submission identity, available before the POST response. */
+  stableId?: string;
   content: MessageContentBlock[];
   /** Unsent draft awaiting session/model readiness, including unuploaded files. */
   initialDraft?: { text: string; files: File[] };
@@ -757,6 +803,14 @@ export interface QueuedMessage {
   /** The session's host was offline; held until it reconnects, then sent. */
   waitingForHost?: boolean;
   /**
+   * The server rate limited this message's send (429). Held until `resendAt`
+   * (epoch ms; `null` once released), then sent again like any queued message.
+   * `order` is when it was first refused, which keeps refused messages in order.
+   * `failed`: a resend then failed for another reason, so it waits for Retry as an
+   * ordinary failure, keeping its place.
+   */
+  rateLimit?: RateLimitedRetries & { resendAt: number | null; order: number; failed?: true };
+  /**
    * Queued beside the session on screen (a side chat), whose composer takes no
    * text back after a reload.
    */
@@ -811,6 +865,8 @@ export interface ConversationState {
    * `text_done` branch of `pumpStreamEvents`.
    */
   blocks: AnyBlock[];
+  /** Fetched item order, including items that do not produce blocks; live blocks extend it. */
+  loadedItemIds: string[];
   /** User messages POSTed but not yet acked via session.input.consumed. */
   pendingUserMessages: PendingUserMessage[];
   /**
@@ -827,8 +883,14 @@ export interface ConversationState {
     itemId: string;
     tempId?: string;
     pendingId?: string;
+    stableId?: string;
     contentKey?: string;
   }[];
+  /**
+   * Pending ids that command receipts named before any bubble here had adopted
+   * them: a send still posting settles when its reply returns one of these.
+   */
+  settledCommandIds: string[];
   /** Lifecycle of the most recent send. `null` when idle pre-send. */
   activeResponse: ActiveResponse | null;
   /**
@@ -877,6 +939,8 @@ export interface ConversationState {
    * no explanation. `null` whenever the session is not parked.
    */
   blockedOn: string | null;
+  /** Whether this session's own stream last reported a running turn (a snapshot never sets it). */
+  streamShowsRunning: boolean;
   /**
    * Whether the active session is a native-terminal wrapper
    * (claude-native / codex-native), derived from the `omnigent.wrapper`
@@ -1389,13 +1453,14 @@ export interface ChatActions {
    * `conversationId` targets a live conversation beside the visible one (a side chat).
    * `waitingForHost` holds it until `releaseHostHeldMessages`, for a send made
    * while the session's host is offline.
+   * `drainInStore` keeps an embedded composer's queue draining after unmount, even if active.
    */
   enqueueMessage: (
     text: string,
     files?: File[],
     replyDraft?: StoredReplyDraft,
     conversationId?: string,
-    opts?: { waitingForHost?: boolean },
+    opts?: { waitingForHost?: boolean; drainInStore?: boolean },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
@@ -1650,6 +1715,28 @@ export function releaseConversation(id: string): void {
 const racedNativeModelOptions = new Map<string, NativeModelOption[]>();
 let pendingSeq = 0;
 let queueSeq = 0;
+/** Thrown inside `send` when the queue became held while the send waited for its turn. */
+class QueueHeldError extends Error {}
+/** Thrown inside `send` when an automatic resend's rate-limit time budget ran out first. */
+class RateLimitBudgetSpentError extends Error {}
+
+/**
+ * Whether an automatic resend of a refused message is past its time budget: a wait
+ * stretched by a sleeping laptop or a long turn ahead of it. A manual Retry (a fresh
+ * budget) and a message only held behind another (never refused) aren't.
+ */
+function rateLimitBudgetSpent(prior: RateLimitedRetries | undefined, now = Date.now()): boolean {
+  return (
+    prior?.since !== undefined && prior.retries > 0 && now - prior.since >= RATE_LIMITED_WAIT_MAX_MS
+  );
+}
+
+/** A 429 naming no wait, standing in for a refusal whose budget ran out while it waited. */
+function spentRateLimit(): ApiError {
+  return new ApiError("Rate limit retry budget spent", 429, null);
+}
+// Orders the messages a rate limit refused, by first refusal.
+let rateLimitOrderSeq = 0;
 // When a send last latched local `status` to "streaming". Stamped on the way in
 // and never cleared on the way out: after a normal turn `status` settles to
 // "idle" on its own, so a leftover value is inert — only a `status` still
@@ -2053,6 +2140,35 @@ function pendingFileIdOf(file: File): string {
   return `${PENDING_FILE_PREFIX}${attachmentKey(file)}`;
 }
 
+const RATE_LIMITED_BUBBLE_PREFIX = "rate-limited:";
+
+/** The transcript bubble of a rate-limited send, the same while it waits and while it goes again. */
+export function rateLimitedBubbleId(stableId: string): string {
+  return `${RATE_LIMITED_BUBBLE_PREFIX}${stableId}`;
+}
+
+/** Whether a pending bubble is a rate-limited send, already on screen before it went again. */
+export function isRateLimitedBubbleId(itemId: string): boolean {
+  return itemId.startsWith(RATE_LIMITED_BUBBLE_PREFIX);
+}
+
+/** A message's content before the server has it: its text, and placeholder attachment chips. */
+export function pendingMessageContent(text: string, files?: File[]): MessageContentBlock[] {
+  const pendingFileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
+    const filename = file.name || "image.png";
+    // Key the placeholder id on the File's stable identity, not its name:
+    // pasted screenshots all arrive named "image.png", so a name-derived
+    // id would collide across attachments and strand a ghost chip (React
+    // dedupes on the shared key) until a refresh replaces it with the
+    // server's unique file_id.
+    const fileId = pendingFileIdOf(file);
+    return file.type.startsWith("image/")
+      ? { type: "input_image" as const, file_id: fileId, filename }
+      : { type: "input_file" as const, file_id: fileId, filename };
+  });
+  return [...pendingFileBlocks, ...(text.trim() ? [{ type: "input_text" as const, text }] : [])];
+}
+
 /** How a batch upload is observed and stopped: see `uploadFileBlocks`. */
 export interface UploadBatchGuard {
   signal?: AbortSignal;
@@ -2303,6 +2419,20 @@ function scheduleWorkspaceFilesystemInvalidation(sessionId: string): void {
   workspaceInvalidationTimers.set(sessionId, timer);
 }
 
+/** Refetch the Files panel's queries now that a sandbox runner can serve them. */
+function refetchWorkspaceAfterLaunch(sessionId: string): void {
+  for (const prefix of [
+    "workspace-environment",
+    "workspace-changed-files",
+    "workspace-all-files",
+  ]) {
+    const queryKey = [prefix, sessionId];
+    // Invalidation alone would reuse a request (or retry) sent before the runner was bound.
+    void queryClient?.cancelQueries({ queryKey });
+    void queryClient?.invalidateQueries({ queryKey });
+  }
+}
+
 /**
  * First message handed off from NewChatDialog to ChatPage.
  *
@@ -2323,6 +2453,8 @@ export interface PendingInitialPrompt {
    *  first message. Skill invocations don't carry files (same as the
    *  in-session composer's slash-command path). */
   files?: File[];
+  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
+  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2382,11 +2514,6 @@ export function onPendingInitialPrompt(conversationId: string, listener: () => v
   };
 }
 
-/** Whether a page is showing `conversationId` and would take a prompt stashed for it now. */
-export function isListeningForInitialPrompt(conversationId: string): boolean {
-  return (initialPromptListeners.get(conversationId)?.size ?? 0) > 0;
-}
-
 /**
  * Read and remove the pending first message for a conversation. Read-once
  * (get + delete): the delete is what prevents a refresh/back from
@@ -2418,6 +2545,55 @@ export function returnPendingInitialPrompt(
     prompt,
     ...(pendingInitialPrompts.get(conversationId) ?? []),
   ]);
+}
+
+/**
+ * Show a first message handed to this page (a floating-panel launch) on its session at once, as
+ * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
+ * Only while the page's URL names the session.
+ */
+export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
+  // Switch before the route commits so the page's first paint is this session.
+  void useChatStore.getState().switchTo(conversationId);
+  pendingSeq += 1;
+  const pendingTempId = `pend_${pendingSeq}`;
+  setterFor(conversationId)((s) => ({
+    pendingUserMessages: [
+      ...s.pendingUserMessages,
+      initialDraftBubble(pendingTempId, prompt.text, prompt.files),
+    ],
+  }));
+  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
+}
+
+/**
+ * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
+ * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
+ */
+export function sendHandedOffPrompt(
+  conversationId: string,
+  prompt: PendingInitialPrompt,
+  agentId: string,
+): void {
+  const tempId = prompt.pendingTempId;
+  const shown = setterForState(conversationId)?.pendingUserMessages.some(
+    (p) => p.tempId === tempId && p.initialDraft,
+  );
+  if (!shown) return;
+  const store = useChatStore.getState();
+  if (prompt.skill) {
+    setterFor(conversationId)((s) => ({
+      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+    }));
+    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
+      pinnedConversationId: conversationId,
+    });
+    return;
+  }
+  void store.send(prompt.text, agentId, prompt.files ?? [], {
+    pinnedConversationId: conversationId,
+    reusePendingTempId: tempId,
+  });
 }
 
 const HARNESS_CATALOG_QUERY = {
@@ -2472,9 +2648,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   redirectToConversationId: null,
   rewindPrefill: null,
   blocks: [],
+  loadedItemIds: [],
   pendingUserMessages: [],
   failedUploads: [],
   settledShellInputs: [],
+  settledCommandIds: [],
   btwSidechat: null,
   queuedMessages: [],
   activeResponse: null,
@@ -2485,6 +2663,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   backgroundTasks: [],
   backgroundAgents: [],
   blockedOn: null,
+  streamShowsRunning: false,
   isNativeTerminalSession: false,
   nativeVendorOwnsModel: false,
   boundAgentId: null,
@@ -2586,6 +2765,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         },
       ],
     }));
+    if (opts?.drainInStore) watchEntryQueue(conversationId);
     // A message queued while the agent is idle (a race where the send routed
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
@@ -2646,7 +2826,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const agentId = target?.agentId ?? s.boundAgentId;
     if (target === undefined || agentId === null) return;
     if (sideChatSettingsPending(target.conversationId)) return;
-    if (waitsForHost(s.queuedMessages, target.conversationId)) return;
+    if (holdsQueue(s.queuedMessages, target.conversationId)) return;
+    // Nor past a message a rate limit refused earlier (e.g. one waiting for its Retry).
+    const others = s.queuedMessages.filter((m) => m.queueId !== queueId);
+    if (rateLimitHoldsQueue(others, target.conversationId, target.rateLimit?.order)) return;
     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
     // Nothing can be steered past a first message still held for startup; it stays queued.
     const targetState = setterForState(target.conversationId);
@@ -2659,8 +2842,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   steerAllQueuedMessages: (conversationId) => {
     if (sideChatSettingsPending(conversationId)) return;
     const s = get();
-    const own = s.queuedMessages.filter((m) => m.conversationId === conversationId);
-    if (own.length === 0 || waitsForHost(own, conversationId)) return;
+    // Refused messages go first, in refusal order, however the rows were dragged.
+    const own = inRefusalOrder(s.queuedMessages.filter((m) => m.conversationId === conversationId));
+    if (own.length === 0 || holdsQueue(own, conversationId)) return;
     const state = setterForState(conversationId);
     if (state !== null && holdsInitialDraft(state)) return;
     // When the first one will be held for startup, the rest stay queued behind it.
@@ -2701,9 +2885,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     return removed;
   },
 
-  restoreQueuedMessages: (messages) => {
-    const conversationId = messages[0]?.conversationId;
+  restoreQueuedMessages: (taken) => {
+    const conversationId = taken[0]?.conversationId;
     if (conversationId === undefined) return;
+    // A resend deadline that passed while the queue was out missed its release timer.
+    const now = Date.now();
+    const messages = taken.map((m) =>
+      m.rateLimit?.resendAt != null && m.rateLimit.resendAt <= now
+        ? { ...m, rateLimit: { ...m.rateLimit, resendAt: null } }
+        : m,
+    );
     setActive((s) => {
       const at = s.queuedMessages.findIndex((m) => m.conversationId === conversationId);
       const index = at === -1 ? s.queuedMessages.length : at;
@@ -2826,7 +3017,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (cooldownUntil !== undefined && cooldownUntil > now) continue;
       const head = get().queuedMessages.find((m) => m.conversationId === conversationId);
       if (head === undefined || head.requiresRetry) continue;
-      if (waitsForHost(get().queuedMessages, conversationId)) continue;
+      if (holdsQueue(get().queuedMessages, conversationId)) continue;
       const compactAgentId = head.agentId ?? local?.boundAgentId;
       if (head.command === "compact" && !compactAgentId) continue;
 
@@ -2864,9 +3055,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // the next trigger backs off instead of hammering a failing runner.
       void (async () => {
         await waitForPrior();
+        // A send refused for a rate limit while this one waited: wait behind it.
+        if (rateLimitHoldsQueue(get().queuedMessages, conversationId, head.rateLimit?.order)) {
+          throw new QueueHeldError();
+        }
+        if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         // Reuse prior successful uploads so cooldown-paced retries do not
         // orphan blobs that already landed.
         const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? []);
+        // The uploads may have outlasted that budget too.
+        if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         const content: ContentBlock[] = [
           ...fileBlocks,
           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
@@ -2876,7 +3074,31 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           data: { role: "user", content, stable_id: head.stableId },
         });
       })()
-        .catch(() => {
+        .catch((err: unknown) => {
+          if (err instanceof QueueHeldError) {
+            queueBehindHold(head);
+            return;
+          }
+          if (err instanceof RateLimitBudgetSpentError) {
+            requeueRateLimited(head, spentRateLimit(), head.rateLimit);
+            return;
+          }
+          // Rate limited: wait and retry on the same terms as a foreground send.
+          if (err instanceof ApiError && err.status === 429) {
+            requeueRateLimited(head, err, head.rateLimit);
+            return;
+          }
+          // A rate-limit resend that failed otherwise may have arrived: it waits for Retry,
+          // keeping its place. One only held behind another (never refused itself) keeps
+          // the usual cooldown.
+          const requeued =
+            head.rateLimit === undefined || head.rateLimit.retries === 0
+              ? head
+              : {
+                  ...head,
+                  rateLimit: { ...head.rateLimit, resendAt: null, failed: true as const },
+                  requiresRetry: true,
+                };
           backgroundFlushCooldownUntil.set(
             conversationId,
             Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS,
@@ -2887,7 +3109,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             return {
               queuedMessages: [
                 ...st.queuedMessages.slice(0, at),
-                head,
+                requeued,
                 ...st.queuedMessages.slice(at),
               ],
             };
@@ -3086,26 +3308,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     let tempId: string;
     if (reuseTempId !== null) {
       tempId = reuseTempId;
+    } else if (opts?.rateLimitRetries?.order !== undefined) {
+      // A rate-limited message going again keeps its transcript bubble rather than remounting it.
+      tempId = rateLimitedBubbleId(stableId);
     } else {
       pendingSeq += 1;
       tempId = `pend_${pendingSeq}`;
     }
-    const pendingFileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
-      const filename = file.name || "image.png";
-      // Key the placeholder id on the File's stable identity, not its name:
-      // pasted screenshots all arrive named "image.png", so a name-derived
-      // id would collide across attachments and strand a ghost chip (React
-      // dedupes on the shared key) until a refresh replaces it with the
-      // server's unique file_id.
-      const fileId = pendingFileIdOf(file);
-      return file.type.startsWith("image/")
-        ? { type: "input_image" as const, file_id: fileId, filename }
-        : { type: "input_file" as const, file_id: fileId, filename };
-    });
-    const content: MessageContentBlock[] = [
-      ...pendingFileBlocks,
-      ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
-    ];
+    const content = pendingMessageContent(text, files);
     const selfAuthor = getCurrentAuthorId();
     if (reuseTempId === null) {
       pinnedSetter((s) => ({
@@ -3115,6 +3325,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ...s.pendingUserMessages,
               {
                 tempId,
+                stableId,
                 content,
                 ...(initialDraft ? { initialDraft } : {}),
                 createdAtS: Math.floor(Date.now() / 1000),
@@ -3130,6 +3341,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // authoritatively. Only the parked-dialog reason clears — a fresh send is
         // not parked on a dialog.
         blockedOn: null,
+      }));
+    } else {
+      pinnedSetter((s) => ({
+        pendingUserMessages: s.pendingUserMessages.map((p) =>
+          p.tempId === tempId ? { ...p, stableId } : p,
+        ),
       }));
     }
 
@@ -3196,8 +3413,28 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
       // before the new id is published — a send issued during the bind would
       // otherwise resolve that id, find an empty chain, and overtake this POST.
-      const sessionId = await ensureBoundSession(agentId, get, opts, submitConversationId, rekey);
+      const sessionId = await ensureBoundSession(
+        agentId,
+        get,
+        opts,
+        submitConversationId,
+        rekey,
+        text,
+      );
       postedSessionId = sessionId;
+      // An automatic resend whose time budget ran out while it waited goes no further.
+      if (!opts?.external && rateLimitBudgetSpent(opts?.rateLimitRetries)) {
+        throw new RateLimitBudgetSpentError();
+      }
+      // An earlier send to this session (the one a new chat just created included) was
+      // refused for a rate limit while this one waited its turn: wait behind it.
+      if (
+        !opts?.external &&
+        (opts?.onError === undefined || opts?.rateLimitRetries !== undefined) &&
+        rateLimitHoldsQueue(get().queuedMessages, sessionId, opts?.rateLimitRetries?.order)
+      ) {
+        throw new QueueHeldError();
+      }
       // Until this send settles, the server may hold the message without persisting
       // it, so keep its text where a reload can find it (see `unsentSendToRestore`).
       // Only once identity names the sender: unlike `getCurrentAuthorId`, this id
@@ -3216,6 +3453,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (compacts) {
         // Compact controls emit turn status edges, but no user
         // message acknowledgement. Keep the send latch without a pending bubble.
+        if (initialDraft) {
+          // A held first message's fence: a compact shows no bubble, so drop the one it took.
+          setterFor(sessionId)((s) => ({
+            pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          }));
+          initialDispatched = true;
+        }
         posting = true;
         await postEvent(sessionId, { type: "compact", data: {} });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
@@ -3271,6 +3515,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       opts?.signal?.throwIfAborted();
       if (uploads.cancelled) throw new DOMException(UPLOAD_CANCELLED_MESSAGE, "AbortError");
       if (heldBack !== null) throw new Error(heldBack);
+      // The uploads may have outlasted an automatic resend's budget too.
+      if (!opts?.external && rateLimitBudgetSpent(opts?.rateLimitRetries)) {
+        throw new RateLimitBudgetSpentError();
+      }
 
       // Promote "pending:<filename>" to real file_ids. Claude-native's
       // session.input.consumed is text-only (transcript round-trip
@@ -3353,6 +3601,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       } else {
         endPlanStop();
+        noteFirstInputAccepted(sessionId, text);
         // POST accepted: the server can now account for this message
         // (native: pending_inputs replay until the round-trip commits it;
         // non-native: already persisted). Mark the bubble settled — that is
@@ -3360,15 +3609,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // server can now replay it. The bubble keeps rendering until its
         // consumed event pops it.
         setterFor(sessionId)((s) => ({
-          pendingUserMessages: s.pendingUserMessages.map((p) =>
-            p.tempId === tempId
-              ? {
-                  ...p,
-                  posted: true,
-                  ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
-                }
-              : p,
-          ),
+          // A command whose receipt beat this reply is already in the transcript.
+          pendingUserMessages:
+            postResult.pendingId && s.settledCommandIds.includes(postResult.pendingId)
+              ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
+              : s.pendingUserMessages.map((p) =>
+                  p.tempId === tempId
+                    ? {
+                        ...p,
+                        posted: true,
+                        ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
+                      }
+                    : p,
+                ),
           settledShellInputs: s.settledShellInputs.map((entry) =>
             entry.tempId === tempId && postResult.pendingId
               ? { ...entry, pendingId: postResult.pendingId }
@@ -3387,7 +3640,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       queryClient?.invalidateQueries({ queryKey: ["conversations"] });
     } catch (err) {
       if (initialDraft && !initialDispatched && !initialSendPending()) return;
-      const { message, code } = describeSendFailure(err);
+      const { message, code, throttled } = describeSendFailure(err);
       endProgress();
       // A stop counts only when the upload itself was aborted: a press during the cleanup of a
       // real failure must not replace that failure's reason.
@@ -3430,8 +3683,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         err instanceof ApiError &&
         err.code === HOST_OFFLINE_CODE &&
         holdTarget !== null;
+      // A send refused before keeps its retries so far and its place among the refused.
+      const prior = opts?.rateLimitRetries;
+      const priorRateLimit =
+        prior?.order !== undefined
+          ? { rateLimit: { ...prior, order: prior.order, resendAt: null } }
+          : {};
       if (heldForHost) {
         holdSendForHost(holdTarget, message, {
+          ...priorRateLimit,
           text,
           stableId,
           ...(agentId ? { agentId } : {}),
@@ -3440,9 +3700,81 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...(sentOnScreen ? {} : { offScreen: true }),
         });
       }
-      const callerHandlesError = heldForHost || opts?.onError !== undefined;
+      // A 429 refused the POST before the session saw it, so a resend can't duplicate it: the
+      // composer's and the queue's sends wait in the queue and go again on their own. Past the
+      // retry budget the message stays queued for the user's Retry, with a calm notice.
+      const rateLimitedHere =
+        throttled === true &&
+        posting &&
+        !opts?.external &&
+        !heldForHost &&
+        holdTarget !== null &&
+        !(initialDraft !== undefined && !initialDispatched) &&
+        (opts?.onError === undefined || opts?.rateLimitRetries !== undefined);
+      if (rateLimitedHere && holdTarget !== null && err instanceof ApiError) {
+        queueSeq += 1;
+        requeueRateLimited(
+          {
+            queueId: `q_${queueSeq}`,
+            conversationId: holdTarget,
+            text,
+            stableId,
+            ...(opts?.command ? { command: opts.command } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(files && files.length > 0 ? { files } : {}),
+            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            ...(sentOnScreen ? {} : { offScreen: true }),
+          },
+          err,
+          opts?.rateLimitRetries,
+        );
+      }
+      const waitsBehindHold = err instanceof QueueHeldError && holdTarget !== null;
+      if (waitsBehindHold) {
+        queueSeq += 1;
+        queueBehindHold({
+          ...priorRateLimit,
+          queueId: `q_${queueSeq}`,
+          conversationId: holdTarget,
+          text,
+          stableId,
+          ...(opts?.command ? { command: opts.command } : {}),
+          ...(agentId ? { agentId } : {}),
+          ...(files && files.length > 0 ? { files } : {}),
+          ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+          ...(sentOnScreen ? {} : { offScreen: true }),
+        });
+      }
+      // Its rate-limit budget ran out while it waited: it stays queued for the user's Retry.
+      const budgetSpent = err instanceof RateLimitBudgetSpentError && holdTarget !== null;
+      if (budgetSpent) {
+        queueSeq += 1;
+        requeueRateLimited(
+          {
+            queueId: `q_${queueSeq}`,
+            conversationId: holdTarget,
+            text,
+            stableId,
+            ...(opts?.command ? { command: opts.command } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(files && files.length > 0 ? { files } : {}),
+            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            ...(sentOnScreen ? {} : { offScreen: true }),
+          },
+          spentRateLimit(),
+          opts?.rateLimitRetries,
+        );
+      }
+      const callerHandlesError =
+        heldForHost ||
+        rateLimitedHere ||
+        waitsBehindHold ||
+        budgetSpent ||
+        opts?.onError !== undefined;
       // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !opts?.external) opts?.onError?.(message);
+      if (!heldForHost && !rateLimitedHere && !waitsBehindHold && !budgetSpent && !opts?.external) {
+        opts?.onError?.(message);
+      }
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
       // it. Keyed by the session it was meant for, so it lands in the right
@@ -3637,6 +3969,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ? null
           : {
               ...makeClientErrorBlock(message, code),
+              // Throttling leaves the session healthy: a notice, so its row shows no error.
+              ...(throttled ? { level: "info" as const, title: message } : {}),
               ...(serverRefused
                 ? {}
                 : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
@@ -3654,13 +3988,22 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // caller owns the error UX (it surfaces the failure elsewhere).
           failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
         }
-        failSet({
+        // A message a rate limit put back in the queue changed nothing on the server. It waits
+        // only behind a turn this session's stream reported, not a "running" replayed at open.
+        const requeued = rateLimitedHere || waitsBehindHold || budgetSpent;
+        failSet((s) => ({
           status: "idle",
-          sessionStatus: "idle",
-          backgroundTaskCount: 0,
-          backgroundTasks: [],
-          backgroundAgents: [],
-        });
+          ...(requeued
+            ? s.sessionStatus === "running" && !s.streamShowsRunning
+              ? { sessionStatus: "idle" as const }
+              : {}
+            : {
+                sessionStatus: "idle" as const,
+                backgroundTaskCount: 0,
+                backgroundTasks: [],
+                backgroundAgents: [],
+              }),
+        }));
       } else {
         // Sent alongside an already-streaming turn (or a stranded latch): the
         // bubble is rolled back above, so without a block the message vanishes
@@ -4057,8 +4400,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 nativeDelivery: { ...b.nativeDelivery, state: "sending", action },
                 response: responseValue,
+                sendFailure: null,
               }
-            : { ...b, status: "responded", response: responseValue }
+            : { ...b, status: "responded", response: responseValue, sendFailure: null }
           : b,
       ),
     }));
@@ -4093,16 +4437,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
-    } catch {
+    } catch (error) {
       cancelLocalElicitationResolution(elicitationId, holdToken);
-      // Roll back to pending so the user can retry. Surfacing the
-      // error is a future affordance — for now, the buttons
-      // reappear and the user can try again.
+      // Back to pending with the verdict kept, so the card can say it wasn't sent and offer Retry.
       //
       // Targets the conversation whose card this is: the approval POST can
       // outlive a switch away, and rolling back the VISIBLE conversation would
       // reopen an unrelated chat's card while leaving this one wrongly
       // answered.
+      const sendFailure: ApprovalSendFailure = {
+        reason: approvalSendFailureReason(error),
+        action,
+        ...(content === undefined ? {} : { content }),
+        ...(meta === undefined ? {} : { meta }),
+      };
       write((s) => ({
         blocks: s.blocks.map((b) =>
           b.type === "elicitation" &&
@@ -4112,6 +4460,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 status: "pending",
                 response: null,
+                sendFailure,
                 ...(b.nativeDelivery ? { nativeDelivery: originalBlock?.nativeDelivery } : {}),
               }
             : b,
@@ -4174,11 +4523,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // `session.superseded` redirect was missed, unless the user moved on or a
     // redirect is already pending. A native clear names none.
     if (!sessionId || sessionId === conversationId) return;
+    const { conversationId: viewed, redirectToConversationId: pending } = get();
+    const followsHere = viewed === conversationId && pending === null;
     useChatStore.setState((s) =>
       s.conversationId === conversationId && s.redirectToConversationId === null
         ? { redirectToConversationId: sessionId }
         : {},
     );
+    // The live redirect, which reports a stopped loop, was missed.
+    if (followsHere) reportLoopStoppedBySupersession(conversationId);
   },
 
   rewindToPrompt: async (itemId) => {
@@ -4194,10 +4547,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const untouched = !sessionDraftWasWritten(target);
     const text: SessionDraft = { text: rewound.prompt, files: [] };
     if (untouched) setSessionDraft(target, text);
+    const { conversationId: viewed, redirectToConversationId: pending } = get();
+    const followsHere = viewed === conversationId && pending !== target;
     useChatStore.setState((s) => ({
       ...(untouched ? { rewindPrefill: { ...text, conversationId: target } } : {}),
       ...(s.conversationId === conversationId ? { redirectToConversationId: target } : {}),
     }));
+    // The live redirect, which reports a stopped loop, has not arrived first.
+    if (followsHere) reportLoopStoppedBySupersession(conversationId);
     if (!untouched || rewound.attachments.length === 0) return;
     // The text is in; the attachments follow once they download, unless the
     // draft has changed since.
@@ -4496,6 +4853,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         const unique = newBlocks.filter((b) => !b.ctx.itemId || !seen.has(b.ctx.itemId));
         return {
           blocks: [...unique, ...state.blocks],
+          loadedItemIds: mergeLoadedItemIds(
+            state.loadedItemIds,
+            items.map((item) => item.id),
+            "older",
+          ),
           hasMoreHistory: hasMore,
           oldestItemId: items[0]?.id ?? state.oldestItemId,
           loadingMoreHistory: false,
@@ -4545,6 +4907,34 @@ function setActive(partial: Partial<ChatState> | ((state: ChatState) => Partial<
 
 // ── Internal helpers ─────────────────────────────────────
 
+// Merge chronological id windows. Ids past the last one they share keep the incoming window's
+// side: an older page goes before what was held, a newer reconnect page after it.
+function mergeLoadedItemIds(
+  existing: string[],
+  incoming: string[],
+  incomingAge: "older" | "newer",
+): string[] {
+  const positions = new Map(existing.map((id, index) => [id, index]));
+  const merged: string[] = [];
+  let existingStart = 0;
+  let incomingStart = 0;
+  for (const [index, id] of incoming.entries()) {
+    const position = positions.get(id);
+    if (position === undefined || position < existingStart) continue;
+    for (; existingStart < position; existingStart += 1) merged.push(existing[existingStart]!);
+    for (; incomingStart < index; incomingStart += 1) merged.push(incoming[incomingStart]!);
+    merged.push(id);
+    existingStart = position + 1;
+    incomingStart = index + 1;
+  }
+  const heldRest = existing.slice(existingStart);
+  const incomingRest = incoming.slice(incomingStart);
+  merged.push(
+    ...(incomingAge === "newer" ? [...heldRest, ...incomingRest] : [...incomingRest, ...heldRest]),
+  );
+  return [...new Set(merged)];
+}
+
 export function isCompactControl(
   harness: string | null | undefined,
   text: string,
@@ -4570,6 +4960,76 @@ function waitsForHost(queuedMessages: QueuedMessage[], conversationId: string | 
   return queuedMessages.some((m) => m.conversationId === conversationId && m.waitingForHost);
 }
 
+/**
+ * Whether the conversation's queue still holds a message a rate limit refused (waiting
+ * out its wait, about to resend, or waiting for the user's Retry): a send waiting its
+ * turn must not overtake it. A send refused before (`order`) yields only to messages
+ * refused before it.
+ */
+function rateLimitHoldsQueue(
+  queuedMessages: QueuedMessage[],
+  conversationId: string | null,
+  order?: number,
+): boolean {
+  return queuedMessages.some(
+    (m) =>
+      m.conversationId === conversationId &&
+      isRateLimitRefused(m) &&
+      (order === undefined || m.rateLimit!.order < order),
+  );
+}
+
+/**
+ * Whether a rate limit refused this message itself (it waits to go again, or for Retry),
+ * not only held it behind one that was.
+ */
+export function isRateLimitRefused(message: QueuedMessage): boolean {
+  return (
+    message.rateLimit !== undefined &&
+    (message.rateLimit.retries > 0 || message.requiresRetry === true)
+  );
+}
+
+/**
+ * Whether a queued message is a send a rate limit is holding: refused itself, or waiting
+ * behind a refused one sent before it. It shows in the transcript, not the composer's queue.
+ */
+export function isRateLimitHeld(message: QueuedMessage, queue: QueuedMessage[]): boolean {
+  const order = message.rateLimit?.order;
+  if (order === undefined) return false;
+  if (isRateLimitRefused(message)) return true;
+  return queue.some(
+    (m) =>
+      m !== message &&
+      m.conversationId === message.conversationId &&
+      isRateLimitRefused(m) &&
+      m.rateLimit!.order < order,
+  );
+}
+
+/** Messages in send order: those a rate limit refused first, by refusal, then the rest as queued. */
+function inRefusalOrder(messages: QueuedMessage[]): QueuedMessage[] {
+  const refusalOrder = (m: QueuedMessage) => m.rateLimit?.order ?? Number.POSITIVE_INFINITY;
+  return messages
+    .map((m, index) => ({ m, index }))
+    .sort((a, b) => refusalOrder(a.m) - refusalOrder(b.m) || a.index - b.index)
+    .map(({ m }) => m);
+}
+
+/** Whether a message is still waiting out a rate limit; a passed deadline holds nothing. */
+function waitsOutRateLimit(message: QueuedMessage, now: number = Date.now()): boolean {
+  const resendAt = message.rateLimit?.resendAt ?? null;
+  return resendAt !== null && resendAt > now;
+}
+
+/** Whether a conversation's queue is held: for its offline host, or out a rate limit's wait. */
+function holdsQueue(queuedMessages: QueuedMessage[], conversationId: string | null): boolean {
+  return queuedMessages.some(
+    (m) =>
+      m.conversationId === conversationId && (m.waitingForHost === true || waitsOutRateLimit(m)),
+  );
+}
+
 /** The conversation's queued message that sends as soon as its session is free, if any. */
 export function sendableQueuedHead(
   queuedMessages: QueuedMessage[],
@@ -4577,7 +5037,7 @@ export function sendableQueuedHead(
 ): QueuedMessage | null {
   const head = queuedMessages.find((m) => m.conversationId === conversationId);
   if (head === undefined || head.requiresRetry) return null;
-  return waitsForHost(queuedMessages, head.conversationId) ? null : head;
+  return holdsQueue(queuedMessages, head.conversationId) ? null : head;
 }
 
 /** Await a send's POST, marking its pending bubble once the POST is slow to answer. */
@@ -4634,6 +5094,102 @@ function holdSendForHost(
   });
 }
 
+/** Queue a refused message ahead of the conversation's others, behind those refused before it. */
+function insertRefused(message: QueuedMessage & { rateLimit: { order: number } }): void {
+  setActive((s) => {
+    const at = s.queuedMessages.findIndex(
+      (m) =>
+        m.conversationId === message.conversationId &&
+        (m.rateLimit === undefined || m.rateLimit.order > message.rateLimit.order),
+    );
+    const index = at === -1 ? s.queuedMessages.length : at;
+    return {
+      queuedMessages: [
+        ...s.queuedMessages.slice(0, index),
+        message,
+        ...s.queuedMessages.slice(index),
+      ],
+    };
+  });
+}
+
+/**
+ * Queue a send that found its conversation's queue held (a rate limit refused an
+ * earlier message while this one waited for its turn), right behind the held
+ * message, so it doesn't overtake it.
+ */
+function queueBehindHold(message: QueuedMessage): void {
+  // One refused before keeps its place among the refused.
+  const rateLimit = message.rateLimit
+    ? { ...message.rateLimit, resendAt: null }
+    : { retries: 0, resendAt: null, order: (rateLimitOrderSeq += 1) };
+  insertRefused({ ...message, rateLimit });
+}
+
+/**
+ * Put a message the server rate limited (429) back at the head of its conversation's
+ * queue, after any refused before it so they keep their order. While its retry budget
+ * lasts, the queue waits until the next try, then its flush sends the message again;
+ * editing or removing it meanwhile cancels that. Past the budget it waits for the
+ * user's Retry, and the conversation shows a calm notice.
+ */
+function requeueRateLimited(
+  message: QueuedMessage,
+  err: ApiError,
+  prior: (RateLimitedRetries & { order?: number }) | undefined,
+): void {
+  const next = rateLimitedRetryAt(err, prior);
+  const order = prior?.order ?? (rateLimitOrderSeq += 1);
+  const requeued: QueuedMessage & { rateLimit: { order: number } } =
+    next === null
+      ? {
+          ...message,
+          requiresRetry: true,
+          rateLimit: { retries: prior?.retries ?? 0, since: prior?.since, resendAt: null, order },
+        }
+      : {
+          ...message,
+          requiresRetry: undefined,
+          rateLimit: { retries: next.retries, since: next.since, resendAt: next.at, order },
+        };
+  insertRefused(requeued);
+  if (next === null) {
+    const { message: notice, code } = describeSendFailure(err);
+    // Tied to its message: a later give-up replaces it, and the message's delivery retracts it.
+    const stableId = message.stableId;
+    const sentText = setterForState(message.conversationId)?.isNativeTerminalSession
+      ? messageContentText(pendingMessageContent(message.text, message.files))
+      : "";
+    setterFor(message.conversationId)((s) => ({
+      blocks: [
+        ...(stableId === undefined
+          ? s.blocks
+          : s.blocks.filter((b) => b.type !== "error" || b.unansweredSend?.stableId !== stableId)),
+        {
+          ...makeClientErrorBlock(notice, code),
+          level: "info",
+          title: notice,
+          ...(stableId === undefined
+            ? {}
+            : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
+        },
+      ],
+    }));
+    return;
+  }
+  setTimeout(
+    () =>
+      setActive((s) => {
+        const held = s.queuedMessages.find((m) => m.queueId === message.queueId);
+        // Edited or removed since, or held again for a later try: nothing to release.
+        if (held?.rateLimit?.resendAt !== next.at) return {};
+        const released = { ...held, rateLimit: { ...held.rateLimit, resendAt: null } };
+        return { queuedMessages: s.queuedMessages.map((m) => (m === held ? released : m)) };
+      }),
+    Math.max(0, next.at - Date.now()),
+  );
+}
+
 function queuedSendOptions(
   message: QueuedMessage,
   batchOrder?: ReadonlyMap<string, number>,
@@ -4644,6 +5200,10 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
+    // A manual Retry, after the budget ran out, starts a fresh one in the same place.
+    rateLimitRetries: message.requiresRetry
+      ? { retries: 0, order: message.rateLimit?.order }
+      : (message.rateLimit ?? { retries: 0 }),
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};
@@ -4658,7 +5218,16 @@ function queuedSendOptions(
         return {
           queuedMessages: [
             ...s.queuedMessages.slice(0, at),
-            { ...message, stableId, requiresRetry: true },
+            // Failed for another reason than a rate limit: it reads as an ordinary failure
+            // but keeps its place among refused messages.
+            {
+              ...message,
+              stableId,
+              requiresRetry: true,
+              ...(message.rateLimit
+                ? { rateLimit: { ...message.rateLimit, resendAt: null, failed: true as const } }
+                : {}),
+            },
             ...s.queuedMessages.slice(at),
           ],
         };
@@ -4799,7 +5368,7 @@ function isConversationDisposed(id: string): boolean {
  * next send. `switchTo` rebinds when this is false; `ensureBoundSession` makes
  * the same check before POSTing.
  */
-function isConversationStreamCurrent(id: string): boolean {
+export function isConversationStreamCurrent(id: string): boolean {
   const entry = conversationRegistry.peek(id);
   if (entry === undefined || entry.disposed) return false;
   const state = entry.getState();
@@ -5211,6 +5780,7 @@ async function ensureBoundSession(
   opts?: SendOptions,
   pinnedConversationId?: string | null,
   onSessionResolved?: (sessionId: string) => void,
+  firstMessage?: string,
 ): Promise<string> {
   // Use the session pinned at submit time so a queued send still targets
   // where it was composed, not wherever the user switched to meanwhile.
@@ -5224,13 +5794,21 @@ async function ensureBoundSession(
     // initial_items dispatch synchronously inside create_session,
     // before we can subscribe to /stream, so early events can be
     // missed). Bind the stream FIRST, then post the first message.
-    const session = await createSession(agentId, []);
+    const creationAttempt = beginSessionCreation();
+    let session: Awaited<ReturnType<typeof createSession>>;
+    try {
+      session = await createSession(agentId, []);
+    } catch (error) {
+      noteSessionCreationFailed(creationAttempt);
+      throw error;
+    }
     sessionId = session.id;
     // Register the create_session span (see interactionTelemetry). This path
     // sends no host params, so the server always makes an external ("computer")
     // session — managed sandboxes are created by the New Chat dialog, which
     // registers itself.
     markSessionCreated(sessionId, "computer");
+    noteSessionCreatedHere(sessionId, firstMessage ?? null, creationAttempt);
     // Claim the send chain for this id NOW, while it is still private to this
     // call. Everything below publishes it (the store write, the navigate
     // callback, the sidebar invalidation) and awaits network work, so a send
@@ -5713,6 +6291,27 @@ export async function retryConversationLoad(id: string): Promise<void> {
   await bindStream(id, entrySetter(entry), entryGetter(entry), true);
 }
 
+function loadRateLimited(id: string): boolean {
+  const error = conversationRegistry.peek(id)?.getState().conversationLoadError;
+  return error instanceof ApiError && error.status === 429;
+}
+
+/**
+ * Once a rate limit lifts, load again, one at a time, every open conversation whose
+ * load was rate limited. Resolves true when one is refused with 429 again; the rest
+ * wait for the next try.
+ */
+export async function retryRateLimitedConversationLoads(): Promise<boolean> {
+  for (const id of conversationRegistry.ids()) {
+    if (!loadRateLimited(id)) continue;
+    // Sequential by design: stop at the first load the server refuses again.
+    // eslint-disable-next-line no-await-in-loop
+    await retryConversationLoad(id);
+    if (loadRateLimited(id)) return true;
+  }
+  return false;
+}
+
 /**
  * Start the session SSE stream, kick off the pump in the background
  * once the stream connects, then fetch metadata plus the most recent
@@ -5817,6 +6416,7 @@ async function bindStream(
     throw new Error("chatStore.bindStream: queryClient not initialized");
   }
   const stateBeforeFetch = get();
+  const turnEdgesBeforeFetch = streamTurnEdgeRevisions.get(id) ?? 0;
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
   try {
     // One larger page, so opening a session is a single round trip that then
@@ -5848,6 +6448,13 @@ async function bindStream(
     const oldestItemId = items[0]?.id ?? null;
     const unsentDraft = hydratePending ? unsentSendToRestore(id, items) : null;
     set((state) => {
+      // A live status edge during the fetch is newer than this snapshot, even
+      // when a whole turn ran inside the fetch and left the status unchanged.
+      const sessionStatus =
+        state.sessionStatus !== stateBeforeFetch.sessionStatus ||
+        (streamTurnEdgeRevisions.get(id) ?? 0) !== turnEdgesBeforeFetch
+          ? state.sessionStatus
+          : session.status;
       const currentBlocks = withoutNativePreviews(state.blocks, snapshotNativeMessageIds);
       const bindingPatch = sessionBindingPatch(session, state, launchBeforeFetch);
       const racedOptions = racedNativeModelOptions.get(id);
@@ -5897,8 +6504,8 @@ async function bindStream(
       // (on cold load) keep the per-conversation stash consistent.
       //
       // Rebind (``hydratePending=false``): the live ``pendingUserMessages``
-      // are authoritative — keep them untouched. Deduping/merging here would
-      // flink the live bubble; they clear via the consumed FIFO path.
+      // are authoritative. Only durable submission identities may acknowledge
+      // shell inputs here; ordinary messages clear via their consumed events.
       //
       // Cold load (``hydratePending=true``): the server's ``pending_inputs``
       // is the source of truth for queued-but-unpersisted messages — replay
@@ -5917,6 +6524,7 @@ async function bindStream(
         content: p.content,
         replayed: true,
         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
+        ...(p.origin !== undefined ? { origin: p.origin } : {}),
       });
       let candidatePending: PendingUserMessage[];
       if (!hydratePending) {
@@ -5981,10 +6589,18 @@ async function bindStream(
           ? { failedInputs: state.failedInputs, startupPending: state.startupPending }
           : {}),
         blocks: syntheticError !== null ? [...allBlocks, syntheticError] : allBlocks,
-        pendingUserMessages: snapshotPending,
+        loadedItemIds: items.map((item) => item.id),
         ...(unsentDraft !== null && state.failedSendDraft === null
           ? { failedSendDraft: unsentDraft }
           : {}),
+        ...recoverShellInputs(
+          {
+            ...state,
+            pendingUserMessages: snapshotPending,
+            failedSendDraft: state.failedSendDraft ?? unsentDraft,
+          },
+          allBlocks,
+        ),
         loadingConversation: false,
         hasMoreHistory: page.hasMore,
         oldestItemId,
@@ -5992,11 +6608,7 @@ async function bindStream(
         historyGeneration: state.historyGeneration + 1,
         // The voided page's stale early-return skips its own flag clear.
         loadingMoreHistory: false,
-        // A live status edge during the fetch is newer than this snapshot.
-        sessionStatus:
-          state.sessionStatus !== stateBeforeFetch.sessionStatus
-            ? state.sessionStatus
-            : session.status,
+        sessionStatus,
         // Mid-turn first open: the snapshot carries the in-flight turn's
         // `activeResponseId`, and the turn-start `running` edge that would
         // have opened the streaming lifecycle is long gone from the SSE
@@ -6004,6 +6616,7 @@ async function bindStream(
         // live turn's bubble renders streaming (trace expanded, tool
         // spinners live) instead of prematurely settled and folded.
         ...(session.status === "running" &&
+        sessionStatus === "running" &&
         session.activeResponseId != null &&
         state.activeResponse?.responseId !== session.activeResponseId
           ? {
@@ -6861,8 +7474,10 @@ async function rehydrateWindowOnReconnect(
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session),
+      ...recoverShellInputs(s, freshBlocks),
       blocks:
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
+      loadedItemIds: fresh.items.map((item) => item.id),
       hasMoreHistory: fresh.hasMore,
       oldestItemId: fresh.items[0]?.id ?? null,
       loadingMoreHistory: false,
@@ -7071,21 +7686,54 @@ async function reconcileOnReconnect(
       s.isNativeTerminalSession && unseen.some((b) => b.type === "text_done" && b.ctx.itemId)
         ? withoutInterruptedNativePreviews(currentBlocks, ignoredNativeMessageIds)
         : currentBlocks;
+    const shellSettlement = recoverShellInputs(s, snapshotBlocks);
+    // Live items older than the page were never fetched; fold them in first so the page lands
+    // after them. Newer live items stay last at render.
+    const pageStart = currentBlocks.findIndex((block) =>
+      itemIdsShownBy(block).some((itemId) => snapshotItemIds.has(itemId)),
+    );
+    const heldItemIds = orderedTranscriptItemIds(
+      s.loadedItemIds,
+      currentBlocks.slice(0, Math.max(pageStart, 0)),
+    );
     const patch: Partial<ChatState> = {
       ...statusPatchFor(s),
+      loadedItemIds: mergeLoadedItemIds(
+        heldItemIds,
+        items.map((item) => item.id),
+        "newer",
+      ),
       // A gap-committed item can be a send whose POST died in the gap: it
       // retracts the draft, or marks it refused when the snapshot says the
       // runner rejected the forward (see `reconcileSendDraftWithSnapshot`).
       ...reconcileSendDraftWithSnapshot(s, snapshotItemIds, session),
+      ...shellSettlement,
     };
     // `session.input.consumed` is not replayed, so recovered user blocks are
-    // the durable equivalent of its FIFO acknowledgement.
-    const recoveredUserInputs = unseen.filter(
-      (b) => b.type === "user_message" && !isSystemUserContent(b.content),
-    ).length;
-    if (recoveredUserInputs > 0) {
-      patch.pendingUserMessages = s.pendingUserMessages.slice(recoveredUserInputs);
+    // the durable equivalent of its FIFO acknowledgement. A message no human
+    // typed (a /loop run) settles its own replayed entry, never the FIFO head.
+    let pending = shellSettlement.pendingUserMessages;
+    for (const block of unseen) {
+      if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
+      if (block.origin === undefined) {
+        const humanIndex = pending.findIndex((p) => p.origin === undefined);
+        if (humanIndex !== -1) {
+          pending = pending.filter((_, index) => index !== humanIndex);
+        }
+      }
     }
+    // Native transcripts can rewrite text or prepend attachment markers. Only
+    // snapshot-replayed entries are owned by this snapshot, never live sends.
+    if (session.pendingInputs !== undefined) {
+      const queuedIds = new Set(session.pendingInputs.map((p) => p.pendingId));
+      const replayedBeforeFetch = new Set(
+        stateBeforeFetch.pendingUserMessages.filter((p) => p.replayed).map((p) => p.tempId),
+      );
+      pending = pending.filter(
+        (p) => !replayedBeforeFetch.has(p.tempId) || queuedIds.has(p.tempId),
+      );
+    }
+    if (pending !== shellSettlement.pendingUserMessages) patch.pendingUserMessages = pending;
     let nextBlocks = reconciledBlocks;
     if (unseen.length > 0) {
       // Splice the gap's committed items ahead of the active turn's
@@ -7271,16 +7919,20 @@ export async function startStreamPump(
   // snapshot fetch (or the periodic tick) is skipped rather than issuing a
   // duplicate concurrent backfill.
   const runGuardedStatusReconcile = (): void => {
-    if (statusReconcileInFlight) return;
+    if (
+      statusReconcileInFlight ||
+      (reducedUiPollingEnabled() && document.visibilityState === "hidden")
+    )
+      return;
     statusReconcileInFlight = true;
     void reconcileActiveSessionStatus(id, controller, set, get, missedEventRecovery).finally(() => {
       statusReconcileInFlight = false;
     });
   };
-  const statusReconcileTimer =
-    typeof window === "undefined"
-      ? null
-      : window.setInterval(runGuardedStatusReconcile, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+  const stopStatusReconcile = startVisibleInterval(
+    runGuardedStatusReconcile,
+    ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+  );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring
   // reconnects (the ~5-min ingress recycle) would accumulate timers on the
@@ -7333,18 +7985,25 @@ export async function startStreamPump(
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
-      // failedOpens at 0, so it reconnects instantly with no delay.
+      // failedOpens at 0, so it reconnects instantly with no delay, unless
+      // the page is being rate limited: then it waits that out first, once.
       if (failedOpens > 0) {
         await awaitReconnectDelay(failedOpens, controller.signal);
         if (controller.signal.aborted || isConversationDisposed(id)) break;
-      } else if (hasConnected && conversationRegistry.getActive()?.id !== id) {
+      } else if (hasConnected) {
         // Stagger a BACKGROUND conversation's reconnect. The ingress caps every
         // stream at ~5 minutes, and streams opened together recycle together, so
         // without this a tab holding N conversations fires N reconnects — each
         // with a snapshot + items fetch — in one burst. The conversation on
-        // screen is never delayed.
-        await abortableDelay(backgroundReconnectJitter(), controller.signal);
-        if (controller.signal.aborted || isConversationDisposed(id)) break;
+        // screen is never delayed by this.
+        const waitMs = Math.max(
+          rateLimitWaitMs(),
+          conversationRegistry.getActive()?.id !== id ? backgroundReconnectJitter() : 0,
+        );
+        if (waitMs > 0) {
+          await abortableDelay(waitMs, controller.signal);
+          if (controller.signal.aborted || isConversationDisposed(id)) break;
+        }
       }
 
       // Presence and host-routing changes recycle only this connection.
@@ -7556,7 +8215,7 @@ export async function startStreamPump(
     }
   } finally {
     unsubscribeHost?.();
-    if (statusReconcileTimer !== null) window.clearInterval(statusReconcileTimer);
+    stopStatusReconcile();
     clearCatchupTimers();
     if (get().abortController === controller) {
       set({ abortController: null });
@@ -7770,6 +8429,12 @@ function makeLiveTextBlock(
   };
 }
 
+/** One native live-stream chunk awaiting its frame's commit. */
+interface LiveDeltaChunk {
+  delta: string;
+  index?: number;
+}
+
 /**
  * Fold one streamed chunk into its in-flight preview block in `blocks`.
  *
@@ -7781,45 +8446,118 @@ function makeLiveTextBlock(
  * The server reconciles and deduplicates chunks, so each received delta is
  * appended directly.
  *
+ * :param blocks: the current blocks.
+ * :param activeResponse: the live turn, whose id a new preview joins.
+ * :param itemId: the provisional id, e.g. ``"live:2ca51d97-..."``.
+ * :param chunk: incremental text for this chunk and its stream index.
+ * :returns: the new blocks, or `blocks` itself when the chunk is ignored.
+ */
+function foldLiveDelta(
+  blocks: AnyBlock[],
+  activeResponse: ActiveResponse | null,
+  itemId: string,
+  { delta, index }: LiveDeltaChunk,
+): AnyBlock[] {
+  const at = blocks.findIndex((b) => b.ctx.itemId === itemId);
+  if (at === -1) {
+    const responseId = activeResponse?.state === "streaming" ? activeResponse.responseId : itemId;
+    return [...blocks, makeLiveTextBlock(itemId, delta, responseId, index)];
+  }
+  const existing = blocks[at]!;
+  if (existing.type !== "text_done") return blocks;
+  const fullText = existing.fullText + delta;
+  const next = blocks.slice();
+  const missedChunk =
+    index !== undefined && existing.streamIndex !== undefined && index > existing.streamIndex + 1;
+  next[at] = {
+    ...existing,
+    fullText,
+    hasCodeBlocks: fullText.includes("```"),
+    ...(index !== undefined ? { streamIndex: index } : {}),
+    ...(missedChunk ? { previewInterrupted: true } : {}),
+  };
+  return next;
+}
+
+/**
+ * Fold a message's buffered chunks into its preview in one store commit.
+ *
  * :param set: store setter.
  * :param messageId: vendor's stable per-message id.
- * :param delta: incremental text for this chunk, e.g. ``"Hello "``.
+ * :param chunks: the message's chunks in arrival order.
  * :returns: nothing; mutates `blocks` in the store.
  */
-function applyLiveDelta(set: Setter, messageId: string, delta: string, index?: number): void {
+function applyLiveDeltas(set: Setter, messageId: string, chunks: LiveDeltaChunk[]): void {
   const itemId = LIVE_ITEM_PREFIX + messageId;
   set((s) => {
-    const startupPatch =
-      delta.length > 0
-        ? {
-            mcpStartup: null,
-            mcpStartupLaunch: { ...s.mcpStartupLaunch, dismissed: true },
-          }
-        : {};
-    const at = s.blocks.findIndex((b) => b.ctx.itemId === itemId);
-    if (at === -1) {
-      const live = s.activeResponse;
-      const responseId = live?.state === "streaming" ? live.responseId : itemId;
-      return {
-        ...startupPatch,
-        blocks: [...s.blocks, makeLiveTextBlock(itemId, delta, responseId, index)],
-      };
-    }
-    const existing = s.blocks[at]!;
-    if (existing.type !== "text_done") return {};
-    const fullText = existing.fullText + delta;
-    const next = s.blocks.slice();
-    const missedChunk =
-      index !== undefined && existing.streamIndex !== undefined && index > existing.streamIndex + 1;
-    next[at] = {
-      ...existing,
-      fullText,
-      hasCodeBlocks: fullText.includes("```"),
-      ...(index !== undefined ? { streamIndex: index } : {}),
-      ...(missedChunk ? { previewInterrupted: true } : {}),
-    };
-    return { ...startupPatch, blocks: next };
+    const blocks = chunks.reduce(
+      (acc, chunk) => foldLiveDelta(acc, s.activeResponse, itemId, chunk),
+      s.blocks,
+    );
+    if (blocks === s.blocks) return {};
+    const startupPatch = chunks.some((chunk) => chunk.delta.length > 0)
+      ? {
+          mcpStartup: null,
+          mcpStartupLaunch: { ...s.mcpStartupLaunch, dismissed: true },
+        }
+      : {};
+    return { ...startupPatch, blocks };
   });
+}
+
+/**
+ * Per-stream buffer that coalesces native live deltas into one commit.
+ *
+ * `queue` holds a chunk until `drain` folds every buffered message into
+ * `blocks`, and reports a message's first chunk so its preview can paint
+ * without waiting a frame. A drain skips messages ignored or conversations
+ * disposed since their chunks arrived, so a late frame cannot recreate a
+ * removed preview. `close` drains one last time and ignores later drains; it
+ * runs when the stream's binding is aborted, before e.g. a retry drops its
+ * previews, so the replaced pump cannot recreate one from its buffered tail.
+ */
+interface LiveDeltaBuffer {
+  queue: (messageId: string, chunk: LiveDeltaChunk) => boolean;
+  drain: () => void;
+  close: () => void;
+}
+
+function createLiveDeltaBuffer(
+  id: string,
+  ignored: Set<string>,
+  set: Setter,
+  signal: AbortSignal,
+): LiveDeltaBuffer {
+  const pending = new Map<string, LiveDeltaChunk[]>();
+  const seen = new Set<string>();
+  let closed = false;
+  const drain = (): void => {
+    if (closed || pending.size === 0) return;
+    const batch = [...pending];
+    pending.clear();
+    if (isConversationDisposed(id)) return;
+    for (const [messageId, chunks] of batch) {
+      if (!ignored.has(messageId)) applyLiveDeltas(set, messageId, chunks);
+    }
+  };
+  const close = (): void => {
+    drain();
+    closed = true;
+    signal.removeEventListener("abort", close);
+  };
+  signal.addEventListener("abort", close);
+  return {
+    queue(messageId, chunk) {
+      const chunks = pending.get(messageId);
+      if (chunks) chunks.push(chunk);
+      else pending.set(messageId, [chunk]);
+      if (seen.has(messageId)) return false;
+      seen.add(messageId);
+      return true;
+    },
+    drain,
+    close,
+  };
 }
 
 /** Append live output to the matching in-progress tool execution. */
@@ -7864,12 +8602,27 @@ export function reviveStrayCompletedResponse(set: Setter): void {
 }
 
 /**
+ * Commit buffered native live deltas before any other event takes effect,
+ * so session edges and items see the preview text that arrived before them.
+ */
+async function* drainLiveDeltasBeforeOtherEvents(
+  events: AsyncIterable<StreamEvent>,
+  live: LiveDeltaBuffer,
+): AsyncIterable<StreamEvent> {
+  for await (const ev of events) {
+    if (ev.type !== "text_delta" || ev.messageId === undefined) live.drain();
+    yield ev;
+  }
+}
+
+/**
  * Wrap a parsed event stream, diverting terminal-observed live deltas.
  *
  * A `text_delta` carrying a `messageId` is native live streaming:
- * it is folded into its provisional preview block in `blocks` (see
- * `applyLiveDelta`) and NOT yielded downstream, because the `BlockStream`
- * reducer's response-scoped text path would otherwise emit a stray bubble
+ * it is queued in `live` for the next frame's commit into its provisional
+ * preview block in `blocks` (see `foldLiveDelta`) and NOT yielded
+ * downstream, because the `BlockStream` reducer's response-scoped text
+ * path would otherwise emit a stray bubble
  * (these deltas carry no response id and their authoritative text arrives
  * as a separate committed item). Every other event passes through
  * untouched.
@@ -7881,6 +8634,8 @@ export function reviveStrayCompletedResponse(set: Setter): void {
  *     deltas arrived before the new turn was named.
  * :param set: store setter.
  * :param get: store getter.
+ * :param live: buffer the deltas wait in until `requestFrame`'s commit.
+ * :param requestFrame: schedules the frame that drains `live`.
  * :returns: events with native live deltas removed.
  */
 async function* tapLiveDeltas(
@@ -7889,6 +8644,8 @@ async function* tapLiveDeltas(
   ignored: Set<string>,
   set: Setter,
   get: Getter,
+  live: LiveDeltaBuffer,
+  requestFrame: () => void,
 ): AsyncIterable<StreamEvent> {
   for await (const ev of events) {
     if (ev.type === "message_done" && ev.messageId !== undefined) {
@@ -7903,7 +8660,10 @@ async function* tapLiveDeltas(
           ignored.add(ev.messageId);
           continue;
         }
-        applyLiveDelta(set, ev.messageId, ev.delta, ev.index);
+        // A message's first and final chunks paint at once; the rest batch per frame.
+        const first = live.queue(ev.messageId, { delta: ev.delta, index: ev.index });
+        if (first || ev.final === true) live.drain();
+        else requestFrame();
       }
       continue;
     }
@@ -8188,7 +8948,9 @@ export async function pumpStreamEvents(
 ): Promise<StreamEndReason> {
   const stream = new BlockStream();
   const sseResult: SseStreamResult = { sawDone: false };
-  const rawEvents = parseSseStream(body, sseResult);
+  // Native live deltas commit once per frame with the buffered blocks below.
+  const live = createLiveDeltaBuffer(id, ignoredMessages, set, controller.signal);
+  const rawEvents = drainLiveDeltasBeforeOtherEvents(parseSseStream(body, sseResult), live);
   // Blocks awaiting their coalesced flush; `seenItemIds` dedupes against
   // both committed and still-buffered blocks. Lives for the whole stream
   // (one SSE connection); bounded by item count like `blocks` itself.
@@ -8234,6 +8996,8 @@ export async function pumpStreamEvents(
     ignoredMessages,
     set,
     get,
+    live,
+    () => scheduler.schedule(() => flush()),
   );
   // First content block of each response flushes synchronously (snappy
   // first-token paint); the rest batch.
@@ -8243,6 +9007,8 @@ export async function pumpStreamEvents(
   // applying any sidecar state in the same commit. No-ops if switched away.
   const flush = (trailing?: AnyBlock, extra?: Partial<ChatState>): void => {
     scheduler.cancel();
+    // Buffered live previews commit ahead of the buffered blocks.
+    live.drain();
     if (isConversationDisposed(id)) {
       buffer.length = 0;
       return;
@@ -8299,8 +9065,47 @@ export async function pumpStreamEvents(
     });
   };
 
+  // Delta-streamed reasoning renders before its persisted item exists, and that item only
+  // closes the section. Record the item on the section's opening block so undelivered
+  // placement can find the thought, without rendering it twice.
+  const stampStreamedReasoning = (itemId: string, responseId: string): void => {
+    const unstamped = (block: AnyBlock | undefined): block is ReasoningStartBlock =>
+      block?.type === "reasoning_start" &&
+      !block.ctx.itemId &&
+      !block.streamedItemId &&
+      block.ctx.responseId === responseId;
+    const names = (block: AnyBlock) => itemIdsShownBy(block).includes(itemId);
+    if (buffer.some(names) || get().blocks.some(names)) return;
+    const buffered = buffer.findLastIndex(unstamped);
+    const opener = buffer[buffered];
+    if (unstamped(opener)) {
+      buffer[buffered] = { ...opener, streamedItemId: itemId };
+      return;
+    }
+    // A mirrored thought has no streamed section to record; skip the store write.
+    if (!get().blocks.some(unstamped)) return;
+    set((s) => {
+      const at = s.blocks.findLastIndex(unstamped);
+      const committed = s.blocks[at];
+      if (!unstamped(committed)) return {};
+      const next = s.blocks.slice();
+      next[at] = { ...committed, streamedItemId: itemId };
+      return { blocks: next };
+    });
+  };
+  async function* withStreamedReasoningIds(
+    source: AsyncIterable<StreamEvent>,
+  ): AsyncIterable<StreamEvent> {
+    for await (const event of source) {
+      if (event.type === "reasoning_done" && event.itemId && event.responseId) {
+        stampStreamedReasoning(event.itemId, event.responseId);
+      }
+      yield event;
+    }
+  }
+
   try {
-    for await (const block of stream.reduce(events)) {
+    for await (const block of stream.reduce(withStreamedReasoningIds(events))) {
       if (controller.signal.aborted) return "aborted";
       if (isConversationDisposed(id)) return "switched";
 
@@ -8554,6 +9359,8 @@ export async function pumpStreamEvents(
     flush();
     return "dropped";
   } finally {
+    // Commit buffered live text, including after a reconnect's attempt abort.
+    live.close();
     // Drop any pending frame + its buffered blocks so a queued flush
     // can't apply this stream's blocks after switchTo bound another.
     // `abortController` lifecycle is owned by `startStreamPump`'s loop,
@@ -8771,8 +9578,8 @@ async function boundedSendVerdict(
  * reloaded or closed mid-send, e.g. while the server held the POST for a
  * sandbox wake, which persists nothing until the wake ends. Only the sender
  * gets the text back, and only if the snapshot holds no item under its stable
- * id. Matching text is no proof: `pending_inputs` entries and native mirrors
- * carry no stable id, and another message can say the same thing. Messages the
+ * id or a terminal input's submission identity. Matching text is no proof:
+ * another message can say the same thing. Messages the
  * page still held in its queue come back the same way, joined after any such send.
  *
  * @param conversationId - The session being bound.
@@ -8781,10 +9588,11 @@ async function boundedSendVerdict(
  */
 function unsentSendToRestore(
   conversationId: string,
-  items: readonly { id: string }[],
+  items: readonly ConversationItem[],
 ): ConversationState["failedSendDraft"] {
   // A send still open in this tab, or a message parked on its bubble, owns its own record.
-  const parkedHere = conversationRegistry.peek(conversationId)?.getState().failedUploads ?? [];
+  const current = conversationRegistry.peek(conversationId)?.getState();
+  const parkedHere = current?.failedUploads ?? [];
   const unsent = peekUnsentSends(conversationId).filter(
     (record) =>
       !inFlightSends.has(record.stableId) &&
@@ -8808,9 +9616,27 @@ function unsentSendToRestore(
       stored.filter((send) => queuedHere.has(send.stableId)),
     );
   }
+  const deliveredIds = new Set(
+    items.flatMap((item) => [
+      item.id,
+      ...(isTerminalCommandItem(item) && item.kind === "input" && item.submission?.stable_id
+        ? [item.submission.stable_id]
+        : []),
+    ]),
+  );
+  // Identity can resolve after a live acknowledgement, before its block flushes.
+  for (const shell of current?.settledShellInputs ?? []) {
+    if (shell.stableId) deliveredIds.add(shell.stableId);
+  }
+  for (const block of current?.blocks ?? []) {
+    if (block.ctx.itemId) deliveredIds.add(block.ctx.itemId);
+    if (block.type === "terminal_command" && block.kind === "input" && block.submission?.stableId) {
+      deliveredIds.add(block.submission.stableId);
+    }
+  }
   const sends = [...unsent, ...queued].filter(
     // Another account may have signed in to this tab since.
-    (send) => send.authorId === viewerId && !items.some((item) => item.id === send.stableId),
+    (send) => send.authorId === viewerId && !deliveredIds.has(send.stableId),
   );
   const [first] = sends;
   if (first === undefined) return null;
@@ -8841,7 +9667,7 @@ function unsentSendToRestore(
  */
 function restoreUnsentSendOnceIdentified(
   conversationId: string,
-  items: readonly { id: string }[],
+  items: readonly ConversationItem[],
 ): void {
   const unsubscribe = subscribeIdentity(() => {
     if (getCurrentUserId() === null) return;
@@ -8983,6 +9809,7 @@ function committedUserBlock(
   stableKey?: string,
   createdBy?: string,
   createdAtS?: number,
+  origin?: string,
 ): UserMessageBlock {
   return {
     type: "user_message",
@@ -9003,7 +9830,34 @@ function committedUserBlock(
     },
     content,
     stableKey,
+    ...(origin !== undefined ? { origin } : {}),
   };
+}
+
+/**
+ * A superseded session runs no loop, and the one that continues it starts without
+ * one, so stop the source session's loop now and say so. Best-effort.
+ */
+function reportLoopStoppedBySupersession(sessionId: string): void {
+  if (getCachedServerInfo()?.session_loops !== true) return;
+  // Queued behind a /loop this tab is still arming in that session.
+  runSessionTimerMutation(sessionId, () => stopSupersededSessionLoop(sessionId))
+    .then((hadLoop) => {
+      if (!hadLoop) return;
+      toast.info(
+        "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+        { id: `loop-stopped-${sessionId}` },
+      );
+    })
+    .catch(() => {
+      // Cleanup failure must not block the redirect.
+    });
+}
+
+/** The `origin` a consumed user message carries, e.g. `"loop"` for a /loop run. */
+function consumedMessageOrigin(event: SessionInputConsumedEvent): string | undefined {
+  const origin = event.data.origin;
+  return typeof origin === "string" ? origin : undefined;
 }
 
 interface RefetchRunnerBackedSessionStateOptions {
@@ -9117,6 +9971,72 @@ function isShellCommandBubble(bubble: PendingUserMessage, command: string): bool
   if (bubble.initialDraft || wanted === "") return false;
   const text = messageContentText(bubble.content);
   return text.startsWith("!") && text.slice(1).trimStart() === wanted;
+}
+
+/** Settle durable identities on both the live and history paths. */
+function settleShellInputs(
+  state: ChatState,
+  inputs: Pick<TerminalCommandEvent, "itemId" | "submission" | "input">[],
+  allowLegacy = false,
+): Pick<ChatState, "pendingUserMessages" | "settledShellInputs"> & Partial<ChatState> {
+  let { pendingUserMessages, settledShellInputs } = state;
+  const consumedIds = new Set<string>();
+  for (const input of inputs) {
+    const { itemId, submission } = input;
+    if (submission?.stableId) {
+      consumedIds.add(submission.stableId);
+      if (inFlightSends.has(submission.stableId)) inFlightSends.set(submission.stableId, true);
+    }
+    if (
+      submission === undefined &&
+      (!allowLegacy || settledShellInputs.some((e) => e.itemId === itemId))
+    )
+      continue;
+    const at = pendingUserMessages.findIndex((p) => {
+      if (p.initialDraft) return false;
+      if (submission !== undefined) {
+        return (
+          (Boolean(submission.pendingId) &&
+            (p.pendingId === submission.pendingId || p.tempId === submission.pendingId)) ||
+          (Boolean(submission.stableId) && p.stableId === submission.stableId)
+        );
+      }
+      return input.input !== null && isShellCommandBubble(p, input.input);
+    });
+    const popped = pendingUserMessages[at];
+    if (popped) pendingUserMessages = pendingUserMessages.filter((_, index) => index !== at);
+    const previous = settledShellInputs.find((entry) => entry.itemId === itemId);
+    settledShellInputs = [
+      ...settledShellInputs.filter((entry) => entry.itemId !== itemId),
+      {
+        itemId,
+        tempId: popped?.tempId ?? previous?.tempId,
+        pendingId: submission?.pendingId ?? popped?.pendingId ?? previous?.pendingId,
+        stableId: submission?.stableId ?? previous?.stableId,
+        // Modern shells never generate legacy skip receipts; text is not an identity.
+        contentKey: submission === undefined && popped ? contentKeyOf(popped.content) : undefined,
+      },
+    ].slice(-MAX_SETTLED_SHELL_INPUTS);
+  }
+  return {
+    pendingUserMessages,
+    settledShellInputs,
+    ...retractDeliveredSendDraft(state, consumedIds, "consumed"),
+  };
+}
+
+function recoverShellInputs(state: ChatState, blocks: AnyBlock[]) {
+  return settleShellInputs(
+    state,
+    blocks.flatMap((block) =>
+      block.type === "terminal_command" &&
+      block.kind === "input" &&
+      block.ctx.itemId &&
+      block.submission !== undefined
+        ? [{ itemId: block.ctx.itemId, input: block.input, submission: block.submission }]
+        : [],
+    ),
+  );
 }
 
 /** Bound replay protection to the server's maximum pending queue size. */
@@ -9325,6 +10245,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           })
           .catch(() => {});
       }
+      // The runner is connected only once the launch is ready.
+      if (event.stage === "ready") refetchWorkspaceAfterLaunch(event.conversationId);
       return;
     }
     case "session_mcp_startup": {
@@ -9575,6 +10497,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // current reason (the runner re-attaches it to its own pane edges),
           // so an absent one means "no longer parked".
           blockedOn: event.blockedOn ?? null,
+          streamShowsRunning: event.status === "running",
         };
         if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
         // The background-shell tally is STICKY. Only the Stop-hook-derived
@@ -9699,8 +10622,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // server-side pending_inputs TTL), and native denials roll back
           // via the POST `denied` response — so the idle-clear is never
           // needed for them and only races the round-trip.
-          if (!s.isNativeTerminalSession && s.pendingUserMessages.length > 0) {
-            patch.pendingUserMessages = [];
+          //
+          // A held first message (`initialDraft`) is not sent yet, so no turn
+          // edge settles it; only Stop takes it back.
+          if (!s.isNativeTerminalSession && s.pendingUserMessages.some((p) => !p.initialDraft)) {
+            patch.pendingUserMessages = s.pendingUserMessages.filter((p) => p.initialDraft);
           }
         }
         // Surface terminal-native failures carried only by session status.
@@ -9901,6 +10827,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       applyToConversation((s) => {
         const eventContent = userContentFromEvent(event);
         const pendingHead = s.pendingUserMessages[0];
+        // A message no human typed (a /loop run) was never an optimistic bubble here, so
+        // it may only clear the entry the server names, never the FIFO head.
+        const origin = consumedMessageOrigin(event);
+        const ownsNoBubble = origin !== undefined;
         // Bare envelopes typed in the terminal must not consume unrelated web input.
         const unmatchedEnvelope =
           eventContent !== null &&
@@ -9946,7 +10876,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // by user]` record) is synthesized by the CLI, owns no pending entry,
           // and arrives with clearedPendingId unset; dropping the head would
           // steal a real queued message's bubble. Hold the head back for a marker.
-          if (unmatchedEnvelope || (eventContent !== null && isSystemUserContent(eventContent))) {
+          if (
+            ownsNoBubble ||
+            unmatchedEnvelope ||
+            (eventContent !== null && isSystemUserContent(eventContent))
+          ) {
             return {};
           }
           if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
@@ -9979,6 +10913,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                   matched.tempId,
                   event.createdBy ?? matched.author,
                   matched.createdAtS,
+                  origin,
                 ),
               ],
             };
@@ -9995,6 +10930,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    branch 1 and never reaches this fallback.
         const head =
           settledShell ||
+          ownsNoBubble ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
           s.pendingUserMessages[0]?.initialDraft
@@ -10026,52 +10962,60 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return {
           blocks: [
             ...s.blocks,
-            committedUserBlock(event.itemId, eventContent, undefined, event.createdBy),
+            committedUserBlock(
+              event.itemId,
+              eventContent,
+              undefined,
+              event.createdBy,
+              undefined,
+              origin,
+            ),
           ],
         };
       });
       return;
     }
     case "slash_command":
-      // Claude-native: a `/skill-name` or surfaced CLI command typed
-      // in the web composer round-trips through tmux → Claude TUI →
-      // transcript → `external_conversation_item` (type=slash_command)
-      // → `response.output_item.done`. The Omnigent server bypasses
-      // persistence for these (no `session.input.consumed` fires),
-      // so the optimistic bubble in `pendingUserMessages` would
-      // otherwise linger next to the rendered SlashCommandBlock
-      // until refresh. Pop the FIFO head here to ack the local
-      // send; observing clients and drafts still held locally cannot
-      // acknowledge a send, so they just render the block.
       applyToConversation((s) => {
-        if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft) return {};
-        const [, ...rest] = s.pendingUserMessages;
-        return { pendingUserMessages: rest };
+        const receiptId = `item:${event.itemId}`;
+        if (s.settledCommandIds.includes(receiptId)) return {};
+        const named = event.clearedPendingId;
+        let at =
+          named == null
+            ? -1
+            : s.pendingUserMessages.findIndex((p) => p.tempId === named || p.pendingId === named);
+        if (at < 0 && named !== undefined) {
+          // Managed first inputs have no id; expired server entries lose theirs.
+          // Only a unique, accepted local command may use the text fallback.
+          const texts = [event.name, event.name.split(":").at(-1)!].map((name) =>
+            `/${name} ${event.arguments}`.replace(/\s+/g, " ").trim(),
+          );
+          const matches = s.pendingUserMessages.flatMap((p, i) =>
+            p.posted &&
+            !p.replayed &&
+            !p.initialDraft &&
+            (named === null || p.pendingId === undefined) &&
+            (event.createdBy === undefined || event.createdBy === p.author) &&
+            texts.includes(messageContentText(p.content))
+              ? [i]
+              : [],
+          );
+          if (matches.length === 1) at = matches[0]!;
+        }
+        if (named === undefined && !s.pendingUserMessages[0]?.initialDraft) at = 0;
+        return {
+          pendingUserMessages:
+            at < 0 ? s.pendingUserMessages : s.pendingUserMessages.filter((_, i) => i !== at),
+          // A named receipt can beat its POST reply; repeated receipts are inert.
+          settledCommandIds: [...s.settledCommandIds, receiptId, ...(named ? [named] : [])].slice(
+            -MAX_SETTLED_SHELL_INPUTS,
+          ),
+        };
       });
       return;
     case "terminal_command": {
-      // Shell inputs have no consumed receipt; remove only the matching sent bubble.
-      const command = event.kind === "input" ? event.input : null;
-      if (command === null) return;
-      applyToConversation((s) => {
-        if (s.settledShellInputs.some((entry) => entry.itemId === event.itemId)) return {};
-        const at = s.pendingUserMessages.findIndex((p) => isShellCommandBubble(p, command));
-        const popped = s.pendingUserMessages[at];
-        return {
-          pendingUserMessages: popped
-            ? [...s.pendingUserMessages.slice(0, at), ...s.pendingUserMessages.slice(at + 1)]
-            : s.pendingUserMessages,
-          settledShellInputs: [
-            ...s.settledShellInputs,
-            {
-              itemId: event.itemId,
-              tempId: popped?.tempId,
-              pendingId: popped?.pendingId,
-              contentKey: popped ? contentKeyOf(popped.content) : undefined,
-            },
-          ].slice(-MAX_SETTLED_SHELL_INPUTS),
-        };
-      });
+      if (event.kind !== "input") return;
+      applyToConversation((s) => settleShellInputs(s, [event], true));
       return;
     }
     case "session_interrupted":
@@ -10136,11 +11080,15 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // `applyToConversation`: the redirect only makes sense for the
       // conversation on screen, and a background conversation that gets
       // superseded should redirect when the user switches to it, not before.
+      const viewed = useChatStore.getState().conversationId;
+      const movedOn = viewed === event.conversationId && event.targetConversationId !== viewed;
       useChatStore.setState((s) => {
         if (s.conversationId !== event.conversationId) return {};
         if (event.targetConversationId === s.conversationId) return {};
         return { redirectToConversationId: event.targetConversationId };
       });
+      // The user is being moved on from this session, so their loop here ends.
+      if (movedOn) reportLoopStoppedBySupersession(event.conversationId);
       // The rotation happened mid-input: the `/clear` (or whatever the user just
       // sent) never gets a `session.input.consumed` on THIS conversation — the
       // runner moved to the new one — so its optimistic bubble would otherwise

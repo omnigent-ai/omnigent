@@ -5,6 +5,7 @@
 // may read the workspace; polling runs only while a Changes list or review is
 // visible. Views read the state through useSyncExternalStore.
 
+import { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import { type ComparisonWorkspace, type RevisionSpec, sameRevisions } from "@/lib/customComparison";
 import {
   type BranchPointComparison,
@@ -26,7 +27,10 @@ export interface ComparisonConsumer {
   /** Whether this view may read the workspace now: permission, serveability, environment. */
   enabled: boolean;
   sessionHostId: string | null;
-  /** The session's workspace root, once known; a typed comparison belongs to it. */
+  /**
+   * The session's workspace root, once known, also in a repository folder's review. A typed
+   * comparison belongs to it, or to the owner's folder inside it.
+   */
   root?: string | null;
 }
 
@@ -50,13 +54,29 @@ export interface ComparisonOwnerSnapshot {
   accessEpoch: number;
   /** Bumped each time the person chooses a comparison here, even the one shown. */
   choices: number;
+  /** The host, not the runner, lists the last commit's changes; see `hostListsHead`. */
+  hostListsHead: boolean;
 }
 
 export interface ComparisonOwnerDependencies {
   fetchListing: (
     sessionId: string,
-    options: { refresh: boolean; signal: AbortSignal; spec: RevisionSpec | null },
+    options: {
+      refresh: boolean;
+      signal: AbortSignal;
+      spec: RevisionSpec | null;
+      /** How the host answers for a nested repository: several repositories only where the runner can list them. */
+      nestedRepositories: NestedRepositoryHandling;
+    },
   ) => Promise<BranchPointListing>;
+  /**
+   * A folder relative to the workspace, such as a worktree inside it, that this owner reviews
+   * in place of the workspace. The runner lists only the workspace, so here the last commit's
+   * changes are listed by the host too.
+   */
+  repository?: string;
+  /** Which host and workspace `repository` lies in; see `workspaceKeyOf`. */
+  workspaceKey?: string;
   /** Asks whether the session's host serves comparisons, again on `ask`. */
   watchRoute: (
     target: { sessionId: string },
@@ -85,6 +105,14 @@ export interface ComparisonOwnerDependencies {
 /** Re-list visible changes this often, and more slowly after a slow or failed list. */
 export const POLL_MS = 30_000;
 export const SLOW_POLL_MS = 120_000;
+/** Host answers about the workspace itself, not one comparison: the runner lists it then. */
+const WORKSPACE_PROBLEMS = new Set([
+  "not_a_repository",
+  "multiple_repositories",
+  "no_default_branch",
+]);
+/** While the host captures its first snapshot of HEAD, so its changes show soon after. */
+export const SNAPSHOT_PENDING_POLL_MS = 2_000;
 /** A list slower than this switches to the slow poll. */
 export const SLOW_LIST_MS = 2_000;
 /** Automatic shows uncommitted changes if no comparison arrives within this. */
@@ -95,6 +123,9 @@ export const ATTENTION_MIN_INTERVAL_MS = 10_000;
 export const IDLE_GRACE_MS = 30_000;
 /** An unwatched session forgets its comparison and choices after this. */
 export const IDLE_TTL_MS = 10 * 60_000;
+
+/** The last commit's changes, as the host lists them for a repository folder. */
+export const LAST_COMMIT_SPEC: RevisionSpec = { base: "HEAD", head: "" };
 
 /** Problems after which polling slows, since the next list will likely be as slow. */
 const SLOW_PROBLEMS = new Set(["timeout", "too_many_files", "listing_too_large"]);
@@ -136,6 +167,13 @@ interface SessionState {
   recoveryUsed: Map<string, FileRecovery>;
   /** Counts lists started, so a recovery waits for one that began after it asked. */
   listSerial: number;
+  /** Which comparison `established` was listed as; a different one starts afresh. */
+  listedKey: string | null;
+  /**
+   * The host answered that it can't compare this workspace at all, e.g. its root holds
+   * several repositories or none: the runner lists its uncommitted changes instead.
+   */
+  hostCantListWorkspace: boolean;
   /** Counts lists finished, so a reader can say which listing its read began under. */
   listsFinished: number;
   recoveryWaiters: { after: number; resolve: (relisted: boolean) => void }[];
@@ -150,8 +188,15 @@ export class WorkingCopyComparisonOwner {
   private intent: WorkingCopyBaseIntent;
   private readonly unsubscribes: (() => void)[] = [];
 
+  /** The folder relative to the workspace this owner reviews; empty for the workspace. */
+  readonly repository: string;
+  /** Which host and workspace `repository` lies in; empty for the workspace's own owner. */
+  readonly workspaceKey: string;
+
   constructor(deps: ComparisonOwnerDependencies) {
     this.deps = deps;
+    this.repository = deps.repository ?? "";
+    this.workspaceKey = deps.workspaceKey ?? "";
     this.intent = deps.readIntent();
     this.unsubscribes.push(
       deps.subscribeIntent(() => {
@@ -248,6 +293,8 @@ export class WorkingCopyComparisonOwner {
   /** A new comparison, and a new ledger, even if nothing moved. */
   refresh(sessionId: string): void {
     const session = this.session(sessionId);
+    // Ask the host again: the workspace may have become one repository, or gained a branch.
+    this.resetWorkspaceOwnership(session);
     this.clearChoiceState(session);
     session.refreshQueued = true;
     session.dirty = true;
@@ -293,7 +340,7 @@ export class WorkingCopyComparisonOwner {
     const session = this.session(sessionId);
     if (!session.workspace) return;
     session.choices += 1;
-    this.deps.customComparisons?.write(sessionId, session.workspace, spec);
+    this.deps.customComparisons?.write(sessionId, this.savedIn(session.workspace), spec);
     this.applyCustom(session, spec);
     this.clearChoiceState(session);
     session.dirty = true;
@@ -448,6 +495,8 @@ export class WorkingCopyComparisonOwner {
         lastPolicyAskAt: Number.NEGATIVE_INFINITY,
         recoveryUsed: new Map(),
         listSerial: 0,
+        listedKey: null,
+        hostCantListWorkspace: false,
         listsFinished: 0,
         recoveryWaiters: [],
         listeners: new Set(),
@@ -467,14 +516,36 @@ export class WorkingCopyComparisonOwner {
     return this.enabledConsumers(session).length > 0;
   }
 
-  /** Whether the session shows a comparison its host lists: a typed one, or the branch point. */
-  private wantsHostComparison(session: SessionState): boolean {
-    return session.custom !== null || (this.intent !== "head" && !session.headOverride);
+  /**
+   * The comparison the session lists from its host: a typed one, the branch point (null),
+   * the last commit when the host lists it, or none (undefined) when the runner lists it.
+   */
+  private listedSpec(session: SessionState): RevisionSpec | null | undefined {
+    if (session.custom) return session.custom;
+    if (this.intent !== "head" && !session.headOverride) return null;
+    return this.hostListsHead(session) ? LAST_COMMIT_SPEC : undefined;
   }
 
-  /** Whether the comparison this session lists, typed or the branch point, can be made now. */
+  /**
+   * Whether the host lists the last commit's changes: in a repository folder, which the runner
+   * doesn't list, or where the host serves them from snapshot commits.
+   */
+  private hostListsHead(session: SessionState): boolean {
+    if (this.repository) return true;
+    if (session.hostCantListWorkspace) return false;
+    return session.route?.state === "served" && session.route.snapshots === true;
+  }
+
+  /** Whether the session shows a comparison its host lists. */
+  private wantsHostComparison(session: SessionState): boolean {
+    return this.listedSpec(session) !== undefined;
+  }
+
+  /** Whether the comparison this session lists, named revisions or the branch point, can be made now. */
   private support(session: SessionState): BranchPointSupport {
-    return session.custom ? this.revisionSupportOf(session) : this.branchPointSupportOf(session);
+    return this.listedSpec(session)
+      ? this.revisionSupportOf(session)
+      : this.branchPointSupportOf(session);
   }
 
   private revisionSupportOf(session: SessionState): BranchPointSupport {
@@ -515,12 +586,26 @@ export class WorkingCopyComparisonOwner {
 
   private readCustom(session: SessionState): RevisionSpec | null {
     if (!session.workspace) return null;
-    return this.deps.customComparisons?.read(session.sessionId, session.workspace) ?? null;
+    return (
+      this.deps.customComparisons?.read(session.sessionId, this.savedIn(session.workspace)) ?? null
+    );
+  }
+
+  /**
+   * Where a typed comparison is saved: the workspace, or for a repository folder that folder
+   * inside it, so a folder's choice never overwrites the workspace's or another folder's.
+   */
+  private savedIn(workspace: ComparisonWorkspace): ComparisonWorkspace {
+    if (!this.repository) return workspace;
+    return {
+      hostId: workspace.hostId,
+      root: `${workspace.root.replace(/\/+$/, "")}/${this.repository}`,
+    };
   }
 
   private clearCustom(session: SessionState): void {
     if (session.workspace) {
-      this.deps.customComparisons?.clear(session.sessionId, session.workspace);
+      this.deps.customComparisons?.clear(session.sessionId, this.savedIn(session.workspace));
     }
     this.applyCustom(session, null);
   }
@@ -562,11 +647,10 @@ export class WorkingCopyComparisonOwner {
    * flight, its recoveries, which settle false, and the session's choices.
    */
   private dropComparison(session: SessionState): void {
-    this.abortList(session);
+    this.resetWorkspaceOwnership(session);
     session.established = null;
     session.problem = null;
     session.attempted = false;
-    session.dirty = true;
     session.headOverride = false;
     this.clearChoiceState(session);
     this.settleRecoveries(session, Number.POSITIVE_INFINITY, false);
@@ -590,6 +674,7 @@ export class WorkingCopyComparisonOwner {
       return;
     }
     this.ensureRoute(session);
+    this.followListedComparison(session);
     if (!this.wantsHostComparison(session)) {
       this.abortList(session);
       this.deps.clearTimeout(session.pollTimer);
@@ -604,6 +689,30 @@ export class WorkingCopyComparisonOwner {
       return;
     }
     this.schedulePoll(session, consumers);
+  }
+
+  /**
+   * Where the host lists both, in a repository folder or a workspace whose host keeps
+   * snapshots, switching between the branch point and the last commit lists the other one
+   * at once; what was listed for the previous one goes.
+   */
+  private followListedComparison(session: SessionState): void {
+    const spec = this.listedSpec(session);
+    const key = spec === undefined ? null : JSON.stringify(spec);
+    if (session.listedKey === key) return;
+    const previous = session.listedKey;
+    session.listedKey = key;
+    if (previous === null || key === null) return;
+    if (!this.repository && !this.hostListsHead(session)) return;
+    this.abortList(session);
+    session.established = null;
+    session.problem = null;
+    session.attempted = false;
+    session.dirty = true;
+    // Recovery chains ran under the previous comparison, so the new one starts with none.
+    session.recoveryUsed.clear();
+    this.settleRecoveries(session, Number.POSITIVE_INFINITY, false);
+    this.publish(session);
   }
 
   /** Nobody may read this workspace now: stop work, then forget it if nobody returns. */
@@ -646,8 +755,21 @@ export class WorkingCopyComparisonOwner {
     session.slow = false;
     session.connectTimedOut = false;
     session.headOverride = false;
+    // Also marks it dirty: a forgotten session lists again when next watched.
+    this.resetWorkspaceOwnership(session);
     session.recoveryUsed.clear();
     this.settleRecoveries(session, Number.POSITIVE_INFINITY, false);
+  }
+
+  /**
+   * Puts the host back in charge of the workspace and asks it again. The listing in flight
+   * is cancelled, so no answer from before this can decide who lists the workspace.
+   */
+  private resetWorkspaceOwnership(session: SessionState): void {
+    session.hostCantListWorkspace = false;
+    session.problem = null; // the next listing says whether there is one
+    this.abortList(session);
+    session.dirty = true;
   }
 
   /** Answers the recoveries waiting on a list numbered below `finished`. */
@@ -666,6 +788,8 @@ export class WorkingCopyComparisonOwner {
     const watch = this.deps.watchRoute({ sessionId: session.sessionId }, (route) => {
       if (generation !== this.generation || session.watch !== watchState) return;
       const wasAvailable = this.support(session).kind === "available";
+      // A host that came back, or turned snapshots on or off, is asked about the workspace again.
+      if (!sameRoute(session.route, route)) this.resetWorkspaceOwnership(session);
       session.route = route;
       const support = this.support(session);
       // A comparison can't outlive its host no longer serving them.
@@ -685,8 +809,9 @@ export class WorkingCopyComparisonOwner {
     if (session.established || session.connectTimedOut || session.connectTimer !== undefined) {
       return;
     }
-    // Only Automatic falls back to the last commit; a typed comparison never does.
-    if (this.intent !== "automatic" || session.custom) return;
+    // Only Automatic falls back to the last commit; a typed comparison never does, and nor
+    // does a repository folder, whose last commit the runner can't list.
+    if (this.intent !== "automatic" || session.custom || this.repository) return;
     const generation = this.generation;
     session.connectTimer = this.deps.setTimeout(() => {
       session.connectTimer = undefined;
@@ -701,7 +826,11 @@ export class WorkingCopyComparisonOwner {
     session.pollTimer = undefined;
     const surfaced = consumers.some((consumer) => consumer.kind === "surface");
     if (!surfaced || !this.deps.documentVisible()) return;
-    const interval = session.slow ? SLOW_POLL_MS : POLL_MS;
+    const interval = session.established?.snapshotPending
+      ? SNAPSHOT_PENDING_POLL_MS
+      : session.slow
+        ? SLOW_POLL_MS
+        : POLL_MS;
     const due = Math.max(0, session.lastFinishedAt + interval - this.deps.now());
     session.pollTimer = this.deps.setTimeout(() => {
       session.pollTimer = undefined;
@@ -717,7 +846,11 @@ export class WorkingCopyComparisonOwner {
     const controller = new AbortController();
     const generation = this.generation;
     const refresh = session.refreshQueued;
-    const spec = session.custom;
+    const spec = this.listedSpec(session) ?? null;
+    // Only the workspace's own comparison can hand a nested repository to the runner.
+    const nestedRepositories = this.listsWorkspace(session)
+      ? NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES
+      : NestedRepositoryHandling.AS_GITLINK;
     session.inFlight = controller;
     session.dirty = false;
     session.refreshQueued = false;
@@ -728,7 +861,12 @@ export class WorkingCopyComparisonOwner {
     this.publish(session);
     const current = () => generation === this.generation && session.inFlight === controller;
     void this.deps
-      .fetchListing(session.sessionId, { refresh, signal: controller.signal, spec })
+      .fetchListing(session.sessionId, {
+        refresh,
+        signal: controller.signal,
+        spec,
+        nestedRepositories,
+      })
       .then(
         (listing) => {
           if (current()) this.accept(session, listing);
@@ -754,8 +892,16 @@ export class WorkingCopyComparisonOwner {
       });
   }
 
+  /** Whether the session lists the workspace's own comparison, not a typed one or a folder's. */
+  private listsWorkspace(session: SessionState): boolean {
+    return !this.repository && !session.custom;
+  }
+
   private accept(session: SessionState, listing: BranchPointListing): void {
+    // Only the workspace's own comparisons say whether the host can list the workspace.
+    const workspaceComparison = this.listsWorkspace(session);
     if (listing.kind === "comparison") {
+      if (workspaceComparison) session.hostCantListWorkspace = false;
       session.established = listing.comparison;
       session.problem = null;
       session.connectTimedOut = false;
@@ -766,6 +912,15 @@ export class WorkingCopyComparisonOwner {
     session.problem = listing.problem;
     // A definitive answer ends the comparison; a transient one keeps it on screen.
     if (!listing.problem.transient) session.established = null;
+    // Automatic then falls back, and Uncommitted changes come from the runner, as on a host
+    // without snapshots.
+    if (
+      workspaceComparison &&
+      !listing.problem.transient &&
+      WORKSPACE_PROBLEMS.has(listing.problem.reason)
+    ) {
+      session.hostCantListWorkspace = true;
+    }
   }
 
   private abortList(session: SessionState): void {
@@ -797,6 +952,7 @@ export class WorkingCopyComparisonOwner {
       headOverride: session.headOverride,
       accessEpoch: session.accessEpoch,
       choices: session.choices,
+      hostListsHead: this.hostListsHead(session),
     };
   }
 
@@ -813,6 +969,7 @@ export class WorkingCopyComparisonOwner {
       previous.headOverride === next.headOverride &&
       previous.accessEpoch === next.accessEpoch &&
       previous.choices === next.choices &&
+      previous.hostListsHead === next.hostListsHead &&
       sameRevisions(previous.custom, next.custom) &&
       previous.workspace === next.workspace &&
       JSON.stringify(previous.support) === JSON.stringify(next.support) &&
@@ -823,4 +980,10 @@ export class WorkingCopyComparisonOwner {
     session.snapshot = next;
     for (const listener of session.listeners) listener();
   }
+}
+
+/** Whether two answers about a session's host say the same thing. */
+function sameRoute(before: WorkspaceGitRoute | null, after: WorkspaceGitRoute): boolean {
+  if (before === null || before.state !== after.state) return false;
+  return before.state !== "served" || before.snapshots === (after as typeof before).snapshots;
 }

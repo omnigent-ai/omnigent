@@ -353,12 +353,30 @@ defaults write ai.omnigent.desktop DeveloperMode -bool true
 ```
 
 The packaged app then exposes **Debug → Authentication** session/token
-simulations and **Debug → Developer Tools**. To turn production debugging off
+simulations, **Debug → Custom Request Headers…** and **Debug → Developer Tools**. To turn production debugging off
 again, quit Omnigent and remove the override:
 
 ```bash
 defaults delete ai.omnigent.desktop DeveloperMode
 ```
+
+### Custom request headers
+
+**Debug → Custom Request Headers…** adds headers of your choice to every request
+the app's windows send to the server they are connected to, including WebSocket
+handshakes. Use it when a deployment's ingress reads a header to pick the
+instance that serves a request. The menu item shows how many headers are active.
+
+- Only requests to a connected server carry the headers. Requests to other sites,
+  and requests from the CLI, the host and its runners, do not. To add headers to
+  those, set `OMNIGENT_DATABRICKS_EXTRA_HEADERS` for the CLI.
+- The headers are saved in `settings.json` as `custom_request_headers` and are
+  ignored whenever the Debug menu is off.
+- `Authorization`, `Cookie` and the headers the network stack owns (such as
+  `Host`, `Origin`, `Accept-Encoding`, and any `Sec-` or `Proxy-` header) cannot
+  be used.
+- A change applies to new requests. Reload the window to reconnect connections
+  that are already open.
 
 Development (`pnpm --dir web/electron dev`) builds keep Developer Tools enabled
 without this preference. The override is intentionally macOS-only and does not
@@ -614,7 +632,14 @@ the harness and its policy.
 ### Agent previews on trusted remote hosts
 
 Sessions on a remote host can open localhost previews once the user explicitly
-trusts that host. Add `trusted_remote_hosts` to the desktop's `settings.json`,
+trusts that host. The first time such a preview is blocked, the desktop asks
+in a native dialog whether to trust that host; trusting writes the entry and
+retries the preview. A decline holds until the desktop restarts, so a retrying
+agent cannot keep asking. Trusted hosts can also be listed, added, and removed
+in Settings > General > Trusted remote hosts. Settings shows only the connected
+server's entries, and adding a host there requires the same native confirmation.
+
+Trust is stored as `trusted_remote_hosts` in the desktop's `settings.json`,
 preserving any other settings:
 
 ```json
@@ -626,16 +651,19 @@ preserving any other settings:
 The file lives in the desktop user-data directory: on macOS,
 `~/Library/Application Support/Omnigent/settings.json`; on Linux,
 `~/.config/Omnigent/settings.json`; on Windows, `%APPDATA%/Omnigent/settings.json`.
-Development builds use `Omnigent Dev` instead of `Omnigent`.
+Development builds use `Omnigent Dev` instead of `Omnigent`. Hand-editing it
+remains the fallback: save the file and retry the preview; restarting is
+unnecessary. A denied agent loopback preview gives the exact entry to add.
 
 `server_url` is the resolved server URL after sign-in and `host_id` is that session's
-host ID; a denied agent loopback preview gives the exact entry to add. Save the
-file and retry the preview; restarting is unnecessary. This grants sessions on
-that host access to permitted desktop localhost URLs across ports, including
+host ID. This grants sessions on that host access to permitted desktop localhost URLs across ports, including
 agent inspection and interaction. Only add hosts you trust with that access.
 
-Trust is scoped to one server and host ID. A changed host identity requires a
-new entry. Removing the entry blocks future requests and revokes agent access
+Trust is scoped to one server and host ID. A host id is stable across restarts
+and relaunches, so a grant normally needs no renewal; only a brand-new host
+registration, a deleted host config, or a reset host id needs a new entry. If
+the host identity does change, the old entry no longer matches and trust
+lapses. Removing the entry blocks future requests and revokes agent access
 to the loaded page on its next operation. Both the desktop and server's web app
 must support this feature; older web apps cannot use the grant.
 The remote app's port must already be forwarded to the desktop; Omnigent does
@@ -1444,13 +1472,27 @@ the listener trusts nothing in the request body:
   default, or a window's current one). Every other origin gets a bare `403`
   with no CORS headers, so an unknown site can never make the app connect
   somewhere or show the unknown-server prompt, and can't read the answer.
-- The body carries only the conversation id, which must be a plain id. A page
-  can therefore only open conversations on its own server.
+- The body carries the conversation id, which must be a plain id, and, when
+  the page's address names a workspace, that page's origin and workspace id. A
+  page can therefore only open conversations on its own server.
+- A Databricks account can serve its workspaces' pages from one shared host,
+  while the app is connected to each workspace on that workspace's own host.
+  Such a page is accepted only when all of these hold: its `Origin` is an
+  `https` Databricks host; that host's `/.well-known/databricks-config` says it
+  is the shared host of an account; a server the app is connected to says, in
+  its own copy of that document, that it is a workspace of the same account;
+  and the page's address names that workspace (`?o=<workspace id>`). The app
+  then opens the conversation on the connected workspace. A page that names no
+  workspace, or one the app isn't connected to, gets `409` and stays in the
+  browser. The documents are public, are fetched without credentials or
+  redirects, and are only ever requested from Databricks hosts.
 - The `Host` header must be `127.0.0.1:<port>`, which rules out DNS rebinding.
 - At most one request per second is accepted, so a page can't keep raising the
   app's window.
 - The response has no body. Nothing about the user, the app or its sessions
-  leaves the listener.
+  leaves the listener. For a page on a shared host the app says only that it
+  knows the server by another host, never which, so the page drops its own
+  `omnigent://` link.
 - Pages inside the app's own embedded browser panes can't reach the listener:
   the shell cancels their requests to these ports, so a page an agent opens
   never steers the main window.
@@ -1477,7 +1519,8 @@ ask, the page can't look for the app either, so it shows its toast and lets the
 user's click bring the prompt up. A server running on this machine isn't subject to that permission. A browser
 that blocks loopback requests from `https` pages keeps today's behaviour.
 
-The listener is in `src/desktopOpenServer.js` (unit-tested without Electron);
+The listener is in `src/desktopOpenServer.js` and the shared-host check in
+`src/databricksFrontDoor.js` (both unit-tested without Electron);
 the page's side is `web/src/lib/desktopAppHandoff.ts`.
 
 ## Implementation notes
