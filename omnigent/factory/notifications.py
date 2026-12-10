@@ -305,6 +305,7 @@ class FactoryNotifications:
             runtime,
             owner_scope,
             batch_writes_enabled,
+            self._router,
             clock=clock,
             monotonic=monotonic,
             enabled=lambda: self._enabled(),
