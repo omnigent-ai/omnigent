@@ -1442,11 +1442,15 @@ function FileViewerBody({
     if (viewMode !== "editor") handleDirtyChange(false);
     // Skip on mount — only clear when the user actively switches modes.
     // Clearing on mount would race with the linked-comment effect.
-    if (viewModeInitializedRef.current && (viewMode === "editor" || viewMode === "preview")) {
+    if (
+      !projectDocument &&
+      viewModeInitializedRef.current &&
+      (viewMode === "editor" || viewMode === "preview")
+    ) {
       setActiveSelection(null);
     }
     viewModeInitializedRef.current = true;
-  }, [viewMode, handleDirtyChange]);
+  }, [viewMode, handleDirtyChange, projectDocument]);
 
   // Sync diff state to URL. Skip when already in sync to avoid clobbering ?file=
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,
@@ -2437,8 +2441,9 @@ function FileViewerBody({
             <p role="alert">{projectDownloadError.message}</p>
           )}
           {project && projectCommentError && <p role="alert">{projectCommentError.message}</p>}
-          {commentsOpen && !projectReadDenied && (
+          {(commentsOpen || projectDocument) && !projectReadDenied && (
             <CommentsPanel
+              hidden={!commentsOpen}
               comments={openComments}
               addressedComments={addressedComments}
               projectOptions={

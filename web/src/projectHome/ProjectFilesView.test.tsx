@@ -284,6 +284,7 @@ describe("Factory files", () => {
     await select(0, 7);
     fill("File comment", "Keep original");
     fireEvent.click(screen.getByText("Review this"));
+    await mode("Preview");
     click("Post comment");
     await waitFor(() => expect(state.posted).toHaveLength(1));
     expect(state.posted[0]).toMatchObject({
@@ -565,6 +566,9 @@ describe("Factory files", () => {
     state.metadataStatus = 200;
     click("Retry file");
     await waitFor(() => expect(screen.queryByRole("button", { name: "Retry file" })).toBeNull());
+    click("Hide comments");
+    expect(screen.queryByRole("textbox", { name: "File comment" })).toBeNull();
+    click("Show comments");
     expect(screen.getByLabelText("File comment")).toHaveValue("Keep new draft");
     expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep edited draft");
   });

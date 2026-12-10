@@ -98,6 +98,7 @@ export interface CommentsPanelProps {
   onClose?: () => void;
   /** Extra classes for the panel's root, for a caller that sizes it differently. */
   className?: string;
+  hidden?: boolean;
 }
 
 type Tab = "open" | "addressed";
@@ -124,6 +125,7 @@ export function CommentsPanel({
   now,
   onClose,
   className,
+  hidden = false,
 }: CommentsPanelProps) {
   const projectComment = projectOptions !== undefined;
   const Composer = projectComment ? "form" : "div";
@@ -270,10 +272,12 @@ export function CommentsPanel({
     <div
       ref={containerRef}
       data-testid="comments-panel"
+      hidden={hidden}
       style={isDesktop && width != null ? { width } : undefined}
       className={cn(
         "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
         className,
+        hidden && "hidden",
       )}
     >
       {/* Resize handle — desktop only (mobile stacks the panel full-width below) */}
