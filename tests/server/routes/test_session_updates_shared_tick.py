@@ -843,10 +843,12 @@ async def test_a_member_rereads_when_the_reading_member_goes_away() -> None:
 
     leader = asyncio.create_task(hub.tick(2.0, read))
     await started.wait()
-    follower = asyncio.create_task(hub.tick(2.0, read))
+    followers = [asyncio.create_task(hub.tick(2.0, read)) for _ in range(2)]
     await asyncio.sleep(0)
     leader.cancel()
-    assert (await follower)[1] == {"a": {"n": 2}}
+    results = [await follower for follower in followers]
+    assert [result[1] for result in results] == [{"a": {"n": 2}}, {"a": {"n": 2}}]
+    # Exactly one member reads again; the other waits on that read.
     assert calls == [0, 1]
     with pytest.raises(asyncio.CancelledError):
         await leader

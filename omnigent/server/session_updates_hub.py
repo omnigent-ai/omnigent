@@ -9,7 +9,7 @@ the union of their watch-sets once, and the others use that result.
 
 The hub owns no task. The read runs in the task of whichever member socket
 reached the tick first, inside that socket's own request context, so no work
-outlives the socket that started it. If that socket goes away mid-read, a
+outlives the socket that started it. If that socket goes away mid-read, one
 waiting member runs the read itself for the same tick. The next tick is due one
 interval after a read ends, as for a lone socket, so a slow read pushes it back.
 
@@ -98,6 +98,9 @@ class SessionUpdatesHub:
                     await asyncio.wait({result})
                 if not result.cancelled():
                     return result.result()
+                if self._result is not result:
+                    # Another member already took over the cancelled read.
+                    continue
                 # The member that started this read went away; read here instead.
             result = asyncio.get_running_loop().create_future()
             self._tick, self._result = tick, result
