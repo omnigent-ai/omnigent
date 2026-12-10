@@ -997,6 +997,46 @@ def test_git_changes_status_leaves_the_untracked_cache_usable(
     assert len(listings) == 2
 
 
+def test_multi_repo_changes_survive_a_skip_dir_too_large_for_the_helper(tmp_path: Path) -> None:
+    """Untracked files in a partly tracked root skip dir can't fail the listing.
+
+    Normal mode can't collapse a directory holding tracked files, so it prints
+    each untracked file inside ``node_modules/``, which the excluded pass never
+    reads. The runner stands in for the sandbox helper by refusing output past
+    a cap, as the helper does past 10 MiB.
+    """
+    repo = tmp_path / "alpha"
+    repo.mkdir()
+    _init_git_with_commit(repo, "same.txt", "original\n")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "tracked.js").write_text("tracked\n")
+    _trusted_test_git(["add", "node_modules"], repo, 5).check_returncode()
+    _trusted_test_git(["commit", "-m", "vendor"], repo, 5).check_returncode()
+    for index in range(40):
+        (repo / "node_modules" / "pkg" / f"{'generated-module-file-' * 3}{index}.js").write_text(
+            "x\n"
+        )
+    (repo / "same.txt").write_text("changed\n")
+    (repo / "added").mkdir()
+    (repo / "added" / "new.txt").write_text("new\n")
+
+    def capped_git(
+        argv: list[str], cwd: Path, timeout: float
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = _trusted_test_git(argv, cwd, timeout)
+        if len(result.stdout) > 1_000:
+            raise OSError("Git output exceeds the read limit")
+        return result
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(capped_git)
+    changes = reader.list_changed_files("session", limit=100)
+
+    assert sorted((r["path"], r["status"]) for r in changes) == [
+        ("alpha/added/new.txt", "created"),
+        ("alpha/same.txt", "modified"),
+    ]
+
+
 def test_multi_repo_changes_expand_a_new_directory_inside_a_repository(tmp_path: Path) -> None:
     """A sibling repository's brand-new directory is listed file by file, prefixed."""
     repo = tmp_path / "alpha"

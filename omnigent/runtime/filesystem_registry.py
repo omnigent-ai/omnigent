@@ -133,6 +133,10 @@ class GitStatusUnavailable(RuntimeError):
         self.reason = reason
 
 
+class _GitReadCouldNotRun(GitStatusUnavailable):
+    """A changes-listing git read that failed to run or return, e.g. past an output cap."""
+
+
 # Filename patterns for ephemeral process artifacts that should never appear in
 # the Files panel regardless of .gitignore rules.  These are write-temp files
 # produced by editors, package managers, and system tools (not real source
@@ -1368,7 +1372,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 elapsed,
                 exc,
             )
-            raise GitStatusUnavailable(f"git {argv[1]} could not run: {exc}") from exc
+            raise _GitReadCouldNotRun(f"git {argv[1]} could not run: {exc}") from exc
 
         elapsed = time.monotonic() - started
         if result.returncode != 0:
@@ -1426,16 +1430,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         ):
             # Skip-dir entries change git's rename pairing, an undecodable name can't
             # be a pathspec, and too many or too long directories won't fit one argv.
-            return self._changes_git_lines(
-                [
-                    "git",
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    *self._workspace_pathspecs(),
-                    *self._skip_dir_pathspecs(),
-                ]
-            )
+            return self._single_pass_lines()
         if not directories:
             return kept
         # Everything under a collapsed directory is untracked, so listing the
@@ -1452,6 +1447,23 @@ class GitFilesystemRegistry(FilesystemRegistry):
             ]
         )
         return kept + [f"?? {path}" for path in untracked_files]
+
+    def _single_pass_lines(self) -> list[str]:
+        """List the workspace in one ``--untracked-files=all`` status with skip-dir excludes.
+
+        :returns: Porcelain lines, as the scan produced before normal mode.
+        :raises GitStatusUnavailable: When that status cannot answer.
+        """
+        return self._changes_git_lines(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                *self._workspace_pathspecs(),
+                *self._skip_dir_pathspecs(),
+            ]
+        )
 
     def _touches_skip_directory(self, line: str) -> bool:
         """Return whether a porcelain line has a path in a root skip directory.
@@ -1483,16 +1495,22 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         # At the repository root, normal mode without pathspecs keeps git's untracked
         # cache usable; the ``?? dir/`` lines it collapses are then listed file by file.
-        status_lines = self._changes_git_lines(
-            [
-                "git",
-                "status",
-                "--porcelain",
-                "--untracked-files=normal",
-                *self._workspace_pathspecs(),
-            ]
-        )
-        status_lines = self._expand_untracked_directories(status_lines)
+        try:
+            status_lines = self._changes_git_lines(
+                [
+                    "git",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal",
+                    *self._workspace_pathspecs(),
+                ]
+            )
+        except _GitReadCouldNotRun:
+            # Without the excludes, a partly tracked skip dir can list enough
+            # untracked files to pass the sandbox helper's output cap.
+            status_lines = self._single_pass_lines()
+        else:
+            status_lines = self._expand_untracked_directories(status_lines)
 
         numstat = self._run_git_numstat()
         records: list[dict[str, Any]] = []
