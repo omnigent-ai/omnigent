@@ -1534,6 +1534,29 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages).toEqual([]);
     });
 
+    it("releases a deadline that passed while its queue was taken out", async () => {
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now(), resendAt: Date.now() + 1_000, order: 1 },
+        },
+      ]);
+      useChatStore.setState({ sessionStatus: "running" });
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+      // A side chat closing takes its queue out, and A's release timer fires meanwhile.
+      const taken = useChatStore.getState().clearQueuedMessages("conv_existing");
+      const realNow = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2_000);
+      onTestFinished(() => clock.mockRestore());
+
+      useChatStore.getState().restoreQueuedMessages(taken);
+
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit?.resendAt).toBeNull();
+      // So its Send now works while the turn runs.
+      useChatStore.getState().steerMessage("q_a");
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+    });
+
     it("bulk-steers a message waiting for its Retry before one dragged above it", async () => {
       idleSession([
         { queueId: "q_b", text: "B", conversationId: "conv_existing", agentId: "agent_xyz" },
@@ -1646,6 +1669,37 @@ describe("chatStore — send (first-send ordering)", () => {
         text: "A",
         files: [file],
         rateLimit: { order: 1, resendAt: null },
+      });
+    });
+
+    it("keeps the session's background work when a spent resend stays queued", async () => {
+      // The turn ahead outlasted the budget and ended with background work still running.
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now() - 61_000, resendAt: null, order: 1 },
+        },
+      ]);
+      useChatStore.setState({
+        sessionStatus: "waiting",
+        backgroundTaskCount: 1,
+        backgroundTasks: [{ description: "Wait for CI" }],
+        backgroundAgents: [{ id: "a1", description: "Audit" }],
+      });
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState()).toMatchObject({
+        status: "idle",
+        sessionStatus: "waiting",
+        backgroundTaskCount: 1,
+        backgroundTasks: [{ description: "Wait for CI" }],
+        backgroundAgents: [{ id: "a1", description: "Audit" }],
       });
     });
 

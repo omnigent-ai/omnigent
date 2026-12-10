@@ -2853,9 +2853,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     return removed;
   },
 
-  restoreQueuedMessages: (messages) => {
-    const conversationId = messages[0]?.conversationId;
+  restoreQueuedMessages: (taken) => {
+    const conversationId = taken[0]?.conversationId;
     if (conversationId === undefined) return;
+    // A resend deadline that passed while the queue was out missed its release timer.
+    const now = Date.now();
+    const messages = taken.map((m) =>
+      m.rateLimit?.resendAt != null && m.rateLimit.resendAt <= now
+        ? { ...m, rateLimit: { ...m.rateLimit, resendAt: null } }
+        : m,
+    );
     setActive((s) => {
       const at = s.queuedMessages.findIndex((m) => m.conversationId === conversationId);
       const index = at === -1 ? s.queuedMessages.length : at;
@@ -3961,12 +3968,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // caller owns the error UX (it surfaces the failure elsewhere).
           failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
         }
+        // A message a rate limit put back in the queue changed nothing on the server.
+        const requeued = rateLimitedHere || waitsBehindHold || budgetSpent;
         failSet({
           status: "idle",
-          sessionStatus: "idle",
-          backgroundTaskCount: 0,
-          backgroundTasks: [],
-          backgroundAgents: [],
+          ...(requeued
+            ? {}
+            : {
+                sessionStatus: "idle" as const,
+                backgroundTaskCount: 0,
+                backgroundTasks: [],
+                backgroundAgents: [],
+              }),
         });
       } else {
         // Sent alongside an already-streaming turn (or a stranded latch): the
