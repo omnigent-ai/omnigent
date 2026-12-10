@@ -129,11 +129,52 @@ it("reads again only one failed read when a stray success lands while the server
   // One request got through, but the server still refuses the rest.
   await act(async () => {
     noteAnswered();
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(screen.queryByRole("status")).toBeNull();
   expect(reads).toBe(3);
   expect(retryRateLimitedConversationLoads).not.toHaveBeenCalled();
+
+  // It tries once more after the wait, and only once.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(7_000);
+  });
+  expect(reads).toBe(4);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(RATE_LIMIT_MAX_MS * 2);
+  });
+  expect(reads).toBe(4);
+  expect(retryRateLimitedConversationLoads).not.toHaveBeenCalled();
+});
+
+it("recovers on that one more try when the limit has lifted by then", async () => {
+  const client = new QueryClient();
+  serverRefuses = true;
+  render(
+    <QueryClientProvider client={client}>
+      <FailedRead name="first" />
+      <FailedRead name="second" />
+      <RateLimitBanner />
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await vi.runOnlyPendingTimersAsync();
+  });
+  refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
+  await act(async () => {
+    noteAnswered();
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  expect(reads).toBe(3);
+
+  serverRefuses = false;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(7_000);
+  });
+  expect(reads).toBe(5);
+  expect(client.getQueryState(["first"])?.status).toBe("success");
+  expect(client.getQueryState(["second"])?.status).toBe("success");
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
 });
 
 function AlwaysFailingRead({ name, error }: { name: string; error: Error }) {

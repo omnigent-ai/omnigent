@@ -7,6 +7,7 @@ import {
   isPageRateLimited,
   rateLimitRefusalCount,
   rateLimitRemainingMs,
+  rateLimitWaitMs,
   subscribePageRateLimit,
 } from "@/lib/throttleWindow";
 
@@ -18,9 +19,9 @@ export const RATE_LIMIT_MESSAGE = "Too many requests right now.";
  * It stops when one is refused with 429 again: one request that got through doesn't
  * mean the limit has lifted, and this way it costs one more at most. Any other failure
  * is that read's own and doesn't hold back the rest. Reads still retrying keep their
- * own paced schedule.
+ * own paced schedule. Resolves true when it stopped on a new 429.
  */
-async function refreshWhatFailed(queryClient: QueryClient): Promise<void> {
+async function refreshWhatFailed(queryClient: QueryClient): Promise<boolean> {
   const failed = queryClient.getQueryCache().findAll({
     type: "active",
     predicate: (query) =>
@@ -38,10 +39,11 @@ async function refreshWhatFailed(queryClient: QueryClient): Promise<void> {
         staleTime: 0,
       });
     } catch {
-      if (rateLimitRefusalCount() > refusalsBefore) return;
+      if (rateLimitRefusalCount() > refusalsBefore) return true;
     }
   }
   retryRateLimitedConversationLoads();
+  return false;
 }
 
 /** Say the server is rate limiting the page, then refresh what failed once a request gets through. */
@@ -50,14 +52,26 @@ export function RateLimitBanner() {
   const [rateLimited, setRateLimited] = useState(isPageRateLimited);
   const [, setSecond] = useState(0);
 
-  useEffect(
-    () =>
-      subscribePageRateLimit((limited) => {
-        setRateLimited(limited);
-        if (!limited) void refreshWhatFailed(queryClient);
-      }),
-    [queryClient],
-  );
+  useEffect(() => {
+    let disposed = false;
+    let againTimer: ReturnType<typeof setTimeout> | undefined;
+    const unsubscribe = subscribePageRateLimit((limited) => {
+      setRateLimited(limited);
+      clearTimeout(againTimer);
+      if (limited) return;
+      void refreshWhatFailed(queryClient).then((refusedAgain) => {
+        // One 429 doesn't mark the page limited again, so no later lift may come to
+        // refresh what is still failed: try once more after the wait.
+        if (!refusedAgain || disposed || isPageRateLimited()) return;
+        againTimer = setTimeout(() => void refreshWhatFailed(queryClient), rateLimitWaitMs());
+      });
+    });
+    return () => {
+      disposed = true;
+      clearTimeout(againTimer);
+      unsubscribe();
+    };
+  }, [queryClient]);
 
   // Count down to the next retry; this only re-renders, it sends nothing.
   useEffect(() => {
