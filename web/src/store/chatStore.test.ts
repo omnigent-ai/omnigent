@@ -8614,6 +8614,64 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
+  it("drops a waiting interrupt when a reconnect finds its turn ended", async () => {
+    seedSession("conv_stop_gap", []);
+    const sinks: ReturnType<typeof pushableStream>[] = [];
+    let interrupts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_gap/stream") {
+        const sink = pushableStream();
+        sinks.push(sink);
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === "/v1/sessions/conv_stop_gap/events" && init?.method === "POST") {
+        interrupts += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_stop_gap", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+    });
+    const loop = startStreamPump("conv_stop_gap", controller, bound.set, bound.get);
+    await drainAsync();
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(interrupts).toBe(1);
+    // The stream drops, the turn ends in the gap, and the reconnect reads it idle.
+    sinks[0]!.error();
+    await vi.waitFor(() => expect(sinks.length).toBeGreaterThan(1), {
+      timeout: 10_000,
+      interval: 100,
+    });
+    await vi.waitFor(() => expect(bound.get().sessionStatus).toBe("idle"));
+    expect(bound.get().stopRequested).toBe(false);
+    const sentBeforeIdle = interrupts;
+    // The next turn starts; the old interrupt's resends would still be due.
+    bound.set({ sessionStatus: "running" });
+    await advanceWithHeartbeats(sinks.at(-1)!, 40_000);
+    await drainAsync();
+
+    expect(interrupts).toBe(sentBeforeIdle);
+    expect(bound.get().stopRequested).toBe(false);
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
   /**
    * Pump a native conversation mid-turn on `resp_live` with one posted send,
    * over fresh stream sinks, answering status snapshots with `snapshotStatus`,

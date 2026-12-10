@@ -6980,6 +6980,11 @@ function reconnectStatusPatch(
   }
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
+  // A turn settled while the stream was away leaves no stop to wait for.
+  if (session.status !== "running") {
+    patch.stopRequested = false;
+    cancelPendingInterrupt(session.id);
+  }
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must
   // NOT reopen a streaming response. The server keeps `active_response_id`
