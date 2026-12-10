@@ -17,6 +17,8 @@ export const RATE_LIMIT_WAIT_JITTER = 0.25;
 export const RATE_LIMITED_AFTER_REFUSALS = 3;
 
 let limitedUntil = 0;
+// How long the latest window was; the backoff decays only after that long quiet.
+let lastWindowMs = 0;
 // 429s that each came after the previous window passed.
 let refusals = 0;
 // Every 429 since the last success; a scattered 429 among successes isn't a limit.
@@ -78,18 +80,23 @@ export function noteRateLimited(retryAfterMs: number | null): void {
   const backoffMs = base / 2 + Math.random() * base;
   // A short hint (a proxy's `Retry-After: 1`) can't undercut the backoff.
   const hintMs = retryAfterMs !== null ? Math.min(retryAfterMs, RETRY_AFTER_MAX_MS) : 0;
-  limitedUntil = Math.max(limitedUntil, now + Math.max(hintMs, backoffMs));
+  const windowMs = Math.max(hintMs, backoffMs);
+  if (now + windowMs > limitedUntil) {
+    limitedUntil = now + windowMs;
+    lastWindowMs = windowMs;
+  }
   refusalsInARow += 1;
   if (refusalsInARow >= RATE_LIMITED_AFTER_REFUSALS) setPageRateLimited(true);
 }
 
-/** A request got through; after the window, that lifts the limit and restarts the backoff. */
+/**
+ * A request got through: the page no longer counts as rate limited. The backoff
+ * starts over only after a full window's length of quiet past the window, since
+ * one success can be a request sent before the limit hit or to a route it spares.
+ */
 export function noteAnswered(): void {
   refusalsInARow = 0;
-  // A success inside the window can be a request sent before the limit hit, or
-  // one to a route that isn't limited; it doesn't lift the page's limit.
-  if (Date.now() < limitedUntil) return;
-  refusals = 0;
+  if (Date.now() >= limitedUntil + lastWindowMs) refusals = 0;
   setPageRateLimited(false);
 }
 
@@ -134,6 +141,7 @@ export function rateLimitWaitMs(): number {
 /** Close the window and forget past refusals (tests only). */
 export function resetRateLimitWindowForTests(): void {
   limitedUntil = 0;
+  lastWindowMs = 0;
   refusals = 0;
   refusalsInARow = 0;
   pageRateLimited = false;

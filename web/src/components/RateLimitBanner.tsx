@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Spinner } from "@/components/ui/spinner";
 import { retryRateLimitedConversationLoads } from "@/store/chatStore";
 import {
@@ -9,6 +9,33 @@ import {
 } from "@/lib/throttleWindow";
 
 export const RATE_LIMIT_MESSAGE = "Too many requests right now.";
+
+/**
+ * Read again, one at a time, what gave up during the limit, then reload rate-limited
+ * conversations. It stops at the first read that fails again: one request that got
+ * through doesn't mean the limit has lifted, and this way it costs one more at most.
+ * Reads still retrying keep their own paced schedule.
+ */
+async function refreshWhatFailed(queryClient: QueryClient): Promise<void> {
+  const failed = queryClient
+    .getQueryCache()
+    .findAll({ predicate: (query) => query.state.status === "error" });
+  for (const query of failed) {
+    try {
+      // Sequential by design: stop at the first read the server refuses again.
+      // eslint-disable-next-line no-await-in-loop
+      await queryClient.fetchQuery({
+        ...query.options,
+        queryKey: query.queryKey,
+        retry: false,
+        staleTime: 0,
+      });
+    } catch {
+      return;
+    }
+  }
+  retryRateLimitedConversationLoads();
+}
 
 /** Say the server is rate limiting the page, then refresh what failed once a request gets through. */
 export function RateLimitBanner() {
@@ -20,12 +47,7 @@ export function RateLimitBanner() {
     () =>
       subscribePageRateLimit((limited) => {
         setRateLimited(limited);
-        if (limited) return;
-        // Only reads that gave up; ones still retrying keep their own paced schedule.
-        void queryClient.invalidateQueries({
-          predicate: (query) => query.state.status === "error",
-        });
-        retryRateLimitedConversationLoads();
+        if (!limited) void refreshWhatFailed(queryClient);
       }),
     [queryClient],
   );

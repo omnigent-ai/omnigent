@@ -162,17 +162,23 @@ describe("whether the page is rate limited", () => {
     expect(heard).toEqual([true, false]);
   });
 
-  it("stays limited through a success that arrives while the window is open", () => {
-    const heard: boolean[] = [];
-    subscribePageRateLimit((limited) => heard.push(limited));
+  it("clears on any success but keeps the backoff until a quiet window has passed", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
     for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
-      noteRateLimited(5_000);
+      noteRateLimited(null);
     // A request sent before the limit hit, or to a route that isn't limited.
     noteAnswered();
-    expect(isPageRateLimited()).toBe(true);
-    vi.advanceTimersByTime(5_000);
+    expect(isPageRateLimited()).toBe(false);
+    // Turned away again at the window's end: the backoff kept growing.
+    vi.advanceTimersByTime(rateLimitRemainingMs());
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBe(2_000);
+
+    // A success after a further quiet window's length starts it over.
+    vi.advanceTimersByTime(2 * 2_000);
     noteAnswered();
-    expect(heard).toEqual([true, false]);
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBe(1_000);
   });
 
   it("ignores scattered 429s between successes", () => {

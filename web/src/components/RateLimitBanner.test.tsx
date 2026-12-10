@@ -15,13 +15,17 @@ import { RateLimitBanner } from "./RateLimitBanner";
 vi.mock("@/store/chatStore", () => ({ retryRateLimitedConversationLoads: vi.fn() }));
 
 let reads = 0;
+// While true, every read is refused, as by a server still enforcing its limit.
+let serverRefuses = false;
 
-function FailedRead() {
+function FailedRead({ name = "rate-limited-read" }: { name?: string }) {
   useQuery({
-    queryKey: ["rate-limited-read"],
+    queryKey: [name],
     queryFn: () => {
       reads += 1;
-      return reads === 1 ? Promise.reject(new Error("429 Too Many Requests")) : Promise.resolve(1);
+      return reads === 1 || serverRefuses
+        ? Promise.reject(new Error("429 Too Many Requests"))
+        : Promise.resolve(1);
     },
     retry: false,
   });
@@ -32,6 +36,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   resetRateLimitWindowForTests();
   reads = 0;
+  serverRefuses = false;
 });
 
 afterEach(() => {
@@ -100,24 +105,28 @@ it("clears once a request gets through and refreshes only what failed", async ()
   expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
 });
 
-it("keeps the notice and refreshes nothing when a stray success lands mid-limit", async () => {
+it("reads again only one failed read when a stray success lands while the server still refuses", async () => {
   const client = new QueryClient();
+  serverRefuses = true;
   render(
     <QueryClientProvider client={client}>
-      <FailedRead />
+      <FailedRead name="first" />
+      <FailedRead name="second" />
       <RateLimitBanner />
     </QueryClientProvider>,
   );
   await act(async () => {
     await vi.runOnlyPendingTimersAsync();
   });
+  expect(reads).toBe(2);
   refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
 
+  // One request got through, but the server still refuses the rest.
   await act(async () => {
     noteAnswered();
     await vi.runOnlyPendingTimersAsync();
   });
-  expect(screen.getByRole("status")).toBeInTheDocument();
-  expect(reads).toBe(1);
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(reads).toBe(3);
   expect(retryRateLimitedConversationLoads).not.toHaveBeenCalled();
 });
