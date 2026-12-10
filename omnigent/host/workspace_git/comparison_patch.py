@@ -381,6 +381,12 @@ async def read_comparison_patch(
         matched_beneath = folder_matches(listed, (file.name for file in unlisted))
         objects = {entry.path.encode(): _objects(entry) for entry in entries}
         objects.update((file.name, file.objects) for file in unlisted)
+        # Git's pathspec for `x` would select a crafted `x/../y` too, which no check covers.
+        leaving = {file.name for file in unlisted if file.leaves_folder}
+        if any(name in leaving for names in matched_beneath(selected).values() for name in names):
+            raise ConnectError(
+                Code.FAILED_PRECONDITION, "A file asked for has a crafted name beneath it"
+            )
         for batch in argument_batches(selected, ARGUMENT_BUDGET_BYTES):
             beneath = matched_beneath(batch)
             asked = {path.encode() for path in batch}

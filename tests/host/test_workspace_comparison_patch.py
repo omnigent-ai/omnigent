@@ -262,15 +262,51 @@ def _recorded_pathspecs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     return pathspecs
 
 
+def _git_object(root: Path, command: str, text: str) -> str:
+    """The object `git <command>` writes from ``text`` on its standard input."""
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            command,
+            *(["-w", "--stdin"] if command == "hash-object" else []),
+        ],
+        input=text,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _with_crafted_name(root: Path, head: str) -> str:
+    """``head`` with its `x/big.txt` moved to `x/../big.txt`, a name Git won't check out."""
+    big = _git(root, "rev-parse", f"{head}:x/big.txt").strip()
+    good = _git_object(root, "hash-object", "good\n")
+    dots = _git_object(root, "mktree", f"100644 blob {big}\tbig.txt\n")
+    folder = _git_object(root, "mktree", f"100644 blob {good}\tgood.txt\n040000 tree {dots}\t..\n")
+    kept = [line for line in _git(root, "ls-tree", head).splitlines() if not line.endswith("\tx")]
+    tree = _git_object(
+        root, "mktree", "".join(f"{line}\n" for line in [*kept, f"040000 tree {folder}\tx"])
+    )
+    return _git(root, "commit-tree", tree, "-p", f"{head}^", "-m", "crafted").strip()
+
+
 @pytest.mark.parametrize(
-    "shape", ["default-attributes", "forced-text", "forced-text-beneath-a-replaced-file"]
+    "shape",
+    [
+        "default-attributes",
+        "forced-text",
+        "forced-text-beneath-a-replaced-file",
+        "forced-text-beneath-a-crafted-name",
+    ],
 )
 async def test_a_blob_past_the_read_limit_is_never_diffed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
     """The repository's attributes can make Git diff any blob, so its size is checked first."""
     root = _repository(tmp_path / "repo")
-    big = "x/big.txt" if shape.endswith("replaced-file") else "big.txt"
+    big = "x/big.txt" if shape.endswith(("replaced-file", "crafted-name")) else "big.txt"
     if shape != "default-attributes":
         (root / ".gitattributes").write_text("*.txt diff\n")
     (root / "x").write_text("a file first\n")
@@ -282,8 +318,21 @@ async def test_a_blob_past_the_read_limit_is_never_diffed(
     (root / big).write_text("line\n" * (11 * 1024 * 1024 // 5))
     (root / "small.txt").write_text("small changed\n")
     head = _commit_all(root, "big")
+    if shape.endswith("crafted-name"):
+        head = _with_crafted_name(root, head)
     pathspecs = _recorded_pathspecs(monkeypatch)
 
+    if shape.endswith("crafted-name"):
+        # Git's pathspec `x` selects the unlisted `x/../big.txt` too: `x` is refused unasked.
+        with pytest.raises(ConnectError) as refused:
+            await _all_pages(root, base=base, head=head)
+        alone, _ = await _page(
+            root, ReadComparisonPatchRequest(base=base, head=head, paths=["small.txt"])
+        )
+        assert refused.value.code == Code.FAILED_PRECONDITION
+        assert [file.path for file in alone] == ["small.txt"]
+        assert pathspecs == [["small.txt"]]
+        return
     files, _ = await _all_pages(root, base=base, head=head)
     alone, _ = await _page(root, ReadComparisonPatchRequest(base=base, head=head, paths=[big]))
 

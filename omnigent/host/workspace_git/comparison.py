@@ -65,6 +65,7 @@ from omnigent.host.workspace_git.working_copy import (
     mark_filtered,
     parse_raw_diff,
     run_allowing_absent,
+    unrepresentable_names,
     verify_commit,
 )
 
@@ -295,7 +296,9 @@ async def list_revision_changes(
         ],
     )
     entries.sort(key=lambda entry: entry.path)
-    return WorkingCopyChanges(base=base, files=entries, unrepresentable_names=len(unlisted))
+    return WorkingCopyChanges(
+        base=base, files=entries, unrepresentable_names=unrepresentable_names(unlisted)
+    )
 
 
 def _is_remote_head(full_name: str, symbolic_target: str) -> bool:

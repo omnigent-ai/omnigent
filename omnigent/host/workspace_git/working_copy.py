@@ -572,11 +572,13 @@ def _is_object_present(name: str) -> bool:
 
 @dataclass(frozen=True)
 class UnlistedFile:
-    """A changed file the listing leaves out because its name isn't UTF-8."""
+    """A changed file the listing leaves out: its name isn't UTF-8, or leaves the folder."""
 
     name: bytes
     # Its blobs on each side that has one.
     objects: tuple[str, ...]
+    # A crafted tree's name with a `..`, `.` or empty component, which Git won't check out.
+    leaves_folder: bool = False
 
 
 def parse_raw_diff(
@@ -600,14 +602,15 @@ def parse_raw_diff(
         if len(parts) != 5:
             continue
         old_mode, new_mode, old_object, new_object, status_text = parts
+        present = (old_object, *([new_object] if committed_head else []))
+        objects = tuple(name for name in present if _is_object_present(name))
         try:
             path_text = path.decode("utf-8")
         except UnicodeDecodeError:
-            present = (old_object, *([new_object] if committed_head else []))
-            objects = tuple(name for name in present if _is_object_present(name))
             unlisted.append(UnlistedFile(name=path, objects=objects))
             continue
         if not is_inside(path_text):
+            unlisted.append(UnlistedFile(name=path, objects=objects, leaves_folder=True))
             continue
         entry = ChangedFile(
             path=path_text,
@@ -628,6 +631,11 @@ def parse_raw_diff(
         if not unique or unique[-1].path != entry.path:
             unique.append(entry)
     return unique, unlisted
+
+
+def unrepresentable_names(unlisted: Sequence[UnlistedFile]) -> int:
+    """How many of the files left out of a listing are so because their names aren't UTF-8."""
+    return sum(not file.leaves_folder for file in unlisted)
 
 
 async def object_sizes(
@@ -856,7 +864,7 @@ async def list_changes(
         ),
     )
     entries, unlisted = parse_raw_diff(diff_output, committed_head=False)
-    unrepresentable = len(unlisted)
+    unrepresentable = unrepresentable_names(unlisted)
     listed_by_diff = list(entries)
     conflicted = _conflicted_paths(unmerged_output)
     for entry in entries:
