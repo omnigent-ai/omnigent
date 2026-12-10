@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
+from fastapi import Request
 from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -80,6 +83,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
+from tests.server.test_factory_lifecycle import _app
 
 OWNER = "owner@example.com"
 EDITOR = "editor@example.com"
@@ -1294,32 +1298,39 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
 @pytest.mark.asyncio
 async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     board: _Board,
+    tmp_path: Path,
 ) -> None:
     """Delivered turns preserve their author and use current grants lowered by any level cap."""
     project = board.project()
     lead = board.lead(project)
-    builder = board.role(project, "Builder", running=False)
+    builder = board.role(project, "Builder")
     board.share(project, EDITOR, LEVEL_EDIT)
     ticket = board.ticket(project)
     editor = FactoryCaller(EDITOR, project, LEVEL_EDIT)
-    tickets.comment_on_ticket(board.factory, editor, ticket, text="Start the Builder.")
+    tickets.comment_on_ticket(board.factory, editor, ticket, text="Wake the Builder.")
     board.comment(project, ticket, "Yes, please.")
     await board.worker.run_pass()
     assert [(turn.session_id, turn.user_id) for turn in board.sent.turns] == [
         (lead, EDITOR),
         (lead, OWNER),
     ]
-    # The Lead's tools act for the turn's user, so the Editor's turn can't start a role.
     tools = FactoryTools(board.factory)
     session = board.conversations.get_conversation(lead)
     assert session is not None
+    app = _app(board.db_uri, tmp_path, "factory")
+    request = Request({"type": "http", "app": app, "headers": []})
 
     async def call(name: str, user_id: str, **arguments: Any) -> dict[str, Any]:
-        request = cast(Any, SimpleNamespace())
         return await tools.call(session, name, arguments, {"run_as": user_id}, request=request)
 
-    started = await call("identity_session", EDITOR, identity_id=builder.id)
-    assert started["isError"] and "Only the project owner" in started["result"]["output"]
+    try:
+        started = await call("identity_session", EDITOR, identity_id=builder.id)
+        assert not started["isError"], started
+        payload = json.loads(started["result"]["output"])
+        assert payload["session_id"] == builder.active_session_id
+        assert payload["created"] is False
+    finally:
+        app.state.factory.close()
     # The level is the author's when the turn is delivered, not when they wrote it.
     tickets.comment_on_ticket(board.factory, editor, ticket, text="And the tests.")
     board.share(project, EDITOR, LEVEL_READ)
