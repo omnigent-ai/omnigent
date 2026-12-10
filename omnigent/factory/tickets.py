@@ -70,7 +70,11 @@ from omnigent.factory.identity_store import (
     retired_identities,
     reviewer_identities,
 )
-from omnigent.factory.mentions import outside_code, resolved_person_mentions
+from omnigent.factory.mentions import (
+    outside_markdown_code,
+    person_mention_resolver,
+    resolved_person_mentions,
+)
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.signoffs import (
@@ -534,9 +538,11 @@ def event_view(
     people: Iterable[str] = (),
     mention_roles: Iterable[str] = (),
     visible_people: Iterable[str] | None = None,
+    resolve_person_mentions: Callable[[str], list[dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
     """An activity entry as plain data; labels it records show roles by current name."""
     payload = public_event_payload(event)
+    payload.pop("person_mentions", None)
     changes = payload.get("changes")
     if isinstance(changes, dict) and isinstance(changes.get("labels"), list):
         payload["changes"] = {**changes, "labels": shown_labels(changes["labels"], roles)}
@@ -544,8 +550,12 @@ def event_view(
         payload["labels"] = shown_labels(payload["labels"], roles)
     body = _event_body(event)
     if body is not None:
-        person_mentions = resolved_person_mentions(
-            body, people, roles=mention_roles, visible=visible_people
+        person_mentions = (
+            resolve_person_mentions(body)
+            if resolve_person_mentions is not None
+            else resolved_person_mentions(
+                body, people, roles=mention_roles, visible=visible_people
+            )
         )
         if person_mentions:
             payload["person_mentions"] = person_mentions
@@ -571,15 +581,19 @@ def _event_views(
     bodies = [_event_body(event) for event in events]
     roles = _roles_for(factory, caller.project, [_event_labels(event) for event in events])
     resolve_people = any(
-        body is not None and _MENTION_AT.search(outside_code(body)) for body in bodies
+        body is not None and _MENTION_AT.search(outside_markdown_code(body)) for body in bodies
     )
     if not resolve_people:
         return [event_view(event, roles) for event in events]
     try:
         mention_roles = roles if roles.names else project_roles(factory.identities, caller.project)
-        people = factory.project_members(caller.project, limit=ASK_MEMBERS_MAX)
+        people, complete = factory.project_members_with_completeness(
+            caller.project, limit=ASK_MEMBERS_MAX
+        )
     except Exception:
         logger.warning("Could not resolve ticket person mentions", exc_info=True)
+        return [event_view(event, roles) for event in events]
+    if not complete:
         return [event_view(event, roles) for event in events]
     visible_people = None
     if caller.level < LEVEL_MANAGE:
@@ -587,13 +601,17 @@ def _event_views(
             person
             for person in (
                 caller.user_id,
-                caller.project.user_id,
                 ticket.owner_id,
                 ticket.requested_by,
                 *(event.actor.user_id for event in events),
             )
             if person is not None
         }
+    resolve_person_mentions = person_mention_resolver(
+        people,
+        roles=mention_roles.names.values(),
+        visible=visible_people,
+    )
     return [
         event_view(
             event,
@@ -601,6 +619,7 @@ def _event_views(
             people=people,
             mention_roles=mention_roles.names.values(),
             visible_people=visible_people,
+            resolve_person_mentions=resolve_person_mentions,
         )
         for event in events
     ]

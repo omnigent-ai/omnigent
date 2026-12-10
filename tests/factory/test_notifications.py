@@ -827,6 +827,21 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
 
 
 @pytest.mark.asyncio
+async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> None:
+    """A visible nested-list mention keeps its explicit notification recipient."""
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Next steps:\n- Fix login\n    - @Reviewer please check")
+
+    await board.worker.run_pass()
+
+    assert board.sent.to()[0] == reviewer.active_session_id
+    assert MENTIONED in board.sent.turns[0].text
+
+
+@pytest.mark.asyncio
 async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:

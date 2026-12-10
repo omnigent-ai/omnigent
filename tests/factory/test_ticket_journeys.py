@@ -18,6 +18,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.project_store.access import Grant, Page
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -515,27 +516,63 @@ async def test_activity_resolves_visible_person_mentions_without_changing_stored
     reader_activity = await call("GET", f"/{ticket['id']}/events", user=AS_BOB)
     assert "person_mentions" not in reader_activity["data"][-1]["payload"]
 
-    calls = 0
-    project_members = board.factory.project_members
+    reader_ticket = await call("POST", user=AS_BOB, title="Reader-owned ticket")
+    reader_comment = await call(
+        "POST", f"/{reader_ticket['id']}/comments", user=AS_BOB, text="Ask @Alice."
+    )
+    assert "person_mentions" not in reader_comment["comment"]["payload"]
 
-    def count_members(*args: Any, **kwargs: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        return project_members(*args, **kwargs)
+    control_ticket = await call("POST", title="No mention")
+    control_path = f"/{control_ticket['id']}"
+    with recorded_statements(db_uri) as baseline:
+        await call("POST", control_path + "/comments", text="No person mentioned")
+        await call("GET", control_path + "/events")
 
-    monkeypatch.setattr(board.factory, "project_members", count_members)
     code_ticket = await call("POST", title="Code mention")
     code_path = f"/{code_ticket['id']}"
-    await call("POST", code_path + "/comments", text="~~~\n@Bob\n~~~ and ``@Bob``")
-    await call("GET", code_path + "/events")
-    assert calls == 0
+    with recorded_statements(db_uri) as code_statements:
+        await call("POST", code_path + "/comments", text="~~~\n@Bob\n~~~ and ``@Bob``")
+        await call("GET", code_path + "/events")
+    assert sum("project_shares" in statement for statement in code_statements) == sum(
+        "project_shares" in statement for statement in baseline
+    )
 
-    def fail_members(*args: Any, **kwargs: Any) -> Any:
+    provider = board.factory._access_provider
+
+    def incomplete_grants(_project: Any, *, after: str | None, limit: int) -> Page[Grant]:
+        start = int(after or 0)
+        return Page(
+            [
+                Grant(user_id=f"member{index:03d}@example.test", level=LEVEL_READ)
+                for index in range(start, start + limit)
+            ],
+            str(start + limit),
+        )
+
+    truncated_ticket = await call("POST", title="Large membership")
+    truncated_path = f"/{truncated_ticket['id']}"
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", incomplete_grants)
+        truncated_comment = await call(
+            "POST", truncated_path + "/comments", text="Ask @member000."
+        )
+        assert "person_mentions" not in truncated_comment["comment"]["payload"]
+        truncated_activity = (await call("GET", truncated_path + "/events"))["data"][-1]
+        assert truncated_activity["payload"] == {
+            "text": "Ask @member000.",
+            "audience": "human",
+        }
+
+    def fail_grants(*args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("lookup unavailable")
 
-    monkeypatch.setattr(board.factory, "project_members", fail_members)
-    fallback = await call("GET", f"/{ticket['id']}/events")
-    assert "person_mentions" not in fallback["data"][-1]["payload"]
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", fail_grants)
+        fallback = await call("GET", f"/{ticket['id']}/events")
+        assert fallback["data"][-1]["payload"] == {
+            "text": "Ask @Charlie.",
+            "audience": "human",
+        }
 
 
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:

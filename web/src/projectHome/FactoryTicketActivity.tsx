@@ -333,6 +333,7 @@ function ActivityEntry({
   const body = eventBody(event);
   const tag = eventTag(event);
   const actor = entryActor(event, roles, viewerId);
+  const personMentions = useMemo(() => payloadPersonMentions(event.payload), [event.payload]);
   return (
     <li
       data-testid="factory-ticket-event"
@@ -380,7 +381,7 @@ function ActivityEntry({
           <FoldedTicketMarkdown
             sessionId={fileSessionId}
             projectId={projectId}
-            personMentions={payloadPersonMentions(event.payload)}
+            personMentions={personMentions}
           >
             {body}
           </FoldedTicketMarkdown>

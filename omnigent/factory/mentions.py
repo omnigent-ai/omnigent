@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Set
+from collections.abc import Callable, Iterable, Mapping, Set
 
 _NAME_SPLIT = re.compile(r"[._\-+]+")
+_LEGACY_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _BACKTICK_RUN = re.compile(r"(?<!`)`+(?!`)")
+_PYTHON_IGNORECASE_I = str.maketrans({"ı": "i", "İ": "i"})
 
 
 def outside_code(text: str) -> str:
-    """*text* with Markdown code blanked, so a quoted ``@name`` isn't a mention."""
+    """Blank code using the long-standing notification-routing rules."""
+    return _LEGACY_CODE.sub(" ", text)
+
+
+def outside_markdown_code(text: str) -> str:
+    """Blank fenced and inline Markdown code used by presentation metadata."""
     characters = list(text)
     offset = 0
     fence: str | None = None
@@ -28,8 +35,6 @@ def outside_code(text: str) -> str:
             candidate, tail = marker.groups()
             if candidate[0] == fence[0] and len(candidate) >= len(fence) and not tail.strip():
                 fence = None
-        elif content.startswith(("    ", "\t")):
-            in_code = True
         if in_code:
             for index in range(offset, offset + len(content)):
                 characters[index] = " "
@@ -37,22 +42,22 @@ def outside_code(text: str) -> str:
 
     visible = "".join(characters)
     runs = list(_BACKTICK_RUN.finditer(visible))
+    next_run_with_length: list[int | None] = [None] * len(runs)
+    last_run_with_length: dict[int, int] = {}
+    for run_index in range(len(runs) - 1, -1, -1):
+        length = len(runs[run_index].group())
+        next_run_with_length[run_index] = last_run_with_length.get(length)
+        last_run_with_length[length] = run_index
     index = 0
     while index < len(runs):
         opener = runs[index]
-        closer = next(
-            (
-                candidate
-                for candidate in runs[index + 1 :]
-                if len(candidate.group()) == len(opener.group())
-            ),
-            None,
-        )
-        if closer is None:
+        closer_index = next_run_with_length[index]
+        if closer_index is None:
             index += 1
             continue
+        closer = runs[closer_index]
         characters[opener.start() : closer.end()] = " " * (closer.end() - opener.start())
-        index = runs.index(closer) + 1
+        index = closer_index + 1
     return "".join(characters)
 
 
@@ -79,6 +84,30 @@ def _aliases(people: Iterable[str], taken: Set[str]) -> dict[str, str]:
         for form, named in owners.items()
         if len(named) == 1 and form not in taken
     }
+
+
+def _presentation_aliases(people: Iterable[str], taken: Set[str]) -> dict[str, str]:
+    """Aliases unambiguous under the broader matching used for display metadata."""
+    owners: dict[str, set[str]] = {}
+    forms: dict[str, set[str]] = {}
+    for user_id in people:
+        display = person_display_name(user_id)
+        for form in (user_id, user_id.split("@", 1)[0], display, display.split(" ", 1)[0]):
+            equivalent = _mention_equivalence_key(form)
+            owners.setdefault(equivalent, set()).add(user_id)
+            forms.setdefault(equivalent, set()).add(form.casefold())
+    taken_forms = {_mention_equivalence_key(form) for form in taken}
+    return {
+        form: next(iter(owners[equivalent]))
+        for equivalent, canonical_forms in forms.items()
+        if len(owners[equivalent]) == 1 and equivalent not in taken_forms
+        for form in canonical_forms
+    }
+
+
+def _mention_equivalence_key(form: str) -> str:
+    """A conservative ambiguity key for forms matched with Python IGNORECASE."""
+    return form.translate(_PYTHON_IGNORECASE_I).casefold().replace("i\u0307", "i")
 
 
 def mentioned_people(text: str, people: Iterable[str], *, roles: Iterable[str] = ()) -> list[str]:
@@ -117,35 +146,56 @@ def resolved_person_mentions(
     Only unambiguous current project members are returned. Role-name collisions and
     mentions inside fenced or inline code stay ordinary text.
     """
-    if "@" not in text:
-        return []
+    return person_mention_resolver(people, roles=roles, visible=visible)(text)
+
+
+def person_mention_resolver(
+    people: Iterable[str],
+    *,
+    roles: Iterable[str] = (),
+    visible: Iterable[str] | None = None,
+) -> Callable[[str], list[dict[str, str]]]:
+    """Build a reusable safe person-mention resolver for a page of ticket text."""
     role_forms = {role.casefold(): role for role in roles}
-    aliases = _aliases(people, set(role_forms))
-    visible_text = outside_code(text)
-    role_spans = _mention_spans(visible_text, role_forms)
-    person_spans = _mention_spans(visible_text, aliases)
-    contaminated = {
-        form
-        for start, end, form, _ in person_spans
-        if any(role_start < end and start < role_end for role_start, role_end, _, _ in role_spans)
-    }
+    aliases = _presentation_aliases(people, set(role_forms))
+    role_matcher = _MentionMatcher(role_forms)
+    person_matcher = _MentionMatcher(aliases)
     disclosed = None if visible is None else set(visible)
-    found: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for _, _, form, user_id in person_spans:
-        if (
-            form in contaminated
-            or form in seen
-            or (disclosed is not None and user_id not in disclosed)
-        ):
-            continue
-        seen.add(form)
-        display = person_display_name(user_id)
-        label = (
-            display.split(" ", 1)[0] if form == display.split(" ", 1)[0].casefold() else display
-        )
-        found.append({"form": form, "label": label})
-    return found
+
+    def resolve(text: str) -> list[dict[str, str]]:
+        if "@" not in text:
+            return []
+        visible_text = outside_markdown_code(text)
+        # Prefer a plain-text fallback to ever chipping a role-looking occurrence.
+        # Raw spans stay position-aligned with the blanked presentation text.
+        role_spans = role_matcher.matched_spans(text)
+        raw_person_spans = person_matcher.spans(text)
+        person_spans = person_matcher.spans(visible_text)
+        contaminated = {
+            form
+            for start, end, form, _ in raw_person_spans
+            if any(role_start < end and start < role_end for role_start, role_end in role_spans)
+        }
+        found: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for _, _, form, user_id in person_spans:
+            if (
+                form in contaminated
+                or form in seen
+                or (disclosed is not None and user_id not in disclosed)
+            ):
+                continue
+            seen.add(form)
+            display = person_display_name(user_id)
+            label = (
+                display.split(" ", 1)[0]
+                if form == display.split(" ", 1)[0].casefold()
+                else display
+            )
+            found.append({"form": form, "label": label})
+        return found
+
+    return resolve
 
 
 def _first_mentions(text: str, forms: Mapping[str, str]) -> list[str]:
@@ -162,3 +212,47 @@ def _mention_spans(text: str, forms: Mapping[str, str]) -> list[tuple[int, int, 
             if not any(start < match.end() and match.start() < end for start, end, _, _ in spans):
                 spans.append((match.start(), match.end(), form, named))
     return sorted(spans)
+
+
+class _MentionMatcher:
+    """One compiled matcher for a canonical set of case-insensitive mention forms."""
+
+    def __init__(self, forms: Mapping[str, str]) -> None:
+        ordered = sorted(forms.items(), key=lambda item: (-len(item[0]), item[0]))
+        alternatives = [re.escape(form) for form, _ in ordered]
+        self._forms = dict(forms)
+        self._pattern = (
+            re.compile(
+                rf"(?=(?<![\w@])@(?P<form>{'|'.join(alternatives)})(?![\w]))",
+                re.IGNORECASE,
+            )
+            if alternatives
+            else None
+        )
+
+    def spans(self, text: str) -> list[tuple[int, int, str, str]]:
+        spans: list[tuple[int, int, str, str]] = []
+        for start, end, captured in self._matches(text):
+            form = captured.casefold()
+            if form not in self._forms:
+                continue
+            named = self._forms[form]
+            spans.append((start, end, form, named))
+        return spans
+
+    def matched_spans(self, text: str) -> list[tuple[int, int]]:
+        """Every role-looking span, including Python-only IGNORECASE equivalents."""
+        return [(start, end) for start, end, _ in self._matches(text)]
+
+    def _matches(self, text: str) -> list[tuple[int, int, str]]:
+        if self._pattern is None or "@" not in text:
+            return []
+        matches: list[tuple[int, int, str]] = []
+        for match in self._pattern.finditer(text):
+            captured = match.group("form")
+            form_start, end = match.span("form")
+            start = form_start - 1
+            if matches and start < matches[-1][1]:
+                continue
+            matches.append((start, end, captured))
+        return matches

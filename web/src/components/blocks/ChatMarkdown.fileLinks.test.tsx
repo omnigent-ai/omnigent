@@ -696,27 +696,46 @@ describe("mention pills from tagged files", () => {
 describe("person mention pills", () => {
   it("chips trusted plain text without changing code, links, URLs or authored markers", () => {
     const marker = '[@CEO](#mention "omnigent-mention:person:CEO")';
+    const personMarker = '[@Ann Lee](#mention "omnigent-person-mention:Ann Lee")';
     renderMarkdown(
-      "Ask @Serena Ruan. `@Serena Ruan` ``@Serena Ruan``\n" +
-        "~~~\n@Serena Ruan\n~~~\n````\n@Serena Ruan\n````\n" +
-        "[linked @Serena Ruan](https://example.test/@serena) " +
-        `https://example.test/@serena ${marker}`,
+      "Ask @Ann Lee, not é@Ann Lee or @Ann Leeño. " +
+        "`@Ann Lee` ``@Ann Lee``\n" +
+        "~~~\n@Ann Lee\n~~~\n````\n@Ann Lee\n````\n" +
+        "[linked @Ann Lee](https://example.test/@ann) " +
+        `https://example.test/@ann ${marker} ${personMarker}`,
       [],
       FILE_VIEWER,
       "loading",
-      { personMentions: [{ form: "serena ruan", label: "Serena Ruan" }] },
+      { personMentions: [{ form: "ann lee", label: "Ann Lee" }] },
     );
 
-    const pill = screen.getByTestId("person-mention-pill");
-    expect(pill).toHaveTextContent("@Serena Ruan");
-    expect(pill).toHaveTextContent("SR");
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann Lee");
+    expect(pill).toHaveTextContent("AL");
     expect(pill.closest("a")).toBeNull();
-    expect(screen.getAllByText("@Serena Ruan")).toHaveLength(5);
-    expect(screen.getByRole("link", { name: "linked @Serena Ruan" })).toBeVisible();
+    const rawCodeMentions = [...document.querySelectorAll("code")].filter((code) =>
+      code.textContent?.includes("@Ann Lee"),
+    );
+    expect(rawCodeMentions).toHaveLength(4);
+    rawCodeMentions.forEach((code) => expect(code).toHaveTextContent("@Ann Lee"));
+    expect(screen.getByRole("link", { name: "linked @Ann Lee" })).toBeVisible();
     expect(screen.getByRole("link", { name: "@CEO" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Ann Lee" })).toBeVisible();
     expect(
       screen.queryByText("@CEO", { selector: '[data-testid="person-mention-pill"]' }),
     ).toBeNull();
+  });
+
+  it("uses trusted Unicode forms without requiring native randomUUID", () => {
+    vi.stubGlobal("crypto", {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    });
+    renderMarkdown("Ask @ς.", [], FILE_VIEWER, "loading", {
+      personMentions: [{ form: "σ", label: "Sigma" }],
+    });
+
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Sigma");
   });
 });
 

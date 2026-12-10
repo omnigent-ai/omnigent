@@ -63,6 +63,7 @@ import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { cn } from "@/lib/utils";
 import { parseMentionPillTitle, type PersonMentionForm } from "@/lib/mentionPills";
+import { randomUUID } from "@/lib/randomUUID";
 import {
   useFileViewer,
   useFileViewerConversationId,
@@ -1289,18 +1290,21 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function personMentionTitle(label: string): string {
-  return `${PERSON_MENTION_TITLE_PREFIX}${label}`;
+function personMentionTitle(marker: string, label: string): string {
+  return `${marker}${label}`;
 }
 
 /** Turn trusted person forms into links tagged for the non-clickable person renderer. */
-function remarkPersonMentions(forms: readonly PersonMentionForm[]) {
-  const labels = new Map(forms.map(({ form, label }) => [form.toLowerCase(), label]));
+function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: string) {
+  const orderedForms = [...forms].sort((left, right) => right.form.length - left.form.length);
+  const labels = orderedForms.map(({ form, label }) => ({
+    label,
+    pattern: new RegExp(`^${escapeRegExp(form)}$`, "iu"),
+  }));
   const pattern = new RegExp(
-    `(?<![\\w@])@(${[...forms]
-      .sort((left, right) => right.form.length - left.form.length)
+    `(?<![\\p{L}\\p{N}_@])@(${orderedForms
       .map(({ form }) => escapeRegExp(form))
-      .join("|")})(?![\\w@])`,
+      .join("|")})(?![\\p{L}\\p{N}_])`,
     "giu",
   );
   const mentionNodes = (value: string): MarkdownTextNode[] => {
@@ -1309,13 +1313,13 @@ function remarkPersonMentions(forms: readonly PersonMentionForm[]) {
     for (const match of value.matchAll(pattern)) {
       const index = match.index;
       const form = match[1];
-      const label = form && labels.get(form.toLowerCase());
+      const label = form && labels.find((candidate) => candidate.pattern.test(form))?.label;
       if (index === undefined || !label) continue;
       if (index > offset) result.push({ type: "text", value: value.slice(offset, index) });
       result.push({
         type: "link",
         url: "#mention",
-        title: personMentionTitle(label),
+        title: personMentionTitle(marker, label),
         children: [{ type: "text", value: `@${label}` }],
       });
       offset = index + match[0].length;
@@ -1342,8 +1346,8 @@ function remarkPersonMentions(forms: readonly PersonMentionForm[]) {
 }
 
 /** Hand trusted mention links to the person renderer after sanitizing strips custom attributes. */
-function rehypePersonMentions(labels: readonly string[]) {
-  const titles = new Map(labels.map((label) => [personMentionTitle(label), label]));
+function rehypePersonMentions(labels: readonly string[], marker: string) {
+  const titles = new Map(labels.map((label) => [personMentionTitle(marker, label), label]));
   const visit = (node: MarkdownNode) => {
     if (node.tagName === "a") {
       const title = node.properties?.title;
@@ -1437,6 +1441,7 @@ export function FilePathAwareMessageResponse({
     return componentOverrides ? { ...defaults, ...componentOverrides } : defaults;
   }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
+  const personMentionMarker = useMemo(() => `${PERSON_MENTION_TITLE_PREFIX}${randomUUID()}:`, []);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
   // no option set we pass `undefined` so Streamdown uses its defaults unchanged.
@@ -1454,9 +1459,10 @@ export function FilePathAwareMessageResponse({
             ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
             ...(personMentions.length > 0
               ? [
-                  [remarkPersonMentions, personMentions] as [
+                  [remarkPersonMentions, personMentions, personMentionMarker] as [
                     typeof remarkPersonMentions,
                     readonly PersonMentionForm[],
+                    string,
                   ],
                 ]
               : []),
@@ -1467,21 +1473,22 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, personMentions, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, personMentions, personMentionMarker, leadingCommand],
   );
   const finalRehypePlugins = useMemo(
     () => [
       ...(personMentions.length > 0
         ? [
-            [rehypePersonMentions, personMentions.map(({ label }) => label)] as [
-              typeof rehypePersonMentions,
-              string[],
-            ],
+            [
+              rehypePersonMentions,
+              personMentions.map(({ label }) => label),
+              personMentionMarker,
+            ] as [typeof rehypePersonMentions, string[], string],
           ]
         : []),
       ...(rehypePluginsAfterSanitizing ?? []),
     ],
-    [personMentions, rehypePluginsAfterSanitizing],
+    [personMentions, personMentionMarker, rehypePluginsAfterSanitizing],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
