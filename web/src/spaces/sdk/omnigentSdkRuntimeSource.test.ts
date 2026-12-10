@@ -1485,6 +1485,26 @@ describe("omnigent SDK runtime", () => {
         expect(seen.at(-1)?.status).toBe("live");
       });
 
+      it("reads once, not twice, when the page shows again where a read was already waiting", async () => {
+        // A host from before the change feed: the watch reads at its own interval.
+        client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort, "unsupported");
+        await answerListReads(hostPort);
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Its next read comes due off screen, and waits there.
+        await vi.advanceTimersByTimeAsync(5_000);
+        const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+        await answerListReads(hostPort);
+        await vi.advanceTimersByTimeAsync(0);
+
+        // The read that waited is the one for the return: its answer starts no second one.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+      });
+
       it("drops a waiting poll whose watch was disposed while the page was off screen", async () => {
         const watch = client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort);
