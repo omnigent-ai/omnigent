@@ -4045,7 +4045,7 @@ def _find_claude_native_subagent_child(
     # existing row for an older ``subagent_id`` and fall through to
     # ``create_conversation``, which then trips the
     # ``(parent, title)`` unique constraint instead of returning the
-    # existing child id. Archived children count too: the unique check does.
+    # existing child id.
     after: str | None = None
     while True:
         page = conversation_store.list_conversations(
@@ -4053,7 +4053,6 @@ def _find_claude_native_subagent_child(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
-            include_archived=True,
         )
         for child in page.data:
             if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
@@ -4187,7 +4186,11 @@ async def _persist_external_acp_subagent_start(
         # won the insert, or an earlier one died before ``set_labels``. Adopt the
         # row and re-stamp, mirroring the native helpers' recovery.
         adopted = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+            _find_subagent_child_by_title,
+            conversation_store,
+            parent_id,
+            title,
+            include_archived=True,
         )
         if adopted is None:
             raise
@@ -4208,6 +4211,8 @@ def _find_subagent_child_by_title(
     conversation_store: ConversationStore,
     parent_id: str,
     title: str,
+    *,
+    include_archived: bool = False,
 ) -> Conversation | None:
     """
     Look up an existing sub-agent child by its exact title.
@@ -4219,12 +4224,13 @@ def _find_subagent_child_by_title(
     only be found by the title itself. Native sub-agent titles embed the
     stable harness-side id (e.g. ``"Explore:a5c7effac5a9a35ab"``,
     ``"codex-native-ui-subagent:<thread_id>"``), so an exact title match
-    under the same parent identifies the same physical sub-agent. Archived
-    children are included, since they hold their title in the unique index.
+    under the same parent identifies the same physical sub-agent.
 
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param title: Exact child title, e.g. ``"Explore:a5c7effac5a9a35ab"``.
+    :param include_archived: Also match archived children. Collision recovery
+        passes ``True``: an archived child still holds its title in the unique check.
     :returns: Matching child :class:`Conversation`, or ``None`` when no
         row under *parent_id* carries that title.
     """
@@ -4235,7 +4241,7 @@ def _find_subagent_child_by_title(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
-            include_archived=True,
+            include_archived=include_archived,
         )
         for child in page.data:
             if child.title == title:
@@ -4448,6 +4454,7 @@ async def _persist_external_subagent_start(
             conversation_store,
             parent_id,
             title,
+            include_archived=True,
         )
         if adopted is None:
             # The colliding row went away before the lookup; a retry creates or finds it.
@@ -4564,7 +4571,11 @@ async def _create_and_publish_antigravity_child(
         # redelivery that arrived before ``set_labels`` ran. Adopt the row and
         # upsert labels rather than 500ing the sub-agent out of the rail.
         existing = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+            _find_subagent_child_by_title,
+            conversation_store,
+            parent_id,
+            title,
+            include_archived=True,
         )
         if existing is None:
             raise
@@ -4871,6 +4882,7 @@ async def _create_and_publish_codex_child(
                 conversation_store,
                 parent_id,
                 title,
+                include_archived=True,
             )
         if existing is not None:
             await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
@@ -4987,7 +4999,11 @@ async def _create_and_publish_devin_child(
         )
         if existing is None:
             existing = await asyncio.to_thread(
-                _find_subagent_child_by_title, conversation_store, parent_id, title
+                _find_subagent_child_by_title,
+                conversation_store,
+                parent_id,
+                title,
+                include_archived=True,
             )
         if existing is not None:
             await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)

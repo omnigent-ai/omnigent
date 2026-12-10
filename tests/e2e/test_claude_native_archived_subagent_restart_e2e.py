@@ -40,7 +40,7 @@ from tests._helpers.native_session import create_native_session
 _http = httpx.Client(trust_env=False, timeout=30.0)
 _SUBAGENT_ID = "a7c1e2f30b4d5e6f7"
 _REGISTER_TIMEOUT_S = 60.0
-# The fix adopts the child within a poll; main never does, and retries 1, 2, 4, 8, 16 s apart.
+# Long enough for several registration retries, which back off 1, 2, 4, 8 and 16 s apart.
 _RESUMED_WINDOW_S = 30.0
 _SETTLE_S = 5.0
 _HOP_HEADERS = {"connection", "content-length", "transfer-encoding", "keep-alive", "host"}
