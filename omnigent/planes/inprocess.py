@@ -37,6 +37,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_IDENTITY_RESTART_LABEL_KEY,
     project_identity_restart_claim_is_active,
 )
@@ -374,6 +375,7 @@ class InProcessRoleSessions:
                 or is_session_closed(session.labels, session.title)
                 or session.project_id != request.project_id
                 or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != request.identity_id
+                or PROJECT_IDENTITY_PENDING_LABEL_KEY in session.labels
                 or session.host_id != request.host_id
                 or (not runner_may_change and session.runner_id != request.runner_id)
             ):
@@ -423,7 +425,8 @@ class InProcessRoleSessions:
             fresh = await current()
             refuse_pending(fresh)
             runner_router = self._app.state.runner_router
-            if session_routes._intentional_stop_sessions.get(fresh.id) == fresh.runner_id:
+            stop_marker = session_routes._intentional_stop_sessions.get(fresh.id)
+            if stop_marker is not None and stop_marker == fresh.runner_id:
                 raise OmnigentError(
                     "The teammate is being stopped by a person", code=ErrorCode.CONFLICT
                 )

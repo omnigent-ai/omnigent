@@ -609,6 +609,13 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
         user_id=ALICE,
         started_by=ALICE,
     )
+    store.set_labels(session.id, {PROJECT_IDENTITY_PENDING_LABEL_KEY: "1"})
+    with pytest.raises(OmnigentError, match="changed; retry"):
+        await app.state.role_session_create.restart(request)
+    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    assert store.replace_label_if(
+        session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value=None
+    )
     store.set_pending_elicitation_count(session.id, 1)
     with pytest.raises(OmnigentError, match="approval or input"):
         await app.state.role_session_create.restart(request)
@@ -636,6 +643,15 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
     monkeypatch.setattr(session_routes, "_get_runner_client", get_runner)
     stop = AsyncMock(return_value=False)
     monkeypatch.setattr(session_routes, "_stop_session_via_runner", stop)
+    session_routes._intentional_stop_sessions[session.id] = runner_id
+    try:
+        with pytest.raises(OmnigentError, match="stopped by a person"):
+            await app.state.role_session_create.restart(request)
+    finally:
+        session_routes._intentional_stop_sessions.pop(session.id, None)
+    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    get_runner.assert_not_awaited()
+    stop.assert_not_awaited()
     with pytest.raises(OmnigentError) as failed:
         await app.state.role_session_create.restart(request)
     assert failed.value.code == ErrorCode.RUNNER_UNAVAILABLE
@@ -663,8 +679,19 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
         AsyncMock(return_value=(runner, store.get_conversation(session.id))),
     )
     runner.delete.reset_mock()
-    recovered = await app.state.role_session_create.restart(request)
-    assert recovered.recovered
+    recovered_bound = await app.state.role_session_create.restart(request)
+    assert recovered_bound.recovered
+    wrong_replica.assert_awaited_once()
+    assert runner.delete.await_count == 1
+    current = store.get_conversation(session.id)
+    assert current is not None
+    store.clear_runner_id(session.id, expected_runner=current)
+    request = request.model_copy(update={"runner_id": None})
+    assert session_routes._intentional_stop_sessions.get(session.id) is None
+    wrong_replica.reset_mock()
+    runner.delete.reset_mock()
+    recovered_unbound = await app.state.role_session_create.restart(request)
+    assert recovered_unbound.recovered
     wrong_replica.assert_awaited_once()
     assert runner.delete.await_count == 1
 
