@@ -44,7 +44,8 @@ import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
 import { FactoryTicketUnreadDivider } from "./FactoryTicketUnreadDivider";
-import { payloadPersonMentions } from "./factoryPersonMentions";
+import type { RoleMentionForm } from "@/lib/mentionPills";
+import { identityRoleMentions, payloadPersonMentions } from "./factoryPersonMentions";
 
 interface ProgrammaticScroll {
   scroller: HTMLElement | Window;
@@ -120,6 +121,10 @@ export function FactoryTicketActivity({
   const query = useFactoryTicketActivity(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
   const roles = useMemo(() => rolesBySession(identities.data), [identities.data]);
+  const roleMentions = useMemo(
+    () => identityRoleMentions(identities.isError ? undefined : identities.data),
+    [identities.data, identities.isError],
+  );
   const [search] = useSearchParams();
   const target = parseEventPosition(search.get("event"));
   const regionRef = useRef<HTMLElement | null>(null);
@@ -270,6 +275,7 @@ export function FactoryTicketActivity({
               labelsBefore={labelsBefore.get(entry.id)}
               ask={askFor.get(entry.id)}
               roles={roles}
+              roleMentions={roleMentions}
               viewerId={viewerId}
               fileSessionId={fileSessionId}
               current={entry.position === shownTarget}
@@ -316,6 +322,7 @@ function ActivityEntry({
   labelsBefore,
   ask,
   roles,
+  roleMentions,
   viewerId,
   fileSessionId,
   current,
@@ -326,6 +333,7 @@ function ActivityEntry({
   /** The ask a question comment raised, which words its entry. */
   ask?: TicketEvent;
   roles: ReadonlyMap<string, ProjectIdentity>;
+  roleMentions: readonly RoleMentionForm[];
   viewerId: string | null;
   fileSessionId: string | null;
   current: boolean;
@@ -382,6 +390,7 @@ function ActivityEntry({
             sessionId={fileSessionId}
             projectId={projectId}
             personMentions={personMentions}
+            roleMentions={body.includes("@") ? roleMentions : undefined}
           >
             {body}
           </FoldedTicketMarkdown>
