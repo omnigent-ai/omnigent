@@ -1518,6 +1518,33 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["held"]);
     });
 
+    it("sends a held message whose deadline passed even if its release never ran", async () => {
+      // E.g. the queue was taken out (a side chat closing) when the release timer fired.
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          rateLimit: { retries: 1, since: Date.now(), resendAt: Date.now() - 1_000, order: 1 },
+        },
+      ]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() => expect(posts).toHaveLength(1));
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
+    it("keeps a send waiting its turn behind a refused message about to resend", async () => {
+      // A's wait is over (released) but its resend hasn't taken its turn yet.
+      idleSession([released("q_a", "A", 1)]);
+      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_b" })]);
+
+      await useChatStore.getState().send("B", "agent_xyz");
+
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["A", "B"]);
+    });
+
     it("keeps sends waiting their turn in order behind a message held for its host", async () => {
       idleSession();
       const hostOffline = () =>

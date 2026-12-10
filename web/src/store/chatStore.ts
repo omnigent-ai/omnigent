@@ -4852,9 +4852,10 @@ function waitsForHost(queuedMessages: QueuedMessage[], conversationId: string | 
 }
 
 /**
- * Whether a message of the conversation is waiting out a rate limit, or ran out of
- * retries and waits for the user's Retry: a send waiting its turn must not overtake it.
- * A send refused before (`order`) yields only to messages refused before it.
+ * Whether the conversation's queue still holds a message a rate limit refused (waiting
+ * out its wait, about to resend, or waiting for the user's Retry): a send waiting its
+ * turn must not overtake it. A send refused before (`order`) yields only to messages
+ * refused before it.
  */
 function rateLimitHoldsQueue(
   queuedMessages: QueuedMessage[],
@@ -4865,17 +4866,21 @@ function rateLimitHoldsQueue(
     (m) =>
       m.conversationId === conversationId &&
       m.rateLimit !== undefined &&
-      (order === undefined || m.rateLimit.order < order) &&
-      (m.rateLimit.resendAt !== null || m.requiresRetry === true),
+      (order === undefined || m.rateLimit.order < order),
   );
+}
+
+/** Whether a message is still waiting out a rate limit; a passed deadline holds nothing. */
+function waitsOutRateLimit(message: QueuedMessage, now: number = Date.now()): boolean {
+  const resendAt = message.rateLimit?.resendAt ?? null;
+  return resendAt !== null && resendAt > now;
 }
 
 /** Whether a conversation's queue is held: for its offline host, or out a rate limit's wait. */
 function holdsQueue(queuedMessages: QueuedMessage[], conversationId: string | null): boolean {
   return queuedMessages.some(
     (m) =>
-      m.conversationId === conversationId &&
-      (m.waitingForHost === true || (m.rateLimit?.resendAt ?? null) !== null),
+      m.conversationId === conversationId && (m.waitingForHost === true || waitsOutRateLimit(m)),
   );
 }
 
