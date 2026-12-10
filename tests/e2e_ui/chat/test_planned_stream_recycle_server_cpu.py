@@ -122,7 +122,9 @@ INSTRUCTION_RATIO_BUDGET = 239
 
 # ── A proxy that can drop or freeze one stream's connection ────────────────
 
-_REQUEST_LINE = re.compile(rb"^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\S+) HTTP/1\.[01]\r?$")
+# Anchored at the end only: on a keep-alive connection a request line can follow the previous
+# request's body with no newline between them (a JSON body ends without one).
+_REQUEST_LINE = re.compile(rb"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (\S+) HTTP/1\.[01]\r?$")
 
 
 @dataclass(eq=False)
@@ -245,7 +247,7 @@ class _StreamProxy:
             lines = (connection.pending + chunk).split(b"\n")
             connection.pending = lines.pop()[-4096:]
             for line in lines:
-                if match := _REQUEST_LINE.match(line):
+                if match := _REQUEST_LINE.search(line):
                     connection.path = match.group(1).decode("latin-1")
             connection.upstream.write(chunk)
             await connection.upstream.drain()
