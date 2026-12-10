@@ -16,6 +16,9 @@ import type { CopySignInsResult } from "./chromeBrowserSetupApi";
 
 const INVALID_SITE = "Enter a site like example.com, or paste its address.";
 
+/** A footer that stays at the bottom of a scrolling dialog body, over the content it covers. */
+export const PINNED_FOOTER_CLASS = "sticky bottom-0 -mx-1 mt-auto bg-popover px-1 pt-2";
+
 /** The title of what says why cookies weren't copied. */
 export function copyRefusalTitle(result: CopySignInsResult): string {
   if (result.status === "failed") return "Not every cookie was copied";
@@ -75,7 +78,7 @@ export function CopyFromChromeChoice({
           <LoaderCircleIcon aria-hidden className="size-4 animate-spin" />
           Looking for your Chrome on this host…
         </p>
-        <DialogFooter>
+        <DialogFooter className={PINNED_FOOTER_CLASS}>
           <Button type="button" variant="outline" onClick={onCancel}>
             Cancel
           </Button>
@@ -90,7 +93,7 @@ export function CopyFromChromeChoice({
           <p className="font-medium">{copyRefusalTitle(preview)}</p>
           <p className="text-muted-foreground text-xs">{copyRefusalText(preview)}</p>
         </div>
-        <DialogFooter>
+        <DialogFooter className={PINNED_FOOTER_CLASS}>
           <Button type="button" variant="outline" onClick={onCancel}>
             Cancel
           </Button>
@@ -274,7 +277,7 @@ function CopyForm({
           </p>
         </div>
       </div>
-      <DialogFooter>
+      <DialogFooter className={PINNED_FOOTER_CLASS}>
         <Button type="button" variant="outline" onClick={onCancel}>
           Cancel
         </Button>

@@ -1490,6 +1490,32 @@ describe("ChromeBrowserPane", () => {
     expect(within(dialog).getByRole("textbox", { name: "Start page" })).toBeInTheDocument();
   });
 
+  it("keeps the Add sign-ins title and buttons in view while its body scrolls", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const dialog = await openAddSignIns(user);
+    const copy = await within(dialog).findByRole("button", { name: "Copy from my Chrome" });
+
+    // jsdom has no layout, so this pins the structure a short window relies on: the dialog is
+    // capped to the viewport, the title sits outside the scrolling body, the buttons are pinned.
+    expect(dialog).toHaveClass("max-h-[85dvh]", "overflow-hidden");
+    const body = dialog.querySelector("[data-dialog-body]");
+    expect(body).toHaveClass("overflow-y-auto", "min-h-0");
+    const title = within(dialog).getByRole("heading", { name: "Add sign-ins" });
+    expect(body?.contains(title)).toBe(false);
+    expect(
+      body?.contains(screen.getByText("Every agent on this host can use these sign-ins.")),
+    ).toBe(true);
+    expect(copy.closest("[data-slot=dialog-footer]")).toHaveClass("sticky", "bottom-0");
+
+    await user.click(within(dialog).getAllByRole("radio")[1]);
+    const open = within(dialog).getByRole("button", { name: "Open sign-in window" });
+    expect(open.closest("[data-slot=dialog-footer]")).toHaveClass("sticky", "bottom-0");
+  });
+
   it("shows Add sign-ins… with only the copy on a host that can't open a window", async () => {
     vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_ONLY);
     vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
