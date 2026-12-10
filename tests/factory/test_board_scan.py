@@ -231,6 +231,53 @@ async def test_wait_generations_revalidate_labels_and_choose_one_recipient(
 
 
 @pytest.mark.asyncio
+async def test_damaged_wait_payload_does_not_poison_peers_or_the_next_page(scan_board, caplog):
+    # A real corrupt envelope must not pin a project's cursor ahead of healthy due waits.
+    board, clock = scan_board
+    project = board.project()
+    lead = board.lead(project)
+    role = board.role(project, "Engineer")
+    ordered = sorted(
+        [_ticket(board, project, role, stage_id="done") for _ in range(101)],
+        key=lambda ticket: ticket["id"],
+        reverse=True,
+    )
+    damaged, peer, oldest = ordered[0], ordered[1], ordered[-1]
+    until = datetime.fromtimestamp(clock(), UTC).isoformat() + " Inspect private logs"
+    for ticket in (damaged, peer, oldest):
+        tickets.update_ticket(
+            board.factory,
+            board.agent(project, role.active_session_id),
+            ticket["id"],
+            add_labels=[{"key": "waiting", "value": until}],
+        )
+    bad = board.comment(project, damaged["id"], "Private details", by=role.active_session_id)
+    with get_or_create_engine(board.db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == current_workspace_id(),
+                SqlProjectTicketEvent.project_id == project.id,
+                SqlProjectTicketEvent.ticket_id == damaged["id"],
+                SqlProjectTicketEvent.id == bad["id"],
+            )
+            .values(payload=sa.type_coerce(b"broken", sa.LargeBinary))
+        )
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(_reminders(board, project, peer)) == 1
+    metadata = board.factory.tickets.scan_ticket_activity(project.id, [damaged["id"]])
+    wake = next(event for event in metadata[damaged["id"]] if event.actor.agent_id == SYSTEM_ACTOR)
+    event = board.factory.tickets.notification_event(wake)
+    assert event is not None and ticket_store.notification_singleton_recipient(event) == lead
+    assert f"unreadable tickets={[damaged['number']]}" in caplog.text
+    assert "Private" not in caplog.text and "Inspect private logs" not in caplog.text
+    assert _reminders(board, project, oldest) == []
+    clock.now += 61
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(_reminders(board, project, oldest)) == 1
+
+
+@pytest.mark.asyncio
 async def test_finished_wait_cursor_rotates_without_adding_another_write_budget(scan_board):
     # A due wait beyond the finished page and ten attempts exposes two independent cursor skips.
     board, clock = scan_board

@@ -64,6 +64,8 @@ def parse_wait(ticket: Ticket) -> tuple[str, float, str] | None:
 
 def wait_origin(events: list[ScanEvent], raw: str) -> ScanEvent | None:
     """Identify a proven transition into this wait within the bounded activity window."""
+    if any(event.payload_unreadable for event in events):
+        return None
     known = False
     previous = None
     origin = None
@@ -196,6 +198,7 @@ class BoardScan:
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
             attempts = deferred = untriageable = unwritten_waits = 0
+            unreadable_tickets: list[int | None] = []
             active_attempted = router_loaded = False
             router_session = None
             resume_after = after
@@ -244,6 +247,8 @@ class BoardScan:
                     events = sorted(
                         activity.get(ticket.id, []), key=lambda event: event.position, reverse=True
                     )
+                    if any(event.payload_unreadable for event in events):
+                        unreadable_tickets.append(ticket.number)
                     wait = parse_wait(ticket)
                     if wait is not None:
                         if attempts >= 10:
@@ -383,16 +388,17 @@ class BoardScan:
             if attempts >= 10 and active_attempted:
                 after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
-            if after is not None or deferred or untriageable or unwritten_waits:
+            if after is not None or deferred or untriageable or unwritten_waits or unreadable_tickets:
                 _logger.warning(
                     "Board stall scan project %s deferred work: "
                     "more tickets=%s, system windows=%d, "
-                    "untriageable tickets=%d, unwritten waits=%d",
+                    "untriageable tickets=%d, unwritten waits=%d, unreadable tickets=%s",
                     project_id,
                     after is not None,
                     deferred,
                     untriageable,
                     unwritten_waits,
+                    unreadable_tickets,
                 )
 
     @staticmethod
