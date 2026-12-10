@@ -112,7 +112,7 @@ def test_failed_session_matches_headline_red_and_survives_reading(
         "Latest message is an error"
     )
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("mark-unread-conversation").click()
     page.mouse.move(0, 0)
     expect(link).to_contain_text("(unread)")

@@ -1,6 +1,6 @@
 """Browser e2e coverage for compact sidebar session-row layout.
 
-The sidebar keeps row actions absolutely positioned so hidden controls do not
+A wide sidebar keeps row actions absolutely positioned so hidden controls do not
 consume title width. A desktop hover reveals those controls and reserves space
 for them, while the session list scrolls behind a thin, always-reserved
 scrollbar gutter. This test checks the real browser geometry that jsdom cannot
@@ -84,6 +84,11 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     title = f"e2e-sidebar-row-layout-{uuid.uuid4().hex[:12]}-with-a-long-session-title"
     _set_title(base_url, session_id, title)
 
+    # This scenario measures the wide layout's inline controls and title reserve.
+    page.add_init_script(
+        'localStorage.setItem("omnigent:panel-size-preferences",'
+        " JSON.stringify({sidebarWidthPx: 400}));"
+    )
     page.goto(f"{base_url}/c/{session_id}")
 
     row = _row(page, session_id)

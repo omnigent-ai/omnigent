@@ -158,7 +158,7 @@ def test_sandbox_fork_enabled_and_switch_host_disabled(
     row = page.locator(f'li[data-sidebar-session-id="{session_id}"]')
     row.hover()
     if viewport_width >= 1181:
-        row.get_by_test_id("conversation-actions").click()
+        page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
         expect(page.get_by_test_id("fork-conversation")).to_be_enabled()
         _close_menu(page)
     row.locator(f'a[href="/c/{session_id}"]').click(button="right")
@@ -224,7 +224,7 @@ def test_arclet_session_forks_onto_connected_hosts_and_a_new_arclet(
 
     row = page.locator(f'li[data-sidebar-session-id="{session_id}"]')
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     expect(page.get_by_test_id("fork-conversation")).to_be_enabled()
     _close_menu(page)
     assistant.hover()

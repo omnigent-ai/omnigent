@@ -47,7 +47,9 @@ def test_right_click_opens_session_actions_menu(
 
     # The nested kebab remains a context-menu trigger rather than swallowing
     # the right click before it reaches the row.
-    row.get_by_test_id("conversation-actions").click(button="right")
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click(
+        button="right"
+    )
     expect(page.get_by_test_id("rename-conversation")).to_be_visible()
     expect(page).to_have_url(f"{base_url}/c/{session_id}")
     page.keyboard.press("Escape")
