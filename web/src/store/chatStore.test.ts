@@ -61,6 +61,7 @@ import {
   SESSION_HISTORY_PAGE_SIZE,
 } from "@/lib/sessionsApi";
 import { SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
+import { noteRateLimited, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import {
   clearClosedDuringLaunch,
   requestCloseDuringLaunch,
@@ -6927,6 +6928,33 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await vi.advanceTimersByTimeAsync(12000);
     expect(sinks.length).toBe(afterDone);
 
+    controller.abort();
+    await loop;
+  });
+
+  it("waits out an open rate-limit window before reopening after a healthy stream drops", async () => {
+    seedSession("conv_limited_drop", []);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({ conversationId: "conv_limited_drop", abortController: controller });
+    onTestFinished(resetRateLimitWindowForTests);
+
+    const loop = startStreamPump("conv_limited_drop", controller, setState, getState);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sinks).toHaveLength(1);
+
+    // Another request is refused with Retry-After: 10, then the healthy stream drops.
+    noteRateLimited(10_000);
+    sinks[0]!.error();
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(sinks).toHaveLength(1);
+    // The wait is the window's remainder plus up to 25% jitter.
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(sinks).toHaveLength(2);
+
+    sinks[1]!.push("data: [DONE]\n\n");
+    sinks[1]!.close();
+    await vi.advanceTimersByTimeAsync(20);
     controller.abort();
     await loop;
   });
