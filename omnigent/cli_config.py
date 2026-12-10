@@ -3991,7 +3991,7 @@ def _run_configure_harnesses_interactive() -> None:
     the level-1 harness overview. Every harness is shown on a single compact
     row — the harness name on the left, then an aligned ``✓``/``✗`` status
     column (the configured credential, or "Not installed" / "Not configured")
-    — in priority order: Genie, Claude, Codex, Cursor, OpenCode,
+    — in priority order: Claude, Codex, Genie, Cursor, OpenCode,
     Hermes, Pi, then Antigravity, Qwen Code, Goose, Copilot, Kiro, Kimi Code.
     The actionable hint (install command / next step) renders only for the
     highlighted row, as the selector's description line, so the overview stays
@@ -4193,8 +4193,10 @@ def _run_configure_harnesses_interactive() -> None:
         from omnigent.onboarding.opencode_auth import opencode_auth_summary
 
         rows: list[tuple[str, str, str, str, str]] = []
-        # Genie Code CLI leads the list. It signs in through its own onboarding,
-        # so the row reports the binary and whether that onboarding has run.
+        rows.append(_family_row(ANTHROPIC_FAMILY))
+        rows.append(_family_row(OPENAI_FAMILY))
+        # Genie Code CLI follows Claude and Codex. It signs in through its own
+        # onboarding, so the row reports the binary and whether that onboarding has run.
         if not harness_cli_installed(GENIE_KEY):
             rows.append(
                 (
@@ -4211,8 +4213,6 @@ def _run_configure_harnesses_interactive() -> None:
             rows.append((_GENIE, "Genie", genie_label, "ready", ""))
         else:
             rows.append((_GENIE, "Genie", "Not signed in", "warn", _GENIE_SIGN_IN_HINT))
-        rows.append(_family_row(ANTHROPIC_FAMILY))
-        rows.append(_family_row(OPENAI_FAMILY))
 
         # Cursor setup covers both surfaces, but readiness prioritizes the CLI
         # used by the built-in web agent. An SDK key never hides a CLI problem.
