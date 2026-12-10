@@ -1,5 +1,6 @@
 // Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
 import { useState } from "react";
+import { toast } from "sonner";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { chooseSummaryWindow } from "@/test/summaryWindow";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -5126,6 +5127,67 @@ describe("Factory Lead panel", () => {
     await screen.findByRole("complementary", { name: "Lead chat" });
     expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-current");
     expect(lead).toHaveFocus();
+  });
+
+  it("explains when the current Lead session cannot be refreshed", async () => {
+    let reads = 0;
+    const roster = serveRoster();
+    const error = vi.spyOn(toast, "error");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        const reply = roster(method, path);
+        if (!reply) return undefined;
+        reads += 1;
+        return reads === 1 ? reply : [503, { detail: "Temporarily unavailable" }];
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledExactlyOnceWith("Couldn’t open Lead chat. Try again."),
+    );
+    expect(screen.getByRole("button", { name: "Lead" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
+  });
+
+  it("explains when the Lead no longer has an active session", async () => {
+    let reads = 0;
+    const roster = serveRoster();
+    const info = vi.spyOn(toast, "info");
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        const reply = roster(method, path);
+        if (!reply) return undefined;
+        reads += 1;
+        if (reads === 1) return reply;
+        const [status, page] = reply;
+        return [
+          status,
+          {
+            ...(page as Record<string, unknown>),
+            data: [
+              {
+                ...((page as { data: Record<string, unknown>[] }).data[0] ?? {}),
+                active_session_id: null,
+              },
+            ],
+          },
+        ];
+      },
+    });
+    renderHome(true);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+
+    await waitFor(() => expect(info).toHaveBeenCalledExactlyOnceWith("Lead has no session"));
+    expect(screen.queryByRole("button", { name: "Lead" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
   });
 
   it("restores the Lead panel from the URL and fills a phone while hiding the board", async () => {

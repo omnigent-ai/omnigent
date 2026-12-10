@@ -1,10 +1,12 @@
 import { useEffect, useRef } from "react";
+import { toast } from "sonner";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
   projectLeadPanelSearch,
+  leadPanelSurfaceChanged,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
@@ -72,21 +74,27 @@ export function ProjectLeadButton({
             }
             if (opening.current) return;
             opening.current = true;
-            const initialSearch = search.toString();
+            const initialSearch = new URLSearchParams(search);
             try {
               const result = await identities.refetch();
               const current = latest.current;
               if (
-                result.isError ||
                 !mounted.current ||
                 current.projectId !== projectId ||
-                current.search.toString() !== initialSearch
+                leadPanelSurfaceChanged(initialSearch, current.search)
               )
                 return;
+              if (result.isError) {
+                toast.error(`Couldn’t open ${name} chat. Try again.`);
+                return;
+              }
               const nextSessionId = result.data?.data.find(
                 (identity) => identity.is_lead,
               )?.active_session_id;
-              if (!nextSessionId) return;
+              if (!nextSessionId) {
+                toast.info(`${name} has no session`);
+                return;
+              }
               onOpen?.();
               void navigate({
                 search: `?${projectLeadPanelSearch(current.search, nextSessionId)}`,
