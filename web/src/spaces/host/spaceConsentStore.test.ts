@@ -123,7 +123,10 @@ describe("space consent store", () => {
   });
 
   it("stops using an Allow in this tab when storage refuses any change, until allowed again", () => {
-    rememberSpaceConsent(SCOPE);
+    const first = scope({ kind: "tickets", projectId: "project-1" });
+    const second = scope({ kind: "tickets", projectId: "project-2" });
+    rememberSpaceConsent(first);
+    rememberSpaceConsent(second);
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("blocked");
     });
@@ -131,14 +134,22 @@ describe("space consent store", () => {
       throw new Error("blocked");
     });
 
-    expect(forgetSpaceConsentEverywhere("sessions", SCOPE.viewerId, SCOPE.spaceId)).toBe(false);
-    expect(isSpaceConsentRemembered(SCOPE)).toBe(false);
-    expect(hasRememberedSpaceConsent("sessions", SCOPE.viewerId, SCOPE.spaceId)).toBe(false);
+    expect(forgetSpaceConsentEverywhere("tickets", SCOPE.viewerId, SCOPE.spaceId)).toBe(false);
+    expect(isSpaceConsentRemembered(first)).toBe(false);
+    expect(isSpaceConsentRemembered(second)).toBe(false);
+    expect(hasRememberedSpaceConsent("tickets", SCOPE.viewerId, SCOPE.spaceId)).toBe(false);
 
+    // Allowing one project again while storage still refuses brings back neither.
+    rememberSpaceConsent(first);
+    expect(isSpaceConsentRemembered(first)).toBe(false);
+    expect(isSpaceConsentRemembered(second)).toBe(false);
+
+    // Once storage works, only the project allowed again is remembered.
     setItem.mockRestore();
     removeItem.mockRestore();
-    rememberSpaceConsent(SCOPE);
-    expect(isSpaceConsentRemembered(SCOPE)).toBe(true);
+    rememberSpaceConsent(first);
+    expect(isSpaceConsentRemembered(first)).toBe(true);
+    expect(isSpaceConsentRemembered(second)).toBe(false);
   });
 
   it("treats a throwing localStorage as not remembered and never throws", () => {
