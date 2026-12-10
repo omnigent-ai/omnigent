@@ -173,7 +173,7 @@ def list_cli_profile_hosts(*, skip_validate: bool = False) -> dict[str, str] | N
 
 def _existing_profile_hosts() -> dict[str, str]:
     """
-    Return ``{profile_name: host}`` from ``~/.databrickscfg``, or ``{}``.
+    Return ``{profile_name: host}`` from the CLI's profile list, or ``{}``.
 
     Returns ``{}`` on any failure so callers can treat "no CLI" / "no config" /
     "bad config" identically.
