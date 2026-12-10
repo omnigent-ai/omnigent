@@ -1124,9 +1124,23 @@ interface TitleSnapshot {
 /**
  * Per session, the title before its oldest rename still pending, and how many are pending. A
  * rename that replaced one refused with 429 rolls back past it to this title, since the one it
- * replaced never reached the server. A rename that lands moves it to the server's title.
+ * replaced never reached the server. A rename that lands moves it to the server's title, unless
+ * a newer rename already landed (`confirmedSeq`, from the order renames were made).
  */
-const renameBaselines = new Map<string, { previous: TitleSnapshot; pending: number }>();
+const renameBaselines = new Map<
+  string,
+  { previous: TitleSnapshot; pending: number; confirmedSeq: number }
+>();
+let renameSeq = 0;
+
+/** Record that rename *seq* landed with *title*; false when a newer one already had. */
+function confirmRename(id: string, seq: number, title: string | null): boolean {
+  const chain = renameBaselines.get(id);
+  if (chain === undefined || seq <= chain.confirmedSeq) return false;
+  chain.previous = { list: title, session: title, backfill: title };
+  chain.confirmedSeq = seq;
+  return true;
+}
 
 export function useRenameConversation() {
   const queryClient = useQueryClient();
@@ -1176,24 +1190,31 @@ export function useRenameConversation() {
       renameBaselines.set(id, {
         previous: chain?.previous ?? previous,
         pending: (chain?.pending ?? 0) + 1,
+        confirmedSeq: chain?.confirmedSeq ?? 0,
       });
       overlayTitle(id, title);
-      return previous;
+      renameSeq += 1;
+      return { snapshot: previous, seq: renameSeq };
     },
-    onError: (err, { id, title }, snapshot) => {
+    onError: (err, { id, title }, context) => {
       // Superseded by a newer rename, which has painted its title and reports for itself. If
-      // this one landed anyway, the server holds its title, so that's what to roll back to.
+      // this one landed anyway, the server holds its title, so that's what to roll back to,
+      // and what to show if the newer ones have all failed already.
       if (isSupersededWrite(err)) {
-        const chain = renameBaselines.get(id);
-        if (chain && supersededWriteLanded(err)) {
-          chain.previous = { list: title, session: title, backfill: title };
+        if (
+          context &&
+          supersededWriteLanded(err) &&
+          confirmRename(id, context.seq, title) &&
+          renameBaselines.get(id)?.pending === 1
+        ) {
+          overlayTitle(id, title);
         }
         return;
       }
       // Restore the first title we managed to snapshot, from before any rename this one
       // replaced. A snapshotted null (previously-untitled row) is a real value to restore;
       // only skip when we never captured a title at all (all sources undefined).
-      const previous = renameBaselines.get(id)?.previous ?? snapshot;
+      const previous = renameBaselines.get(id)?.previous ?? context?.snapshot;
       const restored =
         previous?.list !== undefined
           ? previous.list
@@ -1207,7 +1228,7 @@ export function useRenameConversation() {
       // and carry the server's reason so the user knows what to change.
       showToast(renameFailedToast(title, err), { duration: 0 });
     },
-    onSuccess: (updated) => {
+    onSuccess: (updated, _variables, context) => {
       // The PATCH bumps server `updated_at`, which the unseen tracker
       // would otherwise read as new messages even though the user
       // initiated this themselves. Anchor the seen-baseline to the
@@ -1215,10 +1236,7 @@ export function useRenameConversation() {
       markConversationSeen(updated.id, updated.updated_at);
       // Reconcile with the server-confirmed title + authoritative updated_at.
       overlayTitle(updated.id, updated.title, updated.updated_at);
-      const chain = renameBaselines.get(updated.id);
-      if (chain) {
-        chain.previous = { list: updated.title, session: updated.title, backfill: updated.title };
-      }
+      if (context) confirmRename(updated.id, context.seq, updated.title);
     },
     onSettled: (_data, _error, { id }) => {
       const chain = renameBaselines.get(id);
