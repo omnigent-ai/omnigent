@@ -1322,6 +1322,74 @@ def test_git_list_changed_files_shows_workspace_side_of_cross_boundary_renames(
     assert records == {"arrived.py": ("created", 3, 0), "leaving.py": ("deleted", 0, 2)}, records
 
 
+@pytest.mark.parametrize("new_directories", [0, 2], ids=["renames-only", "over-the-cap"])
+def test_git_list_changed_files_shows_visible_side_of_renames_across_skip_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_directories: int
+) -> None:
+    """A staged rename into or out of a root skip dir shows as the visible side's delete or add.
+
+    The skip-dir excludes keep git from pairing the two sides, so a file moved
+    into ``node_modules/`` is ``deleted`` and one moved out is ``created``, each
+    with its full line count, whichever listing path runs.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    (tmp_path / "visible.txt").write_text("a\nb\n")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "hidden.txt").write_text("x\ny\nz\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
+    )
+    for src, dst in (
+        ("visible.txt", "node_modules/moved-in.txt"),
+        ("node_modules/hidden.txt", "moved-out.txt"),
+    ):
+        subprocess.run(["git", "mv", src, dst], cwd=tmp_path, check=True, capture_output=True)
+    expected = {"visible.txt": ("deleted", 0, 2), "moved-out.txt": ("created", 3, 0)}
+    for index in range(new_directories):
+        (tmp_path / f"fresh-{index}").mkdir()
+        (tmp_path / f"fresh-{index}" / "new.txt").write_text("new\n")
+        expected[f"fresh-{index}/new.txt"] = ("created", None, None)
+    monkeypatch.setattr(
+        filesystem_registry_mod, "_MAX_EXPANDED_UNTRACKED_DIRECTORIES", 1, raising=False
+    )
+
+    reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    records = {
+        r["path"]: (r["status"], r["lines_added"], r["lines_removed"])
+        for r in reg.list_changed_files("any-conv", limit=100)
+    }
+
+    assert records == expected, records
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [("timeout", "git ls-files timed out"), ("exit", "git ls-files exited 1")],
+)
+def test_git_list_changed_files_raises_when_the_directory_listing_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, message: str
+) -> None:
+    """A failed listing of new directories raises, naming the subcommand that failed."""
+    _mixed_change_repo(tmp_path)
+    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    run_git = registry._run_git
+
+    def failing_listing(argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        if argv[1] != "ls-files":
+            return run_git(argv)
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=5)
+        return subprocess.CompletedProcess(args=argv, returncode=1, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(registry, "_run_git", failing_listing)
+    with pytest.raises(GitStatusUnavailable, match=message):
+        registry.list_changed_files("any-conv", limit=100)
+
+
 def test_untracked_cache_enable_helper_sets_repo_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
