@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import operator
 import re
 import secrets
 import time
@@ -899,6 +900,7 @@ _LIST_ROW_FIELDS: tuple[str, ...] = tuple(
     for field in dataclasses.fields(Conversation)
     if field.name not in LIST_OMITTED_FIELDS and field.name != "labels"
 )
+_list_row_values = operator.attrgetter(*_LIST_ROW_FIELDS)
 
 
 def _list_read_ids(
@@ -4175,8 +4177,9 @@ def register_core_routes(
         child_ids = rows.child_ids_by_parent.get(conv.id, [])
         pending_counts, pending_revisions = pending
         return (
-            tuple(getattr(conv, name) for name in _LIST_ROW_FIELDS),
-            tuple(sorted(conv.labels.items())),
+            _list_row_values(conv),
+            # A copy: the builder decorates the item's labels, not these.
+            dict(conv.labels),
             tuple(rows.perms_by_conv.get(conv.id, [])),
             rows.user_is_admin,
             rows.project_levels.get(conv.id),
