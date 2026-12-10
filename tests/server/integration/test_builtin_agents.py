@@ -12,6 +12,7 @@ wiring and response envelope.
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from tests.server.helpers import build_agent_bundle
+from tests.server.helpers import build_agent_bundle, record_calling_threads
 
 pytestmark = pytest.mark.asyncio
 
@@ -433,3 +434,18 @@ async def test_catalog_description_prefers_stored_row_over_spec(
     # Stored value present → it wins; the differing spec description
     # proves the route didn't blindly overwrite with the bundle's.
     assert entry["description"] == "Curated catalog label."
+
+
+async def test_list_builtin_agents_reads_the_store_off_the_event_loop(
+    agent_store: SqlAlchemyAgentStore,
+    agents_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``GET /v1/agents`` lists the store in a worker thread, not on the event loop."""
+    calling_threads = record_calling_threads(monkeypatch, agent_store, "list")
+
+    resp = await agents_client.get("/v1/agents")
+
+    assert resp.status_code == 200, resp.text
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads

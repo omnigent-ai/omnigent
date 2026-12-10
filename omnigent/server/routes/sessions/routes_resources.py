@@ -279,6 +279,120 @@ def _attachment_upload_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
+def _load_copy_sources(
+    file_store: FileStore,
+    artifact_store: ArtifactStore,
+    source_session_id: str,
+    file_ids: Sequence[str],
+    max_total_bytes: int,
+) -> list[StoredFile]:
+    """
+    Resolve a copy request's source files without reading any blob.
+
+    Only metadata and blob-existence probes run here, so an over-limit request
+    is rejected before a single blob is buffered.
+
+    :param file_store: Store holding the source file rows.
+    :param artifact_store: Store probed for each source blob.
+    :param source_session_id: Session that must own every source file.
+    :param file_ids: Source file identifiers to copy.
+    :param max_total_bytes: Limit on the summed ``StoredFile.bytes``.
+    :returns: The source rows, in request order.
+    :raises OmnigentError: ``NOT_FOUND`` for a missing source file, or
+        ``INVALID_INPUT`` when the summed size exceeds ``max_total_bytes``.
+    """
+    sources: list[StoredFile] = []
+    total_bytes = 0
+    for file_id in file_ids:
+        stored = file_store.get(file_id, session_id=source_session_id)
+        # The source row may itself share a blob (blob_key != id), so probe
+        # existence under the effective blob key, not the row id.
+        if stored is None or not artifact_store.exists(stored.blob_key or stored.id):
+            raise OmnigentError(
+                f"File '{file_id}' not found in source session",
+                code=ErrorCode.NOT_FOUND,
+            )
+        total_bytes += stored.bytes
+        if total_bytes > max_total_bytes:
+            raise OmnigentError(
+                f"Cannot copy files: total size exceeds limit of {max_total_bytes} bytes",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        sources.append(stored)
+    return sources
+
+
+def _copy_file_blobs(
+    file_store: FileStore,
+    artifact_store: ArtifactStore,
+    session_id: str,
+    sources: Sequence[StoredFile],
+) -> tuple[dict[str, CopiedFile], list[StoredFile]]:
+    """
+    Re-store each source file as a new row owned by ``session_id``.
+
+    Files are copied one at a time (read → create → put) so peak memory is a
+    single blob. If any step fails, the rows and blobs already created are
+    rolled back before the error is raised.
+
+    :param file_store: Store that receives the new file rows.
+    :param artifact_store: Store that holds and receives the blobs.
+    :param session_id: Destination session that owns the copies.
+    :param sources: Validated source files, from :func:`_load_copy_sources`.
+    :returns: ``({source_file_id: CopiedFile}, copied_rows)``.
+    :raises OmnigentError: ``INTERNAL_ERROR`` after rollback when a copy step fails.
+    """
+    mapping: dict[str, CopiedFile] = {}
+    created: list[str] = []
+    copied: list[StoredFile] = []
+    try:
+        for stored in sources:
+            content = artifact_store.get(stored.blob_key or stored.id)
+            new = file_store.create(
+                session_id=session_id,
+                filename=stored.filename,
+                bytes=stored.bytes,
+                content_type=stored.content_type,
+                # Preserve transform metadata on copies.
+                source_metadata=stored.source_metadata,
+            )
+            created.append(new.id)
+            artifact_store.put(new.id, content)
+            # Carry the preserved filename + content_type back so the
+            # caller can attach the copy without a follow-up metadata GET.
+            mapping[stored.id] = CopiedFile(
+                new_id=new.id,
+                filename=new.filename,
+                content_type=new.content_type,
+            )
+            copied.append(new)
+    except Exception as exc:
+        for new_id in created:
+            try:
+                file_store.delete(new_id, session_id=session_id)
+            except Exception:
+                _logger.warning(
+                    "Failed to delete copied file row during rollback: session=%s file_id=%s",
+                    session_id,
+                    new_id,
+                    exc_info=True,
+                )
+            try:
+                artifact_store.delete(new_id)
+            except Exception:
+                _logger.warning(
+                    "Failed to delete copied file blob during rollback: session=%s file_id=%s",
+                    session_id,
+                    new_id,
+                    exc_info=True,
+                )
+        raise OmnigentError(
+            "Failed to copy files into destination session",
+            code=ErrorCode.INTERNAL_ERROR,
+        ) from exc
+    return mapping, copied
+
+
 def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachmentPolicy) -> str:
     """Explain a refused upload in terms of the types this server accepts."""
     from omnigent.inner.native_attachments import DEFAULT_FILESYSTEM_ATTACHMENT_POLICY
@@ -2224,7 +2338,8 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        page = file_store.list(
+        page = await asyncio.to_thread(
+            file_store.list,
             session_id=session_id,
             limit=limit,
             after=after,
@@ -2489,7 +2604,7 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        stored = file_store.get(file_id, session_id=session_id)
+        stored = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
         if stored is None:
             raise OmnigentError(
                 "File not found",
@@ -2699,24 +2814,14 @@ def register_resources_routes(
                 "file_ids must not contain duplicates",
                 code=ErrorCode.INVALID_INPUT,
             )
-        sources: list[StoredFile] = []
-        total_bytes = 0
-        for file_id in body.file_ids:
-            stored = file_store.get(file_id, session_id=body.source_session_id)
-            # The source row may itself share a blob (blob_key != id), so probe
-            # existence under the effective blob key, not the row id.
-            if stored is None or not artifact_store.exists(stored.blob_key or stored.id):
-                raise OmnigentError(
-                    f"File '{file_id}' not found in source session",
-                    code=ErrorCode.NOT_FOUND,
-                )
-            total_bytes += stored.bytes
-            if total_bytes > max_total_bytes:
-                raise OmnigentError(
-                    f"Cannot copy files: total size exceeds limit of {max_total_bytes} bytes",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            sources.append(stored)
+        sources = await asyncio.to_thread(
+            _load_copy_sources,
+            file_store,
+            artifact_store,
+            body.source_session_id,
+            body.file_ids,
+            max_total_bytes,
+        )
 
         # Files requiring filesystem tools entering a session pass the same checks as an upload,
         # held under the same lock, so a copy can't skip the harness or quotas.
@@ -2743,7 +2848,8 @@ def register_resources_routes(
         )
         async with attachment_lock:
             if filesystem_sources:
-                _enforce_filesystem_attachment_policy(
+                await to_thread_joined(
+                    _enforce_filesystem_attachment_policy,
                     [stored.filename or "" for stored in filesystem_sources],
                     session_id=session_id,
                     file_store=file_store,
@@ -2752,54 +2858,9 @@ def register_resources_routes(
             # Commit the copies one file at a time (read → create → put) so peak
             # memory is a single blob, not the whole batch. If any step fails
             # mid-batch, roll back the rows/blobs already created.
-            mapping: dict[str, CopiedFile] = {}
-            created: list[str] = []
-            copied: list[StoredFile] = []
-            try:
-                for stored in sources:
-                    content = artifact_store.get(stored.blob_key or stored.id)
-                    new = file_store.create(
-                        session_id=session_id,
-                        filename=stored.filename,
-                        bytes=stored.bytes,
-                        content_type=stored.content_type,
-                        # Preserve transform metadata on copies.
-                        source_metadata=stored.source_metadata,
-                    )
-                    created.append(new.id)
-                    artifact_store.put(new.id, content)
-                    # Carry the preserved filename + content_type back so the
-                    # caller can attach the copy without a follow-up metadata GET.
-                    mapping[stored.id] = CopiedFile(
-                        new_id=new.id,
-                        filename=new.filename,
-                        content_type=new.content_type,
-                    )
-                    copied.append(new)
-            except Exception as exc:
-                for new_id in created:
-                    try:
-                        file_store.delete(new_id, session_id=session_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete copied file row during rollback: session=%s file_id=%s",
-                            session_id,
-                            new_id,
-                            exc_info=True,
-                        )
-                    try:
-                        artifact_store.delete(new_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete copied file blob during rollback: session=%s file_id=%s",
-                            session_id,
-                            new_id,
-                            exc_info=True,
-                        )
-                raise OmnigentError(
-                    "Failed to copy files into destination session",
-                    code=ErrorCode.INTERNAL_ERROR,
-                ) from exc
+            mapping, copied = await to_thread_joined(
+                _copy_file_blobs, file_store, artifact_store, session_id, sources
+            )
 
         # Resource events fire only after every write lands. Publishing them
         # inside the copy loop would emit (and persist as transcript items)

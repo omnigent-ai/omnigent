@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import httpx
@@ -19,6 +20,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.helpers import record_calling_threads
 
 pytestmark = pytest.mark.asyncio
 
@@ -381,6 +383,28 @@ async def test_me_is_admin_honors_admin_list_before_db_promotion(
     # matching what /auth/users would authorize for the same caller.
     assert resp.status_code == 200
     assert resp.json() == {"user_id": "alice@example.com", "is_admin": True}
+
+
+async def test_me_reads_the_permission_store_off_the_event_loop(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/v1/me`` checks the DB admin flag in a worker thread, not on the event loop."""
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.ensure_user("alice@example.com")
+    app = _header_app(db_uri, tmp_path, monkeypatch, perm_store)
+    calling_threads = record_calling_threads(monkeypatch, perm_store, "is_admin")
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/v1/me", headers={"X-Forwarded-Email": "alice@example.com"})
+
+    assert resp.status_code == 200
+    assert resp.json() == {"user_id": "alice@example.com", "is_admin": True}
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
 
 def _header_app(

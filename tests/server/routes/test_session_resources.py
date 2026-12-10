@@ -61,6 +61,7 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server.helpers import record_calling_threads
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -13004,3 +13005,68 @@ async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
     assert resp.status_code == status, resp.text
     # A caller who can't close the terminal never reaches the runner.
     assert bool(runner.calls) == (status == 200)
+
+
+@pytest.mark.asyncio
+async def test_list_session_files_reads_the_store_off_the_event_loop(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The file listing reads the store in a worker thread, not on the event loop."""
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    await _upload_file(file_client, session_id, "listed.txt", b"listed")
+    calling_threads = record_calling_threads(monkeypatch, file_store, "list")
+
+    resp = await file_client.get(f"/v1/sessions/{session_id}/resources/files")
+
+    assert resp.status_code == 200, resp.text
+    assert len(resp.json()["data"]) == 1
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
+
+
+@pytest.mark.asyncio
+async def test_get_session_file_reads_the_store_off_the_event_loop(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The file metadata read runs in a worker thread, not on the event loop."""
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    file_id = await _upload_file(file_client, session_id, "meta.txt", b"meta")
+    calling_threads = record_calling_threads(monkeypatch, file_store, "get")
+
+    resp = await file_client.get(f"/v1/sessions/{session_id}/resources/files/{file_id}")
+
+    assert resp.status_code == 200, resp.text
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
+
+
+@pytest.mark.asyncio
+async def test_copy_files_runs_store_and_blob_io_off_the_event_loop(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Copying files does its store and blob I/O in worker threads, not on the event loop."""
+    parent_file = await _upload_file(
+        file_client, "b460374fc8e697b296708f52dc9d8179", "copy.txt", b"copy bytes"
+    )
+    file_store_threads = record_calling_threads(monkeypatch, file_store, "get", "create")
+    artifact_store_threads = record_calling_threads(
+        monkeypatch, artifact_store, "exists", "get", "put"
+    )
+
+    resp = await file_client.post(
+        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
+    )
+
+    assert resp.status_code == 200, resp.text
+    loop_thread = threading.get_ident()
+    for calling_threads in (file_store_threads, artifact_store_threads):
+        assert calling_threads
+        assert loop_thread not in calling_threads
