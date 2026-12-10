@@ -238,8 +238,20 @@ def configure_host_git(server_url: str, host_id: str) -> None:
     _apply_host_git(server_url, host_id, token, _fetch(server_url, host_id, token))
 
 
+# Per (server, host id), for this process: the non-default GitHub host the
+# server named, and the host the broker helper is currently installed under.
+_discovered_hosts: dict[tuple[str, str], str] = {}
+_broker_hosts: dict[tuple[str, str], str] = {}
+
+
 def _apply_host_git(server_url: str, host_id: str, token: str, data: dict | None) -> None:
     """Apply one broker response (``None`` when inconclusive) to the global git config."""
+    key = (server_url, host_id)
+    stale = _broker_hosts.pop(key, None)
+    if stale is not None and stale != _payload_host(data):
+        # An inconclusive probe scoped the broker to another host: give that
+        # host its ambient helper chain back.
+        _git_config("--unset-all", _helper_key(stale))
     if data is not None and not data.get("connected"):
         # Confirmed not linked: actively clear any broker helper a prior
         # (inconclusive) clone probe installed. Just returning would leave that
@@ -249,6 +261,7 @@ def _apply_host_git(server_url: str, host_id: str, token: str, data: dict | None
         _git_config("--unset-all", _helper_key(_payload_host(data)))
         return
     _install_broker_helper(server_url, host_id, token, _payload_host(data))
+    _broker_hosts[key] = _payload_host(data)
     owner = str((data or {}).get("owner") or "")
     if data and data.get("connected") and "@" in owner:
         _git_config("user.email", owner)
@@ -347,8 +360,26 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return False
-    data = _fetch(server_url, host_id, token)
-    return _apply_host_gh(_with_secret(server_url, host_id, token, data))
+    data = _fetch_secret(server_url, host_id, token)
+    _rescope_host_git(server_url, host_id, token, data)
+    return _apply_host_gh(data)
+
+
+def _fetch_secret(server_url: str, host_id: str, token: str) -> dict | None:
+    """Fetch the broker response with its secret, naming the host once it is known.
+
+    A GitHub Enterprise Server's host is discovered once per process, so a
+    steady-state refresh is one request. A server that answers for another host
+    is rediscovered, and a secret is never taken from a mismatched answer.
+    """
+    key = (server_url, host_id)
+    github_host = _discovered_hosts.get(key)
+    if github_host is not None:
+        data = _fetch(server_url, host_id, token, github_host)
+        if data is None or _payload_host(data) == github_host:
+            return data
+        del _discovered_hosts[key]
+    return _with_secret(server_url, host_id, token, _fetch(server_url, host_id, token))
 
 
 def _with_secret(server_url: str, host_id: str, token: str, data: dict | None) -> dict | None:
@@ -360,7 +391,23 @@ def _with_secret(server_url: str, host_id: str, token: str, data: dict | None) -
     github_host = _payload_host(data)
     if not data or not data.get("connected") or data.get("token") or github_host == DEFAULT_HOST:
         return data
-    return _fetch(server_url, host_id, token, github_host)
+    _discovered_hosts[(server_url, host_id)] = github_host
+    named = _fetch(server_url, host_id, token, github_host)
+    if named is not None and _payload_host(named) != github_host:
+        del _discovered_hosts[(server_url, host_id)]
+        return None
+    return named
+
+
+def _rescope_host_git(server_url: str, host_id: str, token: str, data: dict | None) -> None:
+    """Redo git setup when the broker now answers for another host than it is scoped to.
+
+    Startup scopes the helper to github.com when its probe is inconclusive; the
+    first conclusive refresh on a GitHub Enterprise Server moves it there.
+    """
+    scoped = _broker_hosts.get((server_url, host_id))
+    if data is not None and scoped is not None and scoped != _payload_host(data):
+        _apply_host_git(server_url, host_id, token, data)
 
 
 def _apply_host_gh(data: dict | None) -> bool:

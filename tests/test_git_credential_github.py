@@ -20,6 +20,9 @@ def _force_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     # The broker host integrations are sandbox-only; default every test to the
     # in-sandbox path. The not-in-sandbox no-op test clears IS_SANDBOX explicitly.
     monkeypatch.setenv("IS_SANDBOX", "1")
+    # What the process learned about the server's GitHub host is per test.
+    monkeypatch.setattr(h, "_discovered_hosts", {})
+    monkeypatch.setattr(h, "_broker_hosts", {})
 
 
 def test_get_prints_credentials_for_github(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -626,23 +629,97 @@ def test_configure_host_git_clears_enterprise_broker_when_unlinked(
     assert calls == [["git", "config", "--global", "--unset-all", key]]
 
 
+def _enterprise_broker(
+    monkeypatch: pytest.MonkeyPatch, *, host: str = "ghe.example.com"
+) -> list[str | None]:
+    """Answer broker requests the way a GitHub Enterprise Server deployment does.
+
+    :returns: The ``credential_host`` each request named, in order.
+    """
+    named: list[str | None] = []
+
+    def get(url: str, *, params: dict | None = None, **_kwargs: object) -> httpx.Response:
+        asked = (params or {}).get("credential_host")
+        named.append(asked)
+        body = {"connected": True, "owner": "a@example.com", "login": "octo", "host": host}
+        if asked == host:
+            body["token"] = "gho_user"
+        return httpx.Response(200, json=body)
+
+    monkeypatch.setattr(h.httpx, "get", get)
+    return named
+
+
 def test_configure_host_gh_asks_an_enterprise_server_again_by_name(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     # The hostless probe learns the host but gets no secret; gh needs the secret.
     monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
     monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
-    asked: list[str | None] = []
-
-    def fetch(_server: str, _host_id: str, _token: str, github_host: str | None = None) -> dict:
-        asked.append(github_host)
-        described = {"connected": True, "login": "octo", "host": "ghe.example.com"}
-        return (
-            {**described, "token": "gho_user"} if github_host == "ghe.example.com" else described
-        )
-
-    monkeypatch.setattr(h, "_fetch", fetch)
+    named = _enterprise_broker(monkeypatch)
     assert h.configure_host_gh("http://srv", "host1") is True
-    assert asked == [None, "ghe.example.com"]
+    assert named == [None, "ghe.example.com"]
     written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
     assert written["ghe.example.com"]["oauth_token"] == "gho_user"
+
+    # The host is discovered once: each later refresh is a single request.
+    named.clear()
+    assert h.configure_host_gh("http://srv", "host1") is True
+    assert h.configure_host_gh("http://srv", "host1") is True
+    assert named == ["ghe.example.com", "ghe.example.com"]
+
+
+def test_a_server_that_moves_host_is_rediscovered_and_never_vended_across(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
+    _enterprise_broker(monkeypatch)
+    assert h.configure_host_gh("http://srv", "host1") is True
+
+    named = _enterprise_broker(monkeypatch, host="ghe2.example.com")
+    assert h.configure_host_gh("http://srv", "host1") is True
+    # Named the remembered host, got an answer for another, then rediscovered.
+    assert named == ["ghe.example.com", None, "ghe2.example.com"]
+    written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
+    assert written["ghe2.example.com"]["oauth_token"] == "gho_user"
+
+
+def test_refresh_moves_git_to_the_enterprise_host_after_a_failed_startup_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
+
+    def unreachable(*_args: object, **_kwargs: object) -> httpx.Response:
+        raise httpx.ConnectError("broker down")
+
+    # Startup cannot learn the host, so the broker fails closed on github.com.
+    monkeypatch.setattr(h.httpx, "get", unreachable)
+    h.configure_host_git("http://srv", "host1")
+    public = "credential.https://github.com.helper"
+    assert [c[3:5] for c in calls] == [["--replace-all", public], ["--add", public]]
+
+    calls.clear()
+    _enterprise_broker(monkeypatch)
+    assert h.configure_host_gh("http://srv", "host1") is True
+    enterprise = "credential.https://ghe.example.com.helper"
+    helper = (
+        "!python3 -m omnigent.git_credential_github --server http://srv --host-id host1 "
+        "--host-token launch-tok --github-host ghe.example.com"
+    )
+    assert calls == [
+        # github.com gets its ambient helper chain back.
+        ["git", "config", "--global", "--unset-all", public],
+        ["git", "config", "--global", "--replace-all", enterprise, ""],
+        ["git", "config", "--global", "--add", enterprise, helper],
+        ["git", "config", "--global", "user.email", "a@example.com"],
+        ["git", "config", "--global", "user.name", "octo"],
+    ]
+
+    # Settled: a later refresh leaves git alone.
+    calls.clear()
+    assert h.configure_host_gh("http://srv", "host1") is True
+    assert calls == []
