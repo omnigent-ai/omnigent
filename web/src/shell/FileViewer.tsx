@@ -1085,17 +1085,9 @@ function FileViewerBody({
       pdfTextPages,
     ],
   );
-  const cleanSelectionRef = useRef<{
-    source: ActiveSelection | null;
-    selection: ActiveSelection | null;
-  }>({ source: activeSelection, selection: null });
   const viewerSelection = useMemo(() => {
     if (!projectDocument || !activeSelection) return activeSelection;
     if (activeSelection.comment_id && unanchoredIds.has(activeSelection.comment_id)) return null;
-    if (isEditorDirty)
-      return cleanSelectionRef.current.source === activeSelection
-        ? cleanSelectionRef.current.selection
-        : activeSelection;
     if (!fileQuery.data || markdownAnchorPending) return null;
     const anchor = activeSelection.anchor_content;
     if (!anchor) return activeSelection;
@@ -1133,7 +1125,6 @@ function FileViewerBody({
   }, [
     projectDocument,
     activeSelection,
-    isEditorDirty,
     fileQuery.data,
     markdownAnchorPending,
     unanchoredIds,
@@ -1144,8 +1135,6 @@ function FileViewerBody({
     projectAnchorMatch,
     fileContent,
   ]);
-  if (!isEditorDirty)
-    cleanSelectionRef.current = { source: activeSelection, selection: viewerSelection };
   const draftAnchorStale = !!(
     project &&
     activeSelection?.anchor_content &&
@@ -1517,7 +1506,7 @@ function FileViewerBody({
     lang,
     largeMarkdown: markdownSourceFallback ?? false,
     largeMarkdownVisitMode,
-    deepLinkedComment: deepLinkBiasPath === path,
+    deepLinkedComment: deepLinkBiasPath === path && (!projectDocument || lang !== "markdown"),
     previewHidesComments: previewHidesComments(path),
     preference: previewableViewMode,
   });
@@ -1703,8 +1692,6 @@ function FileViewerBody({
   // measurement hides the toggle, so it never flickers off before layout.
   const splitToggleAvailable =
     contentWidth === null || contentWidth === 0 || contentWidth >= MONACO_SPLIT_BREAKPOINT;
-  const preserveProjectCommentSelection =
-    projectDocument && viewMode === "editor" && deepLinkBiasPath === path;
   useEffect(() => {
     if (viewMode !== "editor") handleDirtyChange(false);
     // Skip on mount — only clear when the user actively switches modes.
@@ -1712,13 +1699,12 @@ function FileViewerBody({
     if (
       !projectDocument &&
       viewModeInitializedRef.current &&
-      (viewMode === "editor" || viewMode === "preview") &&
-      !preserveProjectCommentSelection
+      (viewMode === "editor" || viewMode === "preview")
     ) {
       setActiveSelection(null);
     }
     viewModeInitializedRef.current = true;
-  }, [viewMode, handleDirtyChange, preserveProjectCommentSelection, projectDocument]);
+  }, [viewMode, handleDirtyChange, projectDocument]);
 
   // Sync diff state to URL. Skip when already in sync to avoid clobbering ?file=
   // that AppShell writes (React Router v7 BrowserRouter defers via startTransition,
@@ -2836,7 +2822,7 @@ function FileViewerBody({
               onClickComment={(comment) => {
                 if (unanchoredIds.has(comment.id)) return;
                 if (project && detectLang(path) === "markdown") {
-                  setPreviewableViewMode("editor");
+                  setPreviewableViewMode("source");
                   setLargeMarkdownMode({ conversationId, path, mode: "source" });
                 }
                 // A data table or chart can't show comment anchors, so picking a comment

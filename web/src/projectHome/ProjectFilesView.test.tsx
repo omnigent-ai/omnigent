@@ -866,7 +866,7 @@ describe("project document anchors", () => {
     fireEvent.click(screen.getByText("Review this"));
     await screen.findByRole("button", { name: "View mode: Source" });
     fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), { button: 0 });
-    expect(!!screen.queryByRole("menuitem", { name: "Edit" })).toBe(level === 2);
+    expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();
   });
   it.each(["Riley", "Morgan", null])(
     "reanchors a paged resolved quote or detaches an unavailable range: %s",
@@ -900,7 +900,7 @@ describe("project document anchors", () => {
       }
     },
   );
-  it.each(["Source", "Edit"])(
+  it.each(["Source"])(
     "detaches a live selection on refresh and restores it by quote in %s",
     async (display) => {
       const state = await serve();
@@ -918,11 +918,6 @@ describe("project document anchors", () => {
       await waitFor(() => expect(highlights()).toHaveLength(0));
       expect(screen.getByLabelText("File comment")).toHaveValue("Keep draft");
       expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
-      if (display === "Edit") {
-        const current = await edit("!");
-        expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
-        act(() => void current.commands.undo());
-      }
       state.content = "prefix alpha tail";
       await client.invalidateQueries({ queryKey: [...key, "content"] });
       await waitFor(() =>
@@ -973,17 +968,13 @@ describe("project document anchors", () => {
     );
   });
 
-  it("uses the Markdown MIME for duplicate quotes in Edit and Source", async () => {
+  it("uses the Markdown MIME for duplicate quotes in Source", async () => {
     const state = await serve();
     state.file.filename = "notes.txt";
     state.content = "**key** term\n\nkey term";
     state.comments = [{ ...comment, start_index: 2, end_index: 12, anchor_content: "key term" }];
     mount();
     fireEvent.click(await screen.findByText("Review this"));
-    await mode("Edit");
-    const paragraphs = screen.getByRole("dialog").querySelectorAll(".tiptap p");
-    expect(paragraphs[0].querySelector('[data-comment-id="comment"]')).not.toBeNull();
-    expect(paragraphs[1].querySelector('[data-comment-id="comment"]')).toBeNull();
     await mode("Source");
     expect(
       screen.getByRole("dialog").querySelector('[data-line="1"] .bg-yellow-400\\/25'),

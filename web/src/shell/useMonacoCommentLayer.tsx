@@ -1,4 +1,3 @@
-import { ProjectFileScopeContext } from "@/projectHome/projectFileViewerScope";
 // Shared comment-interaction layer for any Monaco code editor surface.
 //
 // Used by both MonacoCodeEditor (the file editor's modified buffer) and
@@ -12,7 +11,7 @@ import { ProjectFileScopeContext } from "@/projectHome/projectFileViewerScope";
 // getPositionAt bridge those to editor positions. The hook returns the floating
 // button as a portal node for the caller to render.
 
-import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
 import { AtSignIcon, MessageSquarePlusIcon } from "lucide-react";
@@ -128,7 +127,6 @@ export function useMonacoCommentLayer({
   path,
   attachToAgent = false,
 }: UseMonacoCommentLayerOptions): React.ReactNode {
-  const projectScope = useContext(ProjectFileScopeContext);
   const canAttachToAgent = !!path && attachToAgent;
   const decorationsRef = useRef<DecorationsCollection | null>(null);
   // Floating "Add comment" button position in viewport coords, or null.
@@ -352,6 +350,6 @@ export function useMonacoCommentLayer({
         </button>
       )}
     </div>,
-    projectScope?.portalContainer ?? getEmbedRoot() ?? document.body,
+    getEmbedRoot() ?? document.body,
   );
 }
