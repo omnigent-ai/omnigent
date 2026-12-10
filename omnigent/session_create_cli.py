@@ -130,6 +130,8 @@ def project_has_saved_workspace(client: httpx.Client, project_id: str) -> bool:
     :raises click.ClickException: When the project cannot be read.
     """
     resp = client.get(f"/v1/projects/{project_id}", timeout=_READ_TIMEOUT)
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
     if resp.status_code == 404:
         raise click.ClickException(f"Project {project_id} was not found.")
     if resp.status_code >= 400:

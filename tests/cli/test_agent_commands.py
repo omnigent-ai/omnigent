@@ -555,7 +555,7 @@ def test_rejected_capability_probe_is_reported_not_called_an_old_server(
     result = CliRunner().invoke(cli_mod.cli, ["agent", "list"], standalone_mode=False)
     assert isinstance(result.exception, ServerRejectionError), result.output
     assert result.exception.rejection.exit_code == exit_code
-    assert "upgrade the server" not in result.output
+    assert "upgrade the server" not in str(result.exception)
 
 
 def test_add_github_repo_stops_at_a_ban(

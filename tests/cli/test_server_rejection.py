@@ -91,7 +91,9 @@ def test_rejection_of_follows_the_cause_chain_and_sdk_errors() -> None:
 
     banned = ServerRejection(banned=True, message=BAN_DETAIL)
     assert rejection_of(ServerRejectionError(banned)) == banned
-    assert rejection_of(RateLimitedError("slow down", 429, "")) is not None
+    assert rejection_of(RateLimitedError("slow down", 429, "")) == ServerRejection(
+        banned=False, message="Rate limited by the server; retry shortly."
+    )
     assert rejection_of(OmnigentError(str({"detail": BAN_DETAIL}), 403, "")) == banned
     assert rejection_of(OmnigentError("forbidden", 403, "")) is None
     assert rejection_of(click.ClickException("No server configured.")) is None
