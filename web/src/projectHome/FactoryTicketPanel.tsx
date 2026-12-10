@@ -556,7 +556,6 @@ export function FactoryTicketPanel({
               <FactoryTicketDecision
                 ask={ticket.ask}
                 viewerId={viewerId}
-                requestedBy={ticket.requested_by}
                 identities={identities.data}
                 canAnswer={canEdit}
                 answer={answer}

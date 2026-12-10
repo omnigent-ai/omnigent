@@ -33,10 +33,11 @@ function askerName(
   return rolesBySession(identities).get(ask.raised_by_session_id)?.name ?? "an agent";
 }
 
+const NAME_LIST = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
+
 export function FactoryTicketDecision({
   ask,
   viewerId,
-  requestedBy,
   identities,
   canAnswer,
   answer,
@@ -44,7 +45,6 @@ export function FactoryTicketDecision({
 }: {
   ask: TicketAsk;
   viewerId: string | null;
-  requestedBy: string | null;
   identities: IdentityPage | undefined;
   /** Whether the viewer may comment, which is how an answer is posted. */
   canAnswer: boolean;
@@ -78,7 +78,12 @@ export function FactoryTicketDecision({
     );
   }
   const asker = askerName(ask, identities, viewerId);
-  const forWhom = requestedBy ? personLabel(requestedBy, viewerId) : null;
+  // The people the question waits on, never its asker; the title says it when that's only you.
+  const responders = (ask.responders ?? []).filter((id) => id !== ask.raised_by_user_id);
+  const forWhom =
+    responders.length === 0 || (responders.length === 1 && responders[0] === viewerId)
+      ? null
+      : NAME_LIST.format(responders.map((id) => personLabel(id, viewerId)));
   // A sign-off ask is answered by adding its label, so its choices aren't buttons here;
   // someone who can't answer keeps the choices in the question.
   const options = isQuestion && canAnswer ? decisionOptions(question) : [];
@@ -96,7 +101,7 @@ export function FactoryTicketDecision({
       </p>
       <p className="text-xs text-muted-foreground">
         {asker && `From ${asker}`}
-        {forWhom && requestedBy !== ask.raised_by_user_id && `, for ${forWhom}`}
+        {forWhom && `${asker ? ", for" : "For"} ${forWhom}`}
         {typeof ask.raised_at === "number" && (
           <>
             {" · "}
