@@ -129,6 +129,10 @@ class _FakeChrome:
             return
         self._outbox.put_nowait(json.dumps(reply))
 
+    @property
+    def held_reply_count(self) -> int:
+        return len(self._held_replies)
+
     def release_held(self, *, newest_first: bool = False) -> None:
         self.held = set()
         for reply in reversed(self._held_replies) if newest_first else self._held_replies:
@@ -666,7 +670,8 @@ async def test_the_old_tabs_late_screencast_start_doesnt_stop_measuring_the_new_
     chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
     await _settle()
     viewer.say(type="select_tab", id="page-2")
-    await _settle()
+    # Both starts wait: the old tab's restart and the new tab's setup.
+    await poll_until_async(lambda: chrome.held_reply_count == 2, timeout_s=2)
     # The new tab's start is answered before the old tab's.
     chrome.release_held(newest_first=True)
     await _settle()
@@ -679,9 +684,8 @@ async def test_the_old_tabs_late_screencast_start_doesnt_stop_measuring_the_new_
     )
     await _settle()
 
-    assert [screencast["quality"] for screencast in chrome.sent("Page.startScreencast")][
-        starts_before:
-    ] == [50]
+    new_starts = chrome.sent("Page.startScreencast")[starts_before:]
+    assert [screencast["quality"] for screencast in new_starts] == [50]
     await _finish(viewer, task)
 
 

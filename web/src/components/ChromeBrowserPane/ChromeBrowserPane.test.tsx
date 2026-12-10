@@ -260,7 +260,10 @@ describe("ChromeBrowserPane", () => {
     vi.stubGlobal("matchMedia", (query: string) => ({
       addEventListener: (_type: string, listener: () => void) =>
         densityListeners.set(query, listener),
-      removeEventListener: () => densityListeners.delete(query),
+      removeEventListener: (_type: string, listener: () => void) => {
+        // Only the listener that was added comes off, as with a real MediaQueryList.
+        if (densityListeners.get(query) === listener) densityListeners.delete(query);
+      },
     }));
     vi.stubGlobal("devicePixelRatio", 2);
     const { unmount } = render(<ChromeBrowserPane conversationId="conv_1" />);
