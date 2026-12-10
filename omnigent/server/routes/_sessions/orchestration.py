@@ -2915,7 +2915,7 @@ async def _reject_expired_harness_elicitation(
     conversation_store: ConversationStore | None,
 ) -> None:
     """
-    Reject an answer to a harness prompt whose wait ended unanswered and
+    Reject an accept for a harness prompt whose wait ended unanswered and
     was not re-asked within the re-park grace.
 
     No hook can receive the verdict any more (the harness moved the
@@ -3004,8 +3004,9 @@ async def _resolve_elicitation(
     :param conversation_store: Optional store used to mirror the
         resolved signal into ancestor streams when ``session_id`` is
         a child session. ``None`` keeps the signal scoped locally.
-    :raises OmnigentError: ``ELICITATION_EXPIRED`` when a harness wait
-        ended unanswered and no hook re-asked within the re-park grace.
+    :raises OmnigentError: ``ELICITATION_EXPIRED`` when an accept arrives
+        after a harness wait ended unanswered and no hook re-asked within
+        the re-park grace.
     """
     # Empty-string default is intentional, NOT a fail-loud miss: the
     # resolve-URL caller always supplies the id (it comes from the URL
@@ -3059,7 +3060,13 @@ async def _resolve_elicitation(
     ):
         return
     harness_future = _harness_elicitation_registry.get(elicitation_id)
-    if harness_future is None and isinstance(elicitation_id, str):
+    # A late decline matches the expired outcome; older REPLs post one when the
+    # unanswered clear settles their prompt, so only an accept is rejected.
+    if (
+        harness_future is None
+        and isinstance(elicitation_id, str)
+        and data.get("action") == "accept"
+    ):
         await _reject_expired_harness_elicitation(session_id, elicitation_id, conversation_store)
     if harness_future is not None and not harness_future.done():
         # Only the session that owns this elicitation

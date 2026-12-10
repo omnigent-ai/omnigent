@@ -4231,6 +4231,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (error instanceof ApiError && error.code === "elicitation_expired") {
         // The agent stopped waiting before the answer arrived; Retry can't deliver it either.
         acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+        clearAskUserQuestionDraft(elicitationId);
         write((s) => ({
           blocks: s.blocks.map((b) =>
             b.type === "elicitation" &&

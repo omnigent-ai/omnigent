@@ -2143,11 +2143,12 @@ async def test_answer_after_hook_expiry_is_rejected_until_the_hook_asks_again(
 ) -> None:
     """
     Once a hook stops waiting and no retry re-asks within the grace, an
-    answer is rejected as ``elicitation_expired`` on both answer routes.
+    accept is rejected as ``elicitation_expired`` on both answer routes.
 
     Claude has already moved the question to its terminal, so the answer
     can't be delivered; accepting it showed "Submitted" while the session
-    stayed blocked. A later re-ask of the same id takes answers again.
+    stayed blocked. A decline still settles quietly, since older REPLs post
+    one after the unanswered clear. A later re-ask takes answers again.
     """
     from omnigent.runtime import pending_elicitations
 
@@ -2171,6 +2172,13 @@ async def test_answer_after_hook_expiry_is_rejected_until_the_hook_asks_again(
         cleared = await collector.next_event()
         assert cleared["type"] == "response.elicitation_resolved"
         assert cleared.get("reason") == "unanswered"
+
+        declined = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
+            json={"action": "decline"},
+        )
+        assert declined.status_code == 202, declined.text
+        assert (await collector.next_event())["type"] == "response.elicitation_resolved"
 
         resolve = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",

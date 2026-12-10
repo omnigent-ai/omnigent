@@ -48,6 +48,7 @@ type PageState =
   | { kind: "loading" }
   | { kind: "pending"; data: ElicitationData }
   | { kind: "resolved" }
+  | { kind: "expired"; message: string }
   | { kind: "recovering" }
   | { kind: "submitted"; action: "accept" | "decline" | "cancel" }
   | { kind: "error"; message: string };
@@ -158,11 +159,11 @@ export function ApprovePage() {
           },
         );
         if (!res.ok) {
-          const { code } = await apiErrorFromResponse(res);
+          const apiError = await apiErrorFromResponse(res);
           if (submission.current === submitted) {
             setState(
-              code === "elicitation_expired"
-                ? { kind: "resolved" }
+              apiError.code === "elicitation_expired"
+                ? { kind: "expired", message: apiError.message }
                 : { kind: "error", message: `Resolve failed: ${res.status}` },
             );
           }
@@ -209,6 +210,13 @@ export function ApprovePage() {
             This approval request is no longer pending. It may have been resolved, timed out, or
             cancelled.
           </AlertDescription>
+        </Alert>
+      )}
+
+      {state.kind === "expired" && (
+        <Alert className="flex flex-col gap-2 border-muted py-4 px-5">
+          <AlertTitle className="text-ui">Prompt expired</AlertTitle>
+          <AlertDescription className="text-sm">{state.message}</AlertDescription>
         </Alert>
       )}
 

@@ -4890,6 +4890,7 @@ describe("chatStore — submitApproval", () => {
 
   it("shows an answer the server rejected as expired as an expired prompt, not a retry", async () => {
     useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_gone")] });
+    saveRegionDraft("elic_gone");
 
     fetchMock.mockImplementationOnce(() =>
       mockResponse(
@@ -4903,6 +4904,7 @@ describe("chatStore — submitApproval", () => {
       response: { action: "auto_resolved", reason: "unanswered" },
       sendFailure: null,
     });
+    expect(getAskUserQuestionDraft("elic_gone", regionSignature)).toBeUndefined();
   });
 
   it("keeps an AskUserQuestion draft until the server accepts the verdict", async () => {
