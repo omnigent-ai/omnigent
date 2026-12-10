@@ -414,6 +414,7 @@ import {
   type UpdateMode,
   updateBridge,
 } from "@/lib/nativeBridge";
+import { firstLine } from "@/lib/toolValue";
 import {
   desktopAppHandoffSupported,
   readOpenInDesktopApp,
@@ -3017,6 +3018,26 @@ function LocalCliSection() {
   );
 }
 
+// Electron prefixes errors thrown by shell IPC handlers, and older shells pass
+// electron-updater's whole HTTP error (response page and headers) through.
+const IPC_ERROR_PREFIX = /^Error invoking remote method '[^']*': (?:Error: )?/;
+const OLDER_SHELL_HTTP_STATUS = /^(?:HttpError: )?([45]\d\d)\b/;
+const MAX_UPDATE_ERROR_LENGTH = 300;
+
+function updateErrorText(message: string): string {
+  const line = firstLine(message.replace(IPC_ERROR_PREFIX, ""));
+  const httpStatus = OLDER_SHELL_HTTP_STATUS.exec(line);
+  if (httpStatus) {
+    const statusCode = Number(httpStatus[1]);
+    const retryHint = statusCode === 429 || statusCode >= 500 ? " Try again later." : "";
+    return `The update server returned HTTP ${statusCode}.${retryHint}`;
+  }
+  if (!line) return "No details were reported.";
+  return line.length > MAX_UPDATE_ERROR_LENGTH
+    ? `${line.slice(0, MAX_UPDATE_ERROR_LENGTH - 1)}…`
+    : line;
+}
+
 function UpdatesSection() {
   const bridge = updateBridge();
   const [config, setConfig] = useState<UpdateConfig | null | "loading">("loading");
@@ -3041,9 +3062,9 @@ function UpdatesSection() {
       });
     const unsubscribe = bridge.onStatus((status) => {
       if (status.state === "error-security") {
-        setLastCheckError(status.lastError ?? "Security verification failed.");
+        setLastCheckError(updateErrorText(status.lastError ?? "Security verification failed."));
       } else if (status.state === "idle" && status.lastError) {
-        setLastCheckError(status.lastError);
+        setLastCheckError(updateErrorText(status.lastError));
       } else if (
         status.state === "checking" ||
         status.state === "available" ||
@@ -3079,7 +3100,7 @@ function UpdatesSection() {
     try {
       await bridge.check();
     } catch (err) {
-      setLastCheckError(err instanceof Error ? err.message : String(err));
+      setLastCheckError(updateErrorText(err instanceof Error ? err.message : String(err)));
     } finally {
       setChecking(false);
     }

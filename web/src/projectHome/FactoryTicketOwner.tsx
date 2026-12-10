@@ -73,7 +73,7 @@ export function FactoryTicketOwner({
           >
             <PopoverTrigger asChild>
               <Button variant="ghost" size="sm" aria-label="Ticket owner" className="max-w-full">
-                <FactoryAvatar name={owner || "Unassigned"} className="size-5" />
+                <FactoryAvatar name={owner || "Unassigned"} />
                 <span className="truncate">{owner || "Unassigned"}</span>
               </Button>
             </PopoverTrigger>
@@ -113,7 +113,7 @@ export function FactoryTicketOwner({
                         )
                       }
                     >
-                      <FactoryAvatar name={user} className="size-5" />
+                      <FactoryAvatar name={user} />
                       <span className="truncate">{user}</span>
                     </Button>
                   ))}

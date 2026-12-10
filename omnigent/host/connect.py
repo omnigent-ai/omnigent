@@ -264,6 +264,7 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
@@ -581,6 +582,17 @@ _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
+# Server recycles spread over [base, base * factor] (0.5-3 s), like the runner
+# tunnel, so tunnels a rollout closes together don't all reconnect in one spike.
+_RECYCLE_SPREAD_FACTOR = 6.0
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute,
+# waiting at least the server's hint, and resets only once a tunnel works.
+_RATE_LIMIT_BACKOFF_BASE_S = 1.0
+_RATE_LIMIT_BACKOFF_CAP_S = 60.0
+# Hosts given the same hint spread over the following 20% instead of returning together.
+_RATE_LIMIT_HINT_JITTER = 0.2
+# Longest server hint honored, so a bad header can't park a host for hours.
+_RATE_LIMIT_MAX_HINT_S = 120.0
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -5556,6 +5568,7 @@ class HostProcess:
                 name="host-zygote-prestart",
             )
         backoff = _RECONNECT_BASE_S
+        rate_limit_backoff = 0.0
         try:
             self._deferred_warmup_task = asyncio.create_task(
                 self._warm_up_after_first_dial(), name="host-deferred-warmup"
@@ -5567,6 +5580,7 @@ class HostProcess:
                 try:
                     await self._connect_and_serve()
                     backoff = _RECONNECT_BASE_S
+                    rate_limit_backoff = 0.0
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     break
                 except HostConnectError:
@@ -5706,7 +5720,31 @@ class HostProcess:
                             # gently instead of twice a second forever.
                             classified_recycle = False
                     recycle = woke or classified_recycle
-                    wait_s = _RECONNECT_BASE_S if recycle else backoff
+                    rate_limited, hint_s = websocket_rate_limit_hint(exc)
+                    if self._conn_frame_received:
+                        # A tunnel that carried frames worked, so a later limit starts over.
+                        rate_limit_backoff = 0.0
+                    if rate_limited:
+                        rate_limit_backoff = min(
+                            max(rate_limit_backoff * 2, _RATE_LIMIT_BACKOFF_BASE_S),
+                            _RATE_LIMIT_BACKOFF_CAP_S,
+                        )
+                        wait_s = rate_limit_backoff * (1 + random.random()) / 2
+                        if hint_s is not None:
+                            # The hint is a floor: a repeated short hint still backs off.
+                            wait_s = max(
+                                wait_s,
+                                min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                                * (1 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                            )
+                    elif woke:
+                        wait_s = _RECONNECT_BASE_S
+                    elif recycle:
+                        wait_s = random.uniform(
+                            _RECONNECT_BASE_S, _RECONNECT_BASE_S * _RECYCLE_SPREAD_FACTOR
+                        )
+                    else:
+                        wait_s = backoff * (1 + random.random() * _RECONNECT_JITTER)
                     log_level = logging.WARNING
                     if not recycle and self._refused_since is not None:
                         refused_window_s = (
@@ -5723,14 +5761,25 @@ class HostProcess:
                             if not first_refusal:
                                 # One warning per outage; the prompt retries would flood the log.
                                 log_level = logging.DEBUG
+                    if rate_limited:
+                        suffix = " (rate limited by the server)"
+                        if rate_limit_backoff == _RATE_LIMIT_BACKOFF_BASE_S:
+                            # Once per limit, so a foreground `omnigent host` isn't silent.
+                            _print_host_status(
+                                "⚠ The server is rate limiting this host's connection. "
+                                f"Retrying in {wait_s:.1f}s; this recovers automatically.",
+                                stderr=True,
+                            )
+                    elif woke:
+                        suffix = " (resumed from suspend — prompt reconnect)"
+                    else:
+                        suffix = " (recycle — prompt reconnect)" if recycle else ""
                     _logger.log(
                         log_level,
                         "Host tunnel disconnected: %s. Reconnecting in %.1fs%s",
                         exc,
                         wait_s,
-                        " (resumed from suspend — prompt reconnect)"
-                        if woke
-                        else (" (recycle — prompt reconnect)" if recycle else ""),
+                        suffix,
                     )
                     # Interruptible backoff: wake early if the lifecycle
                     # monitor loses ownership mid-backoff so the top-of-loop
@@ -5739,11 +5788,8 @@ class HostProcess:
                         await asyncio.wait_for(self._lifecycle_lost.wait(), timeout=wait_s)
                     if recycle:
                         backoff = _RECONNECT_BASE_S
-                    else:
-                        backoff = min(
-                            backoff * 2 * (1 + random.random() * _RECONNECT_JITTER),
-                            _RECONNECT_CAP_S,
-                        )
+                    elif not rate_limited:
+                        backoff = min(backoff * 2, _RECONNECT_CAP_S)
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:

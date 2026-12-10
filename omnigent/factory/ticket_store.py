@@ -24,6 +24,7 @@ from sqlalchemy import (
     LargeBinary,
     delete,
     func,
+    insert,
     inspect,
     literal,
     select,
@@ -34,8 +35,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import SQLAlchemyError, StatementError
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
+from sqlalchemy.orm import Session, defer, undefer
 from sqlalchemy.orm.attributes import set_committed_value
 
 from omnigent.db.db_models import (
@@ -43,6 +44,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
     SqlProjectTicket,
+    SqlProjectTicketCounter,
     SqlProjectTicketEvent,
     SqlProjectTicketSession,
     current_workspace_id,
@@ -140,6 +142,9 @@ CARD_AGENTS_TOTAL_MAX = 500
 
 #: Largest page each listing returns.
 TICKET_PAGE_MAX = 100
+TICKET_NUMBER_MAX = 999_999_999_999_999
+TICKET_NUMBER_BACKFILL_MAX = 100
+TICKET_NUMBER_BACKFILL_MAX_SECONDS = 1.0
 EVENT_PAGE_MAX = 100
 SESSION_PAGE_MAX = 100
 OUTBOX_PAGE_MAX = 32
@@ -188,6 +193,22 @@ class TicketValueTooLargeError(TicketStoreError):
     """A value exceeds its column's stored-size limit."""
 
 
+class TicketNumberConflictError(TicketStoreError):
+    """A ticket number collided with the database uniqueness invariant."""
+
+
+class TicketNumberCorruptionError(TicketStoreError):
+    """Stored ticket-number state violates the application invariant."""
+
+
+class TicketProjectNotFoundError(TicketStoreError):
+    """The parent project disappeared before the ticket write."""
+
+
+class TicketNumberExhaustedError(TicketStoreError):
+    """A project's permanent ticket-number range is exhausted."""
+
+
 @dataclass(frozen=True)
 class Page(Generic[_ItemT]):
     """One keyset page.
@@ -215,6 +236,15 @@ class DeleteProgress:
 
     deleted: int
     has_more: bool
+
+
+@dataclass(frozen=True)
+class TicketNumberBackfillProgress:
+    """One committed, ordered page of legacy-ticket numbering work."""
+
+    scanned: int
+    assigned: int
+    next_cursor: str | None
 
 
 @dataclass(frozen=True)
@@ -293,6 +323,7 @@ class Ticket:
     created_at: int
     updated_at: int
     owner_id: str | None = None
+    number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -513,6 +544,7 @@ def _labels(labels: Iterable[dict[str, str]]) -> list[dict[str, str]]:
 
 
 def _ticket(row: SqlProjectTicket) -> Ticket:
+    number = None if "number" in inspect(row).unloaded else row.number
     return Ticket(
         project_id=row.project_id,
         id=row.id,
@@ -528,6 +560,101 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
         next_event_position=row.next_event_position,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        number=number,
+    )
+
+
+def _ticket_select(*, include_number: bool) -> Any:
+    """Select tickets with their rollout-safe optional number explicitly loaded."""
+    statement = select(SqlProjectTicket)
+    return statement.options(undefer(SqlProjectTicket.number)) if include_number else statement
+
+
+def _ticket_row(
+    session: Session,
+    key: tuple[int, str, str],
+    *,
+    include_number: bool,
+    with_for_update: bool = False,
+) -> SqlProjectTicket | None:
+    statement = _ticket_select(include_number=include_number).where(
+        SqlProjectTicket.workspace_id == key[0],
+        SqlProjectTicket.project_id == key[1],
+        SqlProjectTicket.id == key[2],
+    )
+    if with_for_update:
+        statement = statement.with_for_update()
+    rows = select_envelope_rows(session, statement, SqlProjectTicket)
+    return rows[0] if rows else None
+
+
+def _lock_ticket_counter(session: Session, project_id: str) -> SqlProjectTicketCounter:
+    """Lock or provision a project's permanent counter after its project lock."""
+    key = (current_workspace_id(), project_id)
+    counter = session.get(SqlProjectTicketCounter, key, with_for_update=True)
+    if counter is not None:
+        return counter
+    number_query = (
+        select(SqlProjectTicket.number)
+        .with_hint(
+            SqlProjectTicket,
+            "FORCE INDEX (uq_project_tickets_number)",
+            dialect_name="mysql",
+        )
+        .where(
+            SqlProjectTicket.workspace_id == key[0],
+            SqlProjectTicket.project_id == key[1],
+            SqlProjectTicket.number.is_not(None),
+        )
+    )
+    lowest = session.scalar(number_query.order_by(SqlProjectTicket.number).limit(1))
+    highest = session.scalar(number_query.order_by(SqlProjectTicket.number.desc()).limit(1))
+    if lowest is not None and (
+        type(lowest) is not int
+        or type(highest) is not int
+        or lowest < 1
+        or highest > TICKET_NUMBER_MAX
+    ):
+        raise TicketNumberCorruptionError("an existing ticket number is invalid")
+    counter = SqlProjectTicketCounter(
+        workspace_id=key[0], project_id=project_id, last_number=highest or 0
+    )
+    session.add(counter)
+    session.flush([counter])
+    return counter
+
+
+def _check_ticket_number_capacity(counter: SqlProjectTicketCounter, count: int) -> None:
+    """Validate a requested reservation before any ticket write."""
+    current = counter.last_number
+    if type(current) is not int or current < 0 or current > TICKET_NUMBER_MAX:
+        raise TicketNumberCorruptionError("ticket number counter is invalid")
+    if count < 1 or current > TICKET_NUMBER_MAX - count:
+        raise TicketNumberExhaustedError("ticket number range is exhausted")
+
+
+def _reserve_ticket_numbers(
+    session: Session, counter: SqlProjectTicketCounter, count: int
+) -> range:
+    """Reserve *count* numbers on an already locked counter, failing before ticket writes."""
+    _check_ticket_number_capacity(counter, count)
+    current = counter.last_number
+    counter.last_number = current + count
+    session.flush([counter])
+    return range(current + 1, current + count + 1)
+
+
+def _is_ticket_number_conflict(error: IntegrityError) -> bool:
+    constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
+    if constraint is not None:
+        return constraint == "uq_project_tickets_number"
+    args = getattr(error.orig, "args", ())
+    if len(args) > 1 and args[0] == 1062:
+        key = str(args[1]).rsplit("for key ", 1)[-1].strip("'`").rsplit(".", 1)[-1]
+        return key == "uq_project_tickets_number"
+    return str(error.orig) == (
+        "UNIQUE constraint failed: project_tickets.workspace_id, "
+        "project_tickets.project_id, project_tickets.number"
     )
 
 
@@ -630,7 +757,12 @@ class SqlAlchemyProjectTicketStore:
     """
 
     def __init__(
-        self, storage_location: str, *, session_ids: SessionIdCodec = UUID_SESSION_IDS
+        self,
+        storage_location: str,
+        *,
+        session_ids: SessionIdCodec = UUID_SESSION_IDS,
+        ticket_numbers_ready: Callable[[], bool] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._session_ids = session_ids
         self._engine = get_or_create_engine(storage_location)
@@ -641,6 +773,8 @@ class SqlAlchemyProjectTicketStore:
             self._engine, query_name_prefix="omnigent.factory.ticket_store", immediate=True
         )
         self._owner_exact: tuple[bool, float] | None = None
+        self._ticket_numbers_ready = ticket_numbers_ready or (lambda: True)
+        self._monotonic = monotonic
 
     @property
     def _dialect(self) -> str:
@@ -713,18 +847,32 @@ class SqlAlchemyProjectTicketStore:
         checked_labels = _labels(labels)
         packed_related = _pack_related(related_ids)
         _check_actor(actor, self._session_ids)
+        numbers_ready = self._ticket_numbers_ready()
 
         # Rows are built per attempt: a retried transaction must add fresh objects.
         def write(session: Session) -> Ticket:
+            project = _lock_project(session, project_id)
+            if project is None:
+                raise TicketProjectNotFoundError("project not found")
             stage, recorded = (
-                choose_stage(_lock_project(session, project_id))
-                if choose_stage is not None
-                else (stage_id or "", {})
+                choose_stage(project) if choose_stage is not None else (stage_id or "", {})
+            )
+            number = (
+                next(
+                    iter(
+                        _reserve_ticket_numbers(
+                            session, _lock_ticket_counter(session, project_id), 1
+                        )
+                    )
+                )
+                if numbers_ready
+                else None
             )
             now = now_epoch()
             row = SqlProjectTicket(
                 project_id=project_id,
                 id=ticket_id,
+                number=number,
                 title=title,
                 description=description,
                 stage_id=stage,
@@ -738,26 +886,207 @@ class SqlAlchemyProjectTicketStore:
                 updated_at=now,
             )
             _keep_filter_columns(session, row)
-            session.add(row)
+            if numbers_ready:
+                session.add(row)
             created = {**(payload or {}), **recorded}
             session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
             for kind, event_payload in events:
                 _append(session, row, kind, event_payload, actor, session_ids=self._session_ids)
+            if not numbers_ready:
+                with session.no_autoflush:
+                    session.execute(
+                        insert(SqlProjectTicket).values(
+                            workspace_id=current_workspace_id(),
+                            project_id=row.project_id,
+                            id=row.id,
+                            title=row.title,
+                            description=row.description,
+                            stage_id=row.stage_id,
+                            tags=row.labels,
+                            related_ids=row.related_ids,
+                            latest_update=row.latest_update,
+                            requested_by=row.requested_by,
+                            comment_count=row.comment_count,
+                            next_event_position=row.next_event_position,
+                            created_at=row.created_at,
+                            updated_at=row.updated_at,
+                            owner_id=row.owner_id,
+                            assignee_id=row.assignee_id,
+                            kind=row.kind,
+                        )
+                    )
             flush_envelope_rows(session)
             return _ticket(row)
 
-        return _sized(
-            lambda: run_write_transaction(self._session_immediate, "insert_ticket", write)
-        )
+        try:
+            return _sized(
+                lambda: run_write_transaction(self._session_immediate, "insert_ticket", write)
+            )
+        except IntegrityError as exc:
+            if _is_ticket_number_conflict(exc):
+                raise TicketNumberConflictError("ticket number allocation conflicted") from exc
+            raise
 
     def get_ticket(self, project_id: str, ticket_id: str) -> Ticket | None:
         """The ticket by primary key, or ``None``."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
+        numbers_ready = self._ticket_numbers_ready()
         with self._session("select_ticket") as session:
-            row = get_envelope_row(session, SqlProjectTicket, key)
+            row = _ticket_row(
+                session,
+                key,
+                include_number=numbers_ready,
+            )
             return _ticket(row) if row is not None else None
+
+    def get_ticket_by_number(self, project_id: str, number: int) -> Ticket | None:
+        """A project's ticket by its alternate number, or ``None``."""
+        project_id = _require_id(project_id, "project")
+        if (
+            not self._ticket_numbers_ready()
+            or type(number) is not int
+            or not 1 <= number <= TICKET_NUMBER_MAX
+        ):
+            return None
+        statement = (
+            _ticket_select(include_number=True)
+            .with_hint(
+                SqlProjectTicket,
+                "FORCE INDEX (uq_project_tickets_number)",
+                dialect_name="mysql",
+            )
+            .where(
+                SqlProjectTicket.workspace_id == current_workspace_id(),
+                SqlProjectTicket.project_id == project_id,
+                SqlProjectTicket.number == number,
+            )
+            .limit(1)
+        )
+        with self._session("select_ticket_by_number") as session:
+            rows = select_envelope_rows(session, statement, SqlProjectTicket)
+        return _ticket(rows[0]) if rows else None
+
+    def backfill_ticket_numbers(
+        self, project_id: str, *, after: str | None = None, limit: int = 100
+    ) -> TicketNumberBackfillProgress:
+        """Assign numbers to one ordered legacy page in one transaction.
+
+        A full page returns a cursor even when it was the final page; the bounded
+        follow-up call proves the pass is drained. A final rollout pass starts again
+        without a cursor after old creation writers have been removed.
+        """
+        project_id = _require_id(project_id, "project")
+        limit = _page_limit(limit, TICKET_NUMBER_BACKFILL_MAX)
+        if not self._ticket_numbers_ready():
+            raise TicketStoreError("ticket number schema is not ready")
+        cursor = None
+        if after is not None:
+            created_at, ticket_id = _split_cursor(after, 2)
+            cursor = (_cursor_int(created_at), _require_id(ticket_id, "cursor"))
+
+        def write(session: Session) -> TicketNumberBackfillProgress:
+            deadline = self._monotonic() + TICKET_NUMBER_BACKFILL_MAX_SECONDS
+            if _lock_project(session, project_id) is None:
+                raise TicketStoreError("project not found")
+            order = (SqlProjectTicket.created_at, SqlProjectTicket.id)
+            page_statement = (
+                select(*order, SqlProjectTicket.number)
+                .with_hint(
+                    SqlProjectTicket,
+                    "FORCE INDEX (ix_project_tickets_created)",
+                    dialect_name="mysql",
+                )
+                .where(*_project_scope(project_id))
+                .order_by(*order)
+                .limit(limit)
+            )
+            if cursor is not None:
+                page_statement = page_statement.where(keyset_after(self._dialect, order, cursor))
+            page = list(session.execute(page_statement))
+            if any(
+                row.number is not None
+                and (type(row.number) is not int or not 1 <= row.number <= TICKET_NUMBER_MAX)
+                for row in page
+            ):
+                raise TicketNumberCorruptionError("an existing ticket number is invalid")
+            if not page:
+                return TicketNumberBackfillProgress(0, 0, None)
+            candidates = [row.id for row in page if row.number is None]
+            if not candidates:
+                processed = []
+                for row in page:
+                    if processed and self._monotonic() >= deadline:
+                        break
+                    processed.append(row)
+                next_cursor = (
+                    f"{processed[-1].created_at}:{processed[-1].id}"
+                    if len(processed) < len(page) or len(page) == limit
+                    else None
+                )
+                return TicketNumberBackfillProgress(len(processed), 0, next_cursor)
+
+            counter = _lock_ticket_counter(session, project_id)
+            locked = list(
+                session.execute(
+                    select(
+                        SqlProjectTicket.created_at,
+                        SqlProjectTicket.id,
+                        SqlProjectTicket.number,
+                    )
+                    .with_hint(SqlProjectTicket, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(*_project_scope(project_id), SqlProjectTicket.id.in_(candidates))
+                    .order_by(*order)
+                    .with_for_update()
+                )
+            )
+            locked_by_id = {row.id: row for row in locked}
+            selected = []
+            unnumbered = []
+            for row in page:
+                if selected and self._monotonic() >= deadline:
+                    break
+                selected.append(row)
+                locked_row = locked_by_id.get(row.id)
+                if locked_row is not None and locked_row.number is None:
+                    unnumbered.append(locked_row)
+            if not unnumbered:
+                next_cursor = (
+                    f"{selected[-1].created_at}:{selected[-1].id}"
+                    if len(selected) < len(page) or len(page) == limit
+                    else None
+                )
+                return TicketNumberBackfillProgress(len(selected), 0, next_cursor)
+            _check_ticket_number_capacity(counter, len(unnumbered))
+            unnumbered_ids = {row.id for row in unnumbered}
+            processed = []
+            assigned = 0
+            for row in selected:
+                if processed and self._monotonic() >= deadline:
+                    break
+                if row.id in unnumbered_ids:
+                    number = _reserve_ticket_numbers(session, counter, 1).start
+                    session.execute(
+                        update(SqlProjectTicket)
+                        .where(*_project_scope(project_id), SqlProjectTicket.id == row.id)
+                        .values(number=number)
+                    )
+                    assigned += 1
+                processed.append(row)
+            next_cursor = (
+                f"{processed[-1].created_at}:{processed[-1].id}"
+                if len(processed) < len(page) or len(page) == limit
+                else None
+            )
+            return TicketNumberBackfillProgress(len(processed), assigned, next_cursor)
+
+        try:
+            return run_write_transaction(self._session_immediate, "backfill_ticket_numbers", write)
+        except IntegrityError as exc:
+            if _is_ticket_number_conflict(exc):
+                raise TicketNumberConflictError("ticket number backfill conflicted") from exc
+            raise
 
     def newest_position(self, project_id: str, ticket_id: str) -> int | None:
         """The committed activity watermark, using only the ticket's primary key."""
@@ -804,7 +1133,7 @@ class SqlAlchemyProjectTicketStore:
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None, {}, None
-        query = select(SqlProjectTicket).where(
+        query = _ticket_select(include_number=self._ticket_numbers_ready()).where(
             SqlProjectTicket.workspace_id == key[0],
             SqlProjectTicket.project_id == key[1],
             SqlProjectTicket.id == key[2],
@@ -965,14 +1294,19 @@ class SqlAlchemyProjectTicketStore:
         if lane is not None and stage_id is not None:
             name = "list_filtered_tickets"
             stmt = (
-                _cell(select(SqlProjectTicket), project_id, lane, stage_id)
+                _cell(
+                    _ticket_select(include_number=self._ticket_numbers_ready()),
+                    project_id,
+                    lane,
+                    stage_id,
+                )
                 .where(*self._newest_after(cursor))
                 .order_by(*_newest_in_cell(lane, self._dialect))
                 .limit(limit + 1)
             )
         else:
             name = "list_tickets"
-            stmt = select(SqlProjectTicket).where(
+            stmt = _ticket_select(include_number=self._ticket_numbers_ready()).where(
                 SqlProjectTicket.workspace_id == current_workspace_id(),
                 SqlProjectTicket.project_id == project_id,
             )
@@ -1033,6 +1367,7 @@ class SqlAlchemyProjectTicketStore:
         ]
         rows: list[SqlProjectTicket] = []
         names: dict[str, str | EnvelopeDecodeError] = {}
+        numbers_ready = self._ticket_numbers_ready()
         with self._session("list_filtered_tickets") as session:
             keys = session.execute(union_all(*ranges) if len(ranges) > 1 else ranges[0])
             newest = sorted({(created_at, ticket_id) for created_at, ticket_id in keys})
@@ -1041,7 +1376,7 @@ class SqlAlchemyProjectTicketStore:
             # A row may change after its key was read, where statements don't share one
             # snapshot; only rows still in the listing are returned.
             by_id = _hinted(
-                select(SqlProjectTicket).where(
+                _ticket_select(include_number=numbers_ready).where(
                     *_project_scope(project_id),
                     SqlProjectTicket.id.in_(chosen),
                     _matches(lane),
@@ -1202,9 +1537,15 @@ class SqlAlchemyProjectTicketStore:
             changes["labels"] = _labels(labels)
         if related_ids is not None:
             changes["related_ids"] = _pack_related(related_ids)
+        numbers_ready = self._ticket_numbers_ready()
 
         def write(session: Session) -> Ticket | None:
-            row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
+            row = _ticket_row(
+                session,
+                key,
+                include_number=numbers_ready,
+                with_for_update=True,
+            )
             if row is None:
                 return None
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
@@ -1260,12 +1601,18 @@ class SqlAlchemyProjectTicketStore:
         _check_actor(actor, self._session_ids)
         if latest_kind is not None:
             _check_kinds([latest_kind])
+        numbers_ready = self._ticket_numbers_ready()
 
         def write(session: Session) -> tuple[Ticket, list[TicketEvent]] | None:
             project = _lock_project(session, key[1]) if lock_project else None
             if lock_project and project is None:
                 return None
-            row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
+            row = _ticket_row(
+                session,
+                key,
+                include_number=numbers_ready,
+                with_for_update=True,
+            )
             if row is None:
                 return None
             if check_project is not None and project is not None:
@@ -1741,11 +2088,14 @@ class SqlAlchemyProjectTicketStore:
                 _require_state(expected_state)
 
         if worker_session_ids is not None or state == NOTIFICATION_AWAITING_WORKER:
-            return self._set_notification_handoff(
-                event,
-                state,
-                expected_states=expected_states,
-                worker_session_ids=worker_session_ids,
+            return (
+                self._set_notification_handoff(
+                    event,
+                    state,
+                    expected_states=expected_states,
+                    worker_session_ids=worker_session_ids,
+                )
+                is not None
             )
 
         def write(session: Session) -> bool:
@@ -2061,8 +2411,8 @@ class SqlAlchemyProjectTicketStore:
         self,
         event: TicketEvent | PendingNotification,
         recover_state: Callable[[TicketEvent], int],
-    ) -> bool:
-        """Resolve a pending handoff from its readable receipts under its event-row lock."""
+    ) -> int | None:
+        """Return the committed recovery state, or None if the handoff no longer needs recovery."""
         return self._set_notification_handoff(
             event,
             NOTIFICATION_HANDOFF_PENDING,
@@ -2079,11 +2429,11 @@ class SqlAlchemyProjectTicketStore:
         expected_states: tuple[int, ...] | None,
         worker_session_ids: Sequence[str] | None,
         recover_state: Callable[[TicketEvent], int] | None = None,
-    ) -> bool:
+    ) -> int | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
 
-        def write(session: Session) -> bool:
+        def write(session: Session) -> int | None:
             row = get_envelope_row(
                 session,
                 SqlProjectTicketEvent,
@@ -2093,7 +2443,7 @@ class SqlAlchemyProjectTicketStore:
             if row is None or (
                 expected_states is not None and row.notification_state not in expected_states
             ):
-                return False
+                return None
             next_state = recover_state(_event(row, self._session_ids)) if recover_state else state
             _require_state(next_state)
             if worker_session_ids is not None:
@@ -2116,7 +2466,7 @@ class SqlAlchemyProjectTicketStore:
             else:
                 row.notification_state = next_state
             flush_envelope_rows(session)
-            return True
+            return row.notification_state
 
         return run_write_transaction(
             self._session_immediate, "update_ticket_notification_handoff", write

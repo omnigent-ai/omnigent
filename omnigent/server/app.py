@@ -42,6 +42,7 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import InvalidUuidError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -187,6 +188,7 @@ from omnigent.server.routes.sessions import (
     CLIENT_SESSION_EVENT_TYPES,
     SessionLiveness,
     announce_hosts_changed,
+    announce_projects_changed,
     create_sessions_router,
     set_relay_host_offline_probe,
     set_server_host_registry,
@@ -2692,6 +2694,8 @@ def create_app(
             if plane == "session" and session_events is not None:
                 app.state.factory.start_session_events(session_events)
             app.state.factory.start_beta_hooks()
+            if factory_inputs is not None:
+                factory_inputs.start_factory_idle_drain(app_inst)
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
             if app.state.factory is not None
@@ -2871,6 +2875,13 @@ def create_app(
                 app.state.factory,
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
+                elect_scanner=lambda: (
+                    host_sharded
+                    and deployment_gate_enabled(
+                        lambda: app.state.feature_flags.enabled(Feature.FACTORY_OUTBOX_ELECTION),
+                        "factory_outbox_election",
+                    )
+                ),
                 batch_writes_enabled=lambda: deployment_gate_enabled(
                     lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                     "factory_digest_writes",
@@ -3076,6 +3087,7 @@ def create_app(
         return account_authority_scope(owner_id, generation)
 
     app.state.permission_store = permission_store
+    app.state.factory_owner_scope = factory_owner_scope
     app.state.host_store = host_store
     app.state.scheduled_task_store = scheduled_task_store
     app.state.mcp_gateway_backend = mcp_gateway_backend
@@ -3233,6 +3245,7 @@ def create_app(
             ),
             factory_tables_ready=project_store.factory_tables_ready,
             sql_grants_ready=project_store.sql_grants_ready,
+            ticket_numbers_ready=project_store.ticket_numbers_ready,
             owner_handoffs_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_OWNER_HANDOFFS),
                 "factory_owner_handoffs",
@@ -3384,7 +3397,14 @@ def create_app(
         }
         if _owner_credentials:
             sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
-            app.state.sandbox_config = sandbox_config
+        if "daytona" in sandbox_config.launchable_providers():
+            sandbox_config = _dc_replace(
+                sandbox_config,
+                daytona_snapshot_reactivation=lambda: app.state.feature_flags.enabled(
+                    Feature.DAYTONA_SNAPSHOT_REACTIVATION
+                ),
+            )
+        app.state.sandbox_config = sandbox_config
     from omnigent.server.host_session_recovery import HostSessionRecoverer
 
     host_session_recoverer = (
@@ -4259,6 +4279,7 @@ def create_app(
             sid, SessionLiveness(runner_online=True, host_online=None)
         )
 
+    @shared_read_scope()
     def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
@@ -5288,6 +5309,7 @@ def create_app(
             auth_provider=auth_provider,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            announce_projects_changed=announce_projects_changed,
         ),
     )
     # Each beta route answers 404 while Factory is off for the caller or the project.

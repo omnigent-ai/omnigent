@@ -1,7 +1,7 @@
 /**
  * Runtime capabilities probe.
  *
- * Hits ``GET /v1/info`` once at app boot to learn what the server
+ * Hits ``GET /v1/info`` at boot and stale visible show/reconnect triggers to learn what the server
  * supports — currently just whether the accounts auth provider is
  * active. The SPA uses the result to decide whether to register
  * ``/login`` / ``/register`` / ``/members`` routes and whether to
@@ -93,6 +93,7 @@ export type FeatureKey =
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
+  | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload";
@@ -715,6 +716,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   return info.features?.[feature] === true;
 }
 
+/** Read the server's polling policy without adding another capability request. */
+export function reducedUiPollingEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "sandbox_profiles") &&
@@ -737,6 +743,36 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let serverInfoUpdatedAt = 0;
+const serverInfoListeners = new Set<() => void>();
+
+/** Refresh only at visible natural triggers, sharing concurrent requests. */
+export function refreshServerInfoIfStale(): void {
+  if (
+    cachedServerInfo !== null &&
+    typeof document !== "undefined" &&
+    document.visibilityState !== "hidden"
+  )
+    void resolveServerInfo(true);
+}
+
+/** Observe cache updates without starting a request or a periodic poll. */
+export function subscribeServerInfo(listener: () => void): () => void {
+  serverInfoListeners.add(listener);
+  if (serverInfoListeners.size === 1)
+    document.addEventListener("visibilitychange", refreshServerInfoIfStale);
+  return () => {
+    serverInfoListeners.delete(listener);
+    if (serverInfoListeners.size === 0)
+      document.removeEventListener("visibilitychange", refreshServerInfoIfStale);
+  };
+}
+
+let completeInitialServerInfo!: (info: ServerInfo) => void;
+/** The boot probe's result; observing it never starts a capability request. */
+export const initialServerInfo = new Promise<ServerInfo>((resolve) => {
+  completeInitialServerInfo = resolve;
+});
 
 function parseSandboxProviderCapabilities(
   value: unknown,
@@ -786,17 +822,16 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
 }
 
 /**
- * Fetch ``/v1/info`` once and cache the result.
+ * Fetch ``/v1/info`` at boot, or refresh a copy older than five minutes when asked.
  *
- * Resolves to ``FALLBACK_SERVER_INFO`` on any failure (network error, non-JSON,
- * 5xx). The frontend treats "no probe result" as "accounts is
- * off" — failing closed prevents the accounts UI from rendering
- * against a server that doesn't actually support it.
+ * Failed refreshes keep the previous result. A failed boot uses the fallback,
+ * with reduced polling on by default and the other release features off.
  */
-export async function resolveServerInfo(): Promise<ServerInfo> {
-  if (cachedServerInfo !== null) return cachedServerInfo;
+export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
+  if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
+    return cachedServerInfo;
   if (pendingServerInfo !== null) return pendingServerInfo;
-  pendingServerInfo = (async () => {
+  pendingServerInfo = (async (): Promise<ServerInfo> => {
     try {
       // Route through the host transport (`hostFetch`) so the embed hits the
       // proxied omnigent API; standalone `hostFetch` falls back to plain
@@ -808,7 +843,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
         const data = (await res.json()) as Partial<ServerInfo>;
         const smartRoutingEnabled = data.smart_routing_enabled === true;
         const harnessInstallEnabled = data.harness_install_enabled === true;
-        cachedServerInfo = {
+        return {
           factory_available: data.factory_available === true,
           sibling_sessions: data.sibling_sessions === true,
           session_nest_moves: data.session_nest_moves === true,
@@ -940,14 +975,24 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           branding: parseBranding(data.branding),
           picker: parsePicker(data.picker),
         };
-        return cachedServerInfo;
       }
     } catch {
-      // Network failure — fall through to the off sentinel.
+      // Keep a previous result, or use the boot defaults below.
     }
-    cachedServerInfo = FALLBACK_SERVER_INFO;
-    return cachedServerInfo;
-  })();
+    return (
+      cachedServerInfo ?? {
+        ...FALLBACK_SERVER_INFO,
+        features: { reduced_ui_polling: true },
+      }
+    );
+  })().then((info) => {
+    cachedServerInfo = info;
+    serverInfoUpdatedAt = Date.now();
+    pendingServerInfo = null;
+    completeInitialServerInfo(info);
+    for (const listener of serverInfoListeners) listener();
+    return info;
+  });
   return pendingServerInfo;
 }
 

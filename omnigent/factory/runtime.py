@@ -91,7 +91,6 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
-    from sqlalchemy import Engine
     from sqlalchemy.orm import Session
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -274,13 +273,13 @@ class FactoryRuntime:
     :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
         path on top of the flag and the project's opt-in; ``None`` is always ready.
-    :param beta_engine_factory: Optional factory for a new engine owned by the beta store.
-        Called lazily on first beta use; never return a shared engine.
     :param background_enabled: Query-free deployment-wide gate for usage callbacks.
         Without one, callbacks use ``may_be_enabled``.
     :param factory_tables_ready: Whether project deletion may use Factory tables.
         The server shares the project store's readiness snapshot. None means True.
     :param sql_grants_ready: Whether deletion may clean up SQL grants and member markers.
+        None follows factory_tables_ready.
+    :param ticket_numbers_ready: Whether stable ticket-number storage is ready.
         None follows factory_tables_ready.
     :param register_session_delete_hook: Register where this process owns session deletes.
     """
@@ -303,17 +302,18 @@ class FactoryRuntime:
         comment_store: CommentStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
-        beta_engine_factory: Callable[[str], Engine] | None = None,
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
+        ticket_numbers_ready: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
     ) -> None:
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
+        self._ticket_numbers_ready = ticket_numbers_ready or self.tables_ready
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
@@ -362,7 +362,6 @@ class FactoryRuntime:
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
-        self._beta_engine_factory = beta_engine_factory
         # (workspace, project) -> (owner, turned on, read at); see ``beta_open``.
         self._gate_cache: OrderedDict[tuple[int, str], tuple[str | None, bool, float]] = (
             OrderedDict()
@@ -1095,13 +1094,24 @@ class FactoryRuntime:
                 return None
         return session
 
-    def project_session(self, project: Project, session_id: str | None) -> Conversation | None:
+    def project_session(
+        self,
+        project: Project,
+        session_id: str | None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
         """*session_id* when it may receive *project*'s ticket deliveries: an open session
         filed in the project and owned by the project's owner. Otherwise ``None``, and a
         session outside the project or its owner's sessions is logged."""
         if session_id is None or self._sessions is None:
             return None
-        session = self._sessions.get_conversation(session_id)
+        if label_keys is None:
+            session = self._sessions.get_conversation(session_id)
+        else:
+            session = self._sessions.get_conversation(
+                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
+            )
         if session is None or session.archived or is_session_closed(session.labels, session.title):
             return None
         owner = self._session_owner(session) if self._session_owner is not None else None
@@ -1690,7 +1700,9 @@ class FactoryRuntime:
         return self._store(
             "tickets",
             lambda: SqlAlchemyProjectTicketStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                ticket_numbers_ready=self._ticket_numbers_ready,
             ),
         )
 
@@ -1710,7 +1722,7 @@ class FactoryRuntime:
 
     @property
     def beta(self) -> SqlAlchemyBetaFactoryStore:
-        """The beta store, on its own engine, opened on first use, behind :meth:`beta_open`."""
+        """The beta store, opened on first use, behind :meth:`beta_open`."""
 
         def build() -> SqlAlchemyBetaFactoryStore:
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -1718,7 +1730,6 @@ class FactoryRuntime:
             return SqlAlchemyBetaFactoryStore(
                 self._storage_location,
                 gate=self.beta_open,
-                engine_factory=self._beta_engine_factory,
             )
 
         return self._store("beta", build)
@@ -1978,8 +1989,7 @@ class FactoryRuntime:
             _logger.exception("Factory beta retention run failed")
 
     def close(self) -> None:
-        """Stop the background hooks and usage delivery, write buffered cost totals,
-        and release the beta store's pool, if opened."""
+        """Stop the background hooks and usage delivery and write buffered cost totals."""
         if self._session_event_sender is not None:
             self._session_event_sender.close()
             self._session_event_sender = None
@@ -1998,7 +2008,7 @@ class FactoryRuntime:
             unregister()
         if usage_delivery is not None:
             usage_delivery.close()
-        # After the hook workers have stopped, and before the beta pool closes.
+        # Flush buffered costs after the hook workers have stopped.
         if cost_buffer is not None:
             cost_buffer.close()
         self.slack_manager_executor.close()

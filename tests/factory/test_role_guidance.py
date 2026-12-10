@@ -10,6 +10,10 @@ import pytest
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.helper_limit import (
+    DEFAULT_MAX_CONCURRENT_HELPERS,
+    MAX_CONCURRENT_HELPERS_SETTING,
+)
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import (
     FactoryInstructionsProvider,
@@ -22,6 +26,7 @@ from omnigent.factory.role_guidance import (
     ROUTER_GUIDANCE,
     ROUTING_SECTION,
     TICKET_WORK_INSTRUCTIONS,
+    helper_limit_section,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -34,6 +39,11 @@ PARTS = {
     "coordination": COORDINATION_SECTION,
     "ticket work": TICKET_WORK_INSTRUCTIONS,
 }
+
+
+def _guided(text: str, limit: int = DEFAULT_MAX_CONCURRENT_HELPERS) -> str:
+    """*text* followed by the helper-limit section every guided session ends with."""
+    return f"{text}\n\n{helper_limit_section(limit)}"
 
 
 ROLE_TEXTS = pytest.mark.parametrize(
@@ -145,31 +155,29 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     # provider puts before the mandate is its own business, so only the end is compared.
     lead = identity_block("Lead", "Run the board.")
     found = text(LEAD_IDENTITY_UUID)
-    assert found.endswith(f"{mandate}\n\n{lead}\n\n{LEAD_SKILL}")
+    assert found.endswith(f"{mandate}\n\n{lead}\n\n{_guided(LEAD_SKILL)}")
     assert _parts(found) == ["routing", "coordination"]
     # The router the owner chose, when it isn't the Lead, routes but doesn't coordinate.
     router = identity_block("Triage", "Sort the intake.")
     found = text(triage.id)
-    assert found.endswith(f"{mandate}\n\n{router}\n\n{ROUTER_GUIDANCE}")
+    assert found.endswith(f"{mandate}\n\n{router}\n\n{_guided(ROUTER_GUIDANCE)}")
     assert _parts(found) == ["routing", "ticket work"]
     role = identity_block("Reviewer", "Review every PR.")
     found = text(reviewer.id)
-    assert found.endswith(f"{mandate}\n\n{role}\n\n{TICKET_WORK_INSTRUCTIONS}")
+    assert found.endswith(f"{mandate}\n\n{role}\n\n{_guided(TICKET_WORK_INSTRUCTIONS)}")
     assert _parts(found) == ["ticket work"]
     # A plain project session, or one naming an unknown role, has Factory's tools too, so
-    # it gets the ticket-work text, with no identity block.
+    # it gets the ticket-work text, with no identity block and no helper limit.
     for plain in (None, uuid.uuid4().hex, "not-an-id"):
         found = text(plain)
         assert found.endswith(f"{mandate}\n\n{TICKET_WORK_INSTRUCTIONS}")
         assert _parts(found) == ["ticket work"] and "## Project identity" not in found
-    # With no mandate, every session still gets its guidance.
+        assert "## Helper sessions" not in found
+    # With no mandate, every role session still gets its guidance.
     runtime.settings.update(project_id, actor_user_id=None, changes={"mandate": None})
-    for identity_id, guidance in (
-        (LEAD_IDENTITY_UUID, LEAD_SKILL),
-        (None, TICKET_WORK_INSTRUCTIONS),
-    ):
-        found = text(identity_id)
-        assert found.endswith(guidance) and "## Project mandate" not in found
+    found = text(LEAD_IDENTITY_UUID)
+    assert found.endswith(_guided(LEAD_SKILL)) and "## Project mandate" not in found
+    assert text(None).endswith(TICKET_WORK_INSTRUCTIONS)
     # Once the router setting names the Lead again, the old router is an ordinary role.
     runtime.settings.update(
         project_id, actor_user_id=None, changes={"router_identity": LEAD_IDENTITY_UUID}
@@ -208,8 +216,10 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
             guidance = for_session(identity, router_id=triage.id, settings={"work_rules": policy})
             routes = identity in (lead_identity, triage)
             assert (marker in guidance) == routes
-            if not routes:
+            if identity is None:
                 assert guidance == TICKET_WORK_INSTRUCTIONS
+            elif not routes:
+                assert guidance == _guided(TICKET_WORK_INSTRUCTIONS)
 
 
 @pytest.mark.parametrize("gate", ["flag-off", "not-opted-in"])
@@ -225,3 +235,49 @@ def test_a_closed_gate_attaches_no_guidance(
     # Neither a role nor a plain project session gets anything.
     for identity_id in (LEAD_IDENTITY_UUID, reviewer.id, None):
         assert provider.current_instructions(_session(project_id, identity_id)) is None
+
+
+@pytest.mark.parametrize("stored", [None, 4])
+def test_every_guided_session_gets_the_projects_helper_limit(
+    db_uri: str, runtime: FactoryRuntime, stored: int | None
+) -> None:
+    """The stored limit reaches each kind of guided session; an unset one reads as the default."""
+    project_id = _project(db_uri, runtime)
+    triage = runtime.identities.create_identity(
+        project_id, actor_user_id=None, name="Triage", instructions="Sort the intake."
+    )
+    reviewer = runtime.identities.create_identity(
+        project_id, actor_user_id=None, name="Reviewer", instructions="Review every PR."
+    )
+    runtime.settings.update(
+        project_id,
+        actor_user_id=None,
+        changes={"router_identity": triage.id, MAX_CONCURRENT_HELPERS_SETTING: stored},
+    )
+    provider = FactoryInstructionsProvider(runtime)
+    limit = DEFAULT_MAX_CONCURRENT_HELPERS if stored is None else stored
+    for identity_id, guidance in (
+        (LEAD_IDENTITY_UUID, LEAD_SKILL),
+        (triage.id, ROUTER_GUIDANCE),
+        (reviewer.id, TICKET_WORK_INSTRUCTIONS),
+    ):
+        found = provider.current_instructions(_session(project_id, identity_id))
+        assert found is not None and found.endswith(_guided(guidance, limit))
+    # A session with no role keeps its ticket-work text, whatever the project's limit.
+    no_role = provider.current_instructions(_session(project_id, None))
+    assert no_role is not None and no_role.endswith(TICKET_WORK_INSTRUCTIONS)
+    assert "## Helper sessions" not in no_role
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(limit: int) -> None:
+    """The section must state the limit, the lower-limit precedence, the re-read before helpers,
+    the read-failure fallback and that harness subagents count, checked by key phrases."""
+    text = " ".join(helper_limit_section(limit).split())
+    assert f"Keep to at most {limit} helper sessions at once" in text
+    assert "name a lower limit, keep to the lower one" in text
+    assert "Before you start helpers in a turn, read `max_concurrent_helpers`" in text
+    assert "with `omnigent_factory__project_get`" in text
+    assert f"That value is current and wins over the {limit} here" in text
+    assert f"If the read fails, keep to {limit}." in text
+    assert "including your harness's own subagents" in text
