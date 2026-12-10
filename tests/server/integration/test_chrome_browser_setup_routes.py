@@ -13,12 +13,19 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_COPY_SIGN_INS,
+    CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_PROFILE_SETUP_FLOW,
+    HostChromeCopySignInsFrame,
+    HostChromeCopySignInsResultFrame,
     HostChromeProfileResetFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupConfigFrame,
+    HostChromeProfileSetupConfigResultFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupResultFrame,
     HostChromeProfileSetupStatusFrame,
@@ -27,6 +34,7 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import _host_launch
@@ -59,6 +67,7 @@ def _app(
     *,
     routes_registry: HostRegistry | None = None,
     host_owner: str = _OWNER["x-test-user"],
+    deployment: ChromeBrowserProfileSetup | None = None,
 ) -> tuple[FastAPI, HostRegistry, str]:
     """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
     registry = HostRegistry()
@@ -77,6 +86,7 @@ def _app(
             host_store=hosts,
             auth_provider=_StubAuthProvider(),
             permission_store=permissions,
+            deployment_profile_setup=deployment,
         ),
         prefix="/v1",
     )
@@ -269,3 +279,362 @@ async def test_an_admin_who_owns_the_host_still_needs_to_own_the_session(db_uri:
     assert not conn.pending_chrome_profile_setup_starts
     assert not conn.pending_chrome_profile_setup_statuses
     assert not conn.pending_chrome_profile_resets
+
+
+_MANUAL_SIGN_IN_HOST = [
+    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
+    CAP_CHROME_MANUAL_SIGN_IN,
+]
+
+
+async def _status_reply(
+    client: AsyncClient, host: ApplicationCommunicator, path: str, *, sign_in_available: bool
+) -> dict[str, object]:
+    """GET the setup state while the host answers idle with *sign_in_available*."""
+    status_request = asyncio.create_task(client.get(path, headers=_OWNER))
+    asked = await _next_frame(host, HostChromeProfileSetupStatusFrame)
+    await _reply(
+        host,
+        HostChromeProfileSetupStatusResultFrame(
+            request_id=asked.request_id,
+            status="ok",
+            state="idle",
+            sign_in_available=sign_in_available,
+        ),
+    )
+    return (await status_request).json()
+
+
+async def test_owner_starts_sign_in_at_a_start_page_they_choose(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(app, registry, capabilities=_MANUAL_SIGN_IN_HOST)
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+    body = {"start_url": " https://sso.example.com/start?next=%2F "}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert await _status_reply(client, host, path, sign_in_available=True) == {
+            "status": "idle",
+            "sign_in_available": True,
+        }
+        assert await _status_reply(client, host, path, sign_in_available=False) == {
+            "status": "idle"
+        }
+
+        for headers in (_VIEWER, _ADMIN):
+            assert (await client.post(path, json=body, headers=headers)).status_code == 403
+        for bad in ("javascript:alert(1)", "file:///etc/passwd", "sso.example.com", "https://"):
+            refused = await client.post(path, json={"start_url": bad}, headers=_OWNER)
+            assert (refused.status_code, refused.json()) == (400, {"code": "invalid_input"}), bad
+        conn = registry.get(_HOST_ID)
+        assert conn is not None and not conn.pending_chrome_profile_setup_starts
+
+        start = asyncio.create_task(client.post(path, json=body, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeProfileSetupFrame)
+        assert (sent.session_id, sent.start_url) == (
+            session_id,
+            "https://sso.example.com/start?next=%2F",
+        )
+        await _reply(
+            host,
+            HostChromeProfileSetupResultFrame(
+                request_id=sent.request_id,
+                status="started",
+                setup_id=sent.setup_id,
+                close_when_done=True,
+            ),
+        )
+        assert (await start).json() == {
+            "status": "started",
+            "setup_id": sent.setup_id,
+            "close_when_done": True,
+        }
+
+        # Without a body, setup runs on the host's setting.
+        start = asyncio.create_task(client.post(path, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeProfileSetupFrame)
+        assert sent.start_url is None
+        await _reply(
+            host,
+            HostChromeProfileSetupResultFrame(
+                request_id=sent.request_id, status="already_running", setup_id="earlier"
+            ),
+        )
+        assert (await start).json() == {"status": "already_running", "setup_id": "earlier"}
+
+
+async def test_a_host_without_manual_sign_in_offers_none_and_refuses_a_start_page(
+    db_uri: str,
+) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert await _status_reply(client, host, path, sign_in_available=True) == {
+            "status": "idle"
+        }
+        response = await client.post(
+            path, json={"start_url": "https://sso.example.com/"}, headers=_OWNER
+        )
+    assert response.status_code == 409
+    assert response.json()["status"] == "not_supported"
+    conn = registry.get(_HOST_ID)
+    assert conn is not None and not conn.pending_chrome_profile_setup_starts
+
+
+_CONFIG_HOST = [*_MANUAL_SIGN_IN_HOST, CAP_CHROME_PROFILE_SETUP_CONFIG]
+_PROFILE_SETUP_PATH = f"/v1/hosts/{_HOST_ID}/chrome_browser/profile_setup"
+
+
+async def test_the_hosts_owner_reads_and_saves_its_profile_setup(db_uri: str) -> None:
+    app, registry, _session_id = _app(db_uri)
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    saved = {
+        "setup_start_url": "https://sso.example.com/start",
+        "needs_setup_patterns": ["https://sso.example.com/signin"],
+        "needs_setup_match": "prefix",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for headers in (_VIEWER, _ADMIN):
+            assert (await client.get(_PROFILE_SETUP_PATH, headers=headers)).status_code == 403
+            refused = await client.put(
+                _PROFILE_SETUP_PATH, json={"profile_setup": saved}, headers=headers
+            )
+            assert refused.status_code == 403
+        invalid = await client.put(
+            _PROFILE_SETUP_PATH,
+            json={
+                "profile_setup": {
+                    "setup_start_url": "https://a.example.com/",
+                    "setup_done_pattern": "(",
+                }
+            },
+            headers=_OWNER,
+        )
+        assert invalid.status_code == 422
+        assert invalid.json()["status"] == "invalid"
+        assert "setup_done_pattern" in invalid.json()["error"]
+        conn = registry.get(_HOST_ID)
+        assert conn is not None and not conn.pending_chrome_profile_setup_configs
+
+        save = asyncio.create_task(
+            client.put(_PROFILE_SETUP_PATH, json={"profile_setup": saved}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        normalized = {**saved, "setup_done_pattern": None, "first_setup_patterns": []}
+        assert (sent.save, sent.profile_setup) == (True, normalized)
+        await _reply(
+            host,
+            HostChromeProfileSetupConfigResultFrame(
+                request_id=sent.request_id, status="ok", profile_setup=normalized
+            ),
+        )
+        assert (await save).json() == {
+            "status": "ok",
+            "deployment": None,
+            "saved": normalized,
+            "environment": None,
+        }
+
+        read = asyncio.create_task(client.get(_PROFILE_SETUP_PATH, headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        assert (asked.save, asked.profile_setup) == (False, None)
+        await _reply(
+            host,
+            HostChromeProfileSetupConfigResultFrame(
+                request_id=asked.request_id, status="failed", error="disk full"
+            ),
+        )
+        failed = await read
+        assert (failed.status_code, failed.json()["status"]) == (502, "failed")
+
+
+async def test_a_deployment_setting_is_read_only_and_old_hosts_are_not_supported(
+    db_uri: str,
+) -> None:
+    deployment = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start", copy_sign_in_domains=["example.com"]
+    )
+    app, registry, _session_id = _app(db_uri, deployment=deployment)
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        read = asyncio.create_task(client.get(_PROFILE_SETUP_PATH, headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        environment = {"setup_start_url": "https://sso.example.com/host"}
+        await _reply(
+            host,
+            HostChromeProfileSetupConfigResultFrame(
+                request_id=asked.request_id, status="ok", environment=environment
+            ),
+        )
+        assert (await read).json() == {
+            "status": "ok",
+            "deployment": deployment.to_json_object(),
+            "saved": None,
+            "environment": environment,
+        }
+        refused = await client.put(
+            _PROFILE_SETUP_PATH, json={"profile_setup": None}, headers=_OWNER
+        )
+        assert (refused.status_code, refused.json()["status"]) == (409, "set_by_deployment")
+
+    old_app, old_registry, _ = _app(db_uri)
+    _old = await _connect_host(old_app, old_registry, capabilities=_MANUAL_SIGN_IN_HOST)
+    async with AsyncClient(transport=ASGITransport(app=old_app), base_url="http://test") as client:
+        response = await client.get(_PROFILE_SETUP_PATH, headers=_OWNER)
+    assert (response.status_code, response.json()["status"]) == (409, "not_supported")
+
+
+_COPY_HOST = [*_CONFIG_HOST, CAP_CHROME_COPY_SIGN_INS]
+
+
+async def test_owner_copies_sign_ins_for_chosen_sites(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(app, registry, capabilities=_COPY_HOST)
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins"
+    setup_path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert await _status_reply(client, host, setup_path, sign_in_available=False) == {
+            "status": "idle",
+            "copy_sign_ins_available": True,
+        }
+        for headers in (_VIEWER, _ADMIN):
+            assert (await client.get(path, headers=headers)).status_code == 403
+            refused = await client.post(path, json={"domains": ["example.com"]}, headers=headers)
+            assert refused.status_code == 403
+        for bad in (["https://example.com/"], ["*.example.com"], ["com"], []):
+            invalid = await client.post(path, json={"domains": bad}, headers=_OWNER)
+            assert (invalid.status_code, invalid.json()["status"]) == (422, "invalid"), bad
+        conn = registry.get(_HOST_ID)
+        assert conn is not None and not conn.pending_chrome_copy_sign_ins
+
+        preview = asyncio.create_task(client.get(path, headers=_OWNER))
+        asked = await _next_frame(host, HostChromeCopySignInsFrame)
+        assert (asked.preview, asked.session_id, asked.domains) == (True, session_id, None)
+        await _reply(
+            host,
+            HostChromeCopySignInsResultFrame(
+                request_id=asked.request_id,
+                status="ok",
+                domains=["example.com"],
+                source_profile="Work",
+            ),
+        )
+        assert (await preview).json() == {
+            "status": "ok",
+            "source_profile": "Work",
+            "copied": 0,
+            "skipped": 0,
+            "domains": ["example.com"],
+            "domains_copied": [],
+            "domains_without_cookies": [],
+            "domains_rejected": [],
+        }
+
+        copy = asyncio.create_task(
+            client.post(path, json={"domains": ["Example.com", "absent.test"]}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeCopySignInsFrame)
+        assert (sent.preview, sent.domains) == (False, ["example.com", "absent.test"])
+        await _reply(
+            host,
+            HostChromeCopySignInsResultFrame(
+                request_id=sent.request_id,
+                status="ok",
+                copied=3,
+                domains=["example.com", "absent.test"],
+                domains_without_cookies=["absent.test"],
+                skipped=1,
+                source_profile="Work",
+            ),
+        )
+        copied = await copy
+        assert (copied.status_code, copied.json()) == (
+            200,
+            {
+                "status": "ok",
+                "source_profile": "Work",
+                "copied": 3,
+                "skipped": 1,
+                "domains": ["example.com", "absent.test"],
+                "domains_copied": [],
+                "domains_without_cookies": ["absent.test"],
+                "domains_rejected": [],
+            },
+        )
+
+        # Without a body, the host uses its setting's domains.
+        copy = asyncio.create_task(client.post(path, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeCopySignInsFrame)
+        assert sent.domains is None
+        await _reply(
+            host,
+            HostChromeCopySignInsResultFrame(
+                request_id=sent.request_id,
+                status="failed",
+                error="The host's Chrome stopped answering.",
+                domains=["example.com"],
+            ),
+        )
+        failed = await copy
+        assert (failed.status_code, failed.json()["status"]) == (502, "failed")
+        assert failed.json()["copied"] == 0
+
+        copy = asyncio.create_task(client.post(path, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeCopySignInsFrame)
+        await _reply(
+            host,
+            HostChromeCopySignInsResultFrame(
+                request_id=sent.request_id,
+                status="refused",
+                reason="keychain_denied",
+                error="macOS didn't let the host read Chrome's saved sign-ins.",
+            ),
+        )
+        refused_copy = await copy
+        assert refused_copy.status_code == 409
+        assert refused_copy.json()["reason"] == "keychain_denied"
+
+
+async def test_a_host_without_the_copy_offers_none_and_gets_no_frame(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins"
+    setup_path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert await _status_reply(client, host, setup_path, sign_in_available=True) == {
+            "status": "idle",
+            "sign_in_available": True,
+        }
+        for response in (
+            await client.get(path, headers=_OWNER),
+            await client.post(path, json={"domains": ["example.com"]}, headers=_OWNER),
+        ):
+            assert (response.status_code, response.json()["status"]) == (409, "not_supported")
+    conn = registry.get(_HOST_ID)
+    assert conn is not None and not conn.pending_chrome_copy_sign_ins
+
+
+async def test_a_deployment_setting_of_one_part_leaves_the_other_to_the_host(
+    db_uri: str,
+) -> None:
+    """The host takes sign-in and copy sites from separate settings, so saving stays open."""
+    deployment = ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])
+    app, registry, _session_id = _app(db_uri, deployment=deployment)
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    saved = {"setup_start_url": "https://sso.example.com/start"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        save = asyncio.create_task(
+            client.put(_PROFILE_SETUP_PATH, json={"profile_setup": saved}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+        assert sent.save and sent.profile_setup is not None
+        await _reply(
+            host,
+            HostChromeProfileSetupConfigResultFrame(
+                request_id=sent.request_id, status="ok", profile_setup=sent.profile_setup
+            ),
+        )
+        answer = (await save).json()
+    assert (answer["status"], answer["deployment"]) == ("ok", deployment.to_json_object())

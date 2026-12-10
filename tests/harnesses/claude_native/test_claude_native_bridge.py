@@ -83,6 +83,7 @@ from omnigent.inner.native_attachments import materialize_attachment
 from omnigent.native import native_cost_popup, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
+from tests._helpers.native_bridge import isolated_subprocess_bridge_root, write_dead_owner_marker
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
 
 
@@ -129,25 +130,10 @@ def _load_invocation_settings(args: list[str]) -> dict[str, Any]:
 
 
 @pytest.fixture
-def subprocess_bridge_root() -> Iterator[Path]:
-    """
-    Yield a bridge root accepted by subprocess bridge tests.
-
-    :yields: Temporary directory path under the production trusted
-        Claude bridge root, so a child
-        ``python -m omnigent.harnesses.claude_native.bridge`` accepts bridge
-        writes without inheriting pytest monkeypatches.
-    """
-    production_root = (
-        Path(tempfile.gettempdir())
-        / f"omnigent-{claude_native_bridge.stable_user_id()}"
-        / "claude-native"
-    )
-    production_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(production_root.parent, 0o700)
-    os.chmod(production_root, 0o700)
-    with tempfile.TemporaryDirectory(prefix="bridge-test-", dir=production_root) as raw:
-        yield Path(raw)
+def subprocess_bridge_root(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Yield a private bridge root that child interpreters trust through TMPDIR."""
+    with isolated_subprocess_bridge_root(monkeypatch) as root:
+        yield root
 
 
 class _NoPrefixReadFile:
@@ -5042,6 +5028,7 @@ def test_augment_claude_args_keeps_auto_compaction_on(tmp_path: Path) -> None:
 # changes get Omnigent's human review, and a workflow run's timer and journal calls happen
 # unattended.
 _OMNIGENT_ALLOW_RULES = (
+    "mcp__omnigent__sys_session_compact",
     "mcp__omnigent__sys_scheduled_task_create",
     "mcp__omnigent__sys_scheduled_task_update",
     "mcp__omnigent__sys_timer_set",
@@ -5690,7 +5677,7 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
-        Path(tempfile.gettempdir()),
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -8559,7 +8546,7 @@ async def test_channel_server_relays_active_omnigent_tools(
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
-        Path(tempfile.gettempdir()),
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -8834,7 +8821,7 @@ async def test_serve_mcp_survives_handler_exception_and_keeps_serving(
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
-        Path(tempfile.gettempdir()),
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -9503,10 +9490,9 @@ async def test_relay_close_keeps_advertisement_owned_by_newer_relay(
     and leave it in place. Unconditional unlinking here would erase the
     still-active newer session's ``list_comments`` / ``update_comment``.
     """
-    # gettempdir(), not a literal /tmp: the fixture root lives under the
-    # platform temp dir (/var/folders/… on macOS), which /tmp never contains.
     monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", Path(tempfile.gettempdir())
+        "omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT",
+        subprocess_bridge_root.parent.parent,
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
@@ -17692,7 +17678,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("conv_owner", workspace=tmp_path)
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -17706,11 +17694,9 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     root.mkdir(parents=True)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", root)
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / "owner.pid").write_text(str(dead.pid), encoding="utf-8")
+    write_dead_owner_marker(dead_dir / "owner.pid")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
@@ -18780,7 +18766,9 @@ async def test_relay_mcp_cancellation_releases_pending_approval(
     """A real stdio bridge releases the approval when its caller cancels or leaves."""
     from omnigent.runner import pending_approvals
 
-    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", Path(tempfile.gettempdir()))
+    monkeypatch.setattr(
+        claude_native_bridge, "_TRUSTED_PARENT", subprocess_bridge_root.parent.parent
+    )
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", subprocess_bridge_root)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_HEARTBEAT_S", 0.02)
     bridge_dir = prepare_bridge_dir("conv_cancel_relay", workspace=tmp_path)

@@ -1,7 +1,7 @@
 """CLI e2e: Smart Routing picks must be applied to a running pi-native session.
 
 Drives the *real* ``omnigent pi`` CLI under a pseudo-TTY (pexpect), against an
-auto-spawned local server + runner + real ``pi`` TUI. With Smart Routing on, a
+helper-owned local server + CLI-spawned runner + real ``pi`` TUI. With Smart Routing on, a
 running pi-native session must actually switch to the model the router picks -
 for a composer (web) turn (the routed ``model_override`` must reach the pane as
 a model switch ahead of the message) and for a prompt typed straight into the
@@ -33,6 +33,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -149,12 +150,12 @@ def _env(pi_home: Path) -> dict[str, str]:
     )
 
 
-def _launch_pi(env: dict[str, str]) -> tuple[Any, str, str]:
+def _launch_pi(env: dict[str, str], server_url: str) -> tuple[Any, str, str]:
     omnigent_bin = Path(sys.executable).parent / "omnigent"
     assert omnigent_bin.exists(), f"omnigent CLI not found at {omnigent_bin}"
     child = pexpect.spawn(
         str(omnigent_bin),
-        ["pi", "--server", ""],  # auto-spawn a local server + runner
+        ["pi", "--server", server_url],
         cwd=str(_REPO_ROOT),
         env=env,
         encoding="utf-8",
@@ -349,10 +350,12 @@ def _diagnostics(mock: str, server: str, conv: str, served: list[str]) -> str:
 
 
 @pytest.mark.parametrize("surface", ["composer", "tui"])
-def test_pi_native_smart_routing_applies_pick(pi_home: Path, mock_llm: str, surface: str) -> None:
+def test_pi_native_smart_routing_applies_pick(
+    pi_home: Path, mock_llm: str, surface: str, pi_cli_server: Callable[[dict[str, str]], str]
+) -> None:
     """Route before inference, then preserve the tool result on the next turn."""
     env = _env(pi_home)
-    child, server, conv = _launch_pi(env)
+    child, server, conv = _launch_pi(env, pi_cli_server(env))
     try:
         _enable_smart_routing(server, conv)
         _configure_judge_from_options(mock_llm, server, conv)

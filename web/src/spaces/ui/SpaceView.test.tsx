@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -14,7 +15,10 @@ import {
   resetSpaceRailRequests,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
+import { SpaceFrameCacheHost } from "@/spaces/host/CachedSpaceFrame";
 import type { SpaceFrameProps } from "@/spaces/host/SpaceFrame";
+import { cachedSpaceFrames, resetSpaceFrameCache } from "@/spaces/host/spaceFrameCache";
+import { installMoveBefore } from "@/spaces/host/spaceFrameCacheTestUtils";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
@@ -32,6 +36,9 @@ let frameProps: SpaceFrameProps | null = null;
 vi.mock("@/spaces/host/SpaceFrame", () => ({
   SpaceFrame: (props: SpaceFrameProps) => {
     frameProps = props;
+    // Its page connects as it mounts, from when the frame cache keeps it.
+    const { onStarted } = props;
+    useEffect(() => onStarted?.(), [onStarted]);
     return (
       <div data-testid="space-frame">
         {props.content.html}
@@ -82,6 +89,228 @@ beforeEach(() => {
 afterEach(() => {
   vi.clearAllMocks();
   resetSpaceRailRequests();
+});
+
+describe("a space whose frame is kept when the viewer leaves", () => {
+  let uninstall: () => void;
+  beforeEach(() => {
+    uninstall = installMoveBefore();
+  });
+  afterEach(() => {
+    resetSpaceFrameCache();
+    uninstall();
+  });
+
+  // `place` names where the space shows: another name is another place for the same space, as
+  // when a layout change moves it from one to the other.
+  const page = (
+    space: Space | null,
+    onReload = vi.fn(),
+    place = "panel",
+    ticketsProject?: { id: string; name: string },
+  ) => (
+    <>
+      <SpaceFrameCacheHost />
+      {space && (
+        <SpaceView
+          key={place}
+          space={space}
+          sessionId="conv_1"
+          onReloadSpace={onReload}
+          toolbarTarget={null}
+          renderToolbar={(commentsButton) => commentsButton}
+          ticketsProject={ticketsProject}
+          ticketsActive={ticketsProject !== undefined}
+        />
+      )}
+    </>
+  );
+
+  it("does not show a frame kept from a project's Home anywhere else, where it could read tickets", async () => {
+    const home = { id: "project-1", name: "Payments" };
+    const { rerender } = renderWithSpaces(page(BOARD, vi.fn(), "panel", home));
+    const inHome = await screen.findByLabelText("Frame input");
+
+    // The same space opened on its own, then as another project's Home: a new page each time.
+    rerender(page(null));
+    rerender(page(BOARD));
+    const standalone = await screen.findByLabelText("Frame input");
+    expect(standalone).not.toBe(inHome);
+
+    rerender(page(null));
+    rerender(page(BOARD, vi.fn(), "panel", { id: "project-2", name: "Billing" }));
+    const inOtherHome = await screen.findByLabelText("Frame input");
+    expect(inOtherHome).not.toBe(inHome);
+    expect(inOtherHome).not.toBe(standalone);
+  });
+
+  it("keeps a draft typed in a project's Home and one typed in the space on its own, each in its place", async () => {
+    const home = { id: "project-1", name: "Payments" };
+    const inHomePage = () => page(BOARD, vi.fn(), "panel", home);
+    // The page on screen: a kept one waits in the cache's parking, outside any place.
+    const shown = () => document.querySelector("[data-space-frame-slot] input");
+    const { rerender } = renderWithSpaces(inHomePage());
+    await screen.findByTestId("space-frame");
+    const inHome = await useFrame();
+    fireEvent.change(inHome, { target: { value: "home draft" } });
+
+    rerender(page(null));
+    rerender(page(BOARD));
+    await waitFor(() => expect(shown()).not.toBeNull());
+    expect(shown()).not.toBe(inHome);
+    const standalone = shown() as HTMLInputElement;
+    standalone.focus();
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    fireEvent.change(standalone, { target: { value: "standalone draft" } });
+
+    // Home again, then the space on its own again: each shows the page the viewer left there.
+    rerender(page(null));
+    rerender(inHomePage());
+    await waitFor(() => expect(shown()).toBe(inHome));
+    expect(inHome).toHaveValue("home draft");
+
+    rerender(page(null));
+    rerender(page(BOARD));
+    await waitFor(() => expect(shown()).toBe(standalone));
+    expect(standalone).toHaveValue("standalone draft");
+  });
+
+  it("still asks before a newer version replaces a page they used, left and came back to", async () => {
+    const onReload = vi.fn();
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
+    await screen.findByTestId("space-frame");
+    const input = await useFrame();
+    fireEvent.change(input, { target: { value: "half written" } });
+
+    // Away and back: the same page, with what they typed.
+    rerender(page(null));
+    rerender(page(BOARD, onReload));
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
+      ).not.toBeNull(),
+    );
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+
+    // A newer version is published before they touch the page again: it stays, with the notice.
+    act(() => frameProps?.onRevisionChanged());
+    rerender(page({ ...BOARD, published_revision: "rev-2" }, onReload));
+    expect(onReload).not.toHaveBeenCalled();
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(input).toHaveValue("half written");
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+
+    // Reload is the viewer's own choice to give the draft up for the newer version.
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("still asks when the page that used it is replaced by another in the same step", async () => {
+    const onReload = vi.fn();
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
+    await screen.findByTestId("space-frame");
+    const input = await useFrame();
+    fireEvent.change(input, { target: { value: "half written" } });
+    // The page learns of a newer version, which it is told only once.
+    act(() => frameProps?.onRevisionChanged());
+
+    // The new place renders before the old one lets the frame go.
+    rerender(page(BOARD, onReload, "drawer"));
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
+      ).not.toBeNull(),
+    );
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    // It took the page's notes with the frame: used, and with a newer version waiting.
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+
+    rerender(page({ ...BOARD, published_revision: "rev-2" }, onReload, "drawer"));
+    expect(onReload).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(input).toHaveValue("half written");
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a used page of the older revision when another place takes over with the newer one known", async () => {
+    const onReload = vi.fn();
+    const newer = { ...BOARD, published_revision: "rev-2" };
+    const { rerender } = renderWithSpaces(page(BOARD, onReload));
+    await screen.findByTestId("space-frame");
+    const input = await useFrame();
+    fireEvent.change(input, { target: { value: "half written" } });
+    // The space now names a newer version, whose content the next read returns.
+    vi.mocked(getSpaceContent).mockResolvedValue({
+      revision_id: "rev-2",
+      html: "<p>board, version two</p>",
+      sdk_version: SPACE_SDK_VERSION,
+      capabilities: ["data.read"],
+    });
+    rerender(page(newer, onReload));
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+
+    // Another place takes the space over in the same step, knowing only the newer version.
+    rerender(page(newer, onReload, "drawer"));
+    await act(async () => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+
+    // The page with the draft is the one on screen, with its notice, until Reload.
+    expect(screen.getAllByLabelText("Frame input")).toHaveLength(1);
+    expect(screen.getByLabelText("Frame input")).toBe(input);
+    expect(input).toHaveValue("half written");
+    expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board</p>");
+    expect(screen.getByText(/New version available\./)).toBeVisible();
+    expect(onReload).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    expect(onReload).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.getByTestId("space-frame")).toHaveTextContent("<p>board, version two</p>"),
+    );
+    expect(cachedSpaceFrames()).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      change: "access",
+      after: {
+        ...BOARD,
+        permissions: { ...BOARD.permissions, write_data: !BOARD.permissions.write_data },
+      },
+    },
+    { change: "identity", after: { ...BOARD, viewer_id: "someone-else@example.com" } },
+  ])(
+    "starts the page again, not the kept one, when the viewer's $change changed meanwhile",
+    async ({ after }) => {
+      const { rerender } = renderWithSpaces(page(BOARD));
+      await screen.findByTestId("space-frame");
+      const input = await useFrame();
+
+      rerender(page(null));
+      expect(cachedSpaceFrames()).toHaveLength(1);
+      rerender(page(after));
+
+      await waitFor(() =>
+        expect(
+          screen.getByLabelText("Frame input").closest("[data-space-frame-slot]"),
+        ).not.toBeNull(),
+      );
+      // A new page for who they are and what they may do now; the one kept before is gone.
+      expect(screen.getAllByLabelText("Frame input")).toHaveLength(1);
+      expect(screen.getByLabelText("Frame input")).not.toBe(input);
+      expect(cachedSpaceFrames()).toHaveLength(1);
+    },
+  );
 });
 
 describe("a space beside a session", () => {

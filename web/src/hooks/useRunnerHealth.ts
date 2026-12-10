@@ -13,6 +13,7 @@
 import { useEffect, useState } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { onHostStatusChanged } from "@/lib/nativeBridge";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 
 // Minimal shape the poller needs from each session: just its id. Both
 // the sidebar `Conversation` list and a single-session snapshot satisfy
@@ -126,13 +127,18 @@ export function useRunnerHealth(
 
     const ids = sessions.map((c) => c.id);
 
+    let pauseWhileHidden = reducedUiPollingEnabled();
+    const isVisible = () => !pauseWhileHidden || document.visibilityState !== "hidden";
     let cancelled = false;
+    let inFlight = false;
     // Self-rescheduling poll: backs off on error so we don't hammer
     // /health when it's already returning 5xx.
     let nextDelayMs = POLL_INTERVAL_MS;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     async function poll(scheduled: boolean) {
+      if (cancelled || inFlight || !isVisible()) return;
+      inFlight = true;
       let success = false;
       try {
         const param = ids.join(",");
@@ -161,18 +167,37 @@ export function useRunnerHealth(
       } catch {
         // Network error — leave current state unchanged.
       }
+      inFlight = false;
       if (cancelled) return;
       if (success) {
         nextDelayMs = POLL_INTERVAL_MS;
       } else {
         nextDelayMs = Math.min(nextDelayMs * 2, POLL_MAX_INTERVAL_MS);
       }
-      timer = setTimeout(() => void poll(true), nextDelayMs);
+      if (isVisible()) {
+        timer = setTimeout(() => void poll(true), nextDelayMs);
+      }
     }
 
+    const onVisibilityChange = () => {
+      if (!pauseWhileHidden) return;
+      if (timer !== null) clearTimeout(timer);
+      if (isVisible()) void poll(false);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unsubscribe = subscribeServerInfo(() => {
+      const next = reducedUiPollingEnabled();
+      if (pauseWhileHidden === next) return;
+      pauseWhileHidden = next;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (isVisible() && !inFlight) timer = setTimeout(() => void poll(true), nextDelayMs);
+    });
     void poll(false);
     return () => {
       cancelled = true;
+      unsubscribe();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer !== null) clearTimeout(timer);
     };
   }, [sessions, hostStatusRevision]);

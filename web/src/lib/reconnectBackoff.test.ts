@@ -7,6 +7,7 @@ import {
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
 } from "./reconnectBackoff";
+import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
 function setPageHidden(hidden: boolean): void {
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
@@ -48,6 +49,23 @@ describe("nextReconnectDelay", () => {
     expect(nextReconnectDelay(1)).toBeGreaterThan(RECONNECT_MAX_MS);
     setPageHidden(false);
     expect(nextReconnectDelay(1)).toBeLessThanOrEqual(RECONNECT_BASE_MS);
+  });
+});
+
+describe("nextReconnectDelay under a rate limit", () => {
+  afterEach(() => {
+    resetRateLimitWindowForTests();
+    vi.useRealTimers();
+  });
+
+  it("waits out the page's rate-limit window, then ramps as before", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    noteRateLimited(20_000);
+    expect(nextReconnectDelay(1, false)).toBe(20_000);
+    expect(nextReconnectDelay(12, false)).toBe(20_000);
+    vi.advanceTimersByTime(20_000);
+    expect(nextReconnectDelay(1, false)).toBe(RECONNECT_BASE_MS / 2);
   });
 });
 

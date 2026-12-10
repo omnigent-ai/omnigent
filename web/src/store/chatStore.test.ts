@@ -1,3 +1,7 @@
+// Guards chat transport and recovery, including request budgets across browser visibility changes.
+import { useRunnerHealth } from "@/hooks/useRunnerHealth";
+import { useSessionJournal } from "@/hooks/useSessionJournal";
+import { journalEntry, journalPage } from "@/test/journalFixtures";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
@@ -57,6 +61,7 @@ import {
   SESSION_HISTORY_PAGE_SIZE,
 } from "@/lib/sessionsApi";
 import { SSE_STALL_TIMEOUT_MS } from "@/lib/sse";
+import { noteRateLimited, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import {
   clearClosedDuringLaunch,
   requestCloseDuringLaunch,
@@ -165,6 +170,21 @@ function stubLoopStop(hadLoop: boolean | Error, loopSupport: boolean | null = tr
   });
   return { stop, info };
 }
+
+let exerciseHiddenPolling: (reducedPolling: boolean, deferred: boolean) => Promise<void>;
+
+// Run the cold-load journey first: the real capability probe caches one boot response.
+describe("chatStore — deferred polling capabilities", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  it("applies hidden-tab policy when initial capabilities resolve after consumers start", async () => {
+    await exerciseHiddenPolling(true, true);
+  });
+});
 
 describe("chatStore — handleSessionEvent (session.* events)", () => {
   // These cases call `handleSessionEvent` directly, without the stream that
@@ -6769,6 +6789,119 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     vi.useRealTimers();
   });
 
+  // A real hook/store journey guards hidden polling and shared catch-up across shell consumers.
+  exerciseHiddenPolling = async (reducedPolling, deferred) => {
+    const id = "conv_visible_polls";
+    let hidden = false;
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+      hidden ? "hidden" : "visible",
+    );
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    const show = async (nextHidden: boolean) => {
+      hidden = nextHidden;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(1);
+      });
+    };
+    seedSession(id, []);
+    const sinks = routeStreamOpens();
+    const route = fetchMock.getMockImplementation()!;
+    let resolveInfo!: (response: Response) => void;
+    const infoResponse = new Promise<Response>((resolve) => {
+      resolveInfo = resolve;
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/v1/info")
+        return deferred
+          ? infoResponse
+          : mockResponse({ features: { reduced_ui_polling: reducedPolling } });
+      if (url.startsWith("/health?"))
+        return mockResponse({ sessions: { [id]: { runner_online: true } } });
+      if (url.includes("/journal?")) return mockResponse(journalPage([journalEntry(0)]));
+      return route(input, init);
+    });
+    if (deferred) expect(capabilities.getCachedServerInfo()).toBeNull();
+    const initialInfo = capabilities.resolveServerInfo();
+    if (!deferred) {
+      const info = await initialInfo;
+      const previousFeatures = info.features;
+      info.features = { ...info.features, reduced_ui_polling: reducedPolling };
+      onTestFinished(() => {
+        info.features = previousFeatures;
+      });
+    }
+    const controller = new AbortController();
+    const bound = bindConversationForTest(id, { abortController: controller });
+    const loop = startStreamPump(id, controller, bound.set, bound.get);
+    const sessions = [{ id }];
+    const view = renderHook(
+      () => {
+        useRunnerHealth(sessions);
+        // The shell has consumers in the transcript, Tasks tab and tab-opening helper.
+        useSessionJournal("conv_journal_fallback", true);
+        useSessionJournal("conv_journal_fallback", true);
+        return useSessionJournal("conv_journal_fallback", true);
+      },
+      {
+        wrapper: ({ children }: { children: ReactNode }) =>
+          createElement(QueryClientProvider, { client }, children),
+      },
+    );
+    onTestFinished(async () => {
+      view.unmount();
+      controller.abort();
+      for (const sink of sinks) sink.close();
+      await loop;
+      vi.restoreAllMocks();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const counts = () => {
+      const paths = fetchMock.mock.calls.map(
+        ([url]) => new URL(String(url), "http://test").pathname,
+      );
+      return ["/health", `/v1/sessions/${id}`, "/v1/sessions/conv_journal_fallback/journal"].map(
+        (path) => paths.filter((value) => value === path).length,
+      );
+    };
+    expect(counts()).toEqual([1, 0, 1]);
+    // Complete a fallback before hiding, as in a tab whose catch-up query is already cached.
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 30_000);
+    });
+    await show(true);
+    if (deferred) {
+      await act(async () => {
+        resolveInfo(mockResponse({ features: { reduced_ui_polling: true } }));
+        await initialInfo;
+      });
+      expect(fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/info")).toHaveLength(1);
+    }
+    const before = counts();
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
+    });
+    expect(counts().map((count, index) => count - before[index])).toEqual(
+      reducedPolling ? [0, 0, 0] : [7, 1, 6],
+    );
+    await show(false);
+    expect(counts().map((count, index) => count - before[index])).toEqual(
+      reducedPolling ? [1, 1, 1] : [7, 1, 6],
+    );
+    const caughtUp = counts();
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
+    });
+    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+  };
+  it.each([true, false])(
+    "uses the hidden-tab polling policy with reduced_ui_polling=%s",
+    (reducedPolling) => exerciseHiddenPolling(reducedPolling, false),
+  );
+
   it("reopens the stream after a transport drop, then stops on [DONE]", async () => {
     seedSession("conv_loop", []);
     const sinks = routeStreamOpens();
@@ -6795,6 +6928,33 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await vi.advanceTimersByTimeAsync(12000);
     expect(sinks.length).toBe(afterDone);
 
+    controller.abort();
+    await loop;
+  });
+
+  it("waits out an open rate-limit window before reopening after a healthy stream drops", async () => {
+    seedSession("conv_limited_drop", []);
+    const sinks = routeStreamOpens();
+    const controller = new AbortController();
+    useChatStore.setState({ conversationId: "conv_limited_drop", abortController: controller });
+    onTestFinished(resetRateLimitWindowForTests);
+
+    const loop = startStreamPump("conv_limited_drop", controller, setState, getState);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sinks).toHaveLength(1);
+
+    // Another request is refused with Retry-After: 10, then the healthy stream drops.
+    noteRateLimited(10_000);
+    sinks[0]!.error();
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(sinks).toHaveLength(1);
+    // The wait is the window's remainder plus up to 25% jitter.
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(sinks).toHaveLength(2);
+
+    sinks[1]!.push("data: [DONE]\n\n");
+    sinks[1]!.close();
+    await vi.advanceTimersByTimeAsync(20);
     controller.abort();
     await loop;
   });

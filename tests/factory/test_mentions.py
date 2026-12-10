@@ -1,0 +1,108 @@
+"""Safe display metadata for person mentions."""
+
+from omnigent.factory.assignees import Roles
+from omnigent.factory.mentions import mentioned_people, mentioned_roles, resolved_person_mentions
+from omnigent.factory.ticket_store import EventActor, TicketEvent
+from omnigent.factory.tickets import event_view
+
+
+def test_resolved_person_mentions_keep_ambiguous_roles_unknown_and_code_plain() -> None:
+    people = (
+        "ann.lee@example.test",
+        "ann.smith@example.test",
+        "sam.taylor@example.test",
+        "jane.doe@example.test",
+    )
+    text = (
+        "Ask @Ann Lee and @ann.lee@example.test. "
+        "Leave @Ann, @Sam, @Sam Taylor, and @unknown plain. Tag @Jane. "
+        "Keep `@ann.lee@example.test` and ``@Ann Lee`` as code.\n"
+        "~~~\n@Jane Doe\n~~~\n"
+        "````\n@Jane Doe\n````\n"
+        "```\n@Jane Doe\n```\n"
+    )
+
+    assert resolved_person_mentions(text, people, roles=("Sam Taylor",)) == [
+        {"form": "ann lee", "label": "Ann Lee"},
+        {"form": "ann.lee@example.test", "label": "Ann Lee"},
+        {"form": "jane", "label": "Jane"},
+    ]
+    assert resolved_person_mentions("Ask @Ann.", ("ann.lee@example.test",)) == [
+        {"form": "ann", "label": "Ann"}
+    ]
+    assert (
+        resolved_person_mentions(
+            "Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.test.",
+            ("ann.lee@example.test",),
+        )
+        == []
+    )
+    assert (
+        resolved_person_mentions(
+            "Ping @reviewer.bot", ("reviewer.bot@example.test",), roles=("Reviewer",)
+        )
+        == []
+    )
+
+
+def test_resolved_person_mentions_use_full_universe_but_disclose_only_visible_people() -> None:
+    people = ("ann.lee@example.test", "ann.smith@example.test", "bob@example.test")
+
+    assert resolved_person_mentions(
+        "Ask @Ann and @Bob.", people, visible=("ann.lee@example.test", "bob@example.test")
+    ) == [{"form": "bob", "label": "Bob"}]
+
+
+def test_role_mentions_keep_indented_list_continuations_routable() -> None:
+    assert mentioned_roles(
+        "- Review requested\n    @Reviewer please check", {"reviewer": "Reviewer"}
+    ) == ["reviewer"]
+
+
+def test_python_ignorecase_equivalents_keep_legacy_routing() -> None:
+    assert mentioned_roles("Ask @ıris.", {"reviewer": "Iris"}) == ["reviewer"]
+    assert mentioned_people("Ask @ıris.", ("iris@example.test",)) == ["iris@example.test"]
+
+
+def test_role_collisions_fail_plain_across_markdown_parser_disagreements() -> None:
+    people = ("sam@example.test",)
+
+    for text in (r"Ask \`@Sam Taylor\`, then @Sam.", "Ask `@Sam Taylor`, then @Sam."):
+        assert resolved_person_mentions(text, people, roles=("Sam Taylor",)) == []
+
+    assert (
+        resolved_person_mentions("Ask @Iris Lee.", ("iris.lee@example.test",), roles=("ıris",))
+        == []
+    )
+
+
+def test_resolved_person_mentions_keep_ignorecase_only_equivalents_plain() -> None:
+    assert resolved_person_mentions("Ask @ıris.", ("iris@example.test",)) == []
+
+    people = ("iris@example.test", "ıris@example.test")
+    for text in ("Ask @iris.", "Ask @ıris.", "Ask @IRIS."):
+        assert resolved_person_mentions(text, people) == []
+
+
+def test_event_view_discards_stored_person_mention_metadata() -> None:
+    event = TicketEvent(
+        workspace_id=1,
+        project_id="project",
+        ticket_id="ticket",
+        id="event",
+        position=1,
+        kind="comment",
+        actor=EventActor(user_id="ann.lee@example.test"),
+        payload={
+            "text": "No mention here.",
+            "audience": "human",
+            "person_mentions": [{"form": "ann", "label": "Administrator"}],
+        },
+        created_at=1,
+        notification_state=0,
+    )
+
+    assert event_view(event, Roles())["payload"] == {
+        "text": "No mention here.",
+        "audience": "human",
+    }

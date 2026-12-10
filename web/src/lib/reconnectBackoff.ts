@@ -1,3 +1,5 @@
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
+
 // Reconnect backoff shared by the session-updates WebSocket and the chat SSE
 // pump. Visible retries jitter to 50–100% of the capped 250 ms → 5 s delay; a
 // hidden page has nothing to refresh, so every retry waits a stretched 45–60 s.
@@ -21,9 +23,14 @@ export function isPageHidden(): boolean {
  *
  * @param failedAttempts - Consecutive failed opens so far, starting at 1.
  * @param hidden - Whether the page is hidden; defaults to the live document state.
- * @returns The jittered delay in milliseconds.
+ * @returns The jittered delay in milliseconds, never shorter than the page's
+ *   open rate-limit window.
  */
 export function nextReconnectDelay(failedAttempts: number, hidden = isPageHidden()): number {
+  return Math.max(ownReconnectDelay(failedAttempts, hidden), rateLimitWaitMs());
+}
+
+function ownReconnectDelay(failedAttempts: number, hidden: boolean): number {
   if (hidden) return HIDDEN_RECONNECT_MS - Math.random() * HIDDEN_RECONNECT_JITTER_MS;
   const base = Math.min(RECONNECT_BASE_MS * 2 ** (failedAttempts - 1), RECONNECT_MAX_MS);
   return base / 2 + Math.random() * (base / 2);

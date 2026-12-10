@@ -111,8 +111,11 @@ export interface SpaceRailTabState {
    * yet.
    */
   loading: boolean;
+  /** Whether the session's spaces have been listed at least once; a failed first fetch hasn't. */
+  listKnown: boolean;
   select: (key: string) => void;
-  close: (key: string) => void;
+  /** Closes the tab, hiding its space from the session; `onHideSettled` hears how the hide went. */
+  close: (key: string, options?: { onHideSettled?: (ok: boolean) => void }) => void;
   /** Whether the viewer can close the tabs. */
   canClose: boolean;
   /** On a phone: whether the selected space covers the session. */
@@ -815,13 +818,14 @@ export function useSpaceRailTabState(
     newItems,
     selected,
     loading,
+    listKnown: !enabled || isTempConvId(conversationId) || listed !== undefined,
     select: (key) => {
       // The viewer's own choice ends any request still being kept.
       clearSpaceRailRequest();
       choose(key, mobile ? true : undefined);
       if (!mobile) onShowRef.current();
     },
-    close: (key) => {
+    close: (key, options) => {
       clearSpaceRailRequest();
       if (selected === key) {
         // The tab next to it takes its place, as browser tabs do.
@@ -842,7 +846,10 @@ export function useSpaceRailTabState(
       }
       const spaceId = spaceIdFromRailKey(key);
       if (spaceId !== null)
-        showInSession.mutate({ spaceId, sessionId: conversationId, shown: false });
+        showInSession.mutateAsync({ spaceId, sessionId: conversationId, shown: false }).then(
+          () => options?.onHideSettled?.(true),
+          () => options?.onHideSettled?.(false),
+        );
     },
     // A viewer's own shelf: anyone who can read the session hides spaces beside it for
     // themselves, even where they can't build one there.

@@ -9,6 +9,9 @@ that dials in, and the host. It lives outside ``server/``, ``runner/`` and
 
 from __future__ import annotations
 
+import math
+import os
+import random
 from typing import TypedDict
 
 RUNNER_TUNNEL_MAX_MESSAGE_BYTES = 100 * 1024 * 1024
@@ -29,6 +32,46 @@ TUNNEL_KEEPALIVE_PING_TIMEOUT_S = 90.0
 # within an old server's 90-second grace. Request-owned work keeps its tolerance.
 RUNNER_TUNNEL_SILENCE_TIMEOUT_S = 2 * TUNNEL_KEEPALIVE_PING_INTERVAL_S
 
+# A 401/403 tunnel refusal (not a ban or a 429) lasts until the credential is renewed
+# or the network is allowed again. A client that has connected before retries once
+# promptly, then backs off from the base to the cap and keeps retrying there, so it
+# reconnects on its own once let back in (at most about 12 tries an hour at the cap).
+TUNNEL_AUTH_RETRY_BASE_S = 5.0
+TUNNEL_AUTH_RETRY_CAP_S = 300.0
+# Each wait, the cap's included, adds up to this fraction of itself in random jitter,
+# so clients refused at the same moment don't redial together.
+TUNNEL_AUTH_RETRY_JITTER_FRACTION = 0.25
+# Overrides the base, scaling the cap with it, so e2e tests can run the whole schedule.
+TUNNEL_AUTH_RETRY_BASE_ENV_VAR = "OMNIGENT_TUNNEL_AUTH_RETRY_BASE_S"
+
+
+def tunnel_auth_retry_delay_s(refusals: int) -> float | None:
+    """Return how long to wait after *refusals* 401/403 tunnel refusals in a row.
+
+    :param refusals: Refused upgrades since the client last connected, counting the
+        latest.
+    :returns: ``None`` after the first refusal, which the caller retries on its usual
+        short delay with refreshed credentials. A later refusal waits a backoff that
+        doubles from the base to the cap, plus up to a quarter of it in jitter: 5–6.25 s
+        after the second refusal and 300–375 s at the cap.
+    """
+    if refusals < 2:
+        return None
+    base = _tunnel_auth_retry_base_s()
+    cap = base * TUNNEL_AUTH_RETRY_CAP_S / TUNNEL_AUTH_RETRY_BASE_S
+    # Bounding the exponent keeps a long outage's count from overflowing the float.
+    backoff = min(base * 2 ** min(refusals - 2, 30), cap)
+    return backoff + random.uniform(0.0, backoff * TUNNEL_AUTH_RETRY_JITTER_FRACTION)
+
+
+def _tunnel_auth_retry_base_s() -> float:
+    raw = os.environ.get(TUNNEL_AUTH_RETRY_BASE_ENV_VAR)
+    try:
+        base = float(raw) if raw else TUNNEL_AUTH_RETRY_BASE_S
+    except ValueError:
+        return TUNNEL_AUTH_RETRY_BASE_S
+    return base if math.isfinite(base) and base > 0 else TUNNEL_AUTH_RETRY_BASE_S
+
 
 class UvicornTunnelKwargs(TypedDict):
     """The uvicorn settings that terminate omnigent tunnels; see :func:`uvicorn_tunnel_kwargs`."""
@@ -36,6 +79,7 @@ class UvicornTunnelKwargs(TypedDict):
     ws_max_size: int
     ws_ping_interval: float
     ws_ping_timeout: float
+    timeout_keep_alive: int
 
 
 def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
@@ -60,4 +104,6 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
         ws_max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         ws_ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         ws_ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+        # Outlast httpx's 5 s idle expiry so pooled requests do not race a server close.
+        timeout_keep_alive=75,
     )

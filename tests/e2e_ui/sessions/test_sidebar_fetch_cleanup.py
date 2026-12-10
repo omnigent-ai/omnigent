@@ -68,7 +68,18 @@ def test_scope_requests_and_bounded_automatic_pagination(
             }
         )
 
-    page.route_web_socket("**/v1/sessions/updates*", lambda _socket: None)
+    # Reject updates explicitly: an accepted silent socket still counts as connected.
+    page.add_init_script("""(() => {
+        const BrowserWebSocket = window.WebSocket;
+        window.WebSocket = class extends BrowserWebSocket {
+            constructor(url, protocols) {
+                if (new URL(url, location.href).pathname === "/v1/sessions/updates") {
+                    throw new DOMException("Disconnected polling", "SecurityError");
+                }
+                super(url, protocols);
+            }
+        };
+    })()""")
     page.route("**/v1/sessions?*", sessions)
     page.route(
         "**/v1/sessions/projects",

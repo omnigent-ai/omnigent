@@ -1,3 +1,5 @@
+import { noteAnswered, noteRateLimited, parseRetryAfterMs } from "./throttleWindow";
+
 // Gateway failures and dropped connections can mark a server restart. Structured
 // application errors, including a runner's 503, keep their original meaning.
 export const SERVER_RESTART_MESSAGE = "Omnigent is restarting. Your session will resume shortly.";
@@ -33,7 +35,15 @@ export async function observeServerResponse(
 ): Promise<Response> {
   try {
     const response = await request();
-    if (!signal?.aborted) notifyServerAnswer(isRestartResponse(response));
+    if (!signal?.aborted) {
+      notifyServerAnswer(isRestartResponse(response));
+      // Every 429 is a rate limit, whatever its body, and holds back the page's retries.
+      if (response.status === 429) {
+        noteRateLimited(parseRetryAfterMs(response.headers?.get("Retry-After") ?? null));
+      } else if (response.ok) {
+        noteAnswered();
+      }
+    }
     return response;
   } catch (error) {
     if (!signal?.aborted && isNetworkFailure(error)) {

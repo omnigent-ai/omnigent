@@ -63,7 +63,7 @@ vi.mock("./useFloatingPanes", async (importOriginal) => ({
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => ({}) }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
-  // Every release feature but spaces, which keep the classic sidebar instead of these panes.
+  // Every release feature but spaces, whose tabs this suite doesn't cover.
   isFeatureEnabled: (_info: unknown, key: string) => key !== "spaces",
 }));
 // Each pane's terminal, reporting what the sidebar asks of it.

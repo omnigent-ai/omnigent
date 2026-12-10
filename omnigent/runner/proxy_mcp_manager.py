@@ -162,6 +162,7 @@ class ProxyMcpManager:
         publish_event: _EventPublisher | None = None,
         execution_registry: McpExecutionRegistry | None = None,
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        compaction_admission_guard: Callable[[], bool] | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -177,12 +178,15 @@ class ProxyMcpManager:
             server generation can reattach to after a tunnel replacement.
         :param reattach_client_factory: Open an isolated server connection for
             reattachment without disturbing requests on the shared client.
+        :param compaction_admission_guard: Check the originating request after policy
+            evaluation, before a deferred self-compaction request is admitted.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
         self._publish_event = publish_event
         self._execution_registry = execution_registry
         self._reattach_client_factory = reattach_client_factory
+        self._compaction_admission_guard = compaction_admission_guard
         self._registry_services: set[str] = set()
 
     @property
@@ -346,7 +350,13 @@ class ProxyMcpManager:
         operation_id = f"mcpop_{uuid.uuid4().hex}"
         registry = self._execution_registry
         if registry is not None:
-            registry.retain_operation(self._session_id, operation_id)
+            registry.retain_operation(
+                self._session_id,
+                operation_id,
+                can_execute=self._compaction_admission_guard
+                if tool_name == "sys_session_compact"
+                else None,
+            )
         try:
             return await self._call_tool_with_operation(tool_name, arguments, operation_id)
         finally:

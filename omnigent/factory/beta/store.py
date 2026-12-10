@@ -9,8 +9,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 - **Scopes and keys:** a kind's documents live only in its declared scope (a
   project, a user's own scope or the workspace's), and every key, written or read,
   must match its kind's opaque key format.
-- **Pool:** the store has a small engine of its own, so beta load can't starve the
-  core pool.
+- **Pool:** the store uses the shared database engine and its connection settings.
 - **Bounded queries:** every query names a primary-key prefix and has a limit.
 - **Document caps:** exact, per (project, kind) and per project, kept in counter
   rows updated in the write's transaction.
@@ -46,7 +45,6 @@ from typing import Any, Generic, TypeVar, cast
 
 import zstandard
 from sqlalchemy import (
-    Engine,
     LargeBinary,
     Table,
     and_,
@@ -94,7 +92,7 @@ from omnigent.db.preference_rows import (
     upsert_preference_row,
 )
 from omnigent.db.utils import (
-    create_small_pool_engine,
+    get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
 )
@@ -136,9 +134,6 @@ ADD_MAX = 100
 DAY_RANGE_MAX = 31
 #: Most rows one project-delete call removes.
 DELETE_BATCH = 200
-#: The beta pool's connections per pod, and how long a checkout waits.
-POOL_SIZE = 2
-POOL_TIMEOUT_SECONDS = 2.0
 #: Most buckets and day counts a pod keeps; the least recently used go first.
 TRACKED_KEYS_MAX = 10_000
 #: Events of streams no longer registered are purged after this many days.
@@ -707,13 +702,11 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
 
 
 class SqlAlchemyBetaFactoryStore:
-    """Beta Factory documents and events, through a database engine of their own.
+    """Beta Factory documents and events, through the shared database engine.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     :param gate: Whether beta work may run now for a project id or reserved scope id.
     :param clock: Seconds since the epoch.
-    :param engine_factory: Optional factory for a new engine dedicated to this store.
-        The store disposes it on close; never return a shared engine.
     """
 
     def __init__(
@@ -722,15 +715,8 @@ class SqlAlchemyBetaFactoryStore:
         *,
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
-        engine_factory: Callable[[str], Engine] | None = None,
     ) -> None:
-        self._engine = (
-            create_small_pool_engine(
-                storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
-            )
-            if engine_factory is None
-            else engine_factory(storage_location)
-        )
+        self._engine = get_or_create_engine(storage_location)
         prefix = "omnigent.factory.beta.store"
         # Each read returns its connection at once, so a shared read scope can't hold the pool.
         self._session = make_named_managed_session_maker(
@@ -744,8 +730,7 @@ class SqlAlchemyBetaFactoryStore:
         self._limits = _PodLimits(clock)
 
     def close(self) -> None:
-        """Close the beta pool's connections."""
-        self._engine.dispose()
+        """Leave the shared database engine open for other stores."""
 
     def now(self) -> float:
         """The store's clock, used for feature timestamps as well as expiry."""

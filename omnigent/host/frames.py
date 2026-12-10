@@ -23,6 +23,7 @@ import base64
 import importlib.util
 import json
 import math
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -113,6 +114,15 @@ CAP_CHROME_PROFILE_SETUP = "chrome_profile_setup"
 # The host runs ``host.chrome_profile_setup*`` and ``host.chrome_profile_reset``
 # for its host-owned Chrome:
 CAP_CHROME_PROFILE_SETUP_FLOW = "chrome_profile_setup_flow"
+# The host's setup takes a ``start_url`` and runs without a profile setup
+# setting, and its setup status says whether it can open the sign-in window:
+CAP_CHROME_MANUAL_SIGN_IN = "chrome_manual_sign_in"
+# The host reads and saves its own profile setup setting
+# (``host.chrome_profile_setup_config``), which its runners use when the server sends none:
+CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
+# The host copies the owner's cookies for chosen sites from their everyday
+# Google Chrome into its running host-owned Chrome (``host.chrome_copy_sign_ins``):
+CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -139,7 +149,12 @@ HOST_CAPABILITIES: list[str] = [
     CAP_MEMORY_IMPORT_SKILL,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
+    CAP_CHROME_MANUAL_SIGN_IN,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
 ]
+# The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
+if sys.platform == "darwin":
+    HOST_CAPABILITIES.append(CAP_CHROME_COPY_SIGN_INS)
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
     HOST_CAPABILITIES.append(CAP_WORKSPACE_API)
@@ -330,6 +345,10 @@ class HostFrameKind(str, Enum):
     CHROME_PROFILE_SETUP_STATUS_RESULT = "host.chrome_profile_setup_status_result"
     CHROME_PROFILE_RESET = "host.chrome_profile_reset"
     CHROME_PROFILE_RESET_RESULT = "host.chrome_profile_reset_result"
+    CHROME_PROFILE_SETUP_CONFIG = "host.chrome_profile_setup_config"
+    CHROME_PROFILE_SETUP_CONFIG_RESULT = "host.chrome_profile_setup_config_result"
+    CHROME_COPY_SIGN_INS = "host.chrome_copy_sign_ins"
+    CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -1779,11 +1798,15 @@ class HostChromeProfileSetupFrame:
     :param request_id: Correlates the result, e.g. ``"9f2c41d0a7b3e6c5"``.
     :param setup_id: Server-assigned id the completion frame carries back.
     :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    :param start_url: The http(s) page the sign-in window opens at, in place of
+        the setting's ``setup_start_url``; with it, setup runs without a setting.
+        Sent only to hosts advertising :data:`CAP_CHROME_MANUAL_SIGN_IN`.
     """
 
     request_id: str
     setup_id: str
     session_id: str
+    start_url: str | None = None
 
 
 @dataclass
@@ -1793,12 +1816,14 @@ class HostChromeProfileSetupResultFrame:
     :param status: ``"started"``, ``"already_running"`` (*setup_id* names the
         running one), ``"rate_limited"`` or ``"unavailable"``.
     :param error: A fixed, user-facing reason when it didn't start.
+    :param close_when_done: The running setup ends when its window closes signed in.
     """
 
     request_id: str
     status: str
     setup_id: str | None = None
     error: str | None = None
+    close_when_done: bool = False
 
 
 @dataclass
@@ -1850,6 +1875,8 @@ class HostChromeProfileSetupStatusResultFrame:
     :param state: ``"idle"``, ``"setting_up"`` or ``"setup_failed"``.
     :param message: The fixed, user-facing text for *state*, if any.
     :param setup_completed_at: ISO-8601 UTC time setup last finished.
+    :param sign_in_available: Whether the host can open a sign-in window, so the tab
+        may offer one; always false from a host without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
     """
 
     request_id: str
@@ -1860,6 +1887,7 @@ class HostChromeProfileSetupStatusResultFrame:
     message: str | None = None
     setup_completed_at: str | None = None
     error: str | None = None
+    sign_in_available: bool = False
 
 
 @dataclass
@@ -1877,6 +1905,83 @@ class HostChromeProfileResetResultFrame:
     request_id: str
     status: str
     error: str | None = None
+
+
+@dataclass
+class HostChromeProfileSetupConfigFrame:
+    """Server → host: read the host's saved profile setup setting, or save one.
+
+    :param save: Replace the saved setting with *profile_setup*; read it otherwise.
+    :param profile_setup: The ``ChromeBrowserProfileSetup`` fields to save, or
+        ``None`` to remove the saved setting.
+    """
+
+    request_id: str
+    save: bool = False
+    profile_setup: _JsonObject | None = None
+
+
+@dataclass
+class HostChromeProfileSetupConfigResultFrame:
+    """Host → server: the saved setting after the read or save.
+
+    :param status: ``"ok"``, ``"invalid"`` (the setting to save was rejected) or ``"failed"``.
+    :param profile_setup: The saved setting, or ``None`` when there is none.
+    :param environment: The setting from the host's own environment variable, which
+        applies when nothing is saved, or ``None``.
+    """
+
+    request_id: str
+    status: str
+    profile_setup: _JsonObject | None = None
+    error: str | None = None
+    environment: _JsonObject | None = None
+
+
+@dataclass
+class HostChromeCopySignInsFrame:
+    """Server → host: copy the owner's cookies from their everyday Chrome, or preview it.
+
+    :param session_id: The session whose owner asked, e.g. ``"conv_abc123"``.
+    :param preview: Only say what a copy would use (profile, the setting's
+        domains) or why it can't run; nothing is read beyond Chrome's ``Local State``.
+    :param domains: Bare domains to copy, e.g. ``["example.com"]``; the host's
+        setting's ``copy_sign_in_domains`` when ``None``.
+    """
+
+    request_id: str
+    session_id: str
+    preview: bool = False
+    domains: list[str] | None = None
+
+
+@dataclass
+class HostChromeCopySignInsResultFrame:
+    """Host → server: how the copy went.
+
+    :param status: ``"ok"``, ``"refused"``, ``"busy"``, ``"invalid"``,
+        ``"unavailable"`` or ``"failed"``.
+    :param reason: For ``refused``, a fixed code such as ``"keychain_denied"``.
+    :param copied: Cookies the host's Chrome holds after the copy.
+    :param domains: Domains copied, or for a preview, the setting's domains.
+    :param domains_copied: Listed domains with a cookie the host's Chrome now holds.
+    :param domains_without_cookies: Listed domains the everyday Chrome had none for.
+    :param domains_rejected: Listed domains with a cookie the host's Chrome didn't keep.
+    :param skipped: Cookies that couldn't be decrypted.
+    :param source_profile: The everyday Chrome profile's name, as Chrome shows it.
+    """
+
+    request_id: str
+    status: str
+    error: str | None = None
+    reason: str | None = None
+    copied: int = 0
+    domains: list[str] = field(default_factory=list)
+    domains_copied: list[str] = field(default_factory=list)
+    domains_without_cookies: list[str] = field(default_factory=list)
+    domains_rejected: list[str] = field(default_factory=list)
+    skipped: int = 0
+    source_profile: str | None = None
 
 
 HostFrame = (
@@ -1960,6 +2065,10 @@ HostFrame = (
     | HostChromeProfileSetupStatusResultFrame
     | HostChromeProfileResetFrame
     | HostChromeProfileResetResultFrame
+    | HostChromeProfileSetupConfigFrame
+    | HostChromeProfileSetupConfigResultFrame
+    | HostChromeCopySignInsFrame
+    | HostChromeCopySignInsResultFrame
 )
 
 
@@ -2776,14 +2885,15 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostChromeProfileSetupFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
-                "request_id": frame.request_id,
-                "setup_id": frame.setup_id,
-                "session_id": frame.session_id,
-            }
-        )
+        setup_payload: _JsonObject = {
+            "kind": HostFrameKind.CHROME_PROFILE_SETUP.value,
+            "request_id": frame.request_id,
+            "setup_id": frame.setup_id,
+            "session_id": frame.session_id,
+        }
+        if frame.start_url is not None:
+            setup_payload["start_url"] = frame.start_url
+        return _encode_payload(setup_payload)
     if isinstance(frame, HostChromeProfileSetupResultFrame):
         return _encode_payload(
             {
@@ -2792,6 +2902,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "setup_id": frame.setup_id,
                 "error": frame.error,
+                "close_when_done": frame.close_when_done,
             }
         )
     if isinstance(frame, HostChromeProfileSetupCancelFrame):
@@ -2840,6 +2951,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "message": frame.message,
                 "setup_completed_at": frame.setup_completed_at,
                 "error": frame.error,
+                "sign_in_available": frame.sign_in_available,
             }
         )
     if isinstance(frame, HostChromeProfileResetFrame):
@@ -2857,6 +2969,53 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
                 "status": frame.status,
                 "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupConfigFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG.value,
+                "request_id": frame.request_id,
+                "save": frame.save,
+                "profile_setup": frame.profile_setup,
+            }
+        )
+    if isinstance(frame, HostChromeProfileSetupConfigResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "profile_setup": frame.profile_setup,
+                "error": frame.error,
+                "environment": frame.environment,
+            }
+        )
+    if isinstance(frame, HostChromeCopySignInsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_COPY_SIGN_INS.value,
+                "request_id": frame.request_id,
+                "session_id": frame.session_id,
+                "preview": frame.preview,
+                "domains": frame.domains,
+            }
+        )
+    if isinstance(frame, HostChromeCopySignInsResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_COPY_SIGN_INS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "error": frame.error,
+                "reason": frame.reason,
+                "copied": frame.copied,
+                "domains": frame.domains,
+                "domains_copied": frame.domains_copied,
+                "domains_without_cookies": frame.domains_without_cookies,
+                "domains_rejected": frame.domains_rejected,
+                "skipped": frame.skipped,
+                "source_profile": frame.source_profile,
             }
         )
     raise TypeError(f"unknown host frame type: {type(frame).__name__}")
@@ -3364,6 +3523,7 @@ def _decode_known_host_frame(
                 request_id=_required_str(msg, "request_id"),
                 setup_id=_required_str(msg, "setup_id"),
                 session_id=_required_str(msg, "session_id"),
+                start_url=_optional_nullable_str(msg, "start_url"),
             )
         case HostFrameKind.CHROME_PROFILE_SETUP_RESULT:
             return HostChromeProfileSetupResultFrame(
@@ -3371,6 +3531,7 @@ def _decode_known_host_frame(
                 status=_required_str(msg, "status"),
                 setup_id=_optional_nullable_str(msg, "setup_id"),
                 error=_optional_nullable_str(msg, "error"),
+                close_when_done=_optional_bool(msg, "close_when_done"),
             )
         case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL:
             return HostChromeProfileSetupCancelFrame(
@@ -3402,6 +3563,7 @@ def _decode_known_host_frame(
                 message=_optional_nullable_str(msg, "message"),
                 setup_completed_at=_optional_nullable_str(msg, "setup_completed_at"),
                 error=_optional_nullable_str(msg, "error"),
+                sign_in_available=_optional_bool(msg, "sign_in_available"),
             )
         case HostFrameKind.CHROME_PROFILE_RESET:
             return HostChromeProfileResetFrame(
@@ -3413,6 +3575,45 @@ def _decode_known_host_frame(
                 request_id=_required_str(msg, "request_id"),
                 status=_required_str(msg, "status"),
                 error=_optional_nullable_str(msg, "error"),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG:
+            return HostChromeProfileSetupConfigFrame(
+                request_id=_required_str(msg, "request_id"),
+                save=_optional_bool(msg, "save"),
+                profile_setup=_optional_profile_setup(msg),
+            )
+        case HostFrameKind.CHROME_PROFILE_SETUP_CONFIG_RESULT:
+            return HostChromeProfileSetupConfigResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                profile_setup=_optional_profile_setup(msg),
+                error=_optional_nullable_str(msg, "error"),
+                environment=_optional_profile_setup(msg, "environment"),
+            )
+        case HostFrameKind.CHROME_COPY_SIGN_INS:
+            return HostChromeCopySignInsFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                preview=_optional_bool(msg, "preview"),
+                domains=(
+                    None if msg.get("domains") is None else _optional_str_list(msg, "domains")
+                ),
+            )
+        case HostFrameKind.CHROME_COPY_SIGN_INS_RESULT:
+            copied = _optional_nullable_int(msg, "copied")
+            skipped = _optional_nullable_int(msg, "skipped")
+            return HostChromeCopySignInsResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                error=_optional_nullable_str(msg, "error"),
+                reason=_optional_nullable_str(msg, "reason"),
+                copied=copied if copied is not None else 0,
+                domains=_optional_str_list(msg, "domains"),
+                domains_copied=_optional_str_list(msg, "domains_copied"),
+                domains_without_cookies=_optional_str_list(msg, "domains_without_cookies"),
+                domains_rejected=_optional_str_list(msg, "domains_rejected"),
+                skipped=skipped if skipped is not None else 0,
+                source_profile=_optional_nullable_str(msg, "source_profile"),
             )
     raise ValueError(f"unhandled host frame kind: {kind.value!r}")  # pragma: no cover
 
@@ -4413,6 +4614,17 @@ def _optional_bool(msg: _JsonObject, key: str) -> bool:
     if not isinstance(val, bool):
         raise ValueError(f"frame field must be a bool: {key!r}")
     return val
+
+
+def _optional_profile_setup(msg: _JsonObject, key: str = "profile_setup") -> _JsonObject | None:
+    """Extract an optional profile setup object, ``profile_setup`` by default.
+
+    :raises ValueError: If the field is present and not an object.
+    """
+    value = msg.get(key)
+    if value is not None and not isinstance(value, dict):
+        raise ValueError(f"{key!r} must be an object")
+    return value
 
 
 def _optional_str_list(msg: _JsonObject, key: str) -> list[str]:

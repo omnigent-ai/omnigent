@@ -3,12 +3,13 @@
  * the sidebar; opening it from inside Omnigent restores its last full-screen mode (default full
  * screen) and leaves the sidebar as it is.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
 import {
   beginSpaceOpening,
@@ -17,10 +18,15 @@ import {
   spaceOpensFullScreen,
   withSpaceFullScreen,
 } from "@/lib/spaceRailTabs";
-import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
+import type { Space } from "@/spaces/api/spaceApi";
+import {
+  knownSpaceSession,
+  openSpaceAtKnownSession,
+  openSpaceFullScreen,
+} from "@/spaces/host/spaceSession";
 import { SpaceUnavailable } from "./SpaceUnavailable";
 import { appPathFromUrl, spaceOpenKeepsSidebar } from "./spaceNavigation";
-import { spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
+import { sessionSpacesKey, spaceContentQuery, useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
@@ -52,6 +58,10 @@ export function SpaceOpenPage() {
   );
   const [openError, setOpenError] = useState<unknown>(undefined);
   const [attempt, setAttempt] = useState(0);
+  // The sessions the sidebar has loaded, read as the open begins: a session among them exists.
+  const loadedRows = useContext(SidebarDataContext)?.loadedRows;
+  const loadedRowsRef = useRef(loadedRows);
+  loadedRowsRef.current = loadedRows;
 
   const data = space.data;
   const error = space.isError ? space.error : openError;
@@ -79,13 +89,28 @@ export function SpaceOpenPage() {
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
+    // The session this tab last opened the space beside: when it still exists and still shows
+    // the space, the page goes there at once, and the server is asked afterwards.
+    const known = data.permissions.publish ? knownSpaceSession(spaceId) : null;
+    const shownThere =
+      known !== null &&
+      (loadedRowsRef.current ?? []).some((row) => row.id === known) &&
+      (queryClient.getQueryData<Space[]>(sessionSpacesKey(known)) ?? []).some(
+        (shown) => shown.id === spaceId,
+      );
+    if (known !== null && shownThere) {
+      void openSpaceAtKnownSession(data, known, open, { keepSidebar, fullScreen });
+      return () => {
+        cancelled = true;
+      };
+    }
     openSpaceFullScreen(data, open, { keepSidebar, fullScreen }).catch((failure: unknown) => {
       if (!cancelled) setOpenError(failure);
     });
     return () => {
       cancelled = true;
     };
-  }, [data, go, keepSidebar, isMobile, fullScreen, spaceId, attempt]);
+  }, [data, go, keepSidebar, isMobile, fullScreen, spaceId, attempt, queryClient]);
 
   if (error === undefined) {
     return (

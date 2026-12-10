@@ -509,6 +509,11 @@ export function WorkingCopyDiffReviewBody({
   const saveScrollAnchor = useCallback((anchor: ReviewScrollAnchor) => {
     scrollAnchors.set(latestAnchorKey.current, anchor);
   }, []);
+  // The files on screen load before the ones above or below them that are still waiting.
+  const loadRenderedFilesFirst = useCallback(
+    (paths: readonly string[]) => loader?.prioritize(...paths),
+    [loader],
+  );
 
   const placeholder = (
     <WorkingCopyComparisonPlaceholder sessionId={conversationId} comparison={comparison} />
@@ -587,6 +592,7 @@ export function WorkingCopyDiffReviewBody({
         markedLines={markedLines}
         initialScrollAnchor={initialScrollAnchor}
         onScrollAnchorChange={saveScrollAnchor}
+        onRenderedFilesChange={loadRenderedFilesFirst}
         reviewScope={reviewScope}
         presentation={presentation}
       />

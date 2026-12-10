@@ -163,7 +163,6 @@ _HOST_READS: dict[str, dict[str, Any]] = {
     "github_review_threads": _HOST_THREADS,
     "github_review_thread_comments": _HOST_THREAD_COMMENTS,
 }
-_ROUTE_IDS = [f"{method} {path} {sorted(options)}" for method, path, options in _OWNER_ONLY_ROUTES]
 
 
 def _permissions() -> _StubPermissionStore:
@@ -317,61 +316,71 @@ def test_every_pull_request_route_is_owner_only_or_a_listed_read(db_uri: str) ->
     assert all(method == "GET" for method, _ in _READ_ROUTES)
 
 
+def _forget_calls(host: _RecordingHost) -> None:
+    host.reads.clear()
+    host.writes.clear()
+    host.read_params.clear()
+
+
+def _route_id(method: str, path: str, options: dict[str, Any]) -> str:
+    return f"{method} {path} {sorted(options)}"
+
+
+# The stored unlink changes what the other routes act on, so it goes last.
+def _unlink_last(
+    routes: list[tuple[str, str, dict[str, Any]]],
+) -> list[tuple[str, str, dict[str, Any]]]:
+    return sorted(routes, key=lambda route: route[1] == "/pull-requests")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("method", "path", "options"), _OWNER_ONLY_ROUTES, ids=_ROUTE_IDS)
-@pytest.mark.parametrize("caller", [_EDITOR, _MANAGER, _ADMIN, _ADMIN_NO_GRANT])
 async def test_a_change_from_anyone_but_the_owner_is_refused_before_the_host(
-    client: httpx.AsyncClient,
-    host: _RecordingHost,
-    db_uri: str,
-    method: str,
-    path: str,
-    options: dict[str, Any],
-    caller: str,
+    client: httpx.AsyncClient, host: _RecordingHost, db_uri: str, subtests: Any
 ) -> None:
-    response = await _call(client, method, path, options, caller=caller)
+    """Editors, managers and admins get the owner-only refusal; a viewer keeps the read-only one.
 
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["message"] == OWNER_ONLY_CHANGES_MESSAGE
-    assert host.calls == []
-    assert _linked_urls(db_uri) == [_PR, "https://github.com/example/two/pull/7"]
+    Nothing reaches the host or the stored pull requests across every route and caller.
+    """
+    for method, path, options in _OWNER_ONLY_ROUTES:
+        for caller in (_EDITOR, _MANAGER, _ADMIN, _ADMIN_NO_GRANT, _VIEWER):
+            with subtests.test(route=_route_id(method, path, options), caller=caller):
+                response = await _call(client, method, path, options, caller=caller)
+
+                assert response.status_code == 403, response.text
+                message = response.json()["error"]["message"]
+                if caller == _VIEWER:
+                    assert message != OWNER_ONLY_CHANGES_MESSAGE
+                else:
+                    assert message == OWNER_ONLY_CHANGES_MESSAGE
+                assert host.calls == []
+                assert _linked_urls(db_uri) == [_PR, "https://github.com/example/two/pull/7"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("method", "path", "options"), _OWNER_ONLY_ROUTES, ids=_ROUTE_IDS)
-async def test_a_viewer_keeps_the_read_only_refusal(
-    client: httpx.AsyncClient,
-    host: _RecordingHost,
-    method: str,
-    path: str,
-    options: dict[str, Any],
-) -> None:
-    response = await _call(client, method, path, options, caller=_VIEWER)
-
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["message"] != OWNER_ONLY_CHANGES_MESSAGE
-    assert host.calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("method", "path", "options"), _OWNER_ONLY_ROUTES, ids=_ROUTE_IDS)
-@pytest.mark.parametrize("caller", [_OWNER, _ADMIN_OWNER])
 async def test_the_owner_s_change_reaches_the_host(
-    client: httpx.AsyncClient,
-    host: _RecordingHost,
-    method: str,
-    path: str,
-    options: dict[str, Any],
-    caller: str,
+    client: httpx.AsyncClient, host: _RecordingHost, subtests: Any
 ) -> None:
-    response = await _call(client, method, path, options, caller=caller)
+    with subtests.test(caller=_ADMIN_OWNER):
+        response = await _call(
+            client,
+            "POST",
+            "/resources/github/comments",
+            {"json": {"pr_url": _PR, "body": "Hello"}},
+            caller=_ADMIN_OWNER,
+        )
+        assert response.status_code == 200, response.text
+        assert host.writes == [f"{_ROOT}:github_comment_create"]
+    for method, path, options in _unlink_last(_OWNER_ONLY_ROUTES):
+        with subtests.test(route=_route_id(method, path, options)):
+            _forget_calls(host)
+            response = await _call(client, method, path, options, caller=_OWNER)
 
-    assert response.status_code == 200, response.text
-    if path == "/pull-requests":
-        # The stored unlink stands on its own; the host is told when it can be.
-        assert host.writes == [f"{_ROOT}:github_prs_update"]
-    else:
-        assert len(host.calls) == 1, host.calls
+            assert response.status_code == 200, response.text
+            if path == "/pull-requests":
+                # The stored unlink stands on its own; the host is told when it can be.
+                assert host.writes == [f"{_ROOT}:github_prs_update"]
+            else:
+                assert len(host.calls) == 1, host.calls
 
 
 # One route per way a change reaches the host: a read, a host write, and the stored unlink.
@@ -388,42 +397,52 @@ _REPRESENTATIVE_ROUTES = [
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("method", "path", "options"), _REPRESENTATIVE_ROUTES)
 async def test_with_permissions_off_everyone_is_the_owner(
-    db_uri: str, host: _RecordingHost, method: str, path: str, options: dict[str, Any]
+    db_uri: str, host: _RecordingHost, subtests: Any
 ) -> None:
     transport = httpx.ASGITransport(app=_app(db_uri, auth=False))
     async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
-        response = await _call(client, method, path, options, caller=None)
-
-    assert response.status_code == 200, response.text
-    assert host.calls
+        with subtests.test(route="GET /resources/github"):
+            response = await _call(client, "GET", "/resources/github", {}, caller=None)
+            assert response.status_code == 200, response.text
+            assert response.json()["accounts"] == _ACCOUNTS
+            assert host.reads == [f"{_ROOT}:github_info"]
+        for method, path, options in _unlink_last(_REPRESENTATIVE_ROUTES):
+            with subtests.test(route=f"{method} {path}"):
+                _forget_calls(host)
+                response = await _call(client, method, path, options, caller=None)
+                assert response.status_code == 200, response.text
+                assert host.calls
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("caller", "expected"),
-    [(_OWNER, 200), (_EDITOR, 403), (_ADMIN, 403), (_ADMIN_CHILD_OWNER, 403)],
-)
 async def test_a_sub_agent_s_pull_requests_belong_to_its_root_s_owner(
-    client: httpx.AsyncClient, host: _RecordingHost, caller: str, expected: int
+    client: httpx.AsyncClient, host: _RecordingHost, subtests: Any
 ) -> None:
     """The owner grant on the sub-agent session itself doesn't count; its root's does."""
-    response = await _call(
-        client,
-        "POST",
-        "/resources/github/comments",
-        {"json": {"pr_url": _PR, "body": "Hello"}},
-        caller=caller,
-        session_id=_CHILD,
-    )
+    for caller, expected in [
+        (_EDITOR, 403),
+        (_ADMIN, 403),
+        (_ADMIN_CHILD_OWNER, 403),
+        (_OWNER, 200),
+    ]:
+        with subtests.test(caller=caller):
+            _forget_calls(host)
+            response = await _call(
+                client,
+                "POST",
+                "/resources/github/comments",
+                {"json": {"pr_url": _PR, "body": "Hello"}},
+                caller=caller,
+                session_id=_CHILD,
+            )
 
-    assert response.status_code == expected, response.text
-    if expected == 403:
-        assert response.json()["error"]["message"] == OWNER_ONLY_CHANGES_MESSAGE
-        assert host.calls == []
-    else:
-        assert host.writes == [f"{_CHILD}:github_comment_create"]
+            assert response.status_code == expected, response.text
+            if expected == 403:
+                assert response.json()["error"]["message"] == OWNER_ONLY_CHANGES_MESSAGE
+                assert host.calls == []
+            else:
+                assert host.writes == [f"{_CHILD}:github_comment_create"]
 
 
 @pytest.mark.asyncio
@@ -466,10 +485,29 @@ def _lookup_fails(*_args: object, **_kwargs: object) -> bool:
     raise RuntimeError("permission store unavailable")
 
 
+_THREADS_PATH = "/resources/github/review-threads"
+_COMMENTS_PATH = "/resources/github/review-threads/PRRT_1/comments"
+_RIGHTS_OFF = {"can_react": False, "can_update": False, "can_delete": False}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("caller", "selected", "failing_lookup"),
-    [
+async def test_only_the_owner_sees_the_host_s_accounts_and_change_controls(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, subtests: Any
+) -> None:
+    """An editor still sees which login the owner's changes run as; a viewer doesn't."""
+    for caller in (_OWNER, _ADMIN_OWNER):
+        with subtests.test(caller=caller):
+            response = await _call(client, "GET", "/resources/github", {}, caller=caller)
+
+            assert response.status_code == 200, response.text
+            info = response.json()
+            assert info["accounts"] == _ACCOUNTS
+            assert info["auth"]["accounts"] == _ACCOUNTS
+            assert info["capabilities"] == _HOST_INFO["capabilities"]
+            assert info["pr"]["comments"] == _HOST_INFO["pr"]["comments"]
+            assert "owner_only_changes" not in info
+            assert "read_only" not in info
+    for caller, selected, failing_lookup in [
         (_EDITOR, "owner-login", None),
         (_MANAGER, "owner-login", None),
         (_ADMIN, "owner-login", None),
@@ -478,122 +516,87 @@ def _lookup_fails(*_args: object, **_kwargs: object) -> bool:
         # Unsure who's asking, the server shows the least: even the owner, or an editor.
         (_OWNER, None, "_is_session_owner"),
         (_EDITOR, None, "check_session_access"),
-    ],
-)
-async def test_only_the_owner_sees_the_host_s_accounts_and_change_controls(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    caller: str,
-    selected: str | None,
-    failing_lookup: str | None,
-) -> None:
-    """An editor still sees which login the owner's changes run as; a viewer doesn't."""
-    if failing_lookup is not None:
-        monkeypatch.setattr(routes_resources, failing_lookup, _lookup_fails)
-    response = await _call(client, "GET", "/resources/github", {}, caller=caller)
+    ]:
+        with (
+            subtests.test(caller=caller, failing_lookup=failing_lookup),
+            monkeypatch.context() as patch,
+        ):
+            if failing_lookup is not None:
+                patch.setattr(routes_resources, failing_lookup, _lookup_fails)
+            response = await _call(client, "GET", "/resources/github", {}, caller=caller)
 
-    assert response.status_code == 200, response.text
-    info = response.json()
-    assert "accounts" not in info
-    assert info["auth"]["accounts"] is None
-    assert info.get("selected_account") == selected
-    assert info["auth"]["selected_account"] == selected
-    assert info["owner_only_changes"] is True
-    assert {name for name, on in info["capabilities"].items() if on} == {"line_counts"}
-    assert set(info["capabilities"]) >= READ_CAPABILITIES
-    assert info["pr"]["number"] == 42
-    [comment] = info["pr"]["comments"]
-    assert (comment["id"], comment["database_id"]) == ("IC_1", 5)
-    assert {name: comment[name] for name in _RIGHTS_OFF} == _RIGHTS_OFF
-    assert comment["viewer_did_author"] is False
-    assert comment["reactions"] == [{"content": "HEART", "count": 2, "viewer_reacted": False}]
+            assert response.status_code == 200, response.text
+            info = response.json()
+            assert "accounts" not in info
+            assert info["auth"]["accounts"] is None
+            assert info.get("selected_account") == selected
+            assert info["auth"]["selected_account"] == selected
+            assert info["owner_only_changes"] is True
+            assert {name for name, on in info["capabilities"].items() if on} == {"line_counts"}
+            assert set(info["capabilities"]) >= READ_CAPABILITIES
+            assert info["pr"]["number"] == 42
+            [comment] = info["pr"]["comments"]
+            assert (comment["id"], comment["database_id"]) == ("IC_1", 5)
+            assert {name: comment[name] for name in _RIGHTS_OFF} == _RIGHTS_OFF
+            assert comment["viewer_did_author"] is False
+            assert comment["reactions"] == [
+                {"content": "HEART", "count": 2, "viewer_reacted": False}
+            ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("caller", [_OWNER, _ADMIN_OWNER])
-async def test_the_owner_sees_the_host_s_info_unchanged(
-    client: httpx.AsyncClient, caller: str
+async def test_only_the_owner_reads_threads_with_the_host_accounts_rights(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, subtests: Any
 ) -> None:
-    response = await _call(client, "GET", "/resources/github", {}, caller=caller)
+    """Anyone else gets ids and counts; the edit, delete, reply and resolve controls act as
+    the owner's account."""
+    threads_params = {"params": {"pr_url": _PR}}
+    comments_params = {"params": {"pr_url": _PR, "after": "c"}}
+    for caller in (_OWNER, _ADMIN_OWNER):
+        with subtests.test(caller=caller):
+            threads = await _call(client, "GET", _THREADS_PATH, threads_params, caller=caller)
+            comments = await _call(client, "GET", _COMMENTS_PATH, comments_params, caller=caller)
 
-    assert response.status_code == 200, response.text
-    info = response.json()
-    assert info["accounts"] == _ACCOUNTS
-    assert info["auth"]["accounts"] == _ACCOUNTS
-    assert info["capabilities"] == _HOST_INFO["capabilities"]
-    assert info["pr"]["comments"] == _HOST_INFO["pr"]["comments"]
-    assert "owner_only_changes" not in info
-    assert "read_only" not in info
+            assert threads.status_code == 200, threads.text
+            assert threads.json() == _HOST_THREADS
+            assert comments.status_code == 200, comments.text
+            assert comments.json() == _HOST_THREAD_COMMENTS
+    for caller in (_EDITOR, _MANAGER, _ADMIN):
+        with subtests.test(caller=caller, read="threads"):
+            response = await _call(client, "GET", _THREADS_PATH, threads_params, caller=caller)
 
+            assert response.status_code == 200, response.text
+            [thread] = response.json()["data"]
+            assert (thread["id"], thread["can_reply"], thread["can_resolve"]) == (
+                "PRRT_1",
+                False,
+                False,
+            )
+            [comment] = thread["comments"]["data"]
+            assert (comment["id"], comment["database_id"]) == ("PRRC_1", 5)
+            assert comment["reactions"] == [
+                {"content": "HEART", "count": 2, "viewer_reacted": False}
+            ]
+            assert {name: comment[name] for name in _RIGHTS_OFF} == _RIGHTS_OFF
+            assert comment["viewer_did_author"] is False
+    for caller in (_EDITOR, _VIEWER):
+        with subtests.test(caller=caller, read="comments"):
+            response = await _call(client, "GET", _COMMENTS_PATH, comments_params, caller=caller)
 
-@pytest.mark.asyncio
-async def test_with_permissions_off_the_info_is_unchanged(
-    db_uri: str, host: _RecordingHost
-) -> None:
-    transport = httpx.ASGITransport(app=_app(db_uri, auth=False))
-    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
-        response = await _call(client, "GET", "/resources/github", {}, caller=None)
+            assert response.status_code == 200, response.text
+            [comment] = response.json()["data"]
+            assert comment["database_id"] == 5
+            assert {name: comment[name] for name in _RIGHTS_OFF} == _RIGHTS_OFF
+            assert comment["reactions"][0]["count"] == 2
+    with (
+        subtests.test(caller=_OWNER, failing_lookup="_is_session_owner"),
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(routes_resources, "_is_session_owner", _lookup_fails)
+        response = await _call(client, "GET", _THREADS_PATH, threads_params, caller=_OWNER)
 
-    assert response.status_code == 200, response.text
-    assert response.json()["accounts"] == _ACCOUNTS
-    assert host.reads == [f"{_ROOT}:github_info"]
-
-
-_THREADS_PATH = "/resources/github/review-threads"
-_COMMENTS_PATH = "/resources/github/review-threads/PRRT_1/comments"
-_RIGHTS_OFF = {"can_react": False, "can_update": False, "can_delete": False}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("caller", [_OWNER, _ADMIN_OWNER])
-async def test_the_owner_reads_threads_with_the_host_accounts_rights(
-    client: httpx.AsyncClient, caller: str
-) -> None:
-    threads = await _call(client, "GET", _THREADS_PATH, {"params": {"pr_url": _PR}}, caller=caller)
-    comments = await _call(
-        client, "GET", _COMMENTS_PATH, {"params": {"pr_url": _PR, "after": "c"}}, caller=caller
-    )
-
-    assert threads.status_code == 200, threads.text
-    assert threads.json() == _HOST_THREADS
-    assert comments.status_code == 200, comments.text
-    assert comments.json() == _HOST_THREAD_COMMENTS
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("caller", [_EDITOR, _MANAGER, _ADMIN])
-async def test_anyone_else_reads_threads_with_ids_and_counts_but_no_rights(
-    client: httpx.AsyncClient, caller: str
-) -> None:
-    """The edit, delete, reply and resolve controls act as the owner's account."""
-    response = await _call(
-        client, "GET", _THREADS_PATH, {"params": {"pr_url": _PR}}, caller=caller
-    )
-
-    assert response.status_code == 200, response.text
-    [thread] = response.json()["data"]
-    assert (thread["id"], thread["can_reply"], thread["can_resolve"]) == ("PRRT_1", False, False)
-    [comment] = thread["comments"]["data"]
-    assert (comment["id"], comment["database_id"]) == ("PRRC_1", 5)
-    assert comment["reactions"] == [{"content": "HEART", "count": 2, "viewer_reacted": False}]
-    assert {name: comment[name] for name in _RIGHTS_OFF} == _RIGHTS_OFF
-    assert comment["viewer_did_author"] is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("caller", [_EDITOR, _VIEWER])
-async def test_anyone_else_reads_a_threads_comments_without_the_rights(
-    client: httpx.AsyncClient, caller: str
-) -> None:
-    response = await _call(
-        client, "GET", _COMMENTS_PATH, {"params": {"pr_url": _PR, "after": "c"}}, caller=caller
-    )
-
-    assert response.status_code == 200, response.text
-    [comment] = response.json()["data"]
-    assert comment["database_id"] == 5
-    assert {name: comment[name] for name in _RIGHTS_OFF} == _RIGHTS_OFF
-    assert comment["reactions"][0]["count"] == 2
+        assert response.status_code == 200, response.text
+        assert response.json()["data"][0]["can_reply"] is False
 
 
 _REVIEW_READS = [
@@ -601,46 +604,44 @@ _REVIEW_READS = [
     ("github_review_threads", _THREADS_PATH, {"pr_url": _PR}),
     ("github_review_thread_comments", _COMMENTS_PATH, {"pr_url": _PR, "after": "c"}),
 ]
-_REVIEW_READ_IDS = ["overview", "threads", "comments"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("op", "path", "params"), _REVIEW_READS, ids=_REVIEW_READ_IDS)
-@pytest.mark.parametrize(
-    ("caller", "asks"),
-    [(_OWNER, True), (_ADMIN_OWNER, True), (_EDITOR, False), (_MANAGER, False), (_ADMIN, False)],
-)
 async def test_the_server_asks_the_host_for_its_accounts_rights_for_the_owner_alone(
     client: httpx.AsyncClient,
     host: _RecordingHost,
-    op: str,
-    path: str,
-    params: dict[str, Any],
-    caller: str,
-    asks: bool,
-) -> None:
-    """A host sends what its account may do only when asked, so no one else's read asks."""
-    response = await _call(client, "GET", path, {"params": params}, caller=caller)
-
-    assert response.status_code == 200, response.text
-    assert host.read_params[op].get("account_rights") is (True if asks else None)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("op", "path", "params"), _REVIEW_READS, ids=_REVIEW_READ_IDS)
-async def test_unsure_who_reads_the_server_does_not_ask_for_the_accounts_rights(
-    client: httpx.AsyncClient,
-    host: _RecordingHost,
     monkeypatch: pytest.MonkeyPatch,
-    op: str,
-    path: str,
-    params: dict[str, Any],
+    subtests: Any,
 ) -> None:
-    monkeypatch.setattr(routes_resources, "_is_session_owner", _lookup_fails)
-    response = await _call(client, "GET", path, {"params": params}, caller=_OWNER)
+    """A host sends what its account may do only when asked, so no one else's read asks.
 
-    assert response.status_code == 200, response.text
-    assert "account_rights" not in host.read_params[op]
+    Unsure who reads, the server doesn't ask either.
+    """
+    callers = [
+        (_OWNER, True),
+        (_ADMIN_OWNER, True),
+        (_EDITOR, False),
+        (_MANAGER, False),
+        (_ADMIN, False),
+    ]
+    for op, path, params in _REVIEW_READS:
+        for caller, asks in callers:
+            with subtests.test(op=op, caller=caller):
+                _forget_calls(host)
+                response = await _call(client, "GET", path, {"params": params}, caller=caller)
+
+                assert response.status_code == 200, response.text
+                assert host.read_params[op].get("account_rights") is (True if asks else None)
+        with (
+            subtests.test(op=op, failing_lookup="_is_session_owner"),
+            monkeypatch.context() as patch,
+        ):
+            patch.setattr(routes_resources, "_is_session_owner", _lookup_fails)
+            _forget_calls(host)
+            response = await _call(client, "GET", path, {"params": params}, caller=_OWNER)
+
+            assert response.status_code == 200, response.text
+            assert "account_rights" not in host.read_params[op]
 
 
 # A page from a host older than account rights: it sends only whether the account may reply.
@@ -651,39 +652,24 @@ _OLDER_HOST_THREADS: dict[str, Any] = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("caller", "can_reply"), [(_OWNER, True), (_EDITOR, False)])
 async def test_an_older_hosts_threads_read_as_before(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-    caller: str,
-    can_reply: bool,
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, subtests: Any
 ) -> None:
     """The owner gets no rights the host didn't send; anyone else, none of the account's."""
     monkeypatch.setitem(_HOST_READS, "github_review_threads", _OLDER_HOST_THREADS)
-    response = await _call(
-        client, "GET", _THREADS_PATH, {"params": {"pr_url": _PR}}, caller=caller
-    )
+    for caller, can_reply in [(_OWNER, True), (_EDITOR, False)]:
+        with subtests.test(caller=caller):
+            response = await _call(
+                client, "GET", _THREADS_PATH, {"params": {"pr_url": _PR}}, caller=caller
+            )
 
-    assert response.status_code == 200, response.text
-    [thread] = response.json()["data"]
-    assert thread["can_reply"] is can_reply
-    if caller == _OWNER:
-        assert response.json() == _OLDER_HOST_THREADS
-    else:
-        assert thread["comments"]["data"][0]["viewer_did_author"] is False
-
-
-@pytest.mark.asyncio
-async def test_unsure_who_reads_the_threads_the_server_shows_no_rights(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(routes_resources, "_is_session_owner", _lookup_fails)
-    response = await _call(
-        client, "GET", _THREADS_PATH, {"params": {"pr_url": _PR}}, caller=_OWNER
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["data"][0]["can_reply"] is False
+            assert response.status_code == 200, response.text
+            [thread] = response.json()["data"]
+            assert thread["can_reply"] is can_reply
+            if caller == _OWNER:
+                assert response.json() == _OLDER_HOST_THREADS
+            else:
+                assert thread["comments"]["data"][0]["viewer_did_author"] is False
 
 
 # The owner's routes that change the pull request on its code host.
@@ -705,36 +691,26 @@ async def read_only_client(db_uri: str, host: _RecordingHost) -> AsyncIterator[h
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "path", "options"),
-    _CODE_HOST_WRITES,
-    ids=[f"{method} {path}" for method, path, _options in _CODE_HOST_WRITES],
-)
 async def test_the_owner_s_change_on_a_read_only_host_is_refused_before_the_host(
-    read_only_client: httpx.AsyncClient,
-    host: _RecordingHost,
-    method: str,
-    path: str,
-    options: dict[str, Any],
+    read_only_client: httpx.AsyncClient, host: _RecordingHost, subtests: Any
 ) -> None:
-    response = await _call(read_only_client, method, path, options, caller=_OWNER)
+    """Every code-host write is refused; the account choice still reaches the host."""
+    for method, path, options in _CODE_HOST_WRITES:
+        with subtests.test(route=f"{method} {path}"):
+            response = await _call(read_only_client, method, path, options, caller=_OWNER)
 
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["message"] == READ_ONLY_CODE_HOST_MESSAGE
-    assert host.writes == []
+            assert response.status_code == 403, response.text
+            assert response.json()["error"]["message"] == READ_ONLY_CODE_HOST_MESSAGE
+            assert host.writes == []
+    with subtests.test(route="POST /resources/github/preferences"):
+        _forget_calls(host)
+        options = {"json": {"account": "", "pr_url": _PR}}
+        response = await _call(
+            read_only_client, "POST", "/resources/github/preferences", options, caller=_OWNER
+        )
 
-
-@pytest.mark.asyncio
-async def test_the_account_choice_on_a_read_only_host_still_reaches_the_host(
-    read_only_client: httpx.AsyncClient, host: _RecordingHost
-) -> None:
-    options = {"json": {"account": "", "pr_url": _PR}}
-    response = await _call(
-        read_only_client, "POST", "/resources/github/preferences", options, caller=_OWNER
-    )
-
-    assert response.status_code == 200, response.text
-    assert len(host.calls) == 1, host.calls
+        assert response.status_code == 200, response.text
+        assert len(host.calls) == 1, host.calls
 
 
 @pytest.mark.asyncio
@@ -767,23 +743,25 @@ async def unsynced_read_only_client(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "body",
-    [
-        # Every route needs a ``pr_url`` string; an empty one names no pull request.
-        {"pr_url": "", "merge_method": "squash"},
-        {"pr_url": "\u00a0" + _PR, "merge_method": "squash"},
-    ],
-    ids=["empty-pr-url", "padded-url"],
-)
 async def test_a_change_the_server_cant_place_off_a_read_only_host_is_refused(
-    unsynced_read_only_client: httpx.AsyncClient, host: _RecordingHost, body: dict[str, Any]
+    unsynced_read_only_client: httpx.AsyncClient, host: _RecordingHost, subtests: Any
 ) -> None:
     """Without the stored PRs, the host would pick or normalize the PR the change goes to."""
-    response = await _call(
-        unsynced_read_only_client, "POST", "/resources/github/merge", {"json": body}, caller=_OWNER
-    )
+    bodies = {
+        # Every route needs a ``pr_url`` string; an empty one names no pull request.
+        "empty-pr-url": {"pr_url": "", "merge_method": "squash"},
+        "padded-url": {"pr_url": "\u00a0" + _PR, "merge_method": "squash"},
+    }
+    for label, body in bodies.items():
+        with subtests.test(body=label):
+            response = await _call(
+                unsynced_read_only_client,
+                "POST",
+                "/resources/github/merge",
+                {"json": body},
+                caller=_OWNER,
+            )
 
-    assert response.status_code == 403, response.text
-    assert response.json()["error"]["message"] == READ_ONLY_CODE_HOST_MESSAGE
-    assert host.writes == []
+            assert response.status_code == 403, response.text
+            assert response.json()["error"]["message"] == READ_ONLY_CODE_HOST_MESSAGE
+            assert host.writes == []

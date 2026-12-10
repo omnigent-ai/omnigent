@@ -1355,7 +1355,7 @@ describe.each(["textarea", "codemirror"] as const)(
     );
 
     it.runIf(engine === "codemirror")(
-      "adds no space beside a pill in reply-quote mode, where the editor paints no pills",
+      "keeps a pill in reply-quote mode, spacing text typed right after it as elsewhere",
       async () => {
         const ref = createRef<ComponentRef<typeof Composer>>();
         render(
@@ -1370,10 +1370,12 @@ describe.each(["textarea", "codemirror"] as const)(
         fireEvent.click(screen.getByTitle("Attach readme.md"));
         act(() => ref.current?.appendReplyQuote("Quoted text"));
 
-        // The text before the card is the first line of the one editor.
+        // The text before the card is the first line of the one editor, its pill still painted.
         expect(valueOf().split("\n")[0]).toBe("Read @readme.md ");
+        expect(tokens()).toEqual(["@readme.md"]);
         typeAt("x", "Read @readme.md".length);
-        expect(valueOf().split("\n")[0]).toBe("Read @readme.mdx ");
+        expect(valueOf().split("\n")[0]).toBe("Read @readme.md x ");
+        expect(tokens()).toEqual(["@readme.md"]);
       },
     );
 
@@ -1546,6 +1548,44 @@ describe("Composer pasted chips", () => {
   const sentFiles = (onSend: ReturnType<typeof vi.fn>) =>
     onSend.mock.calls[0]![1] as File[] | undefined;
 
+  /** The composer with a Reply quote, as selecting chat text and clicking Reply leaves it. */
+  async function renderReplyComposer(onSend = vi.fn()) {
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <TooltipProvider>
+          <Composer {...composerProps({ onSend })} ref={ref} />
+        </TooltipProvider>
+      </CapabilitiesProvider>,
+    );
+    await waitFor(() => expect(composerInput()).toHaveClass("cm-content"));
+    act(() => ref.current?.appendReplyQuote("Signups climbed"));
+    await waitFor(() => expect(screen.getByTestId("composer-reply-quote")).toBeInTheDocument());
+    return onSend;
+  }
+
+  it("shows a session tagged after a Reply as a chip, and sends it as a session mention", async () => {
+    sessions.loaded = [sessionRow("s_plan", "Plan")];
+    const onSend = await renderReplyComposer();
+    typeAt("Ask @Pl");
+    fireEvent.click(screen.getByTitle("Tag session Plan"));
+
+    expect(tokens()).toEqual(["@Plan"]);
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(onSend.mock.calls[0]![0]).toContain('Ask [Session: "Plan" id=s_plan subagent=no]');
+  });
+
+  it("shows an image pasted after a Reply as a chip, and sends its file", async () => {
+    const onSend = await renderReplyComposer();
+    const shot = new File(["a"], "shot.png", { type: "image/png" });
+    typeAt("Compare ");
+    paste({ files: [shot] });
+
+    expect(tokens()).toEqual(["@shot.png"]);
+    fireEvent.submit(composerInput().closest("form")!);
+    expect(sentFiles(onSend)).toEqual([shot]);
+  });
+
   it("inserts one named chip per pasted image at its caret, and sends both files", async () => {
     const onSend = await renderCodeMirrorComposer();
     const shot = new File(["a"], "shot.png", { type: "image/png" });
@@ -1690,7 +1730,7 @@ describe("Composer pasted chips", () => {
   });
 
   it("keeps a pasted file in the tray when the composer refuses the chip's insert", async () => {
-    await renderCodeMirrorComposer(undefined, { disabled: true });
+    await renderCodeMirrorComposer(undefined, { readOnlyReason: "Read-only session" });
     paste({ files: [new File(["s"], "shot.png", { type: "image/png" })] });
     // The paste's default was cancelled, so the file must not be lost: it lands in the tray.
     expect(tokens()).toEqual([]);

@@ -20,6 +20,7 @@ export function renderSidebar(
   props: {
     open?: boolean;
     onClose?: () => void;
+    onOpen?: () => void;
     route?: string;
     browserHistory?: boolean;
     routing?: RoutingApi;
@@ -54,12 +55,22 @@ export function renderSidebar(
                   <Route
                     path={props.routePattern}
                     element={
-                      <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+                      <Sidebar
+                        open={open}
+                        onClose={onClose}
+                        onOpen={props.onOpen}
+                        dragProgress={props.dragProgress}
+                      />
                     }
                   />
                 </Routes>
               ) : (
-                <Sidebar open={open} onClose={onClose} dragProgress={props.dragProgress} />
+                <Sidebar
+                  open={open}
+                  onClose={onClose}
+                  onOpen={props.onOpen}
+                  dragProgress={props.dragProgress}
+                />
               )}
               {props.children}
             </Router>

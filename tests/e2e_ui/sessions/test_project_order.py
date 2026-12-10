@@ -7,6 +7,8 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests.e2e_ui.sessions._sidebar_helpers import wait_for_sidebar_collapse
+
 
 def test_drag_project_order_persists_and_resets(
     page: Page,
@@ -176,6 +178,7 @@ def test_project_drag_preview_keeps_grab_offset(
             ).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
             expect(page.locator("aside.conversations-sidebar")).to_have_class(
                 re.compile("is-peek")
@@ -271,6 +274,7 @@ def test_filed_session_drag_preview_keeps_grab_offset(
         expect(source).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
             aside = page.locator("aside.conversations-sidebar")
             expect(aside).to_have_class(re.compile("is-peek"))

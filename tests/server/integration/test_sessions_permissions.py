@@ -24,6 +24,8 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from starlette.types import Message, Send
 
 from omnigent.entities import SessionPermission
 from omnigent.host.frames import HostHelloFrame
@@ -3790,6 +3792,83 @@ async def test_stream_disconnect_broadcasts_leave_after_grace(
         # Top-level session: the presence scope (root) is the session itself.
         assert presence.snapshot(session_id, session_id)["viewers"] == []
     finally:
+        await collector.stop()
+
+
+async def test_stream_disconnect_during_send_broadcasts_leave(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled send must close the suspended generator, not wait for garbage collection."""
+    monkeypatch.setattr(presence, "_LEAVE_GRACE_S", 0.05)
+    agent = await create_test_agent(auth_client, user="alice@example.com")
+    session_id = (await _create_session_as(auth_client, agent["id"], "alice@example.com"))["id"]
+    collector = await start_session_stream_collector(session_id)
+    send_blocked = asyncio.Event()
+    resume_send = asyncio.Event()
+    disconnected = asyncio.Event()
+    stream_response = StreamingResponse.stream_response
+
+    async def stream_with_blocked_send(response: StreamingResponse, send: Send) -> None:
+        async def blocked_send(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                send_blocked.set()
+                await resume_send.wait()
+            await send(message)
+
+        await stream_response(response, blocked_send)
+
+    monkeypatch.setattr(StreamingResponse, "stream_response", stream_with_blocked_send)
+    request_received = False
+
+    async def receive() -> Message:
+        nonlocal request_received
+        if not request_received:
+            request_received = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        else:
+            assert message["type"] == "http.response.body"
+            assert message["more_body"] is False
+
+    task = asyncio.create_task(
+        auth_app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": f"/v1/sessions/{session_id}/stream",
+                "query_string": b"",
+                "headers": [(b"host", b"test"), (b"x-forwarded-email", b"alice@example.com")],
+                "server": ("test", 80),
+                "client": ("127.0.0.1", 123),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+    )
+    try:
+        join = await collector.next_event()
+        assert [viewer["user_id"] for viewer in join["viewers"]] == ["alice@example.com"]
+        await asyncio.wait_for(send_blocked.wait(), 2.0)
+        disconnected.set()
+        await asyncio.wait_for(task, 2.0)
+        leave = await collector.next_event()
+        assert leave["type"] == "session.presence"
+        assert leave["viewers"] == []
+        assert presence.snapshot(session_id, session_id)["viewers"] == []
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await collector.stop()
 
 

@@ -33,7 +33,9 @@ import subprocess
 import sys
 import tarfile
 import time
+import warnings
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -57,6 +59,7 @@ from tests._helpers.compat import (
 from tests._helpers.live_server import find_free_port
 from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 from tests._helpers.operator_agents import operator_agent_store, post_operator_session
+from tests._helpers.server_runner import server_runner
 from tests._helpers.session import post_session_bundle
 from tests._model_pools import current_attempt, resolve_model
 from tests.e2e._harness_probes import skip_if_harness_cli_missing
@@ -1973,3 +1976,66 @@ def resume_test_server(
                 proc.kill()
                 proc.wait(timeout=5)
         log_handle.close()
+
+
+def _stop_pi_cli_host(server_url: str, env: dict[str, str]) -> None:
+    """Stop this journey's daemon even if its own teardown already reaped its runner."""
+    command = [sys.executable, "-m", "omnigent.cli", "host", "stop", "--server", server_url]
+    for force in (False, True):
+        try:
+            result = subprocess.run(
+                [*command, *(["--force"] if force else [])],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            detail = str(exc)
+        else:
+            if result.returncode == 0:
+                return
+            detail = f"exit {result.returncode}: {result.stdout.strip()}\n{result.stderr.strip()}"
+        if force:
+            warnings.warn(f"Pi CLI host cleanup failed for {server_url}: {detail}", stacklevel=2)
+
+
+@pytest.fixture
+def pi_cli_server(tmp_path: Path) -> Iterator[Callable[[dict[str, str]], str]]:
+    """Give a Pi CLI journey a socket-owned server with its provider configuration."""
+    with ExitStack() as resources:
+
+        def start(env: dict[str, str]) -> str:
+            server_env: dict[str, str | None] = {
+                name: value
+                for name, value in env.items()
+                if name.startswith("OMNIGENT_") and name != "OMNIGENT_DATA_DIR"
+            }
+            # CLI-spawned runners get their binding tokens from the server.
+            server_env["OMNIGENT_RUNNER_TUNNEL_TOKEN"] = None
+            # Preserve the CLI home's provider profile and seeded catalog cache.
+            home = Path(env["HOME"])
+            server_env["DATABRICKS_CONFIG_FILE"] = env.get(
+                "DATABRICKS_CONFIG_FILE", str(home / ".databrickscfg")
+            )
+            server_env["XDG_CACHE_HOME"] = env.get("XDG_CACHE_HOME", str(home / ".cache"))
+            server_env["OMNIGENT_DISABLE_CATALOG_LOOKUP"] = env.get(
+                "OMNIGENT_DISABLE_CATALOG_LOOKUP"
+            )
+            # Daemon-owned startup passes the CLI config to the server explicitly.
+            config_path = (
+                Path(env.get("OMNIGENT_CONFIG_HOME", str(home / ".omnigent"))) / "config.yaml"
+            )
+            stack = resources.enter_context(
+                server_runner(
+                    tmp_path / "pi-server",
+                    base_env=env,
+                    server_env=server_env,
+                    server_cwd=Path(__file__).resolve().parents[2],
+                    server_args=("--config", str(config_path)) if config_path.exists() else (),
+                )
+            )
+            resources.callback(_stop_pi_cli_host, stack.base_url, env)
+            return stack.base_url
+
+        yield start

@@ -89,6 +89,16 @@ class AgentCache:
         self._artifact_store = artifact_store
         self._cache_dir = cache_dir
         self._specs: dict[str, tuple[str, AgentSpec]] = {}  # agent_id → (location, spec)
+        self._resolved_cache_root: Path | None = None
+
+    def _resolve_cache_root(self) -> Path:
+        """Resolve the cache root, memoizing it for absolute cache dirs."""
+        cache_root = self._resolved_cache_root
+        if cache_root is None:
+            cache_root = self._cache_dir.resolve(strict=False)
+            if self._cache_dir.is_absolute():
+                self._resolved_cache_root = cache_root
+        return cache_root
 
     def _load_spec(
         self, source: Path | bytes, *, expand_env: bool, dest: Path | None = None
@@ -118,11 +128,12 @@ class AgentCache:
             or "\x00" in component
         ):
             raise ValueError(f"unsafe agent id for cache path: {agent_id!r}")
-        cache_root = self._cache_dir.resolve(strict=False)
+        cache_root = self._resolve_cache_root()
         normalized_path = os.path.normpath(cache_root / component)
         if not normalized_path.startswith(os.path.join(cache_root, "")):
             raise ValueError(f"unsafe agent id for cache path: {agent_id!r}")
         path = Path(normalized_path)
+        # Re-resolve the candidate path on every call so symlink redirects are still rejected.
         if path.parent != cache_root or path.resolve(strict=False) != path:
             raise ValueError(f"unsafe agent id for cache path: {agent_id!r}")
         return path
@@ -339,7 +350,7 @@ class AgentCache:
 
     def _staging_root(self) -> Path:
         """Return the reserved staging namespace on the cache filesystem."""
-        cache_root = self._cache_dir.resolve(strict=False)
+        cache_root = self._resolve_cache_root()
         cache_root.mkdir(parents=True, exist_ok=True)
         staging_root = cache_root / ".staging"
         if staging_root.resolve(strict=False) != staging_root:

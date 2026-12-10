@@ -11,6 +11,7 @@ import pytest
 
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
+    SERVER_CARD_KEY_PREFIX,
     DuplicateInboxItemError,
     InboxItemTooLargeError,
     InboxSessionCapError,
@@ -94,6 +95,25 @@ def test_session_cap_is_enforced_in_the_insert(store: SqlAlchemyInboxItemStore) 
     with pytest.raises(DuplicateInboxItemError):
         store.create(_new(dedupe_key="v1:0"))
     store.create(_new(dedupe_key="v1:other-session", source_session_id="f" * 32))
+
+
+def test_server_cards_count_toward_but_are_never_refused_by_the_session_cap(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    # A long-lived Lead: server notices, then its own cards, ten in all, the own ones done.
+    for n in range(3):
+        store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:early-{n}"))
+    for n in range(INBOX_ITEMS_PER_SESSION - 3):
+        item = store.create(_new(dedupe_key=f"v1:{n}"))
+        store.update(item.id, "alice", status="done", now=1)
+
+    # Server cards take places, so the session's own next card is refused.
+    with pytest.raises(InboxSessionCapError):
+        store.create(_new(dedupe_key="v1:over"))
+    # A server card still posts, and its duplicate rule still holds.
+    store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:notice"))
+    with pytest.raises(DuplicateInboxItemError):
+        store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:notice"))
 
 
 def test_replacing_an_expired_item_in_a_full_session_reports_the_cap(

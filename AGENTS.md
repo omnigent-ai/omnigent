@@ -45,6 +45,35 @@ test LOC; fewer lines alone do not establish adequate coverage.
   the required hooks pass. Do not hold fixes locally while waiting for other CI
   results or run extra local tests solely as a prerequisite to pushing.
 
+## Feature flags
+
+When adding or changing a feature flag, authors and reviewers must check that it:
+
+- Turns on and off live, without a restart. Read the flag at the point of use,
+  never cache it at startup, and stop background work when it turns off.
+  Work may start at the next natural trigger after it turns on.
+- Is safe in a mixed fleet of servers, runners and hosts on older and newer code.
+  No rollout or rollback step may assume every process has the new code.
+- Adds no load while off: no new loops, timers, polling, work on every request,
+  connect or message of a hot path, or work that fans out to everything a runner,
+  host or user owns; no pool, executor, concurrency or connection sizing, or
+  unbounded reads. The off path adds none of that load and keeps existing
+  protections. A bounded primary-key read on a path that already queries isn't
+  new load.
+- Is described in the PR body: name each flag and its default, what runs when
+  it is on (including frequency and queries per pass), and how the off path
+  and mixed-fleet behavior were checked.
+
+Only real load risks need a gate. Use one default-off check at a single choke
+point before any new load runs, and reuse an existing flag where one fits.
+Code behind an existing live default-off check before any I/O is already gated;
+a check that only says the feature might be on is not enough.
+No gate is needed for in-memory or text changes, or validation; error or status
+codes, or one-off startup queries; per-process client code; tests, docs or CI;
+or code that already does nothing while its feature is off.
+Schema changes roll out separately and need approval. State their deploy order;
+migrations cannot be flagged, but code using the new schema must be gated.
+
 ## Dependency changes
 
 When raising a dependency floor or adding a dependency, keep it installable from

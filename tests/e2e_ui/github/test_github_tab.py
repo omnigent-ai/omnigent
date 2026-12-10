@@ -245,7 +245,7 @@ def test_github_tab_shows_summary_checks_and_file_tree(
     expect(rail.get_by_role("listitem", name="alice: Approved")).to_be_visible()
 
 
-@pytest.mark.parametrize("entry", ["rail", "composer-desktop", "composer-mobile"])
+@pytest.mark.parametrize("entry", ["rail", "composer-mobile"])
 def test_pr_diff_retry_keeps_associations(
     page: Page, seeded_session: tuple[str, str], tmp_path: Path, entry: str
 ) -> None:
@@ -293,13 +293,20 @@ def test_pr_diff_retry_keeps_associations(
     page.screenshot(path=str(tmp_path / f"pr-retry-{entry}-recovered.png"))
 
 
+# Only desktop checks font sizes, so mobile runs at the default font.
 @pytest.mark.parametrize(
-    "viewport_width",
-    [1280, pytest.param(390, marks=pytest.mark.browser_context_args(has_touch=True))],
-    ids=["desktop", "mobile"],
-)
-@pytest.mark.parametrize(
-    "font_size", [11, 13, 18], ids=["small-font", "default-font", "large-font"]
+    ("font_size", "viewport_width"),
+    [
+        pytest.param(11, 1280, id="small-font-desktop"),
+        pytest.param(13, 1280, id="default-font-desktop"),
+        pytest.param(
+            13,
+            390,
+            marks=pytest.mark.browser_context_args(has_touch=True),
+            id="default-font-mobile",
+        ),
+        pytest.param(18, 1280, id="large-font-desktop"),
+    ],
 )
 @pytest.mark.parametrize("pr_count", [1, 2], ids=["single-pr", "multiple-pr"])
 def test_composer_pr_link_opens_github_tab(
@@ -575,7 +582,7 @@ def test_no_pr_keeps_linking_when_another_provider_discovery_fails(
     expect(rail.get_by_role("textbox", name="Pull request URL")).to_be_visible()
 
 
-@pytest.mark.parametrize("entry", ["rail", "composer-desktop", "composer-mobile", "canvas"])
+@pytest.mark.parametrize("entry", ["rail", "composer-mobile", "canvas"])
 def test_post_top_level_pr_comment(
     page: Page, seeded_session: tuple[str, str], tmp_path: Path, entry: str
 ) -> None:

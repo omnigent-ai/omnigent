@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { useCanEdit } from "@/hooks/usePermissions";
+import type * as PermissionsModule from "@/hooks/usePermissions";
 import { useWorkflow, type WorkflowDetail } from "@/hooks/useWorkflow";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as IdentityModule from "@/lib/identity";
@@ -50,7 +51,10 @@ vi.mock("@/components/chat/SideChatPane", () => ({
     />
   ),
 }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof PermissionsModule>()),
+  useCanEdit: vi.fn(),
+}));
 vi.mock("@/hooks/useSession", () => ({
   useSession: (id: string | null) => {
     const state = id ? unavailableSessions.get(id) : undefined;

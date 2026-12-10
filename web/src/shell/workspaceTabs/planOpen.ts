@@ -45,7 +45,8 @@ export type TabBinding =
   | { kind: "browser-view"; viewKey: string }
   | { kind: "terminal"; key: string }
   | { kind: "chat"; id?: string }
-  | { kind: "agent"; id: string };
+  | { kind: "agent"; id: string }
+  | { kind: "space"; id?: string };
 
 export type ResourceState = "live" | "unknown" | "gone";
 
@@ -120,6 +121,8 @@ export function bindingForPlace(place: WorkspacePlace): TabBinding | undefined {
       return place.id === undefined ? { kind: "chat" } : { kind: "chat", id: place.id };
     case "web":
       return { kind: "browser-view", viewKey: "" };
+    case "space":
+      return place.id === undefined ? { kind: "space" } : { kind: "space", id: place.id };
     default:
       return undefined;
   }
@@ -139,6 +142,8 @@ export function canShow(tab: PlanTab, place: WorkspacePlace): boolean {
       return needed.kind === "agent" && needed.id === tab.binding.id;
     case "chat":
       return needed.kind === "chat" && needed.id !== undefined && needed.id === tab.binding.id;
+    case "space":
+      return needed.kind === "space" && needed.id === tab.binding.id;
   }
 }
 
@@ -152,6 +157,8 @@ function refusalFor(place: WorkspacePlace, tab: PlanTab): string {
       return "That tab shows a side chat.";
     case "agent":
       return "That tab shows an agent.";
+    case "space":
+      return "That tab shows a space.";
     default:
       return bindingForPlace(place)?.kind === "browser-view"
         ? "Web pages open in a browser tab."

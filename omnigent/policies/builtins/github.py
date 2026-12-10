@@ -1422,10 +1422,14 @@ def _classify_shell_command(command: str, _depth: int = 0) -> list[_ShellOp]:
                 )
             )
             continue
-        if tokens[0] == "git":
-            op = _classify_git(tokens)
-        elif tokens[0] == "gh":
-            op = _classify_gh(tokens)
+        # Path-qualified and ``.exe`` heads (``/usr/bin/git``) are the same command.
+        executable = (
+            tokens[0].replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+        )
+        if executable == "git":
+            op = _classify_git(["git", *tokens[1:]])
+        elif executable == "gh":
+            op = _classify_gh(["gh", *tokens[1:]])
         else:
             op = None
         if op is not None:

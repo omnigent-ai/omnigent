@@ -2654,6 +2654,12 @@
             "title": "Config",
             "type": "object"
           },
+          "factory_enabled": {
+            "default": false,
+            "description": "Whether the caller intends to turn on Factory after creation. This lets the server validate connected-host runtime defaults before the project row is written; Factory opt-in remains a separate route.",
+            "title": "Factory Enabled",
+            "type": "boolean"
+          },
           "name": {
             "description": "Human-readable project name. Trimmed; must be non-empty and at most 100 characters; unique among the caller's projects.",
             "title": "Name",
@@ -8664,6 +8670,11 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_project_runtime_validation": {
+            "default": true,
+            "title": "Factory Project Runtime Validation",
+            "type": "boolean"
+          },
           "factory_ticket_cleanup": {
             "default": true,
             "title": "Factory Ticket Cleanup",
@@ -11219,7 +11230,7 @@
         "type": "object"
       },
       "SessionHeartbeatEvent": {
-        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's\n`request.is_disconnected()` check both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
+        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's disconnect\ndetection both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
         "properties": {
           "sequence_number": {
             "anyOf": [
@@ -22771,7 +22782,7 @@
     },
     "/v1/scheduled-tasks/{scheduled_task_id}": {
       "delete": {
-        "description": "Check ownership, then delete the task and history in a worker thread.\n\nThe ownership lookup remains synchronous; remove the timer after deletion.",
+        "description": "Check ownership, then delete the task and history in a worker thread.\n\nRemove the timer after deletion.",
         "operationId": "delete_scheduled_task_v1_scheduled_tasks__scheduled_task_id__delete",
         "parameters": [
           {

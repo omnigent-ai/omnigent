@@ -67,6 +67,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_history",
         "sys_session_list",
         "sys_session_get_info",
+        "sys_session_compact",
         "sys_session_rename",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.

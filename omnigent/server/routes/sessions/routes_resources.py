@@ -44,6 +44,7 @@ from omnigent.entities.session_resources import (
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
@@ -122,6 +123,7 @@ from omnigent.server.routes._sessions.helpers import (
     _load_agent_spec_for_session,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
+    _publish_and_persist_resource_event_off_loop,
     _publish_changed_files_invalidated,
     _raise_if_runner_session_agent_missing,
     _raise_if_session_agent_missing_payload,
@@ -2332,8 +2334,12 @@ def register_resources_routes(
             else contextlib.nullcontext()
         )
         async with attachment_lock:
+            # The store calls below are synchronous database and blob I/O, so they
+            # run in worker threads. A cancelled request still waits for them, so
+            # the quota lock is never released while one is in flight.
             if filesystem_required:
-                read_limit = _enforce_filesystem_attachment_policy(
+                read_limit = await to_thread_joined(
+                    _enforce_filesystem_attachment_policy,
                     [file.filename],
                     session_id=session_id,
                     file_store=file_store,
@@ -2394,49 +2400,61 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
-            stored = file_store.create(
-                session_id=session_id,
-                filename=filename,
-                bytes=len(content),
-                content_type=content_type,
-                source_metadata=source_metadata,
-            )
-            try:
-                artifact_store.put(stored.id, content)
-            except Exception as exc:
-                # Release quota before another upload can acquire the session lock.
+
+            def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                stored = files.create(
+                    session_id=session_id,
+                    filename=filename,
+                    bytes=len(content),
+                    content_type=content_type,
+                    source_metadata=source_metadata,
+                )
                 try:
-                    file_store.delete(stored.id, session_id=session_id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
-                try:
-                    artifact_store.delete(stored.id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
-                raise OmnigentError(
-                    "Failed to upload file. Please try again.",
-                    code=ErrorCode.INTERNAL_ERROR,
-                ) from exc
-        resource = _stored_file_to_resource(session_id, stored)
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.created",
-            resource_id=stored.id,
-            resource_type="file",
-            conversation_store=conversation_store,
-            resource=resource,
-        )
-        return resource
+                    blobs.put(stored.id, content)
+                except Exception as exc:
+                    # Release quota before another upload can acquire the session lock.
+                    try:
+                        files.delete(stored.id, session_id=session_id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
+                            session_id,
+                            stored.id,
+                            exc_info=True,
+                        )
+                    try:
+                        blobs.delete(stored.id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
+                            session_id,
+                            stored.id,
+                            exc_info=True,
+                        )
+                    raise OmnigentError(
+                        "Failed to upload file. Please try again.",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    ) from exc
+                return stored
+
+            async def _store_and_announce(
+                files: FileStore, blobs: ArtifactStore
+            ) -> dict[str, Any]:
+                stored = await asyncio.to_thread(_write_upload, files, blobs)
+                resource = _stored_file_to_resource(session_id, stored)
+                await _publish_and_persist_resource_event_off_loop(
+                    session_id,
+                    "session.resource.created",
+                    resource_id=stored.id,
+                    resource_type="file",
+                    conversation_store=conversation_store,
+                    resource=resource,
+                )
+                return resource
+
+            # Joined as one unit so cancellation can't separate a stored file from
+            # its resource event or release the quota lock before both are written.
+            return await await_joined(_store_and_announce(file_store, artifact_store))
 
     async def _upload_initial_file(
         request: Request, session_id: str, file: UploadFile

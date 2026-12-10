@@ -105,7 +105,7 @@ export function conversationPage(
 }
 
 /** Set the open Owner menu's checkboxes and dismiss both menu levels. */
-export function chooseSidebarOwners(value: "all" | "mine" | "shared") {
+export function chooseSidebarOwners(value: "all" | "mine" | "shared" | "none") {
   for (const owner of ["mine", "shared"] as const) {
     const option = screen.queryByTestId(`session-owner-${owner}`);
     const checked = value === "all" || value === owner;

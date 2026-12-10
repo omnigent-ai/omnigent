@@ -32,12 +32,14 @@ import httpx
 import psutil
 import yaml
 from filelock import FileLock, Timeout
+from pydantic import ValidationError
 
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
     connect_cdp,
     resolve_browser_websocket_url,
 )
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserState,
@@ -50,6 +52,8 @@ _logger = logging.getLogger(__name__)
 
 # Value of the ``host.chrome_browser`` setting that turns host-owned Chrome on.
 CHROME_BROWSER_SETTING_HOST: Final[str] = "host"
+# The host's own profile setup setting, under ``host:`` in config.yaml, edited from Settings.
+CHROME_BROWSER_PROFILE_SETUP_KEY: Final[str] = "chrome_browser_profile_setup"
 CHROME_BROWSER_BINARY_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_BINARY"
 
 _LOOPBACK: Final[str] = "127.0.0.1"
@@ -112,6 +116,56 @@ def chrome_browser_enabled(config_path: Path) -> bool:
     if not isinstance(host_section, dict):
         return False
     return host_section.get("chrome_browser") == CHROME_BROWSER_SETTING_HOST
+
+
+def saved_profile_setup(config_path: Path) -> ChromeBrowserProfileSetup | None:
+    """The profile setup setting saved under ``host:`` in *config_path*, or ``None``.
+
+    An unreadable file or an invalid value reads as none, with one warning.
+    """
+    try:
+        with open(config_path, encoding="utf-8") as handle:
+            config = yaml.safe_load(handle) or {}
+    except FileNotFoundError:
+        return None
+    except (OSError, yaml.YAMLError):
+        _logger.warning("Could not read the host's Chrome browser profile setup setting")
+        return None
+    host_section = config.get("host") if isinstance(config, dict) else None
+    value = (
+        host_section.get(CHROME_BROWSER_PROFILE_SETUP_KEY)
+        if isinstance(host_section, dict)
+        else None
+    )
+    if value is None:
+        return None
+    try:
+        return ChromeBrowserProfileSetup.model_validate(value)
+    except ValidationError:
+        _logger.warning(
+            "Ignoring the host's saved Chrome browser profile setup setting: it's invalid"
+        )
+        return None
+
+
+def save_profile_setup(config_path: Path, setting: ChromeBrowserProfileSetup | None) -> None:
+    """Save *setting* under ``host:`` in *config_path*, or remove it when ``None``.
+
+    :raises yaml.YAMLError: The file isn't valid YAML.
+    :raises ValueError: The file isn't a mapping.
+    """
+    from omnigent.config import load_global_config, save_global_config
+
+    config = load_global_config(config_path)
+    if not isinstance(config, Mapping):
+        raise ValueError("config.yaml isn't a mapping")
+    host_section = config.get("host")
+    updated = dict(host_section) if isinstance(host_section, Mapping) else {}
+    if setting is None:
+        updated.pop(CHROME_BROWSER_PROFILE_SETUP_KEY, None)
+    else:
+        updated[CHROME_BROWSER_PROFILE_SETUP_KEY] = setting.to_json_object()
+    save_global_config({"host": updated}, path=config_path)
 
 
 def find_chrome_binary(environ: Mapping[str, str] | None = None) -> str | None:

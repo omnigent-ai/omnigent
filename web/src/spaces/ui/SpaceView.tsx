@@ -1,7 +1,7 @@
 // A space with its controls and comments, as a session's side panel and New session show it.
 // Its actions, quotes and addressed comments go to `sessionId` when it is shown beside a
 // session, and otherwise to the viewer's space session.
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { InfoIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,7 +10,14 @@ import { Button } from "@/components/ui/button";
 import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
-import { SpaceFrame } from "@/spaces/host/SpaceFrame";
+import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
+import {
+  markSpaceFramesRevisionChanged,
+  markSpaceFramesUsed,
+  unmarkSpaceFramesUsed,
+  usedSpaceFrameContent,
+} from "@/spaces/host/spaceFrameCache";
+import type { SpaceFrame, SpaceFrameProps } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
@@ -40,6 +47,15 @@ function previousRevisionOfSameSpace(space: Space) {
   };
 }
 
+/**
+ * What a kept frame is asked for by: the space, its revision, the viewer and their access. A
+ * project's Home keeps a frame of its own, so one that may read tickets shows nowhere else.
+ */
+function spaceFrameKey(space: Space, content: SpaceContent, ticketsProjectId?: string): string {
+  const key = `${space.id}:${content.revision_id}:${space.viewer_id}:${permissionsKey(space)}`;
+  return ticketsProjectId === undefined ? key : `${key}:home:${ticketsProjectId}`;
+}
+
 function PublishedSpace({
   space,
   revision,
@@ -48,6 +64,9 @@ function PublishedSpace({
   onContentLoaded,
   onAddComment,
   commentsStacked,
+  ticketsProject,
+  ticketsViewerId,
+  ticketsActive,
 }: {
   space: Space;
   revision: string;
@@ -56,10 +75,23 @@ function PublishedSpace({
   onContentLoaded?: (content: SpaceContent) => void;
   onAddComment?: Parameters<typeof SpaceFrame>[0]["onAddComment"];
   commentsStacked?: boolean;
+  ticketsProject?: SpaceFrameProps["ticketsProject"];
+  ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
+  ticketsActive?: SpaceFrameProps["ticketsActive"];
 }) {
   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
-  const [usedContent, setUsedContent] = useState<SpaceContent>();
+  const ticketsProjectId = ticketsProject?.id;
+  // A page they used and left is kept running: coming back shows it, still counted as used.
+  const [usedContent, setUsedContent] = useState<SpaceContent | undefined>(() =>
+    usedSpaceFrameContent(space, ticketsProjectId),
+  );
+  // Again once this page is in place: a page it replaced in the same step had not let its
+  // frame go when this one first rendered.
+  useLayoutEffect(() => {
+    setUsedContent((current) => current ?? usedSpaceFrameContent(space, ticketsProjectId));
+    // Only as the page mounts.
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const pageUsed = usedContent !== undefined;
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
     ...spaceContentQuery(space, usedContent?.revision_id ?? revision),
@@ -69,23 +101,39 @@ function PublishedSpace({
   const shownRevision = content.isPlaceholderData ? undefined : content.data?.revision_id;
   // The new version arrived: its notice is done. A used page shows its latched content, so a
   // newer query result is not the version on screen and leaves the notice in place.
+  // Only once another version shows: a notice taken over with a kept frame is not yet done.
+  const noticeRevisionRef = useRef(shownRevision);
   useEffect(() => {
+    if (noticeRevisionRef.current === shownRevision) return;
+    noticeRevisionRef.current = shownRevision;
     if (!pageUsed && shownRevision !== undefined) setRevisionChanged(false);
   }, [pageUsed, shownRevision]);
   // The page learned that a newer revision is published: load it now rather than at the next
   // poll, so the page does not sit on errors about a revision that is gone. A used page waits.
+  const shownRef = useRef<SpaceContent | undefined>(undefined);
   const onRevisionChanged = useCallback(() => {
     setRevisionChanged(true);
+    // The page is told once, so its kept frame carries it for the place that shows it next.
+    if (shownRef.current)
+      markSpaceFramesRevisionChanged(spaceFrameKey(space, shownRef.current, ticketsProjectId));
     if (!pageUsed) onReloadSpace();
-  }, [onReloadSpace, pageUsed]);
+  }, [onReloadSpace, pageUsed, space, ticketsProjectId]);
+  // The frame this page got was kept from an earlier one: it takes that page's notes over.
+  const onRestored = useCallback((state: { used: boolean; revisionChanged: boolean }) => {
+    if (state.used) setUsedContent((current) => current ?? shownRef.current);
+    if (state.revisionChanged) setRevisionChanged(true);
+  }, []);
   const pageFrameRef = useRef<HTMLDivElement>(null);
   // What the frame shows: the content the viewer has used, or else the query's, which is the
   // previous version while a new one loads.
   const shownContent = usedContent ?? content.data;
+  shownRef.current = shownContent;
   const markPageUsed = useCallback(() => {
     if (usedContent || !content.data) return;
     setUsedContent(content.data);
-  }, [content.data, usedContent]);
+    // The kept frame carries it: this page's own note goes when the viewer leaves.
+    markSpaceFramesUsed(spaceFrameKey(space, content.data, ticketsProjectId));
+  }, [content.data, usedContent, space, ticketsProjectId]);
   // Focus moving into the sandboxed frame blurs this window and leaves the frame as the active
   // element; focus events don't cross into this document, so that is how the page is seen used.
   useEffect(() => {
@@ -184,6 +232,8 @@ function PublishedSpace({
             size="sm"
             componentId="spaces.reload_new_version"
             onClick={() => {
+              // Their choice to give the page up: its frame is no longer kept for its draft.
+              unmarkSpaceFramesUsed(spaceFrameKey(space, usedContent, ticketsProjectId));
               setUsedContent(undefined);
               setRevisionChanged(false);
               onReloadSpace();
@@ -194,15 +244,19 @@ function PublishedSpace({
         </div>
       )}
       <div ref={pageFrameRef} className="flex min-h-0 flex-1 flex-col">
-        <SpaceFrame
+        <CachedSpaceFrame
           // A change to the viewer's access starts the page again, with what it may do now.
-          key={`${shownContent.revision_id}:${permissionsKey(space)}`}
+          cacheKey={spaceFrameKey(space, shownContent, ticketsProjectId)}
           app={space}
           content={shownContent}
           onRevisionChanged={onRevisionChanged}
+          onRestored={onRestored}
           sessionId={sessionId}
           onAddComment={onAddComment}
           commentsStacked={commentsStacked}
+          ticketsProject={ticketsProject}
+          ticketsViewerId={ticketsViewerId}
+          ticketsActive={ticketsActive}
         />
       </div>
     </div>
@@ -224,6 +278,10 @@ export interface SpaceViewProps {
   fullScreen?: boolean;
   /** Shows the session it is shown with, leaving full screen. */
   onOpenSession?: () => void;
+  /** The Factory project whose Home tab shows this space; its tickets are readable to the space. */
+  ticketsProject?: SpaceFrameProps["ticketsProject"];
+  ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
+  ticketsActive?: SpaceFrameProps["ticketsActive"];
 }
 
 export function SpaceView({
@@ -235,6 +293,9 @@ export function SpaceView({
   onContentLoaded,
   fullScreen = false,
   onOpenSession,
+  ticketsProject,
+  ticketsViewerId,
+  ticketsActive,
 }: SpaceViewProps) {
   const navigate = useSpaceNavigate();
   const queryClient = useQueryClient();
@@ -312,6 +373,9 @@ export function SpaceView({
               onContentLoaded={onContentLoaded}
               onAddComment={comments.canComment ? comments.startComment : undefined}
               commentsStacked={comments.open}
+              ticketsProject={ticketsProject}
+              ticketsViewerId={ticketsViewerId}
+              ticketsActive={ticketsActive}
             />
           ) : (
             <SpaceBuildingState

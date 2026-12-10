@@ -22,6 +22,16 @@ import {
   rememberUnsentSend,
 } from "@/lib/unsentSends";
 import { continuePlanMessage, stopPlanMessage } from "@/lib/workflow";
+import {
+  RATE_LIMITED_AFTER_REFUSALS,
+  noteAnswered,
+  noteRateLimited,
+  resetRateLimitWindowForTests,
+} from "@/lib/throttleWindow";
+import { RateLimitBanner } from "@/components/RateLimitBanner";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render } from "@testing-library/react";
+import { createElement } from "react";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import { sentXhrs } from "@/test/fetchBackedXhr";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -785,6 +795,71 @@ describe("chatStore — send (first-send ordering)", () => {
       const error = conversationRegistry.peek("conv_missing")!.getState().conversationLoadError;
       expect(error).toMatchObject({ status: 404 });
       expect(gets.metadata).toHaveLength(1);
+    });
+
+    it("brings back a rate-limited conversation whose reload is refused again, with no click", async () => {
+      vi.useFakeTimers();
+      onTestFinished(resetRateLimitWindowForTests);
+      seedSession("conv_limited", []);
+      // The session read is refused with 429 until the limit lifts.
+      let limited = true;
+      let refusedReads = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        const path = url.split("?")[0];
+        if (path === "/v1/sessions/conv_limited/stream") {
+          const sink = pushableStream();
+          init?.signal?.addEventListener("abort", () =>
+            sink.error(new DOMException("aborted", "AbortError")),
+          );
+          return mockResponse(null, { bodyStream: sink.stream });
+        }
+        if (limited && path === "/v1/sessions/conv_limited" && (init?.method ?? "GET") === "GET") {
+          refusedReads += 1;
+          return mockResponse({}, { ok: false, status: 429 });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const switched = useChatStore.getState().switchTo("conv_limited");
+      await vi.advanceTimersByTimeAsync(120_000);
+      await switched;
+      const entry = conversationRegistry.peek("conv_limited")!;
+      expect(entry.getState().conversationLoadError).toMatchObject({ status: 429 });
+
+      const view = render(
+        createElement(
+          QueryClientProvider,
+          { client: new QueryClient() },
+          createElement(RateLimitBanner),
+        ),
+      );
+      onTestFinished(() => view.unmount());
+      // Requests on routes the limit spares keep getting through, so the page is
+      // never marked limited again after the first lift.
+      const spareRoutesAnswer = async (seconds: number) => {
+        /* oxlint-disable no-await-in-loop */
+        for (let second = 0; second < seconds; second += 1) {
+          act(() => noteAnswered());
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(1_000);
+          });
+        }
+        /* oxlint-enable no-await-in-loop */
+      };
+      act(() => {
+        for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1) {
+          noteRateLimited(null);
+        }
+      });
+      // The lift's reload is refused again, past its own retries, while the limit holds...
+      const refusedBeforeLift = refusedReads;
+      await spareRoutesAnswer(120);
+      expect(refusedReads).toBeGreaterThan(refusedBeforeLift + 2);
+      // ...and once it lifts, a later paced try loads the conversation.
+      limited = false;
+      await spareRoutesAnswer(120);
+      expect(entry.getState().conversationLoadError).toBeNull();
+      expect(entry.getState().loadingConversation).toBe(false);
     });
 
     it("loads again in place once the retries run out", async () => {

@@ -21,6 +21,7 @@ import click
 import httpx
 import psutil
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from omnigent.cli import cli as cli_group
@@ -33,6 +34,8 @@ from omnigent.host.chrome_browser_host import (
     chrome_command,
     configure_chrome_browser_host,
     reset_chrome_browser_profile,
+    save_profile_setup,
+    saved_profile_setup,
 )
 from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -696,3 +699,42 @@ def test_host_reset_chrome_browser_flag_runs_on_its_own(
     assert result.exit_code == 2
     assert "run it on its own" in result.output
     assert (chrome_host.profile_dir / "Local State").exists()
+
+
+def test_the_saved_profile_setup_lives_under_host_and_keeps_the_rest_of_config_yaml(
+    tmp_path: Path,
+) -> None:
+    from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
+
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "server: https://omnigent.example.com\nhost:\n  chrome_browser: host\n  name: laptop\n",
+        encoding="utf-8",
+    )
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        setup_done_pattern="https://app.example.com/home",
+        setup_done_match="prefix",
+    )
+
+    assert saved_profile_setup(config) is None
+    save_profile_setup(config, setting)
+
+    assert saved_profile_setup(config) == setting
+    saved = yaml.safe_load(config.read_text(encoding="utf-8"))
+    assert saved["server"] == "https://omnigent.example.com"
+    assert (saved["host"]["chrome_browser"], saved["host"]["name"]) == ("host", "laptop")
+    # Matching defaults stay out, so the saved value reads like the setting's JSON.
+    assert "needs_setup_match" not in saved["host"]["chrome_browser_profile_setup"]
+    save_profile_setup(config, None)
+    assert "chrome_browser_profile_setup" not in yaml.safe_load(config.read_text())["host"]
+
+
+def test_an_invalid_saved_profile_setup_reads_as_none(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "host:\n  chrome_browser_profile_setup:\n    setup_done_pattern: '('\n", encoding="utf-8"
+    )
+
+    assert saved_profile_setup(config) is None
+    assert saved_profile_setup(tmp_path / "missing.yaml") is None

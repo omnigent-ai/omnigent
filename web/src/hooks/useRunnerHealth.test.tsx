@@ -8,6 +8,9 @@
 
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useEffect } from "react";
+import { initialServerInfo, resolveServerInfo } from "@/lib/capabilities";
+import { startVisibleInterval } from "@/lib/visibleInterval";
 import {
   type RunnerHealthInput,
   type SessionLiveness,
@@ -57,6 +60,88 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+// A failed boot probe must release mounted pollers with the polling flag's default.
+it("starts default-on polling after the boot info request fails", async () => {
+  vi.useFakeTimers();
+  let hidden = false;
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+    hidden ? "hidden" : "visible",
+  );
+  let rejectInfo!: (error: Error) => void;
+  const infoResponse = new Promise<Response>((_resolve, reject) => {
+    rejectInfo = reject;
+  });
+  const requests: string[] = [];
+  let bootPending = true;
+  let serverReducedPolling = false;
+  fetchMock.mockImplementation((url: string) => {
+    requests.push(url);
+    if (url === "/v1/info") {
+      if (bootPending) return infoResponse;
+      return Promise.resolve(
+        Response.json({ features: { reduced_ui_polling: serverReducedPolling } }),
+      );
+    }
+    if (url === "/interval") return Promise.resolve(Response.json({}));
+    return Promise.resolve(mockHealth({ conv_boot: { runner_online: true } }));
+  });
+  const boot = resolveServerInfo();
+  const sessions = [input("conv_boot")];
+  renderHook(() => {
+    useRunnerHealth(sessions);
+    useEffect(() => startVisibleInterval(() => void fetch("/interval"), 30_000), []);
+  });
+  await act(async () => {
+    rejectInfo(new Error("offline"));
+    await boot;
+    await initialServerInfo;
+  });
+  const counts = () => [
+    requests.filter((url) => url.startsWith("/health?")).length,
+    requests.filter((url) => url === "/interval").length,
+  ];
+  expect(counts()).toEqual([1, 0]);
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(75_000);
+  });
+  expect(counts()).toEqual([1, 0]);
+  hidden = false;
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(counts()).toEqual([2, 1]);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(counts()).toEqual([5, 2]);
+  expect(requests.filter((url) => url === "/v1/info")).toHaveLength(1);
+  bootPending = false;
+  // The same mounted pollers must also release and restore the hidden-tab pause live.
+  for (const reduced of [false, true]) {
+    serverReducedPolling = reduced;
+    vi.setSystemTime(Date.now() + 300_001);
+    // oxlint-disable-next-line no-await-in-loop
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    const before = counts();
+    // oxlint-disable-next-line no-await-in-loop
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(counts().map((count, index) => count - before[index])).toEqual(
+      reduced ? [0, 0] : [3, 1],
+    );
+    hidden = false;
+  }
 });
 
 describe("useRunnerHealth", () => {

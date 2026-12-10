@@ -50,7 +50,8 @@ CAPTURED_STACK_TRACE_FIELD = "captured_stack_trace"
 
 # ── environment contract ────────────────────────────────────────────────────
 # The insert endpoint carries the table (in its path) and the workspace id (in
-# its host), so only four values are needed. See config_from_env.
+# its host), so only four values are needed; the secret command can also supply
+# the client id. See config_from_env.
 CLIENT_ID_ENV_VAR = "OMNIGENT_DEBUG_LOG_CLIENT_ID"
 CLIENT_SECRET_ENV_VAR = "OMNIGENT_DEBUG_LOG_CLIENT_SECRET"
 CLIENT_SECRET_COMMAND_ENV_VAR = "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND"
@@ -183,7 +184,7 @@ def _is_ignored_logger(name: str) -> bool:
 class DebugLogConfig:
     """Resolved configuration for the debug-log sink."""
 
-    client_id: str
+    client_id: str | None  # optional when the secret command supplies it
     client_secret: str | None
     client_secret_command: tuple[str, ...] | None
     workspace_url: str  # OIDC token-mint host, e.g. https://dbc-….cloud.databricks.com
@@ -221,8 +222,12 @@ def config_from_env() -> DebugLogConfig | None:
 
     The client secret may be supplied directly or by a command. The command is
     invoked lazily by the uploader thread, so a slow credential provider never
-    delays process startup. When no variables are set the sink stays silently
-    off; a partial or ambiguous configuration logs one warning and disables it.
+    delays process startup. Its stdout is either a bare secret or a JSON object
+    ``{"client_id": ..., "client_secret": ...}``; a returned client id overrides
+    ``OMNIGENT_DEBUG_LOG_CLIENT_ID``, which is then optional. A static secret
+    still requires the client id variable. When no variables are set the sink
+    stays silently off; a partial or ambiguous configuration logs one warning
+    and disables it.
     """
     client_id = os.environ.get(CLIENT_ID_ENV_VAR)
     client_secret = os.environ.get(CLIENT_SECRET_ENV_VAR)
@@ -240,8 +245,7 @@ def config_from_env() -> DebugLogConfig | None:
         )
         return None
     if not (
-        client_id
-        and (client_secret or client_secret_command_text)
+        ((client_id and client_secret) or client_secret_command_text)
         and workspace_url
         and insert_url
     ):
@@ -265,7 +269,7 @@ def config_from_env() -> DebugLogConfig | None:
         return None
     table, workspace_id = parsed
     return DebugLogConfig(
-        client_id=client_id,
+        client_id=client_id or None,
         client_secret=client_secret,
         client_secret_command=client_secret_command,
         workspace_url=workspace_url.rstrip("/"),
@@ -746,6 +750,30 @@ def record_to_row(record: logging.LogRecord, source: str) -> dict[str, object]:
     }
 
 
+def _parse_credential_output(output: str) -> tuple[str | None, str]:
+    """Split secret-command output into ``(client_id, client_secret)``.
+
+    A JSON object with a non-empty string ``client_secret`` (and, optionally, a
+    non-empty string ``client_id``) supplies a matched pair; any other output is
+    a bare secret.
+    """
+    if output.startswith("{"):
+        try:
+            payload = json.loads(output)
+        except (ValueError, RecursionError):  # e.g. pathologically nested output
+            payload = None
+        if isinstance(payload, dict):
+            client_id = payload.get("client_id")
+            client_secret = payload.get("client_secret")
+            if (
+                isinstance(client_secret, str)
+                and client_secret
+                and (client_id is None or (isinstance(client_id, str) and client_id))
+            ):
+                return client_id, client_secret
+    return None, output
+
+
 class _TokenSource:
     """Mints and caches a ZeroBus-audience OAuth token from the SP creds.
 
@@ -760,7 +788,10 @@ class _TokenSource:
         self._lock = threading.Lock()
         self._token: str | None = None
         self._expires_at = 0.0
-        self._client_secret = config.client_secret
+        # (client_id, client_secret), replaced together whenever the command reruns.
+        self._credentials: tuple[str, str] | None = None
+        if config.client_id and config.client_secret:
+            self._credentials = (config.client_id, config.client_secret)
 
     def token(self, *, deadline: float | None = None) -> str | None:
         """Return a cached token or mint one.
@@ -773,7 +804,7 @@ class _TokenSource:
             if self._token and time.time() < self._expires_at - _TOKEN_REFRESH_SKEW_S:
                 return self._token
             if deadline is not None and (
-                self._client_secret is None and self._config.client_secret_command is not None
+                self._credentials is None and self._config.client_secret_command is not None
             ):
                 return None
             minted = self._mint(deadline=deadline)
@@ -787,11 +818,12 @@ class _TokenSource:
             self._token = None
             self._expires_at = 0.0
             if self._config.client_secret_command is not None:
-                self._client_secret = None
+                self._credentials = None
 
-    def _resolve_client_secret(self) -> str | None:
-        if self._client_secret is not None:
-            return self._client_secret
+    def _resolve_credentials(self) -> tuple[str, str] | None:
+        """Return the ``(client_id, client_secret)`` pair for the next mint."""
+        if self._credentials is not None:
+            return self._credentials
         command = self._config.client_secret_command
         if command is None:
             return None
@@ -814,12 +846,21 @@ class _TokenSource:
                 completed.returncode,
             )
             return None
-        secret = completed.stdout.strip()
-        if not secret:
+        output = completed.stdout.strip()
+        if not output:
             _diag("secret_command_empty", "client-secret command returned no credential")
             return None
-        self._client_secret = secret
-        return secret
+        client_id, secret = _parse_credential_output(output)
+        client_id = client_id or self._config.client_id
+        if client_id is None:
+            _diag(
+                "secret_command_client_id",
+                "client-secret command returned no client id and %s is unset",
+                CLIENT_ID_ENV_VAR,
+            )
+            return None
+        self._credentials = (client_id, secret)
+        return self._credentials
 
     def _authorization_details(self) -> str:
         parts = self._config.table.split(".")
@@ -849,14 +890,14 @@ class _TokenSource:
         )
 
     def _mint(self, *, deadline: float | None = None) -> tuple[str, float] | None:
-        client_secret = self._resolve_client_secret()
-        if client_secret is None:
+        credentials = self._resolve_credentials()
+        if credentials is None:
             return None
         resource = f"api://databricks/workspaces/{self._config.workspace_id}/zerobusDirectWriteApi"
         try:
             response = self._client.post(
                 f"{self._config.workspace_url}/oidc/v1/token",
-                auth=(self._config.client_id, client_secret),
+                auth=credentials,
                 data={
                     "grant_type": "client_credentials",
                     "scope": "all-apis",
@@ -878,7 +919,7 @@ class _TokenSource:
                 response.status_code in (401, 403)
                 and self._config.client_secret_command is not None
             ):
-                self._client_secret = None
+                self._credentials = None
             # The body carries the OAuth error (invalid_client, unauthorized
             # authorization_details, …) — the actionable part.
             _diag(

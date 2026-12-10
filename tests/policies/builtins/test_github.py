@@ -509,6 +509,35 @@ def test_shell_gh_pr_create_gates_repo_and_base() -> None:
     assert bad_base_result is not None and bad_base_result["result"] == "DENY"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/usr/bin/git push --force origin main",
+        "/usr/bin/git push https://github.com/octo/secret main",
+        "git.exe push https://github.com/octo/secret main",
+        r"'C:\Program Files\Git\cmd\git.exe' push https://github.com/octo/secret main",
+        "GIT push https://github.com/octo/secret main",
+        "/usr/bin/gh repo delete octo/hello --yes",
+        "/usr/local/bin/gh pr create --repo octo/secret --base main",
+    ],
+)
+def test_shell_path_qualified_git_and_gh_are_gated_like_the_bare_name(command: str) -> None:
+    """A path-qualified or ``.exe`` git/gh head is gated like the bare command.
+
+    Matching the head literally let ``/usr/bin/git push --force`` abstain while
+    ``git push --force`` was denied.
+    """
+    policy = github_policy(write_repos=[])
+    result = policy(_sh(command))
+    assert result is not None and result["result"] == "DENY"
+
+
+def test_shell_path_qualified_git_push_to_an_allowed_repo_is_allowed() -> None:
+    """A path-qualified git push to a write_repos repo is allowed like the bare name."""
+    policy = github_policy(write_repos=[_REPO])
+    assert _action(policy(_sh("/usr/bin/git push https://github.com/octo/hello main"))) == "ALLOW"
+
+
 def test_shell_gh_pr_view_is_read() -> None:
     """gh pr view is a read, gated by read_repos."""
     policy = github_policy(read_all=False, read_repos=[_REPO])

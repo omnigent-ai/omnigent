@@ -73,11 +73,12 @@ class DirectoryIgnores:
     async def _holding_tracked_files(self, names: set[str], deadline: Deadline) -> set[str]:
         """The ``names`` that are tracked files, or folders holding a tracked file.
 
-        Only tracked files the ignore rules cover can sit in an ignored name, so listing
-        those keeps the answer as small as the overlap.
+        Everything below an ignored name is ignored too, so the tracked files under the
+        names are the overlap. Asking Git to match them against the rules instead reads every
+        folder's rules for every tracked file, which outruns the deadline in a large checkout.
         """
         output = await self.repository.run(
-            ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard", "--", *names],
+            ["ls-files", "-z", "--cached", "--", *names],
             deadline=deadline,
             stdout_bytes=LISTING_OUTPUT_BYTES,
         )

@@ -84,6 +84,7 @@ function ScheduledTaskRowContent({
   shareDisabledReason,
   onClone,
   busy,
+  hideActions = false,
 }: {
   task: ScheduledTask;
   // The current wall-clock time, supplied by the parent's shared `useNow` ticker
@@ -94,7 +95,8 @@ function ScheduledTaskRowContent({
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
   onRunNow: (task: ScheduledTask) => void;
-  onDelete: (task: ScheduledTask) => void;
+  /** Omitted, the menu has no Delete. */
+  onDelete?: (task: ScheduledTask) => void;
   /** Offers Share when set: the viewer owns the task and the server can share automations. */
   onShare?: (task: ScheduledTask) => void;
   /** Shows Share disabled with this reason, e.g. while the server turns sharing off. */
@@ -102,6 +104,8 @@ function ScheduledTaskRowContent({
   /** Offers Clone when set: the server can copy an automation under a new ID. */
   onClone?: (task: ScheduledTask) => void;
   busy: boolean;
+  /** Drops the ⋯ and right-click menus, for a viewer who may take none of the actions. */
+  hideActions?: boolean;
 }) {
   const navigate = useNavigate();
   const info = useServerInfo();
@@ -207,7 +211,8 @@ function ScheduledTaskRowContent({
         // inset so the two edges are symmetric. A subtle `hover:bg-muted/40`
         // keeps the full-card hover affordance. Paused rows are NOT dimmed — the
         // title must stay legible (AA); the "Paused" pill is the sole signal.
-        "group relative flex items-center gap-3 rounded-xl border border-border bg-card py-3 pr-12 pl-4 transition-colors hover:bg-muted/40",
+        "group relative flex items-center gap-3 rounded-xl border border-border bg-card py-3 pl-4 transition-colors hover:bg-muted/40",
+        !hideActions && "pr-12",
       )}
     >
       {/* Stretch the body's hit area across the card while keeping the menu
@@ -231,42 +236,45 @@ function ScheduledTaskRowContent({
           action button: absolute-positioned on the right, hidden until the row
           is hovered / focused, and kept surfaced while the menu is open via
           `aria-expanded`. */}
-      <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
-        <DropdownMenuTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            aria-label={`Actions for ${task.name}`}
-            data-testid="task-row-menu"
-            disabled={busy}
-            // Sit above the body's hit area; don't bubble into card navigation.
-            onClick={(e) => e.stopPropagation()}
-            onPointerDown={(e) => e.stopPropagation()}
-            className={cn(
-              "-translate-y-1/2 absolute top-1/2 right-3 z-10 transition-opacity",
-              "md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
-              "md:aria-expanded:opacity-100",
-            )}
-          >
-            <MoreHorizontalIcon className="size-4" />
-          </Button>
-        </DropdownMenuTrigger>
-        {/* The menu content portals to the body, so a click inside it can't
+      {!hideActions && (
+        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={`Actions for ${task.name}`}
+              data-testid="task-row-menu"
+              disabled={busy}
+              // Sit above the body's hit area; don't bubble into card navigation.
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              className={cn(
+                "-translate-y-1/2 absolute top-1/2 right-3 z-10 transition-opacity",
+                "md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
+                "md:aria-expanded:opacity-100",
+              )}
+            >
+              <MoreHorizontalIcon className="size-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          {/* The menu content portals to the body, so a click inside it can't
             bubble to the card; guard anyway for the rare non-portalled path and
             to keep item selection from triggering navigation. */}
-        <DropdownMenuContent
-          align="end"
-          onClick={(e) => e.stopPropagation()}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <TaskMenuItems Item={DropdownMenuItem} {...menuItemProps} />
-        </DropdownMenuContent>
-      </DropdownMenu>
+          <DropdownMenuContent
+            align="end"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <TaskMenuItems Item={DropdownMenuItem} {...menuItemProps} />
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
     </div>
   );
 
   // Right-clicking the card opens the same actions in place of the browser menu.
+  if (hideActions) return card;
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild disabled={busy}>
@@ -350,7 +358,8 @@ function TaskMenuItems({
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
   onRunNow: (task: ScheduledTask) => void;
-  onDelete: (task: ScheduledTask) => void;
+  /** Omitted, the menu has no Delete. */
+  onDelete?: (task: ScheduledTask) => void;
   onShare?: (task: ScheduledTask) => void;
   shareDisabledReason?: string;
   onClone?: (task: ScheduledTask) => void;
@@ -473,19 +482,20 @@ function TaskMenuItems({
           </>
         ),
       )}
-      {action(
-        "task-delete",
-        OWNER_ONLY_REASONS.delete,
-        () => {
-          trackClick("tasks.scheduled.delete", "button");
-          onDelete(task);
-        },
-        <>
-          <Trash2Icon className="size-4" />
-          Delete
-        </>,
-        "destructive",
-      )}
+      {onDelete &&
+        action(
+          "task-delete",
+          OWNER_ONLY_REASONS.delete,
+          () => {
+            trackClick("tasks.scheduled.delete", "button");
+            onDelete(task);
+          },
+          <>
+            <Trash2Icon className="size-4" />
+            Delete
+          </>,
+          "destructive",
+        )}
     </>
   );
 }

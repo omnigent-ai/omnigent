@@ -81,6 +81,7 @@ from omnigent.remote_launch import (
     no_online_runner_message,
     resolve_remote_launch_host,
 )
+from omnigent.sdk_rate_limit import quiet_context
 from omnigent.session_host import set_session_host
 from omnigent.spec.types import SkillSpec
 
@@ -1823,6 +1824,7 @@ class _SessionsChatReplAdapter:
                 self._recover_task = asyncio.create_task(
                     self._runner_recover_watch(),
                     name=f"sessions-adapter-recover-{self._session_id}",
+                    context=quiet_context(),
                 )
             self._notify_session_start_once()
             assert self._session_id is not None
@@ -2333,9 +2335,11 @@ class _SessionsChatReplAdapter:
         lose e.g. the approval prompt for the message posted right after this.
         """
         self._stream_ready.clear()
+        # Its reconnects run in the background, so a rate limit on them is waited out silently.
         self._stream_task = asyncio.create_task(
             self._stream_pump(),
             name=f"sessions-adapter-stream-{self._session_id}",
+            context=quiet_context(),
         )
         ready = asyncio.ensure_future(self._stream_ready.wait())
         try:
@@ -4896,7 +4900,7 @@ async def run_repl(
             auto_send_task = asyncio.create_task(on_input(initial_message))
         # Background poll that keeps the sub-agent tree (badge + ↓ menu)
         # current at nested depths for the lifetime of ``host.run``.
-        subagent_poll_task = asyncio.create_task(_subagent_poll_loop())
+        subagent_poll_task = asyncio.create_task(_subagent_poll_loop(), context=quiet_context())
         try:
             await host.run(on_input)
         finally:

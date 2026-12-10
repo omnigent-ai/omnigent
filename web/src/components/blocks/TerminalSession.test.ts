@@ -32,6 +32,8 @@ import {
 } from "./TerminalSession";
 import { terminalSurfaceColors } from "@/lib/terminalPalette";
 import { PALETTES } from "@/lib/themePalette";
+import { DEFAULT_FIND_OPTIONS } from "@/components/FindBar";
+import { terminalFindColors, terminalSearchOptions } from "./terminalFind";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -383,12 +385,40 @@ describe("terminalKeyEventPayload", () => {
   });
 
   it("maps macOS Cmd line shortcuts to their readline control bytes", () => {
-    // WHY: Option+key works because xterm encodes Alt as ESC-prefixes, but
-    // Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
+    // WHY: Cmd (metaKey) combos reach neither xterm nor the PTY — native-terminal
     // line editing (delete to start / home / end) silently did nothing.
     expect(terminalKeyEventPayload(keyEvent({ key: "Backspace", metaKey: true }))).toBe("\x15");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", metaKey: true }))).toBe("\x01");
     expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", metaKey: true }))).toBe("\x05");
+  });
+
+  it("moves a word on macOS Option+Left/Right, as Ghostty and iTerm send ESC b and ESC f", () => {
+    // xterm.js encodes Option+Left as ESC [1;3D, which a default zsh or bash prompt doesn't bind.
+    const mac = true;
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), mac)).toBe(
+      "\x1bb",
+    );
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), mac)).toBe(
+      "\x1bf",
+    );
+  });
+
+  it("leaves Option+arrows with another modifier, and Alt+arrows off macOS, to xterm", () => {
+    const mac = true;
+    // Option+Shift+Left/Right move a workspace tab; Option+Up/Down have no word meaning.
+    for (const init of [
+      { key: "ArrowLeft", altKey: true, shiftKey: true },
+      { key: "ArrowRight", altKey: true, ctrlKey: true },
+      { key: "ArrowUp", altKey: true },
+      { key: "ArrowDown", altKey: true },
+    ]) {
+      expect(terminalKeyEventPayload(keyEvent(init), mac)).toBeNull();
+    }
+    // Linux and Windows terminals send the modified cursor key, as xterm.js does.
+    expect(terminalKeyEventPayload(keyEvent({ key: "ArrowLeft", altKey: true }), false)).toBeNull();
+    expect(
+      terminalKeyEventPayload(keyEvent({ key: "ArrowRight", altKey: true }), false),
+    ).toBeNull();
   });
 
   it("keeps browser-owned Cmd combos off the mapping", () => {
@@ -1276,6 +1306,121 @@ describe("TerminalSession", () => {
 
     socket.emit("message", { data: "text frame" });
     expect(onActivity).toHaveBeenCalledTimes(1); // unchanged — text ignored
+    session.dispose();
+  });
+
+  it("finds text in the scrollback, newest match first, and steps through the matches", async () => {
+    // Terminal output is drawn on a canvas, so the page's own find can't see it.
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    await new Promise<void>((resolve) => {
+      term.write("build one\r\nnothing here\r\nbuild two\r\nbuild three\r\n", resolve);
+    });
+    const results: { index: number; count: number }[] = [];
+    const stop = session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 2, count: 3 });
+    expect(term.getSelection()).toBe("build");
+    expect(term.getSelectionPosition()?.start.y).toBe(3);
+
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    session.find("build", options, "next");
+    session.find("build", options, "next");
+    // Past the last match it wraps to the first.
+    expect(results.at(-1)).toEqual({ index: 0, count: 3 });
+
+    // Typing on keeps the selected match while it still matches.
+    session.find("build o", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 0, count: 1 });
+    expect(term.getSelectionPosition()?.start.y).toBe(0);
+
+    session.find("missing", options, "previous");
+    expect(results.at(-1)).toEqual({ index: -1, count: 0 });
+
+    stop();
+    session.clearFind();
+    session.dispose();
+    // A disposed session ignores find.
+    expect(() => session.find("build", options, "next")).not.toThrow();
+  });
+
+  it("re-searches in place: the selected match stays as the view's find searches again", async () => {
+    // The view re-searches on a changed query, option or theme, clearing first.
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    await new Promise<void>((resolve) => {
+      term.write("build one\r\nbuild two\r\nbuild three\r\n", resolve);
+    });
+    const results: { index: number; count: number }[] = [];
+    session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    session.find("build", options, "previous");
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+
+    // The same search again, a toggled option, and a theme's new match colors.
+    const caseSensitive = terminalSearchOptions(
+      { ...DEFAULT_FIND_OPTIONS, caseSensitive: true },
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    const darkColors = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#0a0a0a", "#d4972a"),
+    );
+    for (const searchAgain of [options, caseSensitive, darkColors]) {
+      session.clearFind();
+      session.find("build", { ...searchAgain, incremental: true }, "previous");
+      expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    }
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    expect(term.getSelectionPosition()?.start.y).toBe(1);
+    session.dispose();
+  });
+
+  it("counts output that arrives during a search, and scrolls to a match above the screen", async () => {
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const write = (data: string) =>
+      new Promise<void>((resolve) => {
+        term.write(data, resolve);
+      });
+    // The first match scrolls off into the scrollback.
+    await write(`build first\r\n${"filler\r\n".repeat(term.rows * 2)}build second\r\n`);
+    const results: { index: number; count: number }[] = [];
+    session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 2 });
+
+    // New matching output updates the count once it settles, keeping the selected match.
+    await write("build third\r\n");
+    // The addon re-counts 200 ms after output settles.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+
+    // The first match is above the screen, so stepping to it scrolls up. jsdom has no layout
+    // for xterm to scroll, so the scroll it asks for is what's checked.
+    expect(term.buffer.active.viewportY).toBeGreaterThan(0);
+    const scrollLines = vi.spyOn(term, "scrollLines");
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 0, count: 3 });
+    expect(term.getSelectionPosition()?.start.y).toBe(0);
+    expect(scrollLines).toHaveBeenCalledTimes(1);
+    expect(scrollLines.mock.calls[0]![0]).toBeLessThan(-term.rows);
     session.dispose();
   });
 

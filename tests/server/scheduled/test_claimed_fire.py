@@ -1076,7 +1076,10 @@ async def test_proactive_gate_is_checked_as_the_task_owner(store) -> None:
     deps = _deps(store)
     # The agent is shipped, so only the gate can skip the run.
     deps.agent_store = FakeAgentStore({PROACTIVE_AGENT_ID: _FakeAgent(PROACTIVE_AGENT_ID)})
-    deps.app_state = SimpleNamespace(proactive_agent_enabled_for=enabled_for)
+    # Proactive tasks have their own gate, so the automations gate being off doesn't skip them.
+    deps.app_state = SimpleNamespace(
+        proactive_agent_enabled_for=enabled_for, automations=lambda: False
+    )
     dispatch = AsyncMock()
 
     await ClaimedRunExecutor(deps, fire_identity=identity, launch_dispatch=dispatch).fire(
@@ -1233,16 +1236,24 @@ def _failing_identity(error: Exception) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("error", "error_code"),
+    ("error", "error_code", "state"),
     [
-        (FireIdentityRevoked("delegation revoked"), "reauthorization_required"),
-        (ConnectionError("token service unavailable"), "owner_identity_unavailable"),
+        # Retrying can't fix a revoked identity, so the task stops firing.
+        (FireIdentityRevoked("delegation revoked"), "reauthorization_required", "paused"),
+        (ConnectionError("token service unavailable"), "owner_identity_unavailable", "active"),
     ],
 )
 async def test_owner_identity_failure_fails_before_creating_a_session(
-    store, error, error_code
+    store, error, error_code, state
 ) -> None:
     claimed = _claim(store)
+    trigger_key = manual_trigger_key()
+    requested = store.request_manual_run(
+        claimed.task,
+        now=int(claimed.clock.now()),
+        trigger_key=trigger_key,
+        host_id=occurrence_host_id(claimed.task, trigger_key),
+    )
     conversations = _ConversationStore()
     executor = ClaimedRunExecutor(
         _deps(store, conversation_store=conversations),
@@ -1251,11 +1262,136 @@ async def test_owner_identity_failure_fails_before_creating_a_session(
     )
     await executor.fire(claimed.task, claimed.lease)
 
-    [run] = _runs(store, claimed.task)
+    [run] = [run for run in _runs(store, claimed.task) if run.id == claimed.lease.run.id]
     assert (run.status, run.error_code) == ("failed", error_code)
     assert str(error) not in (run.error or "")
     assert conversations.created == []
+    assert store.get(claimed.task.id).state == state
+    # The pause skips a waiting Run now; a temporary failure leaves it to start.
+    store.claim_pending_run(requested, now=int(claimed.clock.now()), lease_seconds=_LEASE_SECONDS)
+    after = store.get_run(requested.id)
+    expected = ("skipped", "task_paused") if state == "paused" else ("starting", None)
+    assert (after.status, after.error_code) == expected
+
+
+async def test_revoked_identity_pauses_the_task_when_the_owner_check_fails(
+    store, monkeypatch
+) -> None:
+    claimed = _claim(store)
+    # A managed owner lookup needs the workspace request the revoked identity would bind.
+    monkeypatch.setattr(
+        fire_mod, "_owner_is_deleted", AsyncMock(side_effect=LookupError("no workspace request"))
+    )
+    executor = ClaimedRunExecutor(
+        _deps(store),
+        fire_identity=_failing_identity(FireIdentityRevoked("owner removed")),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "reauthorization_required")
+    assert "paused" in run.error
+    task = store.get(claimed.task.id)
+    assert (task.state, task.next_run_at) == ("paused", None)
+
+
+@pytest.mark.parametrize("change", ["completed", "reauthorized", "pause_write_failed"])
+async def test_revoked_identity_keeps_the_state_of_a_task_it_cannot_pause(
+    store, monkeypatch, caplog, change
+) -> None:
+    claimed = _claim(store, one_time=change == "completed", delegation_ref="delegation-2")
+    fired = claimed.task
+    if change == "reauthorized":
+        # The run was claimed with the delegation the owner has since replaced.
+        fired = replace(claimed.task, delegation_ref="delegation-1")
+    if change == "pause_write_failed":
+        update = store.update
+
+        def failing_pause(task_id: str, **fields: Any) -> ScheduledTask | None:
+            if fields.get("state") == "paused":
+                raise RuntimeError("database unavailable")
+            return update(task_id, **fields)
+
+        monkeypatch.setattr(store, "update", failing_pause)
+    executor = ClaimedRunExecutor(
+        _deps(store),
+        fire_identity=_failing_identity(FireIdentityRevoked("delegation revoked")),
+        launch_dispatch=AsyncMock(),
+    )
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        await executor.fire(fired, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "reauthorization_required")
+    assert "paused" not in run.error
+    assert store.get(claimed.task.id).state == ("completed" if change == "completed" else "active")
+    # A failed write is logged; the next run tries to pause the task again.
+    assert ("could not pause task" in caplog.text) == (change == "pause_write_failed")
+
+
+@pytest.mark.parametrize(
+    ("available", "status", "error_code"),
+    [(False, "skipped", "automations_disabled"), (True, "running", None)],
+)
+async def test_a_run_starts_only_while_automations_are_on_for_its_owner(
+    store, available, status, error_code
+) -> None:
+    claimed = _claim(store)
+    acting_for: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+        "acting_for", default=None
+    )
+    checked_as: list[str | None] = []
+
+    @contextlib.asynccontextmanager
+    async def identity(task: ScheduledTask) -> AsyncIterator[None]:
+        token = acting_for.set(task.id)
+        try:
+            yield
+        finally:
+            acting_for.reset(token)
+
+    def automations_gate() -> bool:
+        checked_as.append(acting_for.get())
+        return available
+
+    conversations = _ConversationStore()
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            app_state=SimpleNamespace(automations=automations_gate),
+        ),
+        fire_identity=identity,
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # A per-user allowlist is read inside the owner's identity.
+    assert checked_as == [claimed.task.id]
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == (status, error_code)
+    assert len(conversations.created) == (1 if available else 0)
     assert store.get(claimed.task.id).state == "active"
+
+
+def test_a_factory_manager_is_not_checked_against_the_automations_gate(store) -> None:
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import factory_target
+
+    prompt = manager_configuration(uuid.uuid4().hex, uuid.uuid4().hex, "C0EXAMPLE")["prompt"]
+    task = _claim(store, prompt=prompt).task
+    assert factory_target(task.prompt) is not None
+    consulted: list[bool] = []
+
+    def automations_gate() -> bool:
+        consulted.append(True)
+        return False
+
+    deps = _deps(store, app_state=SimpleNamespace(automations=automations_gate))
+    # Factory managers have their own gate.
+    assert fire_mod._automations_off_for_owner(deps, task) is False
+    assert consulted == []
 
 
 async def test_owner_identity_failure_of_a_one_time_task_promises_no_retry(store) -> None:
@@ -2948,9 +3084,11 @@ async def test_a_timer_firing_wakes_its_session(store, repeat, session) -> None:
         seen.append((conv.id, task.prompt))
 
     sessions = _ExistingConversationStore(_timer_session(**session))
-    await ClaimedRunExecutor(
-        _timer_deps(store, conversation_store=sessions), launch_dispatch=dispatch
-    ).fire(claimed.task, claimed.lease)
+    # A timer is a session primitive: the automations gate being off doesn't stop it.
+    deps = _timer_deps(
+        store, conversation_store=sessions, app_state=SimpleNamespace(automations=lambda: False)
+    )
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(claimed.task, claimed.lease)
     assert seen == [(_CONV_ID, f"[System: timer {claimed.task.id} fired]")]
     if not repeat:
         # A fired one-shot timer leaves nothing behind.

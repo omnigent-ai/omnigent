@@ -18,6 +18,7 @@
 import { observeServerResponse } from "./serverRestart";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
+import { WRONG_REPLICA_CODE } from "./apiError";
 import { getCachedServerInfo } from "./capabilities";
 import {
   getOmnigentHostConfig,
@@ -43,9 +44,7 @@ const RESERVED_USER_LOCAL = "local";
 
 let currentUserId: string | null = null;
 
-// The request is valid but reached a replica without its host tunnel.
-// Unlike runner_unavailable, wrong_replica can recover by re-addressing.
-export const WRONG_REPLICA_CODE = "wrong_replica";
+export { WRONG_REPLICA_CODE };
 
 /**
  * Classify a request URL for slice-key routing. A host-scoped request must key
