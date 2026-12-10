@@ -1455,6 +1455,41 @@ describe("the current file's actions in ⌘K", () => {
     });
   });
 
+  it("selects the file the reader scrolls to in the tree, its header pinned at the top", async () => {
+    HTMLElement.prototype.scrollBy = () => undefined;
+    render(<DiffReview {...twoFiles()} />);
+    const selected = async (path: string) =>
+      (await findTreeRow(path)).getAttribute("aria-selected") === "true";
+    await waitFor(async () => expect(await selected(FIRST)).toBe(true));
+
+    // The second file's header reaches the viewport's top.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const item = this.dataset.reviewItem ?? "";
+      const [top, bottom] = item.endsWith(FIRST)
+        ? [-400, -5]
+        : item.endsWith(SECOND)
+          ? [-5, 600]
+          : [0, 600];
+      return {
+        top,
+        bottom,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: bottom - top,
+        x: 0,
+        y: top,
+      } as DOMRect;
+    });
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+
+    await waitFor(async () => expect(await selected(SECOND)).toBe(true));
+    expect(await selected(FIRST)).toBe(false);
+  });
+
   const folderCommands = () =>
     Object.entries(usePaletteCommandsStore.getState().groups)
       .filter(([source]) => source.startsWith("diff-review-folder"))

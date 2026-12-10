@@ -2402,6 +2402,7 @@ export function DiffReview<A = undefined>({
       searchFocusRequest={treeSearchFocusRequest}
       dark={themeType === "dark"}
       onClose={onClose}
+      activePath={currentFile?.path ?? null}
     />
   );
 
