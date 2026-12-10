@@ -2122,6 +2122,7 @@ function ProjectFolder({
   windowConversations,
   archived,
   activeConversationId,
+  activeRootSessionId,
   expanded,
   active,
   homeActive,
@@ -2180,6 +2181,8 @@ function ProjectFolder({
   /** The active conversation's resolved top-level root id (see
       ConversationSection) — forwarded to the folder's section for row highlight. */
   activeConversationId: string | null;
+  /** The routed session's root, listed here even when archived, as the flat list does. */
+  activeRootSessionId: string | null;
   expanded: boolean;
   /** Whether the new-session composer is currently scoped to this project. */
   active: boolean;
@@ -2242,7 +2245,7 @@ function ProjectFolder({
       sortConversations(
         [...byId.values()].filter(
           (c) =>
-            ((c.archived === true) === archived || (!archived && c.id === activeConversationId)) &&
+            ((c.archived === true) === archived || (!archived && c.id === activeRootSessionId)) &&
             sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns) &&
             (c.archived === true || !isSessionPinned(c, pinnedSet)),
         ),
@@ -2262,7 +2265,7 @@ function ProjectFolder({
     sortBy,
     customOrder,
     archived,
-    activeConversationId,
+    activeRootSessionId,
     projectId,
     name,
     viewerId,
@@ -4557,6 +4560,7 @@ function ConversationList({
                               windowConversations={group.conversations}
                               archived={activeTab === "archived"}
                               activeConversationId={displayedActiveId}
+                              activeRootSessionId={activeRootSessionId}
                               expanded={expandedProjects.includes(group.name)}
                               active={newSessionProjectName === group.name}
                               homeActive={
