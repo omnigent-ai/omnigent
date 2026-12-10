@@ -2841,12 +2841,35 @@ describe("ticket read consent", () => {
     expect(projectsApi.getProject).not.toHaveBeenCalledWith("project-remembered");
   });
 
+  /** Project lookups that finish only when the test says, in the order it chooses. */
+  function deferProjects() {
+    const finish = new Map<string, () => void>();
+    vi.mocked(projectsApi.getProject).mockImplementation(
+      (projectId: string) =>
+        new Promise((resolve, reject) => {
+          finish.set(projectId, () => {
+            const name = { "project-2": "Platform", "project-3": "Billing" }[projectId];
+            if (name === undefined) reject(new ApiError("Unavailable", 503, null));
+            else resolve({ id: projectId, name } as projectsApi.Project);
+          });
+        }),
+    );
+    return async (projectId: string) => {
+      await waitFor(() => expect(finish.has(projectId)).toBe(true));
+      await act(async () => finish.get(projectId)!());
+    };
+  }
+
   it("opens one prompt at a time and queues the others in arrival order", async () => {
-    stubProjects({ "project-2": "Platform", "project-3": "Billing" });
+    const finishLookup = deferProjects();
     const { list, responseFor } = connectTickets({ project: null });
 
     list("t1", { projectId: "project-2" });
     list("t2", { projectId: "project-3" });
+    // The second project's name arrives first; its question still waits for the first one.
+    await finishLookup("project-3");
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    await finishLookup("project-2");
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent("Platform");
     expect(dialog).not.toHaveTextContent("Billing");
@@ -2857,6 +2880,37 @@ describe("ticket read consent", () => {
     expect(await screen.findByRole("dialog")).toHaveTextContent("Billing");
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+  });
+
+  it("asks nothing when a project's name arrives after the page stopped", async () => {
+    const finishLookup = deferProjects();
+    const { list } = connectTickets({ project: null });
+    list("t1", { projectId: "project-2" });
+
+    const frame = () => document.querySelector("iframe") as HTMLIFrameElement;
+    // Loads until the space's document leaves its page and the frame is stopped.
+    while (frame() !== null) fireEvent.load(frame());
+    expect(screen.getByRole("button", { name: "Reload space" })).toBeVisible();
+
+    await finishLookup("project-2");
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("looks a project up again after a lookup that failed for another reason", async () => {
+    let failures = 1;
+    vi.mocked(projectsApi.getProject).mockImplementation(async (projectId: string) => {
+      if (failures-- > 0) throw new ApiError("Unavailable", 503, null);
+      return { id: projectId, name: "Platform" } as projectsApi.Project;
+    });
+    const { list, responseFor } = connectTickets({ project: null });
+
+    list("t1", { projectId: "project-2" });
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: false }));
+    expect(screen.queryByText(PROMPT)).toBeNull();
+
+    list("t2", { projectId: "project-2" });
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Platform");
+    expect(projectsApi.getProject).toHaveBeenCalledTimes(2);
   });
 
   it("skips the prompt for a project allowed earlier, on a fresh mount, but not for another project", async () => {

@@ -374,7 +374,8 @@ interface PendingConfirmation {
 /** A question about reading one project's tickets, with the project's name as the prompt shows it. */
 interface PendingTicketsAccess extends PendingConfirmation {
   projectId: string;
-  projectName: string;
+  /** Null while a named project's name is being looked up; the question shows once it is set. */
+  projectName: string | null;
 }
 
 /** Named projects (not the Home project) a page load may ask about before it refuses the rest. */
@@ -390,7 +391,7 @@ function ticketsHiddenError(inHome: boolean): BridgeError {
   );
 }
 
-/** A refusal for a declined prompt, and for a project the viewer cannot see, so the two look alike. */
+/** A refusal for a declined prompt, and the same one for a project the viewer cannot see. */
 function ticketsDeclinedError(): BridgeError {
   return new BridgeError(
     "PERMISSION_DENIED",
@@ -824,15 +825,18 @@ export function SpaceFrame({
   }, [consentScopeFor, setConsentWaiting]);
 
   // Queues a question about a project's tickets; the first one in line is the one shown.
-  const enqueueTicketsAccess = useCallback(
-    (pending: PendingTicketsAccess) => {
-      const queue = ticketsQueueRef.current;
-      queue.push(pending);
-      if (queue.length === 1) setTicketsAccess(pending);
-      setConsentWaiting("tickets", true);
-    },
-    [setConsentWaiting],
-  );
+  // Shows the first question in line once its project's name is known. Questions keep the order
+  // their reads arrived in, whichever name lookup finishes first; calls wait only on a question
+  // that can show.
+  const showNextTicketsAccess = useCallback(() => {
+    const queue = ticketsQueueRef.current;
+    const head = queue[0];
+    setTicketsAccess(head !== undefined && head.projectName !== null ? head : null);
+    setConsentWaiting(
+      "tickets",
+      queue.some((pending) => pending.projectName !== null),
+    );
+  }, [setConsentWaiting]);
 
   // Space code that reads a project's tickets could copy them where others who can reach the
   // space see them, and only the server knows who can, so the viewer decides first, for each
@@ -843,39 +847,61 @@ export function SpaceFrame({
       const decisions = ticketsAccessByProjectRef.current;
       const decided = decisions.get(projectId);
       if (decided !== undefined) return decided;
-      const decide = async (): Promise<boolean> => {
-        const scope = consentScopeFor("tickets", projectId);
-        if (scope !== null && isSpaceConsentRemembered(scope)) return true;
-        let projectName = homeName;
-        if (projectName === undefined) {
-          // The limit comes before the lookup, so space code cannot make the host look up, or
-          // ask about, more than a few projects in one page load.
-          const asked = ticketsAskedProjectsRef.current;
-          if (!asked.has(projectId)) {
-            if (asked.size >= MAX_NAMED_TICKET_PROJECTS) return false;
-            asked.add(projectId);
-          }
-          try {
-            projectName = await lookupTicketProjectName(projectId);
-          } catch (error) {
-            // A project the viewer cannot see is refused as a declined prompt is, for the page load.
-            if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
-              return false;
-            }
-            if (decisions.get(projectId) === decision) decisions.delete(projectId);
-            throw error;
-          }
-        }
-        const named = projectName;
-        return new Promise<boolean>((resolve) => {
-          enqueueTicketsAccess({ projectId, projectName: named, resolve, scope });
+      const scope = consentScopeFor("tickets", projectId);
+      const asked = ticketsAskedProjectsRef.current;
+      let decision: Promise<boolean>;
+      if (scope !== null && isSpaceConsentRemembered(scope)) {
+        decision = Promise.resolve(true);
+      } else if (
+        // The limit comes before the lookup, so space code cannot make the host look up, or
+        // ask about, more than a few projects in one page load.
+        homeName === undefined &&
+        !asked.has(projectId) &&
+        asked.size >= MAX_NAMED_TICKET_PROJECTS
+      ) {
+        decision = Promise.resolve(false);
+      } else {
+        if (homeName === undefined) asked.add(projectId);
+        decision = new Promise<boolean>((resolve, reject) => {
+          // The question takes its place in line now; its name may arrive later.
+          const pending: PendingTicketsAccess = {
+            projectId,
+            projectName: homeName ?? null,
+            resolve,
+            scope,
+          };
+          const queue = ticketsQueueRef.current;
+          queue.push(pending);
+          showNextTicketsAccess();
+          if (homeName !== undefined) return;
+          lookupTicketProjectName(projectId).then(
+            (name) => {
+              // A page that stopped or reloaded meanwhile asks nothing: its line was cleared.
+              if (!queue.includes(pending) || ticketsQueueRef.current !== queue) return;
+              pending.projectName = name;
+              showNextTicketsAccess();
+            },
+            (error: unknown) => {
+              const index = queue.indexOf(pending);
+              if (index < 0 || ticketsQueueRef.current !== queue) return;
+              queue.splice(index, 1);
+              showNextTicketsAccess();
+              // A project the viewer cannot see is refused as a declined prompt is, for the page
+              // load; any other failure is not kept, so the next read looks it up again.
+              if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+                resolve(false);
+                return;
+              }
+              if (decisions.get(projectId) === decision) decisions.delete(projectId);
+              reject(error);
+            },
+          );
         });
-      };
-      const decision = decide();
+      }
       decisions.set(projectId, decision);
       return decision;
     },
-    [consentScopeFor, enqueueTicketsAccess],
+    [consentScopeFor, showNextTicketsAccess],
   );
 
   const listSessions = useCallback(
@@ -1138,10 +1164,9 @@ export function SpaceFrame({
       }
       if (allowed && pending.scope) rememberSpaceConsent(pending.scope);
       pending.resolve(allowed);
-      setTicketsAccess(queue[0] ?? null);
-      if (queue.length === 0) setConsentWaiting("tickets", false);
+      showNextTicketsAccess();
     },
-    [reportFrameError, setConsentWaiting],
+    [reportFrameError, showNextTicketsAccess],
   );
 
   const connect = useCallback(
