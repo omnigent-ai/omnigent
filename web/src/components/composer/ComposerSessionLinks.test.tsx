@@ -21,7 +21,11 @@ vi.mock("@/lib/host", async (importOriginal) => ({
   getOmnigentServerIdentity: () => "https://server.example.com",
 }));
 
-import { resetPinnedSessionLinksForTests } from "@/lib/pinnedSessionLinks";
+import {
+  MAX_PINNED_SESSION_LINKS,
+  pinSessionLink,
+  resetPinnedSessionLinksForTests,
+} from "@/lib/pinnedSessionLinks";
 import { ComposerPinnedLinks, ComposerSessionLinksMenu } from "./ComposerSessionLinks";
 
 const ctx = {} as BlockContext;
@@ -54,7 +58,7 @@ const BLOCKS: AnyBlock[] = [
         callId: "call_1",
         agentName: "agent",
         executedBy: "server",
-        output: null,
+        output: "File created successfully at: /ws/docs/plan.md",
       },
     ],
   },
@@ -128,7 +132,7 @@ describe("ComposerSessionLinksMenu", () => {
     expect(chips()).toBeNull();
   });
 
-  it("pins a file that opens in the file viewer", async () => {
+  it("pins a file whose chip asks the file viewer to open its workspace path", async () => {
     const user = userEvent.setup();
     renderBar();
     await user.click(menuButton());
@@ -147,12 +151,54 @@ describe("ComposerSessionLinksMenu", () => {
     expect(chips()).toBeNull();
 
     await user.clear(input);
+    await user.click(input);
+    await user.paste(`https://example.com/${"a".repeat(2048)}`);
+    await user.keyboard("{Enter}");
+    expect(within(menu()).getByRole("status")).toHaveTextContent("too long to pin");
+    expect(chips()).toBeNull();
+
+    await user.clear(input);
+    await user.type(input, "localhost:5173/admin{Enter}");
+    expect(within(chips()!).getByRole("link", { name: "localhost:5173/admin" })).toHaveAttribute(
+      "href",
+      "http://localhost:5173/admin",
+    );
+    expect(input).toHaveValue("");
+    expect(within(menu()).queryByRole("status")).toBeNull();
+
     await user.type(input, "example.com/status{Enter}");
     expect(within(chips()!).getByRole("link", { name: "example.com/status" })).toHaveAttribute(
       "href",
       "https://example.com/status",
     );
-    expect(input).toHaveValue("");
+    const pinned = within(menu()).getByRole("region", { name: "Pinned" });
+    await user.click(within(pinned).getByRole("button", { name: "Unpin localhost:5173/admin" }));
+    expect(within(chips()!).queryByRole("link", { name: "localhost:5173/admin" })).toBeNull();
+  });
+
+  it("says why a full session takes no more pins", async () => {
+    for (let index = 0; index < MAX_PINNED_SESSION_LINKS; index++) {
+      const target = `https://example.com/${index}`;
+      pinSessionLink("conv-1", { kind: "url", target, label: `Pin ${index}` });
+    }
+    const user = userEvent.setup();
+    renderBar();
+    await user.click(menuButton());
+    expect(within(menu()).getByRole("button", { name: "Pin dashboard" })).toBeDisabled();
+    await user.type(
+      within(menu()).getByRole("textbox", { name: "Link to pin" }),
+      "example.com/extra{Enter}",
+    );
+    expect(within(menu()).getByRole("status")).toHaveTextContent("Unpin a link to pin another");
+  });
+
+  it("lists nothing from another session's transcript while this one loads", async () => {
+    // The store still holds conv-1's transcript as the composer switches to conv-2.
+    const user = userEvent.setup();
+    renderBar("conv-2");
+    await user.click(menuButton());
+    expect(within(menu()).queryByRole("region", { name: "Links" })).toBeNull();
+    expect(within(menu()).queryByRole("region", { name: "Files" })).toBeNull();
   });
 
   it("keeps each session's pins apart and keeps them after the transcript changes", async () => {
@@ -162,8 +208,9 @@ describe("ComposerSessionLinksMenu", () => {
     await user.click(within(menu()).getByRole("button", { name: "Pin dashboard" }));
     unmount();
 
-    renderBar("conv-2").unmount();
+    const second = renderBar("conv-2");
     expect(chips()).toBeNull();
+    second.unmount();
 
     act(() => useChatStore.setState({ blocks: [] }));
     renderBar("conv-1");

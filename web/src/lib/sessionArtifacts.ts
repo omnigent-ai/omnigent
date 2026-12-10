@@ -1,9 +1,10 @@
 // Links and files a session's agent produced, read from the loaded transcript so the
 // composer's Session links menu can list them and the user can pin any of them.
 
-import type { AnyBlock } from "@/lib/blocks";
-import { getFileEditDiff } from "@/lib/toolEditDiff";
-import { stripOmnigentPrefix } from "@/lib/toolTitle";
+import type { AnyBlock, ToolResultBlock } from "@/lib/blocks";
+import { fileWriteEffects } from "@/lib/toolEditDiff";
+import { editApplied } from "@/lib/toolResultSummary";
+import { editErrorMessage } from "@/lib/toolValue";
 
 /** A web address the agent shared in a reply, or a local server a tool printed. */
 export interface SessionLinkArtifact {
@@ -28,16 +29,22 @@ export interface SessionArtifacts {
 
 /** How many links and files the menu lists, newest first. */
 export const MAX_SESSION_ARTIFACTS = 50;
-/** How much of one reply or tool output is scanned; a huge log stops early. */
+/** How much of each reply or tool output is scanned; a huge log stops early. */
 const MAX_SCANNED_CHARS = 200_000;
 const MAX_LABEL_CHARS = 120;
 
-const MARKDOWN_LINK = /\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)/gi;
-// Up to whitespace, quotes or brackets, and ending before trailing punctuation.
-const BARE_URL = /https?:\/\/[^\s"'<>`()[\]{}|\\^]*[^\s"'<>`()[\]{}|\\^.,:;!?*~]/gi;
-// Tools that create or replace a whole file; edit tools only change part of an existing one.
-const FILE_WRITING_TOOLS = new Set(["Write", "sys_os_write", "write", "apply_patch"]);
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]"]);
+// A URL character, or a parenthesized run of them as in `wiki/Foo_(bar)`.
+const URL_PART = String.raw`(?:[^\s"'<>\x60()[\]{}|\\^]|\([^\s"'<>\x60()[\]{}|\\^]*\))`;
+const MARKDOWN_LINK = new RegExp(
+  String.raw`\[([^\]\n]{1,200})\]\((https?:\/\/${URL_PART}+)\)`,
+  "gi",
+);
+// Ends before trailing punctuation, and before a closing parenthesis it didn't open.
+const BARE_URL = new RegExp(
+  String.raw`https?:\/\/${URL_PART}*(?:[^\s"'<>\x60()[\]{}|\\^.,:;!?*~]|\([^\s"'<>\x60()[\]{}|\\^]*\))`,
+  "gi",
+);
+const LOOPBACK_HOSTS = new Set(["localhost", "[::1]"]);
 
 /** The URL in a form a browser opens, or null for anything that isn't http(s). */
 export function normalizeArtifactUrl(raw: string): URL | null {
@@ -54,7 +61,8 @@ export function normalizeArtifactUrl(raw: string): URL | null {
 }
 
 export function isLoopbackUrl(url: URL): boolean {
-  return LOOPBACK_HOSTS.has(url.hostname) || url.hostname.endsWith(".localhost");
+  const host = url.hostname;
+  return LOOPBACK_HOSTS.has(host) || host.endsWith(".localhost") || /^127(?:\.\d+){3}$/.test(host);
 }
 
 /** `host/path` without the scheme or a lone trailing slash, for a link with no text. */
@@ -78,21 +86,26 @@ interface FoundLink {
   named: boolean;
 }
 
-/** Links in one text, each once in order of first mention, named by any markdown text. */
+/**
+ * Links in one text, each once in order of first mention, named by its latest markdown text.
+ * A URL inside a markdown link's text or target counts only as that link.
+ */
 function linksInText(text: string, localOnly: boolean): FoundLink[] {
   const scanned = text.length > MAX_SCANNED_CHARS ? text.slice(0, MAX_SCANNED_CHARS) : text;
-  const mentions: { index: number; raw: string; name: string | null }[] = [
-    ...Array.from(scanned.matchAll(MARKDOWN_LINK), (match) => ({
-      index: match.index,
-      raw: match[2],
-      name: match[1].trim(),
-    })),
-    ...Array.from(scanned.matchAll(BARE_URL), (match) => ({
-      index: match.index,
-      raw: match[0],
-      name: null,
-    })),
-  ].sort((left, right) => left.index - right.index);
+  const markdown = Array.from(scanned.matchAll(MARKDOWN_LINK), (match) => ({
+    index: match.index,
+    end: match.index + match[0].length,
+    raw: match[2],
+    name: match[1].trim(),
+  }));
+  const insideMarkdown = (index: number) =>
+    markdown.some((link) => index >= link.index && index < link.end);
+  const bare = Array.from(scanned.matchAll(BARE_URL), (match) => ({
+    index: match.index,
+    raw: match[0],
+    name: null,
+  })).filter((mention) => !insideMarkdown(mention.index));
+  const mentions = [...markdown, ...bare].sort((left, right) => left.index - right.index);
   const found = new Map<string, FoundLink>();
   for (const { raw, name } of mentions) {
     const url = normalizeArtifactUrl(raw);
@@ -101,7 +114,8 @@ function linksInText(text: string, localOnly: boolean): FoundLink[] {
     if (localOnly && !local) continue;
     const named = !!name && name !== raw;
     const known = found.get(url.href);
-    if (known && (known.named || !named)) continue;
+    if (known && !named) continue;
+    // Setting a known key keeps its first-mention position.
     found.set(url.href, {
       link: { url: url.href, label: named ? clip(name) : shortUrlLabel(url), local },
       named,
@@ -110,21 +124,33 @@ function linksInText(text: string, localOnly: boolean): FoundLink[] {
   return [...found.values()];
 }
 
+/** Whether a tool's output says its write or patch applied. */
+function writeSucceeded(name: string, output: string | null): boolean {
+  return output !== null && editErrorMessage(output) === null && editApplied(name, output);
+}
+
 /**
  * The links and files in a transcript, newest first and each listed once. Links come from the
  * agent's replies, plus loopback addresses from tool output, where a dev server prints its URL;
- * other tool output is full of addresses the agent only read. Files are the ones a tool created
- * or wrote in full; edits to existing files belong to the Changes view.
+ * other tool output is full of addresses the agent only read. Files are the ones a tool
+ * successfully created or wrote in full and didn't later delete or move; edits to existing files
+ * belong to the Changes view.
  */
 export function collectSessionArtifacts(blocks: readonly AnyBlock[]): SessionArtifacts {
   const links = new Map<string, FoundLink>();
   const files = new Map<string, SessionFileArtifact>();
+  const removedFiles = new Set<string>();
+  // Reloaded history keeps a call's result in its own block, matched by response and call id.
+  const results = new Map<string, ToolResultBlock>();
+  for (const block of blocks) {
+    if (block.type === "tool_result") results.set(`${block.ctx.responseId}:${block.callId}`, block);
+  }
   const addLinks = (found: FoundLink[]) => {
     for (const candidate of found) {
       const known = links.get(candidate.link.url);
-      // A link keeps its newest position; an older mention only lends it a name.
+      // A link keeps its newest position and its newest name, which may be an older mention's.
       if (!known) links.set(candidate.link.url, candidate);
-      else if (!known.named && candidate.named) known.link.label = candidate.link.label;
+      else if (!known.named && candidate.named) links.set(candidate.link.url, candidate);
     }
   };
   for (let index = blocks.length - 1; index >= 0; index--) {
@@ -137,13 +163,20 @@ export function collectSessionArtifacts(blocks: readonly AnyBlock[]): SessionArt
       for (let position = block.executions.length - 1; position >= 0; position--) {
         const execution = block.executions[position];
         if (execution.output) addLinks(linksInText(execution.output, true));
-        if (!FILE_WRITING_TOOLS.has(stripOmnigentPrefix(execution.name))) continue;
-        const diff = getFileEditDiff(execution.name, execution.arguments, execution.output);
-        for (const file of diff?.files ?? []) {
-          if (file.kind !== "add" && file.kind !== "write") continue;
-          const path = file.newPath ?? file.path;
-          if (path && !files.has(path)) files.set(path, { path, label: basename(path) });
+        const effects = fileWriteEffects(execution.name, execution.arguments);
+        if (effects.written.length === 0 && effects.removed.length === 0) continue;
+        const output =
+          execution.output ??
+          results.get(`${block.ctx.responseId}:${execution.callId}`)?.output ??
+          null;
+        if (!writeSucceeded(execution.name, output)) continue;
+        // Walking newest first, a later delete or move hides every earlier write of that path.
+        for (const path of effects.written) {
+          if (!removedFiles.has(path) && !files.has(path)) {
+            files.set(path, { path, label: basename(path) });
+          }
         }
+        for (const path of effects.removed) removedFiles.add(path);
       }
     }
   }

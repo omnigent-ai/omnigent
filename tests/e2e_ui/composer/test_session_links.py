@@ -1,7 +1,7 @@
 """E2E: the Session links menu lists what the agent shared and pins it above the composer.
 
 A real runner turn writes a file and replies with a local dashboard link; the user pins both and
-opens them from the chips, and a typed address pins without the agent mentioning it.
+opens them from the chips. Typed addresses and unpinning are covered by the component tests.
 """
 
 from __future__ import annotations
@@ -135,7 +135,7 @@ def links_session(
             shutil.rmtree(workspace, ignore_errors=True)
 
 
-def _run_turn(page: Page, session: _LinksSession) -> None:
+def _run_turn(page: Page) -> None:
     """Ask the agent to start the preview and wait for its finished reply."""
     composer = page.get_by_placeholder(_COMPOSER)
     expect(composer).to_be_visible(timeout=30_000)
@@ -143,7 +143,6 @@ def _run_turn(page: Page, session: _LinksSession) -> None:
     page.get_by_role("button", name="Send", exact=True).click()
     expect(page.locator(_ASSISTANT, has_text="is running").first).to_be_visible(timeout=90_000)
     expect(page.locator(_WORKING)).to_have_count(0, timeout=30_000)
-    assert (session.workspace / _PLAN_FILE).read_text() == _PLAN_BODY
 
 
 def _open_menu(page: Page):
@@ -163,7 +162,7 @@ def test_pin_shared_local_link_opens_and_survives_reload(
     # Open the recorded page only after the session and runner are ready.
     page: Page = request.getfixturevalue("page")
     page.goto(f"{links_session.base_url}/c/{links_session.session_id}")
-    _run_turn(page, links_session)
+    _run_turn(page)
 
     menu = _open_menu(page)
     links = menu.get_by_role("region", name="Links")
@@ -195,44 +194,6 @@ def test_pin_shared_local_link_opens_and_survives_reload(
 
 @pytest.mark.timeout(300)
 @pytest.mark.browser_context_args(viewport=_VIEWPORT, record_video_size=_VIEWPORT)
-def test_pin_typed_address_then_unpin(
-    request: pytest.FixtureRequest,
-    links_session: _LinksSession,
-) -> None:
-    """An address the user types pins as a chip, and unpinning it from the menu removes it."""
-    page: Page = request.getfixturevalue("page")
-    page.goto(f"{links_session.base_url}/c/{links_session.session_id}")
-    expect(page.get_by_placeholder(_COMPOSER)).to_be_visible(timeout=30_000)
-
-    menu = _open_menu(page)
-    address = menu.get_by_role("textbox", name="Link to pin")
-    address.fill("not a link")
-    address.press("Enter")
-    expect(menu.get_by_role("status")).to_contain_text("Enter a web address")
-    address.fill("localhost:5173/admin")
-    address.press("Enter")
-    expect(address).to_have_value("")
-    pinned = menu.get_by_role("region", name="Pinned")
-    expect(pinned.get_by_test_id("session-links-pinned-row")).to_contain_text(
-        "localhost:5173/admin"
-    )
-    page.keyboard.press("Escape")
-
-    chips = page.get_by_test_id("composer-pinned-links")
-    chip = chips.get_by_role("link", name="localhost:5173/admin")
-    expect(chip).to_have_attribute("href", "http://localhost:5173/admin")
-
-    menu = _open_menu(page)
-    menu.get_by_role("region", name="Pinned").get_by_role(
-        "button", name="Unpin localhost:5173/admin"
-    ).click()
-    expect(menu.get_by_role("region", name="Pinned")).to_have_count(0)
-    page.keyboard.press("Escape")
-    expect(chips).to_have_count(0)
-
-
-@pytest.mark.timeout(300)
-@pytest.mark.browser_context_args(viewport=_VIEWPORT, record_video_size=_VIEWPORT)
 def test_pin_written_file_opens_file_viewer(
     request: pytest.FixtureRequest,
     links_session: _LinksSession,
@@ -240,7 +201,8 @@ def test_pin_written_file_opens_file_viewer(
     """A file the agent wrote is listed under Files; its pinned chip opens it in the viewer."""
     page: Page = request.getfixturevalue("page")
     page.goto(f"{links_session.base_url}/c/{links_session.session_id}")
-    _run_turn(page, links_session)
+    _run_turn(page)
+    assert (links_session.workspace / _PLAN_FILE).read_text() == _PLAN_BODY
 
     menu = _open_menu(page)
     files = menu.get_by_role("region", name="Files")

@@ -13,12 +13,20 @@ function reply(fullText: string): AnyBlock {
   return { type: "text_done", ctx, fullText, hasCodeBlocks: false };
 }
 
-function tools(
-  ...executions: { name: string; arguments?: Record<string, unknown>; output?: string | null }[]
-): AnyBlock {
+interface Call {
+  name: string;
+  arguments?: Record<string, unknown>;
+  output?: string | null;
+}
+
+function tools(...executions: Call[]): AnyBlock {
+  return toolsIn(ctx, ...executions);
+}
+
+function toolsIn(context: BlockContext, ...executions: Call[]): AnyBlock {
   return {
     type: "tool_group",
-    ctx,
+    ctx: context,
     iteration: 0,
     executions: executions.map((execution, index) => ({
       name: execution.name,
@@ -56,6 +64,30 @@ describe("collectSessionArtifacts", () => {
     ]);
   });
 
+  it("names a link by its newest markdown text", () => {
+    const { links } = collectSessionArtifacts([
+      reply("[Old name](https://example.com/report)"),
+      reply("[Recent name](https://example.com/report)"),
+      reply("https://example.com/report"),
+      reply("[First](https://example.com/one) then [Second](https://example.com/one)"),
+    ]);
+    expect(links.map((link) => link.label)).toEqual(["Second", "Recent name"]);
+  });
+
+  it("keeps parentheses a URL opens and counts a link's text only as that link", () => {
+    const { links } = collectSessionArtifacts([
+      reply(
+        "See https://en.example.org/wiki/Foo_(bar) and [Baz](https://en.example.org/wiki/Baz_(qux)), " +
+          "or [https://example.com/shown](https://example.com/real)",
+      ),
+    ]);
+    expect(links.map((link) => [link.url, link.label])).toEqual([
+      ["https://en.example.org/wiki/Foo_(bar)", "en.example.org/wiki/Foo_(bar)"],
+      ["https://en.example.org/wiki/Baz_(qux)", "Baz"],
+      ["https://example.com/real", "https://example.com/shown"],
+    ]);
+  });
+
   it("takes only local servers from tool output and opens 0.0.0.0 as localhost", () => {
     const { links } = collectSessionArtifacts([
       tools({
@@ -69,11 +101,12 @@ describe("collectSessionArtifacts", () => {
         name: "BashOutput",
         callId: "c",
         agentName: "a",
-        output: "at http://127.0.0.1:8000/docs",
+        output: "at http://127.0.0.1:8000/docs and http://127.0.1.1:9000/",
       },
     ]);
     expect(links.map((link) => link.url)).toEqual([
       "http://127.0.0.1:8000/docs",
+      "http://127.0.1.1:9000/",
       "http://localhost:5173/",
       "http://localhost:3004/",
     ]);
@@ -90,19 +123,26 @@ describe("collectSessionArtifacts", () => {
   it("lists files the agent created or wrote, not ones it edited", () => {
     const { files } = collectSessionArtifacts([
       tools(
-        { name: "Write", arguments: { file_path: "/ws/docs/plan.md", content: "# Plan" } },
+        {
+          name: "Write",
+          arguments: { file_path: "/ws/docs/plan.md", content: "# Plan" },
+          output: "File created successfully at: /ws/docs/plan.md",
+        },
         {
           name: "Edit",
           arguments: { file_path: "/ws/src/app.ts", old_string: "a", new_string: "b" },
+          output: "The file /ws/src/app.ts has been updated.",
         },
       ),
       tools({
         name: "mcp__omnigent__sys_os_write",
         arguments: { path: "/ws/report.html", content: "<p>hi</p>" },
+        output: '{"bytes_written": 9, "created": true}',
       }),
       tools({
         name: "apply_patch",
         arguments: { changes: [{ path: "notes/todo.md", kind: { type: "add" }, diff: "x" }] },
+        output: "File change applied.",
       }),
     ]);
     expect(files).toEqual([
@@ -112,12 +152,96 @@ describe("collectSessionArtifacts", () => {
     ]);
   });
 
-  it("caps each list", () => {
-    const many = Array.from({ length: MAX_SESSION_ARTIFACTS + 5 }, (_, index) =>
-      reply(`https://example.com/${index}`),
+  it("lists a write only once it succeeded, including a result stored apart from its call", () => {
+    const write = (path: string, output: string | null): Call => ({
+      name: "Write",
+      arguments: { file_path: path, content: "x" },
+      output,
+    });
+    const reloaded = { responseId: "resp_1" } as BlockContext;
+    const { files } = collectSessionArtifacts([
+      tools(write("/ws/pending.md", null)),
+      tools(write("/ws/denied.md", "Error: EACCES: permission denied, open '/ws/denied.md'")),
+      tools({
+        name: "sys_os_write",
+        arguments: { path: "/ws/refused.md", content: "x" },
+        output: '{"error": "path is outside the workspace"}',
+      }),
+      tools({
+        name: "apply_patch",
+        arguments: { changes: [{ path: "rejected.md", kind: { type: "add" }, diff: "x" }] },
+        output: "apply_patch verification failed: file already exists",
+      }),
+      toolsIn(reloaded, write("/ws/reloaded.md", null)),
+      {
+        type: "tool_result",
+        ctx: reloaded,
+        name: "",
+        callId: "call_0",
+        agentName: "agent",
+        output: "File created successfully at: /ws/reloaded.md",
+      },
+    ]);
+    expect(files.map((file) => file.path)).toEqual(["/ws/reloaded.md"]);
+  });
+
+  it("drops a file a later patch deleted or moved away", () => {
+    const applied = "File change applied.";
+    const { files } = collectSessionArtifacts([
+      tools(
+        {
+          name: "Write",
+          arguments: { file_path: "gone.md", content: "x" },
+          output: "Wrote file successfully",
+        },
+        {
+          name: "Write",
+          arguments: { file_path: "old.md", content: "x" },
+          output: "Wrote file successfully",
+        },
+        {
+          name: "Write",
+          arguments: { file_path: "kept.md", content: "x" },
+          output: "Wrote file successfully",
+        },
+      ),
+      tools({
+        name: "apply_patch",
+        arguments: {
+          changes: [
+            { path: "gone.md", kind: { type: "delete" }, diff: "x" },
+            { path: "old.md", kind: { type: "update", move_path: "new.md" }, diff: "" },
+          ],
+        },
+        output: applied,
+      }),
+      tools({
+        name: "apply_patch",
+        arguments: { changes: [{ path: "gone.md", kind: { type: "add" }, diff: "y" }] },
+        output: applied,
+      }),
+    ]);
+    expect(files.map((file) => file.path)).toEqual(["gone.md", "kept.md"]);
+  });
+
+  it("caps each list, keeping the newest", () => {
+    const extra = MAX_SESSION_ARTIFACTS + 5;
+    const { links } = collectSessionArtifacts(
+      Array.from({ length: extra }, (_, index) => reply(`https://example.com/${index}`)),
     );
-    const { links } = collectSessionArtifacts(many);
     expect(links).toHaveLength(MAX_SESSION_ARTIFACTS);
-    expect(links[0].url).toBe(`https://example.com/${MAX_SESSION_ARTIFACTS + 4}`);
+    expect(links[0].url).toBe(`https://example.com/${extra - 1}`);
+
+    const { files } = collectSessionArtifacts(
+      Array.from({ length: extra }, (_, index) =>
+        tools({
+          name: "Write",
+          arguments: { file_path: `/ws/${index}.md`, content: "x" },
+          output: "Wrote file successfully",
+        }),
+      ),
+    );
+    expect(files).toHaveLength(MAX_SESSION_ARTIFACTS);
+    expect(files[0].path).toBe(`/ws/${extra - 1}.md`);
   });
 });

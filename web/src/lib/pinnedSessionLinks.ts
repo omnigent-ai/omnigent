@@ -1,12 +1,13 @@
 // Links and files a user pinned above a session's composer, kept on this device for the
 // signed-in user. A pin keeps its own target and label, so it stays after the message that
-// produced it scrolls out of the loaded transcript.
+// produced it scrolls out of the loaded transcript. To bound storage, only the sessions pinned
+// in most recently keep their pins.
 
 import { useMemo } from "react";
 import { z } from "zod";
 
 import { createDeviceRecentList } from "@/lib/deviceRecentList";
-import { normalizeArtifactUrl } from "@/lib/sessionArtifacts";
+import { isLoopbackUrl, normalizeArtifactUrl } from "@/lib/sessionArtifacts";
 
 export interface PinnedSessionLink {
   /** `url` opens in a browser tab; `file` opens in the session's file viewer. */
@@ -19,6 +20,8 @@ export interface PinnedSessionLink {
 /** How many pins one session keeps; the composer bar has room for this many icons. */
 export const MAX_PINNED_SESSION_LINKS = 8;
 
+/** How many sessions keep pins for one user; pinning in another drops the least recent. */
+const MAX_PINNED_SESSIONS = 200;
 const MAX_TARGET_CHARS = 2048;
 const MAX_LABEL_CHARS = 200;
 
@@ -45,7 +48,7 @@ const list = createDeviceRecentList<PinnedSessionLink>({
   storagePrefix: "omnigent:pinned-session-links",
   field: "pins",
   maxItems: MAX_PINNED_SESSION_LINKS,
-  maxScopes: 200,
+  maxScopes: MAX_PINNED_SESSIONS,
   item: pinSchema,
   same: samePin,
   // Pins are the user's own choice, so they come back after signing in again.
@@ -67,11 +70,12 @@ export function isPinned(pins: readonly PinnedSessionLink[], link: PinnedSession
   return pins.some((pin) => samePin(pin, link));
 }
 
-export type PinResult = "pinned" | "full" | "unavailable";
+export type PinResult = "pinned" | "full" | "invalid" | "unavailable";
 
 /**
  * Pin `link` for this session. A full session refuses a new pin rather than dropping an older
- * one; `unavailable` means no signed-in user is known yet, so nothing could be kept.
+ * one; `invalid` means the link can't be kept, such as one too long to store, and `unavailable`
+ * means no signed-in user is known yet, so nothing could be kept.
  */
 export function pinSessionLink(sessionId: string, link: PinnedSessionLink): PinResult {
   const owner = list.owner();
@@ -82,7 +86,7 @@ export function pinSessionLink(sessionId: string, link: PinnedSessionLink): PinR
   const label =
     link.label.trim().slice(0, MAX_LABEL_CHARS) || link.target.slice(0, MAX_LABEL_CHARS);
   const parsed = pinSchema.safeParse({ ...link, label });
-  if (!parsed.success) return "unavailable";
+  if (!parsed.success) return "invalid";
   list.record([sessionId], [parsed.data], owner);
   return "pinned";
 }
@@ -104,11 +108,12 @@ export function parsePinnableUrl(input: string): URL | null {
   const text = input.trim();
   if (!text || /\s/.test(text)) return null;
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) return normalizeArtifactUrl(text);
-  const local = /^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?:[:/]|$)/i.test(text);
-  const url = normalizeArtifactUrl(`${local ? "http" : "https"}://${text}`);
-  // A bare word like "dashboard" parses as a host; require a dot, a port or a local name.
-  if (!url || (!local && !url.hostname.includes("."))) return null;
-  return url;
+  const asLocal = normalizeArtifactUrl(`http://${text}`);
+  if (!asLocal) return null;
+  if (isLoopbackUrl(asLocal)) return asLocal;
+  // A bare word like "dashboard" parses as a host; require a dot or a local name.
+  if (!asLocal.hostname.includes(".")) return null;
+  return normalizeArtifactUrl(`https://${text}`);
 }
 
 /** Forget subscriptions, so a test starts clean. */

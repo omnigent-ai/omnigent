@@ -71,9 +71,10 @@ describe("pinned session links", () => {
     expect(result.current).toEqual([]);
   });
 
-  it("rejects a url pin that isn't a normalized web address", () => {
-    expect(pinSessionLink("s", url("javascript:alert(1)"))).toBe("unavailable");
-    expect(pinSessionLink("s", url("https://example.com"))).toBe("unavailable");
+  it("rejects a url pin that isn't a normalized web address or is too long to keep", () => {
+    expect(pinSessionLink("s", url("javascript:alert(1)"))).toBe("invalid");
+    expect(pinSessionLink("s", url("https://example.com"))).toBe("invalid");
+    expect(pinSessionLink("s", url(`https://example.com/${"a".repeat(2048)}`))).toBe("invalid");
   });
 });
 
@@ -82,16 +83,22 @@ describe("parsePinnableUrl", () => {
     ["localhost:3000", "http://localhost:3000/"],
     ["127.0.0.1:8080/app", "http://127.0.0.1:8080/app"],
     ["0.0.0.0:3004", "http://localhost:3004/"],
+    ["app.localhost:5173", "http://app.localhost:5173/"],
+    ["127.0.1.1:9000", "http://127.0.1.1:9000/"],
     ["example.com/dashboard", "https://example.com/dashboard"],
     ["  https://example.com/a?b=1 ", "https://example.com/a?b=1"],
   ])("reads %s as %s", (input, expected) => {
     expect(parsePinnableUrl(input)?.href).toBe(expected);
   });
 
-  it.each(["", "dashboard", "two words.com", "ftp://example.com", "javascript:alert(1)"])(
-    "rejects %j",
-    (input) => {
-      expect(parsePinnableUrl(input)).toBeNull();
-    },
-  );
+  it.each([
+    "",
+    "dashboard",
+    "dashboard:8080",
+    "two words.com",
+    "ftp://example.com",
+    "javascript:alert(1)",
+  ])("rejects %j", (input) => {
+    expect(parsePinnableUrl(input)).toBeNull();
+  });
 });

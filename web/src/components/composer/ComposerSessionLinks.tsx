@@ -25,6 +25,7 @@ import {
   unpinSessionLink,
   usePinnedSessionLinks,
   type PinnedSessionLink,
+  type PinResult,
 } from "@/lib/pinnedSessionLinks";
 import {
   collectSessionArtifacts,
@@ -135,6 +136,15 @@ export function ComposerPinnedLinks({
   );
 }
 
+/** What to tell the user after a pin attempt, or null when it was kept. */
+function pinResultMessage(result: PinResult): string | null {
+  if (result === "full")
+    return `Unpin a link to pin another (${MAX_PINNED_SESSION_LINKS} at most).`;
+  if (result === "invalid") return "That link is too long to pin.";
+  if (result === "unavailable") return "Pins are saved once you're signed in.";
+  return null;
+}
+
 function PinToggle({
   conversationId,
   link,
@@ -164,8 +174,7 @@ function PinToggle({
           onResult(null);
           return;
         }
-        const result = pinSessionLink(conversationId, link);
-        onResult(result === "unavailable" ? "Pins are saved once you're signed in." : null);
+        onResult(pinResultMessage(pinSessionLink(conversationId, link)));
       }}
       className={cn("shrink-0", pinned ? "text-foreground" : "text-muted-foreground")}
     >
@@ -261,9 +270,13 @@ export function ComposerSessionLinksMenu({
   const [draft, setDraft] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const pins = usePinnedSessionLinks(conversationId);
-  // The transcript is only scanned while the menu is open.
-  const blocks = useChatStore((s) => (open ? s.blocks : NO_BLOCKS));
-  const hasMoreHistory = useChatStore((s) => s.hasMoreHistory);
+  // The transcript is only scanned while the menu is open, and only once it is this session's.
+  const blocks = useChatStore((s) =>
+    open && s.conversationId === conversationId ? s.blocks : NO_BLOCKS,
+  );
+  const hasMoreHistory = useChatStore(
+    (s) => s.conversationId === conversationId && s.hasMoreHistory,
+  );
   const artifacts = useMemo(() => collectSessionArtifacts(blocks), [blocks]);
   const fileOpener = useFileOpener();
 
@@ -283,18 +296,11 @@ export function ComposerSessionLinksMenu({
       setMessage("Enter a web address, like localhost:3000 or example.com/dashboard.");
       return;
     }
-    const result = pinSessionLink(conversationId, {
-      kind: "url",
-      target: url.href,
-      label: shortUrlLabel(url),
-    });
-    if (result === "full")
-      setMessage(`Unpin a link to pin another (${MAX_PINNED_SESSION_LINKS} at most).`);
-    else if (result === "unavailable") setMessage("Pins are saved once you're signed in.");
-    else {
-      setDraft("");
-      setMessage(null);
-    }
+    const problem = pinResultMessage(
+      pinSessionLink(conversationId, { kind: "url", target: url.href, label: shortUrlLabel(url) }),
+    );
+    setMessage(problem);
+    if (problem === null) setDraft("");
   };
 
   const toggle = (link: PinnedSessionLink) => (
