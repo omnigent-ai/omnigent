@@ -2876,7 +2876,7 @@ async def test_launch_success_registers_host_and_returns_workspace(
         assert config_writes == [render_host_config_write_command(slice_key)]
     # The workspace was created in the sandbox's home and returned.
     assert result.workspace == "/root/workspace"
-    assert any("mkdir -p /root/workspace" in cmd for cmd in fake.commands)
+    assert any('mkdir -p "$HOME/workspace"' in cmd for cmd in fake.commands)
     # The start command dials back to the configured server URL.
     start = fake.host_starts[0]
     assert "--server https://srv.example.com" in start.command

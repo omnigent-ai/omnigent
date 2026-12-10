@@ -9563,7 +9563,7 @@ def test_run_host_process_logs_crash_during_setup(
     def _boom(*_args: object) -> None:
         raise RuntimeError("setup exploded")
 
-    monkeypatch.setattr("omnigent.git_credential_github.configure_host_git", _boom)
+    monkeypatch.setattr("omnigent.git_credential_github.begin_host_github_setup", _boom)
 
     with pytest.raises(RuntimeError, match="setup exploded"):
         run_host_process(
