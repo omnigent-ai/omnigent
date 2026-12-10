@@ -241,6 +241,33 @@ def board(db_uri: str) -> Iterator[_Board]:
         board.factory.close()
 
 
+@pytest.mark.parametrize("by_agent", [False, True], ids=["person", "agent"])
+def test_question_comment_snapshots_lead_with_their_ask_flag(
+    board: _Board, by_agent: bool
+) -> None:
+    """The chat cards spot a cut asking comment by `{"ask": true` leading its sorted snapshot
+    (web/src/lib/ticketUpdateMessage.ts), so no comment key may sort before "ask"."""
+    project = board.project()
+    board.lead(project)
+    caller = board.agent(project, board.session(project)) if by_agent else board.person(project)
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        caller,
+        ticket,
+        add_labels=[{"key": "needs-human", "value": ""}],
+        comment="Which release window should we use?",
+    )
+    [comment] = [
+        event
+        for event in board.factory.tickets.list_events(project.id, ticket, limit=100).items
+        if event.kind == "comment"
+    ]
+    assert comment.payload["ask"] is True
+    snapshot = ticket_batch_turn([comment]).split("<<<TICKET_EVENT\n", 1)[1]
+    assert snapshot.startswith('{"ask": true, ')
+
+
 @pytest.mark.parametrize(
     "base_seconds,max_seconds", [(0.25, 30.0), (0.5, 30.0), (5.0, 30.0), (30.0, 300.0)]
 )
