@@ -69,7 +69,7 @@ def test_rename_session_enforces_user_title_limit(
     row = _row(page, session_id)
     expect(row).to_be_visible()
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
 
     edit = page.get_by_test_id("rename-conversation-input")
@@ -115,7 +115,7 @@ def test_rename_row_never_repaints_the_old_title(
     old_title = link.inner_text().strip()
 
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
     edit = page.get_by_test_id("rename-conversation-input")
     expect(edit).to_be_visible()

@@ -74,7 +74,7 @@ def _move_to_new_project(page: Page, row: Locator, name: str) -> None:
     picking that project from the list."""
     _create_project(page, name)
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     # Open the submenu flyout, then pick the just-created project by name.
     page.get_by_test_id("move-to-project").click()
     page.get_by_role("menuitem", name="Projects", exact=True).hover()
@@ -257,7 +257,7 @@ def test_remove_session_from_project(
         .filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     )
     project_row.hover()
-    project_row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("move-to-project").click()
     page.get_by_role("menuitem", name="Projects", exact=True).hover()
     # The kebab item names the project it removes from ("Remove from <name>").

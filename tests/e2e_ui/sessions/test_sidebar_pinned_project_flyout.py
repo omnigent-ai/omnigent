@@ -64,7 +64,7 @@ def _move_to_new_project(page: Page, row: Locator, name: str) -> None:
     picking that project from the list."""
     _create_project(page, name)
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("move-to-project").click()
     page.get_by_role("menuitem", name="Projects", exact=True).hover()
     page.get_by_role("menuitem", name=name, exact=True).click()
@@ -102,7 +102,7 @@ def test_pinned_project_row_hover_shows_project_name(
         .filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     )
     project_row.hover()
-    project_row.get_by_test_id("quick-pin-conversation").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("quick-pin-conversation").click()
 
     # Now under "Pinned" — the project folder no longer conveys its project.
     pinned_row = (

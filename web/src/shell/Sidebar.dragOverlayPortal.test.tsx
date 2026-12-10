@@ -1,4 +1,4 @@
-import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { conversation as conv, conversationPage } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -71,6 +71,7 @@ function startRowDrag(row: HTMLElement) {
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   orderingState.available = true;
   vi.mocked(useProjects).mockReturnValue({ data: [] } as unknown as ReturnType<typeof useProjects>);
   mockConversations([conv("conv_a")]);

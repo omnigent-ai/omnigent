@@ -74,7 +74,7 @@ def test_delete_pinned_session_clears_it_from_pinned_section(
 
     # Pin via the row's quick action, then confirm it landed under "Pinned".
     row.hover()
-    row.get_by_test_id("quick-pin-conversation").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("quick-pin-conversation").click()
     pinned_row = (
         _section(page, "Pinned")
         .locator("li")
@@ -84,7 +84,7 @@ def test_delete_pinned_session_clears_it_from_pinned_section(
 
     # Delete from within the Pinned section: kebab → Delete → confirm.
     pinned_row.hover()
-    pinned_row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("delete-conversation").click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()

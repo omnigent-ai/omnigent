@@ -1,4 +1,4 @@
-import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { chooseSidebarOwners, conversationPage } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -72,6 +72,7 @@ function openKebab() {
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   mocks.stop.mutate.mockReset();
   mocks.stop.reset.mockReset();
   mocks.stop.isPending = false;

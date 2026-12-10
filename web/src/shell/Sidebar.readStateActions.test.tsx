@@ -1,4 +1,4 @@
-import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { conversationPage, setConversationMutedMock } from "@/test/sidebarMockHelpers";
 // Tests for the read-state actions in the sidebar's session menus:
 //   1. An unmuted row's kebab offers exactly one read-state action — "Mark as
@@ -78,6 +78,7 @@ function enterSelectionModeAndSelect(titles: string[]) {
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   resetReadStateForTests();
   // Seed both rows read-as-of-load, releasing the hydration gate.
   seedReadState([

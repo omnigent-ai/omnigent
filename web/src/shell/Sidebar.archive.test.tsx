@@ -1,3 +1,4 @@
+import { setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -87,6 +88,7 @@ function clickArchive() {
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   mocks.archive.mutate.mockReset();
   mocks.bulkArchive.mutate.mockReset();
   mocks.stop.mutate.mockReset();
@@ -145,9 +147,13 @@ describe("archive flow", () => {
     expect(screen.getByRole("button", { name: "View archived" })).toBeInTheDocument();
   });
 
-  it("archives from the row's quick-archive hover button", () => {
+  it.each([320, 400])("archives from the quick-archive button at %spx", (width) => {
+    setSidebarWidth(width);
     mockConversations([CONV]);
     renderSidebar();
+    fireEvent.pointerEnter(screen.getByRole("link", { name: "My Session" }), {
+      pointerType: "mouse",
+    });
 
     fireEvent.click(screen.getByTestId("quick-archive-conversation"));
 

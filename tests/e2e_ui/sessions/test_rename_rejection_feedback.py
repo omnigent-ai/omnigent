@@ -103,7 +103,7 @@ def test_backend_rejected_rename_shows_failure_feedback(
     # Open the row kebab and pick Rename. Hover first so the desktop
     # hover-revealed kebab trigger is interactable.
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("rename-conversation").click()
     edit = page.get_by_test_id("rename-conversation-input")
     expect(edit).to_be_visible()

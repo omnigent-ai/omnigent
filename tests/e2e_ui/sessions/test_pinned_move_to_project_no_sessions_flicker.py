@@ -101,7 +101,9 @@ def _pin_session(page: Page, session_id: str) -> Locator:
     row = page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     expect(row).to_be_visible()
     row.hover()
-    pin_button = row.get_by_test_id("quick-pin-conversation")
+    pin_button = page.get_by_test_id("session-actions-panel").get_by_test_id(
+        "quick-pin-conversation"
+    )
     expect(pin_button).to_have_attribute("aria-label", "Pin conversation")
     pin_button.click()
     link_in_pinned = _section(page, "Pinned").locator(f'a[href="/c/{session_id}"]')

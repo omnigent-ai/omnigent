@@ -229,7 +229,9 @@ def test_stop_session_stops_hosted_side_chats(
             cdp.detach()
         else:
             row.hover()
-            row.get_by_test_id("conversation-actions").click()
+            page.get_by_test_id("session-actions-panel").get_by_test_id(
+                "conversation-actions"
+            ).click()
         page.get_by_test_id("stop-conversation").click()
         page.screenshot(path=str(tmp_path / "before-stop.png"))
         with page.expect_response(

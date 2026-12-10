@@ -80,6 +80,11 @@ async def _drive(rig: ManagedReplicas) -> None:
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 await page.context.tracing.start(screenshots=True, snapshots=True, sources=True)
                 try:
+                    # Keep the inline hover-opacity and family pin-eligibility checks below.
+                    await page.add_init_script(
+                        'localStorage.setItem("omnigent:panel-size-preferences",'
+                        " JSON.stringify({sidebarWidthPx: 400}));"
+                    )
                     await page.goto(f"{rig.ui}/c/{source_id}")
 
                     async def add_agent(

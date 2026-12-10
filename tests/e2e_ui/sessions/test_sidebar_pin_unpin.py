@@ -82,7 +82,9 @@ def _pin_and_wait(page: Page, row: Locator, session_id: str) -> None:
     with page.expect_response(
         lambda r: r.request.method == "PATCH" and r.url.endswith(f"/v1/sessions/{session_id}")
     ) as patch_info:
-        row.get_by_test_id("quick-pin-conversation").click()
+        page.get_by_test_id("session-actions-panel").get_by_test_id(
+            "quick-pin-conversation"
+        ).click()
     assert patch_info.value.ok, patch_info.value.status
 
 
@@ -122,7 +124,9 @@ def test_unpin_moves_session_back_to_recent(
         .filter(has=page.locator(f'a[href="/c/{session_id}"]'))
     )
     pinned_row.hover()
-    unpin_button = pinned_row.get_by_test_id("quick-pin-conversation")
+    unpin_button = page.get_by_test_id("session-actions-panel").get_by_test_id(
+        "quick-pin-conversation"
+    )
     expect(unpin_button).to_have_attribute("aria-label", "Unpin conversation")
     unpin_button.click()
 
