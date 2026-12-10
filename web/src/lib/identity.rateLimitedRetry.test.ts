@@ -80,6 +80,23 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toEqual([0, 45_000]);
   });
 
+  it("waits again when another 429 lengthens the page's window meanwhile", async () => {
+    answers(refused, ok);
+    const { authenticatedFetch } = await import("./identity");
+    const { noteRateLimited } = await import("./throttleWindow");
+    const pending = authenticatedFetch("/v1/sessions/s1", { method: "PATCH", body: "{}" });
+    await vi.advanceTimersByTimeAsync(500);
+    // Another request is refused with a 5 s hint: the window now runs to 5.5 s.
+    noteRateLimited(5_000);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(200);
+    // Not at the 1.125 s first planned: only once the lengthened window (plus jitter) passed.
+    expect(sentAt).toHaveLength(2);
+    expect(sentAt[1]).toBeGreaterThanOrEqual(5_500);
+    expect(sentAt[1]).toBeLessThan(6_100);
+  });
+
   it("doesn't resend after a timer that fired late, past the minute", async () => {
     answers(refused, ok);
     const { authenticatedFetch } = await import("./identity");

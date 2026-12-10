@@ -726,18 +726,35 @@ async function sendRetryingRateLimits(
   let response = await send();
   const since = Date.now();
   for (let retry = 0; response.status === 429 && retry < RATE_LIMITED_RETRIES_MAX; retry += 1) {
-    const waitMs = rateLimitWaitMs();
-    // A wait that ends past the budget gives up now rather than after it.
-    if (Date.now() + waitMs - since > RATE_LIMITED_WAIT_MAX_MS) break;
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
-    await waitUnlessAborted(waitMs, signal);
-    signal?.throwIfAborted();
-    // A timer that fired late (a hidden tab, a sleeping laptop) doesn't stretch the budget.
-    if (Date.now() - since > RATE_LIMITED_WAIT_MAX_MS) break;
+    if (!(await waitOutRateLimitWindow(since, signal))) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
     response = await send();
   }
   return response;
+}
+
+/**
+ * Wait until the page's rate-limit window passes. Another response's 429 can
+ * lengthen it meanwhile, so the window is read again after each wait.
+ *
+ * @param since - When the budget started: the first refusal.
+ * @param signal - Stops the wait, rejecting with its reason.
+ * @returns `false` when the wait would end past the budget, which a timer that
+ *   fired late (a hidden tab, a sleeping laptop) can't stretch either.
+ */
+async function waitOutRateLimitWindow(
+  since: number,
+  signal: AbortSignal | null | undefined,
+): Promise<boolean> {
+  for (let waitMs = rateLimitWaitMs(); waitMs > 0; waitMs = rateLimitWaitMs()) {
+    // A wait that ends past the budget gives up now rather than after it.
+    if (Date.now() + waitMs - since > RATE_LIMITED_WAIT_MAX_MS) return false;
+    // eslint-disable-next-line no-await-in-loop -- each wait is the window's remainder
+    await waitUnlessAborted(waitMs, signal);
+    signal?.throwIfAborted();
+  }
+  return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
 }
 
 /** Resolve after `ms`, or as soon as `signal` aborts. */
