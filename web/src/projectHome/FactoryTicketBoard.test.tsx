@@ -5064,7 +5064,19 @@ describe("Factory Lead panel", () => {
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
     fireEvent.click(screen.getByRole("button", { name: "Lead" }));
-    const composer = await screen.findByRole("textbox", { name: "Message" });
+    let composer = await screen.findByRole("textbox", { name: "Message" });
+    composer.focus();
+    expect(composer).toHaveFocus();
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+
+    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    composer = await screen.findByRole("textbox", { name: "Message" });
     fireEvent.keyDown(composer, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),

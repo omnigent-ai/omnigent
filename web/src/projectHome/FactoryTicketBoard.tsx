@@ -397,6 +397,13 @@ function FactoryProjectHome({
       leadPanelRef.current?.focus();
     }
     if (
+      leadSessionId === null &&
+      previousLeadSession.current !== null &&
+      active === document.body
+    ) {
+      document.querySelector<HTMLElement>(`[${PROJECT_LEAD_TRIGGER_ATTRIBUTE}]`)?.focus();
+    }
+    if (
       (phone || expanded) &&
       ticketId !== null &&
       active instanceof HTMLElement &&
