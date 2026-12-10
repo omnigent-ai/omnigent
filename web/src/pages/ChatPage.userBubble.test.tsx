@@ -962,7 +962,7 @@ describe("UserBubble rate-limited note", () => {
     conversationId: "conv_x",
     ...overrides,
   });
-  const actions = () => ({ retry: vi.fn(), edit: vi.fn(), remove: vi.fn() });
+  const actions = () => ({ retry: vi.fn(), remove: vi.fn() });
 
   it("keeps a refused send in the transcript, counting down to its resend", () => {
     vi.useFakeTimers({ now: 1_000_000 });
@@ -976,8 +976,7 @@ describe("UserBubble rate-limited note", () => {
       expect(screen.getByText("ship it")).toBeInTheDocument();
       const note = screen.getByTestId("message-rate-limited");
       expect(note).toHaveTextContent("Rate limited, retrying in 3s");
-      // While it waits it can be taken back or dropped, but there's nothing to retry yet.
-      expect(screen.getByRole("button", { name: "Edit this unsent message" })).toBeEnabled();
+      // While it waits it can be dropped, but there's nothing to retry yet.
       expect(screen.getByRole("button", { name: "Remove this unsent message" })).toBeEnabled();
       expect(screen.queryByRole("button", { name: "Retry sending this message" })).toBeNull();
       act(() => vi.advanceTimersByTime(1_000));
@@ -1007,8 +1006,6 @@ describe("UserBubble rate-limited note", () => {
     expect(note).not.toHaveClass("text-destructive");
     fireEvent.click(screen.getByRole("button", { name: "Retry sending this message" }));
     expect(handlers.retry).toHaveBeenCalledWith("q_1");
-    fireEvent.click(screen.getByRole("button", { name: "Edit this unsent message" }));
-    expect(handlers.edit).toHaveBeenCalledWith("q_1");
     fireEvent.click(screen.getByRole("button", { name: "Remove this unsent message" }));
     expect(handlers.remove).toHaveBeenCalledWith("q_1");
   });

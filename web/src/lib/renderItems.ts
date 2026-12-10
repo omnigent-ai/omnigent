@@ -197,8 +197,6 @@ export interface RateLimitedSend {
   /** Its last try failed for a reason other than a rate limit. */
   failed: boolean;
   retry: () => void;
-  /** Take it back into the composer, text and attachments, instead of sending it. */
-  edit: () => void;
   remove: () => void;
 }
 

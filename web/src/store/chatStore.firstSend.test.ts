@@ -1535,35 +1535,6 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages).toEqual([]);
     });
 
-    it("takes a waiting message back into the composer, text and attachments, unsent", async () => {
-      vi.useFakeTimers();
-      onTestFinished(() => {
-        vi.useRealTimers();
-      });
-      const file = new File(["x"], "a.png", { type: "image/png" });
-      idleSession([
-        {
-          ...released("q_a", "A", 1),
-          files: [file],
-          rateLimit: { retries: 1, since: Date.now(), resendAt: Date.now() + 2_000, order: 1 },
-        },
-      ]);
-      const posts = answerPosts([() => mockResponse({ queued: true, item_id: "item_a" })]);
-
-      useChatStore.getState().editQueuedMessage("q_a");
-      await vi.advanceTimersByTimeAsync(5_000);
-      useChatStore.getState().maybeFlushQueuedHead();
-      await vi.advanceTimersByTimeAsync(0);
-
-      expect(posts).toEqual([]);
-      expect(useChatStore.getState().queuedMessages).toEqual([]);
-      expect(useChatStore.getState().failedSendDraft).toMatchObject({
-        conversationId: "conv_existing",
-        text: "A",
-        files: [file],
-      });
-    });
-
     it("keeps a send waiting its turn behind a refused message that ran out of retries", async () => {
       idleSession();
       const posts = answerPosts([

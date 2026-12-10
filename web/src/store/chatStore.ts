@@ -1466,8 +1466,6 @@ export interface ChatActions {
   releaseHostHeldMessages: (conversationId: string) => void;
   /** Remove a queued message by id (the strip's per-row delete). */
   dequeueMessage: (queueId: string) => void;
-  /** Take a queued message back into its conversation's composer, text and attachments. */
-  editQueuedMessage: (queueId: string) => void;
   /**
    * Reorder a queued message within its own conversation (the strip's
    * drag-to-reorder). Moves `queueId` so it sits before `beforeQueueId`, or to
@@ -2778,23 +2776,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     setActive((s) => ({
       queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId),
     }));
-  },
-
-  editQueuedMessage: (queueId) => {
-    const target = get().queuedMessages.find((m) => m.queueId === queueId);
-    if (target === undefined) return;
-    get().dequeueMessage(queueId);
-    // Back to its composer, the way a failed send's text is: after any newer input there.
-    const conversationId = target.conversationId;
-    (conversationId === get().conversationId ? setActive : setterFor(conversationId))({
-      failedSendDraft: {
-        conversationId,
-        text: target.text,
-        files: target.files ?? [],
-        ...(target.replyDraft ? { replyDraft: target.replyDraft } : {}),
-        recovered: true,
-      },
-    });
   },
 
   releaseHostHeldMessages: (conversationId) => {

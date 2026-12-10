@@ -263,7 +263,6 @@ function TranscriptImpl({
   const queuedMessages = useChatStore((s) => s.queuedMessages);
   const steerMessage = useChatStore((s) => s.steerMessage);
   const dequeueMessage = useChatStore((s) => s.dequeueMessage);
-  const editQueuedMessage = useChatStore((s) => s.editQueuedMessage);
   const activeResponse = useChatStore((s) => s.activeResponse);
   const interruptedResponseIds = useChatStore((s) => s.interruptedResponseIds);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -327,7 +326,7 @@ function TranscriptImpl({
       ...buildRateLimitedBubbles(
         queuedMessages.filter((m) => m.conversationId === conversationId),
         author,
-        { retry: steerMessage, edit: editQueuedMessage, remove: dequeueMessage },
+        { retry: steerMessage, remove: dequeueMessage },
       ),
     ];
   }, [
@@ -341,7 +340,6 @@ function TranscriptImpl({
     queuedMessages,
     conversationId,
     steerMessage,
-    editQueuedMessage,
     dequeueMessage,
     subagentRoutingOverride,
     sessionStatus,

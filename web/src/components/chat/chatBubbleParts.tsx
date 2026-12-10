@@ -351,7 +351,6 @@ export function buildRateLimitedBubbles(
   selfAuthor: string | null,
   actions: {
     retry: (queueId: string) => void;
-    edit: (queueId: string) => void;
     remove: (queueId: string) => void;
   },
 ): Bubble[] {
@@ -371,7 +370,6 @@ export function buildRateLimitedBubbles(
           waitsForRetry: message.requiresRetry === true,
           failed: rateLimit.failed === true,
           retry: () => actions.retry(message.queueId),
-          edit: () => actions.edit(message.queueId),
           remove: () => actions.remove(message.queueId),
         },
       },
@@ -421,16 +419,7 @@ function RateLimitedSendNotice({ send }: { send: RateLimitedSend }) {
               : "Rate limited, sending…"}
         </>
       )}
-      {/* Until it goes, the user can take it back or drop it. */}
-      <Button
-        variant="link"
-        size="xs"
-        className={action}
-        aria-label="Edit this unsent message"
-        onClick={send.edit}
-      >
-        Edit
-      </Button>
+      {/* Until it goes, the user can drop it. */}
       <Button
         variant="link"
         size="xs"
