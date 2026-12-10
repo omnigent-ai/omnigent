@@ -878,9 +878,6 @@ describe("SpaceFrame", () => {
   });
 
   describe("the viewer's sessions", () => {
-    beforeEach(() => window.localStorage.clear());
-    afterEach(() => window.localStorage.clear());
-
     function connectWithSessions({
       app = APP,
       content = {},
@@ -2346,9 +2343,7 @@ describe("ticket read consent", () => {
     vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
     FakeMessageChannel.created = [];
     vi.stubGlobal("MessageChannel", FakeMessageChannel);
-    window.localStorage.clear();
   });
-  afterEach(() => window.localStorage.clear());
 
   /** Answers the project read: a name for a project the viewer can see, else the HTTP status to refuse with. */
   function stubProjects(projects: Record<string, string | number>) {

@@ -58,6 +58,11 @@ describe("space consent store", () => {
         scope({ kind: "tickets", projectId: "project-1", viewerId: "other" }),
       ),
     ).toBe(false);
+    expect(
+      isSpaceConsentRemembered(
+        scope({ kind: "tickets", projectId: "project-1", spaceId: "another-space" }),
+      ),
+    ).toBe(false);
     expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: undefined }))).toBe(false);
     expect(isSpaceConsentRemembered(scope({ kind: "sessions" }))).toBe(false);
     expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: "project-1" }))).toBe(true);
