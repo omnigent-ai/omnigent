@@ -7,7 +7,7 @@ public events API with items shaped like native transcripts (chat turns, tool ca
 assistant blocks with nested tool input, and compaction snapshots), then fetches the page while a
 second connection polls another session every ``PROBE_INTERVAL_S``. A probe request in flight
 while the page serializes takes as long as the stall, so the probe's worst latency during the
-page is the stall every other user of the server sees.
+page is the stall every other user of the server sees (``tests/_helpers/loop_responsiveness``).
 
 Budgets are constants, identical on every branch. Wall-clock asserts are noise-prone on shared
 CI runners, so the module runs only with ``OMNIGENT_LATENCY_BUDGETS=1``:
@@ -23,7 +23,6 @@ import json
 import os
 import random
 import statistics
-import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +30,7 @@ import httpx
 import pytest
 
 from dev.benchmarks.omnigent.environment import BenchEnvironment
+from tests._helpers.loop_responsiveness import ResponsivenessProbe, rest_probe
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("OMNIGENT_LATENCY_BUDGETS") != "1",
@@ -170,62 +170,35 @@ class PageRun:
     body: bytes
 
 
-async def _create_session(client: httpx.AsyncClient, agent_id: str, title: str) -> str:
-    response = await client.post("/v1/sessions", json={"agent_id": agent_id, "title": title})
-    response.raise_for_status()
-    return response.json()["id"]
-
-
-async def _fetch_page_while_probing(
-    client: httpx.AsyncClient, page_session: str, probe_session: str
-) -> PageRun:
-    """Fetch the page on one connection while another polls *probe_session*."""
-    one_connection = httpx.Limits(max_connections=1, max_keepalive_connections=1)
-    headers = dict(client.headers)
-    async with (
-        httpx.AsyncClient(
-            base_url=client.base_url, headers=headers, timeout=120, limits=one_connection
-        ) as page_client,
-        httpx.AsyncClient(
-            base_url=client.base_url, headers=headers, timeout=120, limits=one_connection
-        ) as probe_client,
+def _fetch_pages_while_probing(
+    base_url: str, headers: dict[str, str], page_session: str, probe_session: str, count: int
+) -> list[PageRun]:
+    """Fetch the page *count* times while another connection polls *probe_session*."""
+    page_path = f"/v1/sessions/{page_session}/items"
+    runs: list[PageRun] = []
+    with (
+        rest_probe(base_url, f"/v1/sessions/{probe_session}", headers=headers) as call,
+        ResponsivenessProbe(call, interval_s=PROBE_INTERVAL_S, name="items-page-probe") as probe,
+        httpx.Client(base_url=base_url, headers=headers, timeout=120) as client,
     ):
-        probe_path = f"/v1/sessions/{probe_session}"
-        (await page_client.get(probe_path)).raise_for_status()
-        (await probe_client.get(probe_path)).raise_for_status()
-        stop = asyncio.Event()
-        probes: list[tuple[float, float]] = []
-
-        async def probe() -> None:
-            next_at = time.perf_counter()
-            while not stop.is_set():
-                started = time.perf_counter()
-                (await probe_client.get(probe_path)).raise_for_status()
-                probes.append((started, time.perf_counter()))
-                next_at += PROBE_INTERVAL_S
-                await asyncio.sleep(max(0.0, next_at - time.perf_counter()))
-
-        prober = asyncio.create_task(probe())
-        await asyncio.sleep(0.2)
-        page_started = time.perf_counter()
-        response = await page_client.get(
-            f"/v1/sessions/{page_session}/items", params={"limit": PAGE_ITEMS, "order": "asc"}
-        )
-        page_ended = time.perf_counter()
-        response.raise_for_status()
-        await asyncio.sleep(0.2)
-        stop.set()
-        await prober
-    overlapping = [
-        (end - start) * 1000 for start, end in probes if start < page_ended and end > page_started
-    ]
-    assert overlapping, "no probe request overlapped the page request"
-    return PageRun(
-        page_ms=(page_ended - page_started) * 1000,
-        probe_stall_ms=max(overlapping),
-        probes_during=len(overlapping),
-        body=response.content,
-    )
+        probe.wait_for_samples(5)
+        for index in range(count):
+            started = probe.mark()
+            response = client.get(page_path, params={"limit": PAGE_ITEMS, "order": "asc"})
+            ended = probe.mark()
+            response.raise_for_status()
+            window = probe.window(started, ended, label=f"items page {index}")
+            assert not window.errors, window.describe()
+            assert window.samples, f"no probe request overlapped the page request {index}"
+            runs.append(
+                PageRun(
+                    page_ms=(ended - started) * 1000,
+                    probe_stall_ms=window.max_s * 1000,
+                    probes_during=len(window.samples),
+                    body=response.content,
+                )
+            )
+    return runs
 
 
 async def _measure() -> tuple[list[dict[str, Any]], list[PageRun]]:
@@ -235,19 +208,22 @@ async def _measure() -> tuple[list[dict[str, Any]], list[PageRun]]:
         assert client is not None
         agents = (await client.get("/v1/agents")).json()
         agent_id = (agents if isinstance(agents, list) else agents["data"])[0]["id"]
-        page_session = await _create_session(client, agent_id, "items page")
-        probe_session = await _create_session(client, agent_id, "probe")
+        page_session = await env.create_session(agent_id)
+        probe_session = await env.create_session(agent_id)
         for start in range(0, len(seeded), 25):
             response = await client.post(
                 f"/v1/sessions/{page_session}/events", json=seeded[start : start + 25]
             )
             response.raise_for_status()
-        for _ in range(WARMUP):
-            await _fetch_page_while_probing(client, page_session, probe_session)
-        runs = [
-            await _fetch_page_while_probing(client, page_session, probe_session)
-            for _ in range(REPEATS)
-        ]
+        fetched = await asyncio.to_thread(
+            _fetch_pages_while_probing,
+            env.base_url,
+            dict(client.headers),
+            page_session,
+            probe_session,
+            WARMUP + REPEATS,
+        )
+    runs = fetched[WARMUP:]
     for index, run in enumerate(runs, 1):
         print(
             f"[items-page-latency] r{index}: page={run.page_ms:.1f} ms"

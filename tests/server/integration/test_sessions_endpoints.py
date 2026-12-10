@@ -5399,6 +5399,46 @@ async def test_list_session_items_404_for_nonexistent(
     assert resp.status_code == 404
 
 
+async def test_list_session_items_round_trips_unicode_floats_nested_keys_and_aliases(
+    client: httpx.AsyncClient,
+) -> None:
+    """The items page serializes item values as stored, with aliased fields under their alias."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    content = [
+        {"type": "output_text", "text": 'héllo ☃ 🚀   "quoted" \\ tab\t'},
+        {
+            "type": "tool_use",
+            "id": "toolu_1",
+            "name": "Probe",
+            "input": {"nested": {"ünï": "ç", "values": [1, 2.5, 1e-07, -0.0, True, None, 2**40]}},
+        },
+    ]
+    posted = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "assistant", "agent": "worker", "content": content},
+                "source_id": "serialization-probe",
+            },
+        },
+    )
+    assert posted.status_code in (200, 201, 202), posted.text
+
+    resp = await client.get(f"/v1/sessions/{session['id']}/items", params={"order": "desc"})
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/json"
+    page = resp.json()
+    item = next(i for i in page["data"] if i.get("content") == content)
+    assert item["model"] == "worker"
+    assert "agent" not in item
+    assert page["object"] == "list"
+    assert page["first_id"] == page["data"][0]["id"]
+
+
 async def test_list_session_items_big_page_survives_bounded_read_backend(
     client: httpx.AsyncClient,
     db_uri: str,

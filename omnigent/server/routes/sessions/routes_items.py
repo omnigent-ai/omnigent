@@ -257,10 +257,9 @@ def register_items_routes(
                     rendered = runner_message_content(content, item.get("created_by"), harness)
                     if rendered != content:
                         item["agent_content"] = rendered
-        # Serialize in pydantic's core. Returned as a model, a response_model=None
+        # Serialize in pydantic's core: returned as a model, a response_model=None
         # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
-        # event loop that takes seconds on a large 1000-item page. Same bytes
-        # (by_alias, as jsonable_encoder does).
+        # event loop. by_alias matches jsonable_encoder's field names.
         return Response(
             content=PaginatedList(
                 data=data,
