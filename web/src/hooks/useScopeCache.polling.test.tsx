@@ -39,6 +39,8 @@ class BrowserSocket {
 let client: QueryClient;
 let requests: URL[];
 let listStatus: number;
+let serverReducedPolling: boolean;
+let infoRequests: number;
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>{children}</QueryClientProvider>
 );
@@ -52,11 +54,15 @@ beforeEach(async () => {
   });
   requests = [];
   listStatus = 200;
+  serverReducedPolling = true;
+  infoRequests = 0;
   vi.stubGlobal("WebSocket", BrowserSocket);
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const url = new URL(String(input), "http://localhost");
-    if (url.pathname === "/v1/info")
-      return Response.json({ features: { reduced_ui_polling: true } });
+    if (url.pathname === "/v1/info") {
+      infoRequests++;
+      return Response.json({ features: { reduced_ui_polling: serverReducedPolling } });
+    }
     if (url.pathname === "/v1/me") return Response.json({ user_id: "alice" });
     if (url.pathname === "/v1/sessions") {
       requests.push(url);
@@ -86,6 +92,7 @@ afterEach(() => {
   focusManager.setFocused(undefined);
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   localStorage.clear();
 });
 
@@ -109,6 +116,54 @@ async function advance(duration: number) {
     });
   }
 }
+
+// A cached flag can otherwise strand an already-mounted list on its old cadence.
+it("switches connected polling on, off and on after stale show and reconnect triggers", async () => {
+  let hidden = false;
+  vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+    hidden ? "hidden" : "visible",
+  );
+  await connect();
+  renderHook(() => useScopeCache("mine", 60_000), { wrapper });
+  await advance(60_001);
+  expect(requests).toHaveLength(1);
+  const initialInfoRequests = infoRequests;
+  serverReducedPolling = false;
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await advance(240_001);
+  await act(async () => {
+    BrowserSocket.latest.close();
+    BrowserSocket.latest.open();
+  });
+  expect(infoRequests).toBe(initialInfoRequests);
+  hidden = false;
+  await act(async () => {
+    document.dispatchEvent(new Event("visibilitychange"));
+    BrowserSocket.latest.close();
+    BrowserSocket.latest.open();
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(infoRequests).toBe(initialInfoRequests + 1);
+  const afterShow = requests.length;
+  await advance(60_000);
+  expect(requests).toHaveLength(afterShow + 1);
+  document.dispatchEvent(new Event("visibilitychange"));
+  expect(infoRequests).toBe(initialInfoRequests + 1);
+  await advance(240_001);
+  serverReducedPolling = true;
+  await act(async () => {
+    BrowserSocket.latest.close();
+    BrowserSocket.latest.open();
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(infoRequests).toBe(initialInfoRequests + 2);
+  const afterReconnect = requests.length;
+  await advance(60_000);
+  expect(requests).toHaveLength(afterReconnect);
+  await advance(240_000);
+  expect(requests).toHaveLength(afterReconnect + 1);
+});
 
 // Each scope must stop its old HTTP cadence while push is live, then recover after a drop.
 it.each([
