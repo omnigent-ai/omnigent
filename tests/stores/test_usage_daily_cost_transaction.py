@@ -89,17 +89,13 @@ def test_concurrent_writers_of_one_account_never_deadlock(
 
     The account exists, so every daily-cost writer locks its row first, as in production with
     accounts. On MySQL a deadlock victim is retried, and each retry is recorded. None may be
-    recorded, and every cost increment must land.
-    The day row exists before the writers start. Concurrent first inserts of a day row can
-    collide on MySQL's generic SELECT-then-INSERT path, a race that is separate from lock order.
+    recorded, and every cost increment must land, the day row's first insert included.
     """
     store = conversation_store
     workspace_id = current_workspace_id()
     account = SqlAlchemyAccountStore(db_uri).create_user_with_password("alice", "test-hash")
     user, generation = account.id, account.account_generation
     sessions = [store.create_conversation().id for _ in range(4)]
-    with target_account_scope(user, generation):
-        store.add_daily_cost(user, DAY, 0.01)
     retries: list[tuple[str, str]] = []
     record = db_utils.record_transaction_retry
 
@@ -156,7 +152,7 @@ def test_concurrent_writers_of_one_account_never_deadlock(
         list(executor.map(run, jobs))
 
     assert retries == []
-    # The seed, 4 sessions' native reports and the relay writer, 0.01 USD each.
+    # 4 sessions' native reports and the relay writer, 0.01 USD each.
     state = store.get_daily_cost_state(user, DAY)
-    assert state["cost_usd"] == pytest.approx(0.01 * (1 + 5 * rounds))
+    assert state["cost_usd"] == pytest.approx(0.01 * 5 * rounds)
     assert state["ask_approved_usd"] == pytest.approx(0.05 * rounds)

@@ -22,7 +22,7 @@ times two claude-native report shapes on the same route, interleaved, with one r
 The budget is the ratio of the two medians. Host load moves both sides alike, and the context
 report runs none of the code under test. After the timed phase, the account's daily spend must
 equal the sessions' total. Last, every session posts a cost report at once, for several rounds,
-under the one account, and every request must succeed.
+under the one account: every request must succeed, and the rollup must still equal the total.
 
 Budgets are constants, identical on every branch. Wall-clock asserts are noise-prone on shared CI
 runners, and the commit cost only shows on a durable server database. So the module runs only
@@ -88,9 +88,11 @@ class Measurement:
     server_cpu_ms_per_report: float = 0.0
     concurrent_statuses: list[int] = field(default_factory=list)
     # After the sequential (one in flight) phase: the sessions' reported total vs the account's
-    # daily rollup.
+    # daily rollup; then the same after the concurrent phase.
     reported_total_usd: float = 0.0
     rolled_up_total_usd: float = 0.0
+    concurrent_reported_total_usd: float = 0.0
+    concurrent_rolled_up_total_usd: float = 0.0
 
 
 @contextmanager
@@ -190,6 +192,10 @@ async def _measure() -> Measurement:
                     *(post(sid, _context_report(rng)) for sid in sessions),
                 )
                 result.concurrent_statuses.extend(status for status, _ in posted)
+            usage = await client.get("/v1/usage")
+            usage.raise_for_status()
+            result.concurrent_rolled_up_total_usd = float(usage.json()["total_cost_usd"])
+            result.concurrent_reported_total_usd = sum(cost.values())
     context_p50 = statistics.median(result.context_ms)
     cost_p50 = statistics.median(result.cost_ms)
     print(
@@ -222,5 +228,8 @@ def test_every_cost_report_reaches_the_daily_rollup(measured: Measurement) -> No
     )
 
 
-def test_concurrent_reports_from_one_account_succeed(measured: Measurement) -> None:
+def test_concurrent_reports_from_one_account_all_land(measured: Measurement) -> None:
     assert measured.concurrent_statuses == [202] * len(measured.concurrent_statuses)
+    assert measured.concurrent_rolled_up_total_usd == pytest.approx(
+        measured.concurrent_reported_total_usd, abs=ROLLUP_TOLERANCE_USD
+    )
