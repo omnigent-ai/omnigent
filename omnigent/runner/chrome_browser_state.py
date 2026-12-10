@@ -34,6 +34,8 @@ CHROME_BROWSER_DIR_NAME: Final[str] = "chrome-browser"
 STATE_FILE_NAME: Final[str] = "state.json"
 # Beside the state file; present while the host's owner has turned host-owned Chrome off.
 # A file of its own, as runners rewrite the state file and an older one drops unknown fields.
+# Like the state file it belongs to the profile, which one host owns at a time (host.lock):
+# hosts sharing a data folder share the profile's Chrome and its port, so they share this too.
 TURNED_OFF_FILE_NAME: Final[str] = "turned-off"
 
 # Values of ChromeBrowserSetup.state. Kept as plain strings so an older reader

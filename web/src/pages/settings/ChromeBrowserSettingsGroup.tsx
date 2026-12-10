@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useHosts } from "@/hooks/useHosts";
+import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { useSearchParams } from "@/lib/routing";
 import {
   CHROME_BROWSER_HOST_CHROME_ENTRY,
@@ -329,6 +330,11 @@ function switchedNotice(enabled: boolean): string {
     : "Off. The host stopped its Chrome, and its sessions' Chrome browser tabs now say none is set up.";
 }
 
+/** Reads that fail like this fail again however often they are retried. */
+const FINAL_READ_STATUSES = new Set(["not_supported", "server_not_supported", "forbidden"]);
+/** How often a failed read is retried before waiting for the host to reconnect. */
+const READ_RETRIES = 6;
+
 /** Why the switch can't show: an old host or server, or the read's own error. */
 function loadErrorText(result: HostChromeResult): string {
   if (result.status === "not_supported") {
@@ -359,21 +365,31 @@ function HostChromeSetting({
   // Bumped by each change, so a read sent before it can't overwrite what the change reported.
   const changes = useRef(0);
 
-  // Read again each time the host comes back online, so a read that failed while it was away
-  // doesn't leave the switch missing.
+  // Read when the host is picked or comes back online, and retry a read that failed with
+  // backoff, so a passing failure doesn't leave the switch missing.
   useEffect(() => {
     if (offline) return;
     let current = true;
-    const changesBefore = changes.current;
-    void getHostChrome(hostId).then((result) => {
-      if (!current || changes.current !== changesBefore) return;
-      if (result.answered) {
-        setState(result);
-        setLoadError(null);
-      } else setLoadError(loadErrorText(result));
-    });
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const read = (failures: number) => {
+      const changesBefore = changes.current;
+      void getHostChrome(hostId).then((result) => {
+        if (!current || changes.current !== changesBefore) return;
+        if (result.answered) {
+          setState(result);
+          setLoadError(null);
+          return;
+        }
+        setLoadError(loadErrorText(result));
+        if (!FINAL_READ_STATUSES.has(result.status) && failures < READ_RETRIES) {
+          retry = setTimeout(() => read(failures + 1), nextReconnectDelay(failures + 1));
+        }
+      });
+    };
+    read(0);
     return () => {
       current = false;
+      clearTimeout(retry);
     };
   }, [hostId, offline]);
 

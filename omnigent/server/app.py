@@ -5144,26 +5144,26 @@ def create_app(
         prefix="/v1",
         tags=["terminals"],
     )
+    # Always mounted: its routes check the flag on each request, so a live flag provider
+    # can turn them off, and the web can tell "turned off" from "a server without them".
+    app.include_router(
+        create_chrome_browser_setup_router(
+            host_registry=host_registry,
+            conversation_store=conversation_store,
+            host_store=host_store,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            deployment_profile_setup=chrome_browser_profile_setup or configured_profile_setup(),
+        ),
+        prefix="/v1",
+        tags=["chrome-browser"],
+    )
     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
         app.include_router(
             create_chrome_browser_attach_router(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
                 conversation_store=conversation_store,
-            ),
-            prefix="/v1",
-            tags=["chrome-browser"],
-        )
-        app.include_router(
-            create_chrome_browser_setup_router(
-                host_registry=host_registry,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                auth_provider=auth_provider,
-                permission_store=permission_store,
-                deployment_profile_setup=(
-                    chrome_browser_profile_setup or configured_profile_setup()
-                ),
             ),
             prefix="/v1",
             tags=["chrome-browser"],

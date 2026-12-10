@@ -243,6 +243,30 @@ describe("Run a Chrome browser on this host", () => {
     expect(row().queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("retries a failed read with backoff while the host stays online", async () => {
+    const { table } = renderGroup([
+      hostsRoute([host("h1", "laptop")]),
+      {
+        url: "/v1/hosts/h1/chrome_browser/host_chrome",
+        status: 504,
+        body: { detail: "host did not read the host's Chrome browser within 15s" },
+      },
+      profileSetupRoute("h1"),
+    ]);
+    expect(await row().findByRole("alert")).toHaveTextContent("within 15s");
+
+    // No reconnect: the retry alone brings the switch back once the host answers.
+    table.set(hostChromeRoute("h1", { enabled: true, saved: true }));
+    const toggle = await screen.findByRole("switch", SWITCH, { timeout: 5000 });
+    expect(toggle).toBeChecked();
+    expect(row().queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      table
+        .answered()
+        .filter((request) => request === "GET /v1/hosts/h1/chrome_browser/host_chrome").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
   it("keeps a change's answer over a read the host sent before it", async () => {
     const { table, client } = renderGroup([
       hostsRoute([host("h1", "laptop")]),
