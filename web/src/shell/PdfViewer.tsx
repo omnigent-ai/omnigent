@@ -142,10 +142,12 @@ export function PdfDocumentViewer({
   onSetActiveSelection,
   canComment: canEdit,
   selectionActionContainer,
+  onTextLayerReady,
 }: Omit<PdfViewerProps, "conversationId" | "data"> & {
   data: FileContentResponse | Blob;
   canComment: boolean;
   selectionActionContainer?: HTMLElement | null;
+  onTextLayerReady?: (page: number, element: HTMLElement) => void;
 }) {
   const [numPages, setNumPages] = useState(0);
   const [errored, setErrored] = useState(false);
@@ -153,6 +155,18 @@ export function PdfDocumentViewer({
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const [floating, setFloating] = useState<FloatingAnchor | null>(null);
+  const pageTextReady = useMemo(
+    () =>
+      onTextLayerReady
+        ? Array.from({ length: numPages }, (_, i) => () => {
+            const page = containerRef.current?.querySelector<HTMLElement>(
+              `[data-page-number="${i + 1}"]`,
+            );
+            if (page) onTextLayerReady(i + 1, page);
+          })
+        : [],
+    [numPages, onTextLayerReady],
+  );
 
   const commentsRef = useRef(comments);
   commentsRef.current = comments;
@@ -399,6 +413,7 @@ export function PdfDocumentViewer({
                   width={pageWidth}
                   className="shadow-md"
                   loading=""
+                  onRenderTextLayerSuccess={pageTextReady[i]}
                 >
                   <PdfCommentHighlights
                     page={pageNumber}

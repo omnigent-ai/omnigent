@@ -10,7 +10,10 @@ import type { FileContentResponse } from "@/hooks/useFileContent";
 vi.hoisted(() => {
   globalThis.Worker = vi.fn() as unknown as typeof Worker;
 });
-const { renderedPdfFiles } = vi.hoisted(() => ({ renderedPdfFiles: [] as unknown[] }));
+const { renderedPdfFiles, pdfText } = vi.hoisted(() => ({
+  renderedPdfFiles: [] as unknown[],
+  pdfText: { value: "Selected PDF text", elementBoundary: false },
+}));
 vi.mock("react-pdf", () => ({
   pdfjs: { GlobalWorkerOptions: {} },
   Document: ({
@@ -41,12 +44,38 @@ vi.mock("react-pdf", () => ({
       </div>
     );
   },
-  Page: ({ children, pageNumber }: { children: ReactNode; pageNumber: number }) => (
-    <div data-page-number={pageNumber}>
-      <span>Selected PDF text</span>
-      {children}
-    </div>
-  ),
+  Page: ({
+    children,
+    pageNumber,
+    onRenderTextLayerSuccess,
+  }: {
+    children: ReactNode;
+    pageNumber: number;
+    onRenderTextLayerSuccess?: () => void;
+  }) => {
+    const ready = useRef(onRenderTextLayerSuccess);
+    ready.current = onRenderTextLayerSuccess;
+    useEffect(() => {
+      void Promise.resolve().then(() => ready.current?.());
+    }, []);
+    return (
+      <div data-page-number={pageNumber}>
+        <div className="react-pdf__Page__textContent">
+          <span data-pdf-selection>
+            {pdfText.elementBoundary ? (
+              <>
+                <span>{pdfText.value.slice(0, 9)}</span>
+                <span>{pdfText.value.slice(9)}</span>
+              </>
+            ) : (
+              pdfText.value
+            )}
+          </span>
+        </div>
+        {children}
+      </div>
+    );
+  },
 }));
 
 import { PdfDocumentViewer, PdfViewer } from "./PdfViewer";
@@ -77,6 +106,8 @@ afterEach(() => {
   vi.clearAllMocks();
   vi.unstubAllGlobals();
   renderedPdfFiles.length = 0;
+  pdfText.value = "Selected PDF text";
+  pdfText.elementBoundary = false;
 });
 
 it("uses explicit project read-only permissions without a session provider", async () => {
@@ -109,9 +140,17 @@ it.each([1, 2])("gates workspace PDF annotations with HTTP permission level=%s",
   expect(add !== null).toBe(level === 2);
 });
 
-it.each([false, true])(
-  "posts PDF selections through the project modal (oversized=%s)",
-  async (oversized) => {
+it.each([
+  { oversized: false, overlap: false, elementBoundary: false },
+  { oversized: true, overlap: false, elementBoundary: false },
+  { oversized: false, overlap: true, elementBoundary: false },
+  { oversized: false, overlap: false, elementBoundary: true },
+])(
+  "posts PDF selections through the project modal (oversized=$oversized, overlap=$overlap, elementBoundary=$elementBoundary)",
+  async ({ oversized, overlap, elementBoundary }) => {
+    const sourceText = overlap ? "banana" : "Selected PDF text";
+    pdfText.value = sourceText;
+    pdfText.elementBoundary = elementBoundary;
     const state = await serve();
     Object.assign(state.file, { content_type: "application/pdf", bytes: 4 });
     state.content = new Uint8Array([37, 80, 68, 70]);
@@ -120,29 +159,55 @@ it.each([false, true])(
       : [
           {
             ...comment,
-            ...encodePdfAnchor(1, [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }], "Selected PDF text"),
+            ...encodePdfAnchor(
+              1,
+              [{ x: 0.1, y: 0.075, w: 0.05, h: 0.02 }],
+              overlap ? "ana" : "PDF",
+            ),
           },
         ];
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(300, 300, 600, 800),
+    );
+    const nativeRange = document.createRange.bind(document);
+    vi.spyOn(document, "createRange").mockImplementation(() => {
+      const range = nativeRange();
+      Object.defineProperty(range, "getClientRects", {
+        configurable: true,
+        value: () =>
+          range.toString() === "ana" && range.startOffset !== 3
+            ? [new DOMRect(650, 600, 30, 16)]
+            : range.toString() === "PDF" || (range.toString() === "ana" && range.startOffset === 3)
+              ? [new DOMRect(360, 360, 30, 16)]
+              : [new DOMRect(350, 360, 123.456789, 15.123456)],
+      });
+      return range;
+    });
     const client = mount();
     const dialog = await screen.findByRole("dialog");
     const actions = dialog.querySelector<HTMLElement>("[data-pdf-comment-actions]")!;
-    vi.spyOn(actions, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 200, 500, 400));
+    Object.defineProperty(actions, "getBoundingClientRect", {
+      value: () => new DOMRect(100, 200, 500, 400),
+    });
     Object.defineProperties(actions, {
       offsetWidth: { value: 1000 },
       offsetHeight: { value: 800 },
       clientLeft: { value: 2 },
       clientTop: { value: 3 },
     });
-    const text = await screen.findByText(/Selected PDF/, { selector: "[data-page-number] span" });
-    text.textContent = oversized ? "Selected text. ".repeat(40) : "Selected PDF text";
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
-      new DOMRect(300, 300, 600, 800),
-    );
+    const text = await waitFor(() => {
+      const element = dialog.querySelector<HTMLElement>("[data-pdf-selection]");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    if (oversized) text.textContent = "Selected text. ".repeat(40);
     const rects = Array.from(
       { length: oversized ? 20 : 1 },
       (_, index) =>
         new DOMRect(350 + index * 0.1234567, 360 + index * 16.1234567, 123.456789, 15.123456),
     );
+    // Element-boundary ranges also include a span box beside the text's own box.
+    if (elementBoundary) rects.push(new DOMRect(350, 360, 123.456789, 16.123456));
     const expected = encodePdfAnchor(
       1,
       rects.map((rect) => ({
@@ -161,12 +226,12 @@ it.each([false, true])(
       target: { value: "Review this selection" },
     });
     if (!oversized) {
-      expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(2);
+      expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2);
       state.content = new Uint8Array([37, 80, 68, 71]);
       await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
       await waitFor(() => expect(dialog.querySelector(".pdf-comment")).toBeNull());
       expect(screen.getByLabelText("File comment")).toHaveValue("Review this selection");
-      expect(screen.getByText("Selection:").parentElement).toHaveTextContent("Selected PDF text");
+      expect(screen.getByText("Selection:").parentElement).toHaveTextContent(sourceText);
       expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
       selectPdfRange(dialog.querySelector<HTMLElement>("[data-page-number] span")!, rects);
       fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
@@ -188,5 +253,28 @@ it.each([false, true])(
       body: "Review this selection",
       ...(oversized ? { start_index: 0, end_index: 0, anchor_content: null } : expected),
     });
+    if (!oversized) {
+      // A fresh viewer must re-check saved quotes, rather than trust a new mount's baseline.
+      cleanup();
+      pdfText.value = "Replacement document text";
+      state.content = new Uint8Array([37, 80, 68, 72]);
+      const reopened = mount();
+      const fresh = await screen.findByRole("dialog");
+      await waitFor(() =>
+        expect(fresh.querySelector("[data-pdf-selection]")).toHaveTextContent(pdfText.value),
+      );
+      await waitFor(() => expect(reopened.isFetching()).toBe(0));
+      expect(fresh.querySelector(".pdf-comment")).toBeNull();
+      expect(
+        screen.getAllByText("Unanchored — the selected text is no longer available."),
+      ).toHaveLength(2);
+      cleanup();
+      pdfText.value = sourceText;
+      state.content = new Uint8Array([37, 80, 68, 70]);
+      mount();
+      await waitFor(() =>
+        expect(document.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2),
+      );
+    }
   },
 );

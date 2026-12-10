@@ -167,7 +167,7 @@ import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
-import { decodePdfAnchor, isPdfAnchor } from "./pdfCommentHelpers";
+import { decodePdfAnchor, isPdfAnchor, pdfAnchorMatchesPage } from "./pdfCommentHelpers";
 
 // Load the editor on diff intent, in parallel with the file requests.
 const loadMonacoDiffViewer = () => import("./MonacoDiffViewer");
@@ -984,6 +984,18 @@ function FileViewerBody({
   // Confirm cached byte changes before retiring geometry; a refetch alone is not a change.
   const pdfBlob =
     project && fileQuery.data?.content_type === "application/pdf" ? fileQuery.data.blob : undefined;
+  const [pdfTextPages, setPdfTextPages] = useState({
+    blob: pdfBlob,
+    pages: new Map<number, HTMLElement>(),
+  });
+  const handlePdfTextLayerReady = useCallback(
+    (page: number, element: HTMLElement) =>
+      setPdfTextPages((current) => ({
+        blob: pdfBlob,
+        pages: new Map(current.blob === pdfBlob ? current.pages : []).set(page, element),
+      })),
+    [pdfBlob],
+  );
   const [pdfAnchorVersion, setPdfAnchorVersion] = useState<{
     blob: Blob;
     bytes: Uint8Array;
@@ -1036,13 +1048,21 @@ function FileViewerBody({
               .filter((comment) => {
                 if (!comment.anchor_content)
                   return comment.start_index !== 0 || comment.end_index !== 0;
-                if (isPdfAnchor(comment.anchor_content))
+                if (isPdfAnchor(comment.anchor_content)) {
+                  const anchor = decodePdfAnchor(comment.anchor_content);
+                  const page =
+                    pdfTextPages.blob === pdfBlob
+                      ? pdfTextPages.pages.get(anchor?.page ?? 0)
+                      : undefined;
                   return (
                     fileQuery.data.content_type !== "application/pdf" ||
-                    decodePdfAnchor(comment.anchor_content) === null ||
+                    !anchor ||
+                    !page ||
+                    !pdfAnchorMatchesPage(anchor, page) ||
                     pdfAnchorPending ||
                     (pdfGeneration > 0 && !pdfCurrentIds?.has(comment.id))
                   );
+                }
                 if (detectLang(path) === "markdown")
                   return !markdownAnchorPending && !projectAnchorMatch?.match(comment);
                 return anchorStartIn(fileContent, comment.anchor_content, comment.start_index) < 0;
@@ -1061,6 +1081,8 @@ function FileViewerBody({
       pdfGeneration,
       pdfCurrentIds,
       pdfAnchorPending,
+      pdfBlob,
+      pdfTextPages,
     ],
   );
   const cleanSelectionRef = useRef<{
@@ -2653,6 +2675,7 @@ function FileViewerBody({
               ) : (
                 (!isEditorDirty && projectFallback) || (
                   <CodeViewer
+                    onPdfTextLayerReady={project ? handlePdfTextLayerReady : undefined}
                     position={filePosition}
                     conversationId={conversationId}
                     path={path}
