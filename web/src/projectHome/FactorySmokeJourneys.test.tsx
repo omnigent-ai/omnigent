@@ -337,6 +337,13 @@ function serve({
       }
       return json(state.ticket);
     }
+    if (path === `${TICKET}/sign-offs` && method === "GET")
+      return json({
+        snapshot: "a".repeat(64),
+        last_position: state.ticket.last_position,
+        pending: [],
+        stored_commits: [],
+      });
     if (path === `${TICKET}/events`) {
       const offset = Number(requestUrl.searchParams.get("after") ?? 0);
       const events = [...state.events].reverse();

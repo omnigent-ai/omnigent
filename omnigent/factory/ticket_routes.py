@@ -17,7 +17,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from omnigent.factory import gitlab_status, inbox, tickets
+from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
 from omnigent.factory.ticket_card_status import enrich_ticket_page, name_linked_sessions
@@ -129,6 +129,14 @@ class TicketOwnerChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     owner_id: str = Field(min_length=1, max_length=OWNER_ID_MAX_CHARS)
     expected_owner_id: str | None = Field(max_length=OWNER_ID_MAX_CHARS)
+
+
+class TicketSignOff(BaseModel):
+    """A human signs off on one requirement from the view they read."""
+
+    model_config = ConfigDict(extra="forbid")
+    key: Literal["product-ok", "risk-ok"]
+    snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class CommentCreate(BaseModel):
@@ -488,6 +496,22 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             newest_first=newest_first,
         )
         return _listing(page)
+
+    @router.get(ticket_path + "/sign-offs")
+    async def get_sign_offs(
+        request: Request, ticket_id: TicketId, caller: reader
+    ) -> dict[str, Any]:
+        """Pending requirements and eligibility; stored commit SHAs are unverified."""
+        return await run(request, caller, sign_off_actions.get_sign_offs, ticket_id)
+
+    @router.post(ticket_path + "/sign-offs")
+    async def approve_sign_off(
+        request: Request, ticket_id: TicketId, body: TicketSignOff, caller: person
+    ) -> dict[str, Any]:
+        """Give a ticket-wide sign-off under the existing label policy; stale views get 409."""
+        return await run(
+            request, caller, sign_off_actions.approve_sign_off, ticket_id, **body.model_dump()
+        )
 
     @router.get(ticket_path + "/pull-requests")
     async def list_pull_requests(

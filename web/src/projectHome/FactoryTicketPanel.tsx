@@ -49,9 +49,11 @@ import { insertComposerText } from "@/lib/composerText";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   commentOnTicket,
+  approveTicketSignOff,
   reassignTicketOwner,
   canManageShares,
   type TicketOwnerChange,
+  type TicketSignOffSubmission,
   factoryKeys,
   updateTicket,
   writeErrorMessage,
@@ -73,6 +75,7 @@ import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
   TicketAssigneePicker,
@@ -212,6 +215,9 @@ export function FactoryTicketPanel({
   );
   const answer = useTicketWrite(projectId, ticketId, (text: string) =>
     commentOnTicket(projectId, ticketId, text),
+  );
+  const signOff = useTicketWrite(projectId, ticketId, (submission: TicketSignOffSubmission) =>
+    approveTicketSignOff(projectId, ticketId, submission),
   );
   const attachKey = [...factoryKeys.ticket(projectId, ticketId), "attach-pull-request"];
   const attachWrite = useTicketWrite(
@@ -559,6 +565,15 @@ export function FactoryTicketPanel({
                 }}
               />
             )}
+            <FactoryTicketSignOffs
+              key={`${projectId}:${ticketId}:${viewerId}`}
+              projectId={projectId}
+              ticket={ticket}
+              viewerId={viewerId}
+              active={!activityPaused}
+              updating={ticketQuery.isFetching}
+              approve={signOff}
+            />
           </div>
         </div>
       }
