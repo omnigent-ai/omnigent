@@ -41,9 +41,11 @@ const ticket: Ticket = {
 function Attention({
   ask,
   post,
+  askText = null,
 }: {
   ask: Ticket["ask"];
   post: (text: string) => Promise<unknown>;
+  askText?: string | null;
 }) {
   const answer = useMutation({ mutationFn: post });
   return (
@@ -59,6 +61,7 @@ function Attention({
           identities={undefined}
           canAnswer
           answer={answer}
+          askText={askText}
         />
       )}
     </>
@@ -126,6 +129,43 @@ it("retains the ask after a comment until the server clears it, then removes att
   rendered.rerender(view(undefined));
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
   expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
+});
+
+const renderAsk = (ask: TicketAsk, askText: string | null = null) =>
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <Attention ask={ask} post={vi.fn(async () => ({}))} askText={askText} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+
+// Cut detection reads the server's stored copy, so trimming or removing choice lines can't hide it.
+it.each([
+  [500, true],
+  [499, false],
+])(
+  "offers the rest of a stored question of %i characters only when it hit the cap",
+  (length, more) => {
+    const stored = "Pick a window. ".repeat(40).slice(0, length);
+    renderAsk({ ...question, question: stored });
+    const detail = screen.getByRole("region", { name: "Question for you" });
+    const showMore = within(detail).queryByRole("button", { name: "Show more" });
+    expect(showMore !== null).toBe(more);
+    if (!showMore) return;
+    fireEvent.click(showMore);
+    expect(detail).toHaveTextContent("The rest of this question hasn’t loaded here.");
+  },
+);
+
+// Buttons built from a cut final choice must not hide that choice's full line in the expanded ask.
+it("keeps a choice that continues past the stored cut readable when expanded", () => {
+  const whole = "Which layout?\nA. Compact\nB. Spacious, with room for two panes side by side";
+  renderAsk({ ...question, question: whole.slice(0, 40) }, whole);
+  const detail = screen.getByRole("region", { name: "Question for you" });
+  expect(detail).not.toHaveTextContent("two panes side by side");
+  fireEvent.click(within(detail).getByRole("button", { name: "Show more" }));
+  expect(detail).toHaveTextContent("B. Spacious, with room for two panes side by side");
 });
 
 it("does not identify an unknown viewer or an ask's author as its responder", () => {

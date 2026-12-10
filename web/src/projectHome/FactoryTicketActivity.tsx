@@ -204,9 +204,15 @@ export function FactoryTicketActivity({
     keepPlace();
     return fetchNextPage();
   }, [keepPlace, fetchNextPage]);
+  // A linked ask whose previous entry hasn't loaded may still have its comment there.
+  const pairPending =
+    target !== null &&
+    entries.some((entry) => entry.position === target && entry.kind === "ask") &&
+    !entries.some((entry) => entry.position === target - 1);
   const reached =
     target !== null &&
     entries.length > 0 &&
+    !pairPending &&
     (query.loadsOlder
       ? target >= entries[0].position
       : target <= entries[entries.length - 1].position);

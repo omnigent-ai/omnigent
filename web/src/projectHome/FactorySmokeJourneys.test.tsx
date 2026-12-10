@@ -1397,11 +1397,7 @@ it("shows a question once, as its full comment, and lands a link and unread mark
     screen
       .getAllByTestId("factory-ticket-event")
       .find((item) => item.dataset.ticketEventPosition === position)!;
-  // Until its comment loads, the ask shows on its own.
-  await waitFor(() => expect(entry("2")).toHaveAttribute("aria-current", "true"));
-  expect(entry("2")).toHaveTextContent(/asked a question.*Which release window/);
-  expect(unreadBefore()).toBe(entry("2"));
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+  // The link targets the ask, whose comment is on the next page, so that page loads on its own.
   await screen.findByText("Initial report");
   expect(
     screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
@@ -1426,18 +1422,18 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
       kind: "ask",
       payload: { reason: "question", question: text.slice(0, 500) },
     },
+    // Pages hold two entries, so the first page is [3, 2]: the ask without its comment.
     comment(3, "Noted"),
-    comment(4, "Still waiting"),
   );
   server.ticket = {
     ...server.ticket,
-    last_position: 4,
+    last_position: 3,
     ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 2 },
   };
   await resolveIdentity();
   mount(<TicketView />);
   const card = await screen.findByRole("region", { name: "Question for you" });
-  await screen.findByText("Still waiting");
+  await screen.findByText("Noted");
   expect(card).not.toHaveTextContent("Reply by Friday.");
   fireEvent.click(within(card).getByRole("button", { name: "Show more" }));
   expect(card).toHaveTextContent("The rest of this question hasn’t loaded here.");
@@ -1449,6 +1445,11 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   await waitFor(() => expect(entry("1")).toHaveAttribute("aria-current", "true"));
   expect(card).toHaveTextContent("Reply by Friday.");
   expect(card).not.toHaveTextContent("hasn’t loaded");
+  // Following it again scrolls back to the comment the timeline shows, not the hidden ask.
+  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+  expect(scroll.mock.contexts.at(-1)).toBe(entry("1"));
+  scroll.mockRestore();
   fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
   expect(card).not.toHaveTextContent("Reply by Friday.");
 });

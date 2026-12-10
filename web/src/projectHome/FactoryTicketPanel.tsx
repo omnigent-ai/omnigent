@@ -75,7 +75,7 @@ import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
-import { askCommentText } from "./factoryTicketEvents";
+import { askComment, askCommentText } from "./factoryTicketEvents";
 import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
@@ -572,18 +572,20 @@ export function FactoryTicketPanel({
                     : null
                 }
                 onShowAsk={(position) => {
-                  // The timeline seeks, scrolls to and highlights the linked entry.
-                  if (search.get("event") === String(position)) {
-                    document
-                      .querySelector(`[data-ticket-event-position="${position}"]`)
-                      ?.scrollIntoView({ block: "center" });
+                  // The timeline seeks to, scrolls to and highlights a newly linked entry.
+                  if (search.get("event") !== String(position)) {
+                    setSearch((current) => {
+                      const next = new URLSearchParams(current);
+                      next.set("event", String(position));
+                      return next;
+                    });
                     return;
                   }
-                  setSearch((current) => {
-                    const next = new URLSearchParams(current);
-                    next.set("event", String(position));
-                    return next;
-                  });
+                  // Already linked: scroll again to what the timeline shows, the comment once paired.
+                  const shown = askComment(loadedEvents, position)?.position ?? position;
+                  document
+                    .querySelector(`[data-ticket-event-position="${shown}"]`)
+                    ?.scrollIntoView({ block: "center" });
                 }}
               />
             )}

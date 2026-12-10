@@ -19,6 +19,7 @@ import {
   decisionComment,
   decisionOptions,
   questionStem,
+  type DecisionOption,
 } from "./factoryTicketDecision";
 import { personLabel } from "./factoryTicketLabels";
 
@@ -34,16 +35,18 @@ const STORED_QUESTION_LIMIT = 500;
 function FoldedQuestion({
   stored,
   whole,
+  cut,
   render,
 }: {
   stored: string;
   whole: string | null;
+  /** Whether the server's copy reached its limit, so the question may continue. */
+  cut: boolean;
   render: (text: string) => ReactNode;
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
-  const more =
-    whole !== null ? whole.length > stored.length : stored.length >= STORED_QUESTION_LIMIT;
+  const more = whole !== null ? whole !== stored : cut;
   const shown = expanded && whole !== null ? whole : more && !expanded ? `${stored}…` : stored;
   return (
     <div className="flex flex-col items-start gap-1">
@@ -70,6 +73,18 @@ function FoldedQuestion({
         </Button>
       )}
     </div>
+  );
+}
+
+function sameOptions(left: readonly DecisionOption[], right: readonly DecisionOption[]): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (option, index) =>
+        option.label === right[index].label &&
+        option.detail === right[index].detail &&
+        option.text === right[index].text,
+    )
   );
 }
 
@@ -135,6 +150,8 @@ export function FactoryTicketDecision({
   const answered = answeredAsk === askKey;
   const audience = askAudience(ask, viewerId);
   const question = (ask.question ?? "").trim();
+  // Measured on the server's copy as stored, before trimming or removing choice lines.
+  const cut = (ask.question ?? "").length >= STORED_QUESTION_LIMIT;
   const isQuestion = ask.reason === QUESTION_REASON;
   const title = askAttentionText(ask, viewerId);
   const position = typeof ask.position === "number" ? ask.position : null;
@@ -156,6 +173,7 @@ export function FactoryTicketDecision({
           <FoldedQuestion
             stored={question}
             whole={askText}
+            cut={cut}
             render={(text) => <p className="text-sm whitespace-pre-wrap">{text}</p>}
           />
         )}
@@ -171,15 +189,15 @@ export function FactoryTicketDecision({
   const options = isQuestion && canAnswer ? decisionOptions(question) : [];
   const recommendation = askRecommendation(question, options);
   const stem = questionStem(question, recommendation?.line ?? null, options.length > 0);
-  // The whole ask hides its choices only when they're exactly the buttons shown, so a choice
-  // past the stored cut stays readable as text.
+  // The whole ask hides its choice lines only when its choices are exactly the buttons shown,
+  // so a choice that continues past the stored cut stays readable as text.
   const wholeStem =
     askText === null
       ? null
       : questionStem(
           askText,
           recommendation?.line ?? null,
-          options.length > 0 && decisionOptions(askText).length === options.length,
+          options.length > 0 && sameOptions(decisionOptions(askText), options),
         ) || null;
   return (
     <section
@@ -205,6 +223,7 @@ export function FactoryTicketDecision({
         <FoldedQuestion
           stored={stem}
           whole={wholeStem}
+          cut={cut}
           render={(text) => (
             <TicketMarkdown className="rounded-md border border-brand-accent/20 bg-background/60 p-3 text-[15px] font-medium">
               {text}

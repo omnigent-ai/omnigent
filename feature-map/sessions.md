@@ -209,7 +209,10 @@ the header menu), and each place is a separate entry point.
   Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
   Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. The comment
+  long ones, and folds runs of agent notes until opened or linked to. A long
+  question on the ask card folds behind **Show more** and **Show less**, and
+  expands to the whole comment that raised it once that has loaded; **See the
+  full ask** links to, scrolls to and highlights that comment. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.

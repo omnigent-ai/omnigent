@@ -98,11 +98,18 @@ export function askingComments(events: readonly TicketEvent[]): Map<string, Tick
   return asks;
 }
 
+/** The loaded comment that raised the ask at *askPosition*, which the timeline shows in its place. */
+export function askComment(
+  events: readonly TicketEvent[],
+  askPosition: number,
+): TicketEvent | undefined {
+  const asks = askingComments(events);
+  return events.find((event) => asks.get(event.id)?.position === askPosition);
+}
+
 /** The whole text of the comment that raised the ask at *askPosition*, once it has loaded. */
 export function askCommentText(events: readonly TicketEvent[], askPosition: number): string | null {
-  const asks = askingComments(events);
-  const comment = events.find((event) => asks.get(event.id)?.position === askPosition);
-  const text = comment?.payload.text;
+  const text = askComment(events, askPosition)?.payload.text;
   return typeof text === "string" ? text.trim() : null;
 }
 
