@@ -122,25 +122,21 @@ export async function fetchHostDetail(hostId: string, signal: AbortSignal): Prom
 
 export function useHostFileMentions(hostId: string | null) {
   const query = useQuery({
-    queryKey: ["hosts", { fileMentionsHostId: hostId }],
+    queryKey: ["host-file-mentions", hostId, getOmnigentServerIdentity()],
     queryFn: async ({ signal }) => {
       const deadline = AbortSignal.timeout(5_000);
-      return [await fetchHostDetail(hostId!, AbortSignal.any?.([signal, deadline]) ?? deadline)];
+      const host = await fetchHostDetail(
+        hostId!,
+        AbortSignal.any?.([signal, deadline]) ?? deadline,
+      );
+      return host.host_id === hostId && host.status === "online"
+        ? (host.workspace_file_mentions ?? null)
+        : null;
     },
     enabled: !!hostId,
-    select: (hosts: Host[]) =>
-      hosts.find((host) => host.host_id === hostId && host.status === "online")
-        ?.workspace_file_mentions ?? null,
     staleTime: 60_000,
     refetchInterval: ({ state }) =>
-      state.status === "success" &&
-      state.data?.some(
-        (host) =>
-          host.status === "online" &&
-          Object.values(host.workspace_file_mentions ?? {}).includes(true),
-      )
-        ? 60_000
-        : false,
+      state.status === "success" && Object.values(state.data ?? {}).includes(true) ? 60_000 : false,
     retry: false,
     retryOnMount: false,
     refetchOnWindowFocus: true,

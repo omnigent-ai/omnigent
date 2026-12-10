@@ -22,6 +22,7 @@ import {
   withoutSandboxHosts,
 } from "./useHosts";
 import * as host from "@/lib/host";
+import { applyHarnessFixResult } from "@/lib/harnessFix";
 import { ApiError } from "@/lib/sessionsApi";
 
 const fetchMock = vi.fn();
@@ -237,7 +238,10 @@ describe("useHosts", () => {
     const checkUnavailable = async (id: string, status: "success" | "error") => {
       rerender({ id });
       await waitFor(() =>
-        expect(client.getQueryState(["hosts", { fileMentionsHostId: id }])?.status).toBe(status),
+        expect(
+          client.getQueryState(["host-file-mentions", id, host.getOmnigentServerIdentity()])
+            ?.status,
+        ).toBe(status),
       );
       expect(result.current).toBeNull();
     };
@@ -262,7 +266,12 @@ describe("useHosts", () => {
         .mockReturnValueOnce(refresh.promise)
         .mockResolvedValueOnce(enabled)
         .mockResolvedValueOnce(mockResponse({}, 503));
-      const { result } = renderHook(() => useHostFileMentions(detail.host_id), { wrapper });
+      const client = new QueryClient();
+      const { result } = renderHook(() => useHostFileMentions(detail.host_id), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
       await waitFor(() => expect(result.current).toEqual(advertised));
       await act(async () => vi.advanceTimersByTimeAsync(60_001));
       expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -276,8 +285,12 @@ describe("useHosts", () => {
       await waitFor(() => expect(result.current).toEqual(advertised));
       await act(async () => vi.advanceTimersByTimeAsync(60_001));
       await waitFor(() => expect(result.current).toBeNull());
+      act(() =>
+        applyHarnessFixResult(client, detail.host_id, { configuredHarnesses: { demo: true } }),
+      );
       await act(async () => vi.advanceTimersByTimeAsync(120_000));
       expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(result.current).toBeNull();
     } finally {
       focusManager.setFocused(undefined);
       vi.useRealTimers();
