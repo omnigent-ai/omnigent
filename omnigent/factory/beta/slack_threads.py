@@ -45,7 +45,11 @@ def _invalid() -> OmnigentError:
 
 
 def parse_permalink(value: str) -> tuple[str, str]:
-    """Read the channel and root timestamp; the Slack hostname is informational only."""
+    """Read the channel and root timestamp; the Slack hostname is informational only.
+
+    Without thread_ts, even a reply permalink uses its own path timestamp as the
+    per-thread quota bucket. The project-wide hourly cap still applies.
+    """
     match = _PERMALINK.fullmatch(value)
     if match is None:
         raise _invalid()

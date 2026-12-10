@@ -3,8 +3,11 @@ import { PlugIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
 import {
   decodeTriggerPrompt,
+  factoryIntakePreset,
   SESSION_LINK_ID_PLACEHOLDER,
   triggerPromptSource,
   triggerScope,
@@ -30,9 +33,10 @@ type Source = (typeof SOURCES)[number];
 interface ConnectionsProps {
   projectId: string;
   projectName: string;
+  initialStage?: { id: string; name: string };
   owner: boolean;
   slackAvailable?: boolean;
-  onOpenSlackSettings: () => void;
+  compact?: boolean;
 }
 
 /** Queries live inside the open panel, so a closed control never starts polling. */
@@ -43,22 +47,37 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const titleId = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  const [slackOpen, setSlackOpen] = useState(false);
   const [source, setSource] = useState<Source | null>(null);
-  if (
-    !isFeatureEnabled(info, "factory") ||
-    !automations ||
-    info === "loading" ||
-    info.scheduled_task_projects !== true ||
-    info.scheduled_task_session_modes !== true ||
-    !isFeatureEnabled(info, "session_orchestration")
-  )
-    return null;
+  const preset =
+    source &&
+    props.initialStage &&
+    factoryIntakePreset(
+      source,
+      { id: props.projectId, name: props.projectName },
+      props.initialStage,
+    );
+  const sourcesAvailable =
+    automations &&
+    info !== "loading" &&
+    info.scheduled_task_projects === true &&
+    info.scheduled_task_session_modes === true &&
+    isFeatureEnabled(info, "session_orchestration");
+  const factoryOn = isFeatureEnabled(info, "factory");
+  if (slackOpen && (!factoryOn || !props.owner || !props.slackAvailable)) setSlackOpen(false);
+  if (!factoryOn || (!sourcesAvailable && !(props.owner && props.slackAvailable))) return null;
   return (
     <>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <Button ref={triggerRef} size="sm" variant="outline">
-            <PlugIcon className="size-4" /> Connections
+          <Button
+            ref={triggerRef}
+            size={props.compact ? "icon-sm" : "sm"}
+            variant="outline"
+            aria-label={props.compact ? "Connections" : undefined}
+          >
+            <PlugIcon className="size-4" />
+            {!props.compact && "Connections"}
           </Button>
         </PopoverTrigger>
         <PopoverContent
@@ -73,13 +92,14 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             (props.owner ? (
               <OwnerConnections
                 {...props}
+                sourcesAvailable={sourcesAvailable}
                 onSetup={(provider) => {
                   setOpen(false);
                   setSource(provider);
                 }}
                 onOpenSlackSettings={() => {
                   setOpen(false);
-                  props.onOpenSlackSettings();
+                  setSlackOpen(true);
                 }}
               />
             ) : (
@@ -90,11 +110,31 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             ))}
         </PopoverContent>
       </Popover>
-      {props.owner && source !== null && (
+      {props.owner && props.slackAvailable && slackOpen && (
+        <Dialog open onOpenChange={setSlackOpen}>
+          <DialogContent
+            className="max-h-[85vh] overflow-y-auto sm:max-w-xl"
+            aria-describedby={undefined}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              triggerRef.current?.focus();
+            }}
+          >
+            <DialogHeader>
+              <DialogTitle>Connections · Slack channels</DialogTitle>
+            </DialogHeader>
+            <FactorySlackLinksSettings projectId={props.projectId} />
+          </DialogContent>
+        </Dialog>
+      )}
+      {props.owner && sourcesAvailable && source !== null && preset && (
         <Suspense fallback={<Spinner aria-label="Loading automation setup" />}>
           <CreateScheduledTaskDialog
             open
             initialTrigger={source}
+            factoryIntakePreset
+            initialName={preset.name}
+            initialPrompt={preset.instructions}
             initialProject={{ id: props.projectId, name: props.projectName }}
             sessionLink={getShareableSessionLink(SESSION_LINK_ID_PLACEHOLDER, rebasePath)}
             onOpenChange={(next) => {
@@ -113,16 +153,57 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
 
 function OwnerConnections({
   projectId,
+  initialStage,
   onSetup,
   onOpenSlackSettings,
   slackAvailable,
-}: ConnectionsProps & { onSetup: (source: Source) => void }) {
+  sourcesAvailable,
+}: ConnectionsProps & {
+  onSetup: (source: Source) => void;
+  onOpenSlackSettings: () => void;
+  sourcesAvailable: boolean;
+}) {
+  return (
+    <>
+      {sourcesAvailable && (
+        <SourceConnections projectId={projectId} initialStage={initialStage} onSetup={onSetup} />
+      )}
+      <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
+        <h3 className="font-medium">Slack</h3>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!slackAvailable}
+          onClick={onOpenSlackSettings}
+        >
+          Manage channel links
+        </Button>
+      </section>
+    </>
+  );
+}
+
+function SourceConnections({
+  projectId,
+  initialStage,
+  onSetup,
+}: {
+  projectId: string;
+  initialStage?: { id: string; name: string };
+  onSetup: (source: Source) => void;
+}) {
   const info = useServerInfo();
   const tasks = useScheduledTasks();
+  const setupReasonId = useId();
   const connections = info === "loading" ? [] : (info.enabled_connections ?? []);
   return (
     <>
       <p className="text-sm text-muted-foreground">Your automations · Runs use your accounts.</p>
+      {!initialStage && (
+        <p id={setupReasonId} className="text-sm text-muted-foreground">
+          Add a project stage before setting up intake.
+        </p>
+      )}
       {tasks.isError && (
         <div role="alert" className="text-sm">
           <p>
@@ -195,7 +276,13 @@ function OwnerConnections({
               <p className="text-muted-foreground">No automations configured.</p>
             )}
             <div className="flex flex-wrap items-center gap-3">
-              <Button variant="outline" size="sm" onClick={() => onSetup(provider)}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!initialStage}
+                aria-describedby={initialStage ? undefined : setupReasonId}
+                onClick={() => onSetup(provider)}
+              >
                 Set up automation
               </Button>
               {accountPath && (
@@ -207,18 +294,6 @@ function OwnerConnections({
           </section>
         );
       })}
-      <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
-        <h3 className="font-medium">Slack</h3>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!slackAvailable}
-          onClick={onOpenSlackSettings}
-        >
-          Manage channel links
-        </Button>
-        <p className="text-muted-foreground">Provisioning, status and repair: Not available yet</p>
-      </section>
       <div className="space-y-1 border-t pt-3 text-sm text-muted-foreground">
         <p>Verified account access: Not available yet</p>
         <p>Confirmed ticket intake: Not available yet</p>

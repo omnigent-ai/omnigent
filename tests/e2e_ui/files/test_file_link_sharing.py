@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import shutil
 from collections.abc import Iterator
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
@@ -52,10 +53,15 @@ def seeded_shareable_session(
         shutil.rmtree(_REPO_ROOT / session_id, ignore_errors=True)
 
 
+# The file viewer's header, where its toolbar is, at the default viewport.
+_TOOLBAR_CLIP = {"x": 0, "y": 0, "width": 1280, "height": 140}
+
+
 def test_copy_link_is_shareable_in_a_new_browser(
     page: Page,
     browser: Browser,
     seeded_shareable_session: tuple[str, str],
+    tmp_path: Path,
 ) -> None:
     """Copy link → clipboard URL → opens the file in a fresh browser context."""
     base_url, session_id = seeded_shareable_session
@@ -67,11 +73,18 @@ def test_copy_link_is_shareable_in_a_new_browser(
     expect(file_viewer).to_be_visible()
     expect(file_viewer.get_by_text(_FILE_BODY).first).to_be_visible(timeout=20_000)
 
-    # Click the copy-link toolbar action and confirm the "Copied!" feedback
-    # (the button swaps to a check icon; its tooltip becomes "Copied!").
-    copy_btn = file_viewer.get_by_role("button", name="Copy link to file")
-    expect(copy_btn).to_be_visible()
-    copy_btn.click()
+    settings_button = file_viewer.get_by_role("button", name="View settings")
+    expect(settings_button).to_be_visible()
+    # The toolbar in both themes, for the PR's screenshots; the steps below run in light.
+    for scheme in ("dark", "light"):
+        page.emulate_media(color_scheme=scheme)
+        page.screenshot(path=str(tmp_path / f"toolbar-{scheme}.png"), clip=_TOOLBAR_CLIP)
+
+    # Copy link sits in the toolbar's ⋯ menu, and says so once it's copied.
+    expect(file_viewer.get_by_role("button", name="Copy link to file")).to_have_count(0)
+    settings_button.click()
+    page.get_by_role("menuitem", name="Copy link to file", exact=True).click()
+    expect(page.get_by_text("Link copied", exact=True)).to_be_visible(timeout=10_000)
 
     clipboard = page.evaluate("() => navigator.clipboard.readText()")
     assert re.search(rf"[?&]file={re.escape(_FILE_PATH)}", clipboard), (

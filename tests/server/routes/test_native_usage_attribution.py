@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from omnigent.entities import Conversation
+from omnigent.entities.pagination import PagedList
 from omnigent.errors import OmnigentError
 from omnigent.llms.context_window import ModelPricing
 from omnigent.runtime.policies.builder import load_session_usage
@@ -25,6 +27,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _persist_native_cumulative_usage,
 )
+from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -185,6 +188,56 @@ def test_subagent_estimates_past_the_cap_keep_costs_advancing(db_uri: str) -> No
     assert _OTHER_CHILD not in usage["subagent_costs_usd"]
     # Even uncompressed, a full map stays far inside MySQL's 65,535-byte usage column.
     assert len(json.dumps(usage)) < 20_000
+
+
+@pytest.mark.parametrize(
+    ("reports", "expected_policy_costs"),
+    [
+        pytest.param(
+            [(30.0, 30.0), (30.0, 46.0), (45.0, None), (50.0, None), (60.0, 60.0)],
+            [30.0, 46.0, 46.0, 46.0, 60.0],
+            id="settled-estimate-is-not-counted-twice",
+        ),
+        pytest.param(
+            [(30.0, 90.0), (30.0, 60.0), (45.0, None), (60.0, None), (75.0, 75.0)],
+            [90.0, 90.0, 105.0, 120.0, 135.0],
+            id="lagging-reporter-keeps-display-only-growth",
+        ),
+        pytest.param([(10.0, None), (20.0, None)], [None, None], id="display-only-harness"),
+    ],
+)
+def test_policy_cost_follows_the_reporters_stream(
+    db_uri: str,
+    reports: list[tuple[float, float | None]],
+    expected_policy_costs: list[float | None],
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="claude", agent_id=_AGENT_ID)
+    policy_costs = []
+    for display_cost, policy_cost in reports:
+        report = {"cumulative_cost_usd": display_cost}
+        if policy_cost is not None:
+            report["policy_cost_usd"] = policy_cost
+        _persist_native_cumulative_usage(conv.id, report, store)
+        policy_costs.append(_usage(store, conv.id).get("policy_cost_usd"))
+    assert policy_costs == expected_policy_costs
+
+
+def test_policy_cost_ignores_a_reporter_figure_another_writer_superseded(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="claude", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 30.0, "policy_cost_usd": 30.0}, store
+    )
+    # An older server raises enforcement without recording the reporter's figure.
+    store.set_session_usage(conv.id, {**_usage(store, conv.id), "policy_cost_usd": 46.0})
+
+    _persist_native_cumulative_usage(conv.id, {"cumulative_cost_usd": 45.0}, store)
+    assert _usage(store, conv.id)["policy_cost_usd"] == 46.0
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 60.0, "policy_cost_usd": 60.0}, store
+    )
+    assert _usage(store, conv.id)["policy_cost_usd"] == 60.0
 
 
 def test_per_model_cost_sums_across_model_switch(db_uri: str) -> None:
@@ -709,7 +762,28 @@ def _captured_sql(db_uri: str) -> Iterator[list[str]]:
         sa_event.remove(engine, "before_cursor_execute", _on_exec)
 
 
+class _UsagePageStore(SqlAlchemyConversationStore):
+    """Serves the usage roll-up from ``list_spawn_tree_usage``; counts full-row tree listings."""
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.full_tree_listings = 0
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        # The seeded tree fits one page.
+        assert after is None
+        return self.list_spawn_tree_usage(root_conversation_id, limit=limit)
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
 @pytest.mark.parametrize(
     ("caller_row", "expected_tree_scans"),
     [
@@ -726,14 +800,19 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
     usage_events: list[dict],
     caller_row: str,
     expected_tree_scans: int,
+    usage_read: bool,
 ) -> None:
-    """A sub-agent's flush re-publishes each ancestor's subtree from its own tree read."""
+    """
+    A sub-agent's flush re-publishes each ancestor's subtree from its own tree read.
+
+    A store's usage read gives the same events, with no full-row tree listing.
+    """
     from omnigent.server.routes._sessions.orchestration import (
         _persist_external_session_usage,
     )
     from omnigent.server.schemas import SessionEventInput
 
-    store = SqlAlchemyConversationStore(db_uri)
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
     row = store.get_conversation(tree.leaf)
     assert row is not None
@@ -758,6 +837,8 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
 
     tree_scans = _conversation_tree_scans(statements)
     assert len(tree_scans) == expected_tree_scans, tree_scans
+    if usage_read:
+        assert store.full_tree_listings == 0
     # leaf = 4.5 + grandchild 16; mid adds 2; root adds 1 + sibling 8. The
     # sibling gets no event, and context_tokens rides only on the leaf's own.
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
@@ -770,16 +851,22 @@ async def test_child_flush_publishes_every_ancestor_from_one_tree_load(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
 async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load(
     db_uri: str,
     usage_events: list[dict],
+    usage_read: bool,
 ) -> None:
-    """A relayed ``response.completed`` rolls usage up its ancestors from one tree read."""
+    """
+    A relayed ``response.completed`` rolls usage up its ancestors from one tree read.
+
+    A store's usage read gives the same events, with no full-row tree listing.
+    """
     import httpx
 
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
-    store = SqlAlchemyConversationStore(db_uri)
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
     tree = _seed_usage_tree(store)
     events = [
         {"type": "response.in_progress", "response": {"id": "turn-1", "model": "m1"}},
@@ -803,6 +890,8 @@ async def test_relay_turn_completion_publishes_every_ancestor_from_one_tree_load
 
     tree_scans = _conversation_tree_scans(statements)
     assert len(tree_scans) == 1, tree_scans
+    if usage_read:
+        assert store.full_tree_listings == 0
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
         (tree.leaf, 20.5),
         (tree.mid, 22.5),

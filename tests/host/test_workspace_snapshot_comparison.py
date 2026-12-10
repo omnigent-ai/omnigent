@@ -7,8 +7,10 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from connectrpc.code import Code
@@ -19,12 +21,23 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CHANGE_STATUS_MODIFIED,
     COMPARISON_KIND_BRANCH_POINT,
     COMPARISON_KIND_LAST_COMMIT,
+    COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES,
+    NESTED_REPOSITORY_HANDLING_AS_GITLINK,
+    NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES,
+    NESTED_REPOSITORY_HANDLING_UNSPECIFIED,
     Comparison,
     ListBranchCommitsRequest,
     ListWorkingCopyChangesRequest,
+    NestedRepositoryHandling,
     ReadBaseFileRequest,
 )
-from omnigent.host.workspace_git import snapshot_capture, snapshot_store, snapshots, working_copy
+from omnigent.host.workspace_git import (
+    snapshot_capture,
+    snapshot_store,
+    snapshot_subscriptions,
+    snapshots,
+    working_copy,
+)
 from omnigent.host.workspace_git.comparison import list_branch_commits
 from omnigent.host.workspace_git.runner import Deadline, GitRepository
 from omnigent.host.workspace_git.working_copy import list_working_copy_changes, read_base_file
@@ -56,13 +69,18 @@ def _no_live_listing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def _changes(  # type: ignore[no-untyped-def]
-    root: Path, kind: int = COMPARISON_KIND_LAST_COMMIT, *, from_snapshot: bool = True
+    root: Path,
+    kind: int = COMPARISON_KIND_LAST_COMMIT,
+    *,
+    from_snapshot: bool = True,
+    nested_repositories: NestedRepositoryHandling = NESTED_REPOSITORY_HANDLING_UNSPECIFIED,
 ):
     return await list_working_copy_changes(
         root,
         ListWorkingCopyChangesRequest(
             comparison=Comparison(kind=kind),  # type: ignore[arg-type]
             from_snapshot=from_snapshot,
+            nested_repositories=nested_repositories,
         ),
     )
 
@@ -221,10 +239,24 @@ async def test_a_snapshot_whose_objects_went_missing_falls_back_to_committed_cha
     assert [file.path for file in recaptured.files] == ["later.txt", "new.txt"]
 
 
+@pytest.mark.parametrize("recapture", ["read", "capture request"])
+@pytest.mark.parametrize(
+    "rebuild_before_reads",
+    [False, True],
+    ids=["store-not-yet-rebuilt", "store-rebuilt-before-reads"],
+)
 async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_its_changes(
-    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    snapshots_on: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rebuild_before_reads: bool,
+    recapture: str,
 ) -> None:
-    """Visiting more checkouts than the host keeps stores for, then coming back."""
+    """Visiting more checkouts than the host keeps stores for, then coming back.
+
+    An evicted store stays pending even if it was rebuilt before the checkout was read. The
+    recapture starts from a read of the checkout, or from a request for a capture.
+    """
     monkeypatch.setattr(snapshot_store, "MAX_STORES", 1)
     first = _repository(tmp_path / "first")
     (first / "new.txt").write_text("new\n")
@@ -232,16 +264,259 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
     (other / "a.txt").write_text("edited\n")
     assert (await _captured(first)).base.snapshot.commit
     await _captured(other)  # its store takes the only place, so the first checkout's goes
+    if rebuild_before_reads:
+        manager = snapshots.working_copy_snapshots()
+        assert manager is not None
+        repository = await GitRepository.discover(first, Deadline(10))
+        assert repository is not None
+        await manager._stores.store_for(repository, first, Deadline(10))
+    # The recapture the next read starts waits once it has made the store again, at the same
+    # path: the reads in between must still not offer the snapshot that store lost.
+    remade, release = asyncio.Event(), asyncio.Event()
+    real_store_for = snapshot_store.SnapshotStores.store_for
 
-    returning = await _changes(first)
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        store = await real_store_for(*args, **kwargs)
+        remade.set()
+        await release.wait()
+        return store
+
+    monkeypatch.setattr(snapshot_store.SnapshotStores, "store_for", held)
+
+    if recapture == "read":
+        if rebuild_before_reads:
+            # Read commits first: _changes' missing-object fallback would hide the stale record.
+            first_listed = await list_branch_commits(first, _commits_request())
+            assert not first_listed.working_copy.commit
+        returning = await _changes(first)
+        assert not returning.base.snapshot.commit and list(returning.files) == []
+    else:
+        # Seconds after the last capture, which a request would otherwise answer with.
+        manager = snapshots.working_copy_snapshots()
+        assert manager is not None
+        repository = await GitRepository.discover(first, Deadline(10))
+        assert repository is not None
+        handle = await manager.request_capture(repository, first)
+        answer = await asyncio.wait_for(anext(handle.updates()), 15)
+        handle.close()  # the capture runs on without its caller
+        # A capture runs: the last one's snapshot went with its store.
+        assert answer.phase is not snapshot_subscriptions.CapturePhase.DONE, answer
+    await asyncio.wait_for(remade.wait(), 30)
     listed = await list_branch_commits(first, _commits_request())
+    again = await _changes(first)
 
-    for snapshot in (returning.base.snapshot, listed.working_copy):
+    for snapshot in (listed.working_copy, again.base.snapshot):
         assert not snapshot.commit and snapshot.captured_at_unix == 0 and snapshot.capturing
-    assert list(returning.files) == []
+    assert list(again.files) == []
+    release.set()
     recaptured = await _captured(first)
     assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
     assert [file.path for file in recaptured.files] == ["new.txt"]
+
+
+class _HeldCheck:
+    """Holds the first check of ``old``, the store a published snapshot lives in.
+
+    ``before``: before it reads anything. ``between``: before it reads, then again after, before
+    it decides. ``inside``: in its file check, once the record was found not retired. Every
+    store whose files are checked is recorded.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, old: Any, hold: str) -> None:
+        self.reached, self.resume = threading.Event(), threading.Event()
+        self.decided, self.resume_decision = asyncio.Event(), asyncio.Event()
+        self.checked: list[snapshot_store.SnapshotStore] = []
+        self._held = False
+        if hold in {"before", "between"}:
+            real_to_thread = asyncio.to_thread
+
+            async def to_thread(function: Any, /, *args: Any, **kwargs: Any) -> Any:
+                if not self._claim(getattr(function, "__name__", "") in {"intact", "serves"}):
+                    return await real_to_thread(function, *args, **kwargs)
+                await real_to_thread(self._hold)
+                answer = await real_to_thread(function, *args, **kwargs)
+                if hold == "between":
+                    self.decided.set()
+                    await self.resume_decision.wait()
+                return answer
+
+            monkeypatch.setattr(snapshot_capture.asyncio, "to_thread", to_thread)
+        real_intact = snapshot_store.SnapshotStore.intact
+
+        def intact(store: snapshot_store.SnapshotStore) -> bool:
+            self.checked.append(store)
+            return real_intact(store)
+
+        monkeypatch.setattr(snapshot_store.SnapshotStore, "intact", intact)
+        real_chain = snapshot_store._real_chain
+
+        def chain(parent: Path, path: Path) -> bool:
+            # Past the retired-record check, before the files: they're read after the hold.
+            if hold == "inside" and self._claim(path == old.path):
+                self._hold()
+            return real_chain(parent, path)
+
+        monkeypatch.setattr(snapshot_store, "_real_chain", chain)
+
+    def _claim(self, matches: bool) -> bool:
+        if not matches or self._held:
+            return False
+        self._held = True
+        return True
+
+    def _hold(self) -> None:
+        self.reached.set()
+        assert self.resume.wait(30), "the test never let the held check go on"
+
+
+async def _published_store(root: Path) -> tuple[Any, GitRepository, Any]:
+    """The manager, the checkout, and the store record its published snapshot lives in."""
+    (root / "new.txt").write_text("new\n")
+    assert (await _captured(root)).base.snapshot.commit
+    manager = snapshots.working_copy_snapshots()
+    assert manager is not None
+    repository = await GitRepository.discover(root, Deadline(10))
+    assert repository is not None
+    return manager, repository, manager._checkouts[repository.top_level].store_record
+
+
+@pytest.mark.parametrize(
+    ("hold", "change"),
+    [
+        ("before", "re-kept"),
+        ("between", "replaced"),
+        ("inside", "re-kept"),
+        ("inside", "replaced"),
+    ],
+)
+async def test_a_slow_store_check_serves_a_snapshot_only_from_the_store_kept_for_it(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hold: str, change: str
+) -> None:
+    """A check of a snapshot's store is held while that store is removed and made again.
+
+    ``re-kept``: the capture making it again has kept the new store but not yet taken it
+    for the checkout. ``replaced``: that capture has published a new snapshot.
+    """
+    root = _repository(tmp_path / "repo")
+    manager, repository, old = await _published_store(root)
+    held = _HeldCheck(monkeypatch, old, hold)
+    remade, release = asyncio.Event(), asyncio.Event()
+    real_store_for = snapshot_store.SnapshotStores.store_for
+
+    async def kept_not_taken(*args: Any, **kwargs: Any) -> Any:
+        store = await real_store_for(*args, **kwargs)
+        remade.set()
+        await release.wait()
+        return store
+
+    async def make_again() -> None:
+        if change == "replaced":
+            assert (await _captured(root)).base.snapshot.commit
+            return
+        monkeypatch.setattr(snapshot_store.SnapshotStores, "store_for", kept_not_taken)
+        # A capture request checks no store, so the held check is the only one running.
+        (await manager.request_capture(repository, root)).close()
+        await asyncio.wait_for(remade.wait(), 30)
+
+    async def remake() -> None:
+        await manager._stores.forget(repository.top_level)
+        if hold == "between":
+            held.resume.set()  # it reads the removed store's files, then waits to decide
+            await asyncio.wait_for(held.decided.wait(), 30)
+        await make_again()
+
+    check = asyncio.ensure_future(manager.store_for(repository))
+    try:
+        assert await asyncio.to_thread(held.reached.wait, 30)
+        # The store is removed and made again while the check is held, wherever it is held.
+        await asyncio.wait_for(remake(), 60)
+        held.checked.clear()  # only the held check's own reads count from here
+    finally:
+        held.resume.set()
+        held.resume_decision.set()
+    served = await asyncio.wait_for(check, 30)
+
+    published = manager.published(repository)
+    if change == "re-kept":
+        assert served is None and published is None  # its commit isn't in the new store
+        assert await manager.store_for(repository) is None
+        release.set()
+        assert (await _captured(root)).base.snapshot.commit
+    else:
+        # The replacement stays published, served after its own record's files were checked.
+        replacement = manager._checkouts[repository.top_level].store_record
+        assert served is not None and published is not None and published.commit
+        assert replacement is not old
+        assert any(checked is replacement for checked in held.checked)
+    assert await manager.store_for(repository) is not None
+
+
+async def test_a_slow_store_check_doesnt_hold_up_the_event_loop(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While a store's files are checked in a thread, the loop's own store calls don't wait."""
+    root = _repository(tmp_path / "repo")
+    manager, repository, old = await _published_store(root)
+    held = _HeldCheck(monkeypatch, old, "inside")
+    stores = manager._stores
+
+    check = asyncio.ensure_future(manager.store_for(repository))
+    try:
+        assert await asyncio.to_thread(held.reached.wait, 30)
+        # The file check is under way in its thread, and nothing it holds can stall the loop.
+        assert not stores._lock.locked()
+        # What capture requests and captures call on the loop itself, while the check is held.
+        assert stores.current(repository.top_level) is old
+        assert stores._room_for(repository.top_level)
+        with stores.in_use(repository.top_level):
+            pass
+    finally:
+        held.resume.set()
+    assert await asyncio.wait_for(check, 30) is not None
+
+
+@pytest.mark.parametrize("held_step", ["capture", "publish"])
+async def test_a_capture_whose_store_failed_its_check_meanwhile_publishes_nothing_from_it(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_step: str
+) -> None:
+    """A read finds the store changed while a capture writes into it; the next read recaptures.
+
+    The read lands while the capture runs, or while it publishes the snapshot it captured.
+    """
+    root = _repository(tmp_path / "repo")
+    manager, repository, old = await _published_store(root)
+    (root / "later.txt").write_text("later\n")
+    _git(root, "add", "later.txt")  # the index changed, so a read captures again
+    capturing, release = asyncio.Event(), asyncio.Event()
+    real_step = getattr(snapshot_capture, held_step)
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        capturing.set()
+        await release.wait()
+        return await real_step(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_capture, held_step, held)
+    manager.latest(repository, root)
+    await asyncio.wait_for(capturing.wait(), 30)
+    # The store's files change while that capture runs, so a read's check fails and drops it.
+    real_intact = snapshot_store.SnapshotStore.intact
+    monkeypatch.setattr(
+        snapshot_store.SnapshotStore,
+        "intact",
+        lambda store: False if store is old else real_intact(store),
+    )
+    assert await manager.store_for(repository) is None
+    release.set()
+    await poll_until_async(lambda: not manager.capturing(repository), timeout_s=30)
+
+    # Nothing it wrote into the changed store is offered, and the next read captures again.
+    assert manager.published(repository) is None
+    await _changes(root)
+    assert manager.capturing(repository)
+    recaptured = await _captured(root)
+    assert recaptured.base.snapshot.commit
+    assert manager._checkouts[repository.top_level].store_record is not old
+    assert [file.path for file in recaptured.files] == ["later.txt", "new.txt"]
 
 
 async def test_a_clean_capture_reads_as_finished(snapshots_on: None, tmp_path: Path) -> None:
@@ -447,3 +722,61 @@ async def test_a_checkout_under_a_path_with_a_colon_is_listed_from_its_snapshot(
 
     assert response.base.snapshot.commit
     assert sorted(file.path for file in response.files) == ["a.txt", "new.txt"]
+
+
+async def test_a_snapshot_holding_a_nested_repository_answers_as_the_live_listing_does(
+    snapshots_on: None, tmp_path: Path
+) -> None:
+    """An untracked repository inside the workspace: several repositories, live or not."""
+    root = _repository(tmp_path / "repo")
+    (root / "a.txt").write_text("edited\n")
+    _repository(root / "nested")
+
+    await _captured(root)
+    response = await _changes(
+        root, nested_repositories=NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES
+    )
+    live = await _changes(
+        root,
+        from_snapshot=False,
+        nested_repositories=NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES,
+    )
+    # An older client sends no handling; one may also ask for the gitlink entry.
+    older_client = await _changes(root)
+    as_gitlink = await _changes(root, nested_repositories=NESTED_REPOSITORY_HANDLING_AS_GITLINK)
+
+    assert response.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
+    assert live.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
+    # A client that can't fall back to the runner keeps the listing it always got.
+    assert not older_client.base.HasField("unavailable")
+    assert older_client.base.snapshot.commit
+    assert [file.path for file in older_client.files] == ["a.txt", "nested"]
+    assert list(as_gitlink.files) == list(older_client.files)
+
+
+@pytest.mark.parametrize(
+    ("nested", "refused"),
+    [
+        ("nested", False),  # elsewhere in the checkout
+        ("src-old/nested", False),  # under a folder whose name starts the same
+        ("src/inner", True),  # inside the folder compared
+    ],
+)
+async def test_a_folder_answers_several_repositories_only_for_one_nested_inside_it(
+    snapshots_on: None, tmp_path: Path, nested: str, refused: bool
+) -> None:
+    root = _repository(tmp_path / "repo")
+    (root / "src").mkdir()
+    (root / "src" / "b.txt").write_text("new\n")
+    _repository(root / nested)
+    await _captured(root)
+
+    response = await _changes(
+        root / "src", nested_repositories=NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES
+    )
+
+    if refused:
+        assert response.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
+    else:
+        assert not response.base.HasField("unavailable") and response.base.snapshot.commit
+        assert [file.path for file in response.files] == ["b.txt"]

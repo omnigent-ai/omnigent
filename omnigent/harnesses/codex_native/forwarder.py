@@ -93,6 +93,7 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -132,7 +133,7 @@ _SOURCE_ID_MAX_CHARS = 256
 _REPLAY_MAX_RECORDS = 500
 _REPLAY_POST_TIMEOUT_SECONDS = 5.0
 _REPLAY_DEADLINE_SECONDS = 30.0
-_DELTA_FLUSH_INTERVAL_SECONDS = 0.05
+_DELTA_FLUSH_INTERVAL_SECONDS = 0.2
 _DELTA_FLUSH_CHAR_THRESHOLD = 8 * 1024
 # Transient output can be discarded because completed items are persisted
 # separately. Bound queued text so a slow relay cannot create hours of lag.
@@ -1879,7 +1880,7 @@ class _OutputTextDeltaCoalescer:
         :param client: HTTP client for Omnigent event posts.
         :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
         :param flush_interval_seconds: Maximum buffering delay in
-            seconds, e.g. ``0.05``.
+            seconds, e.g. ``0.2``.
         :param flush_char_threshold: Character threshold that triggers
             an immediate flush, e.g. ``8192``.
         """
@@ -3995,7 +3996,8 @@ def _resume_turn_status_edge_for_latest_turn(
     :param turns: Raw Codex resume turn list.
     :param replay_from_turn_id: Persisted turn eligible for terminal idle backfill.
     :returns: Status edge when the latest turn has explicit lifecycle state and
-        belongs to the bridge's current thread; otherwise ``None``.
+        belongs to the bridge's current thread, or settles a recovery turn that
+        a later listed turn superseded; otherwise ``None``.
     """
     state = read_bridge_state(bridge_dir)
     if state is None or state.thread_id != thread_id:
@@ -4006,14 +4008,23 @@ def _resume_turn_status_edge_for_latest_turn(
         turn_id = _turn_id_from_payload(turn)
         if turn_id is None:
             return None
+        superseded_turn_id = None
         if state.active_turn_id is not None and state.active_turn_id != turn_id:
-            return None
+            # Codex runs turns in order, so a later listed turn proves the recovery turn ended.
+            if state.active_turn_id != replay_from_turn_id or not any(
+                isinstance(listed, dict) and _turn_id_from_payload(listed) == replay_from_turn_id
+                for listed in turns
+            ):
+                return None
+            superseded_turn_id = replay_from_turn_id
         status = _omnigent_status_from_resume_turn(turn)
         if status is None:
             return None
         # Fresh resume snapshots can report a just-started turn as terminal.
         # Only the matching recovery turn can settle through idle backfill.
-        if status == "idle" and turn_id != replay_from_turn_id:
+        if status == "idle" and superseded_turn_id is not None:
+            turn_id = superseded_turn_id
+        elif status == "idle" and turn_id != replay_from_turn_id:
             return None
         update_active_turn_id(bridge_dir, turn_id if status == "running" else None)
         # Parity with the live path — surface ``turn.error`` (if any) that
@@ -10801,7 +10812,7 @@ async def _post_session_event_inner(
         if _post_response_is_final(response, attempt, max_attempts):
             return _PostResult(response=response)
         _log_unbounded_post_retry(event_type, session_id, attempt, response=response)
-        await _sleep(_post_retry_delay(attempt))
+        await _sleep(_post_retry_delay(attempt, response))
     return _PostResult(response=None)
 
 
@@ -10928,15 +10939,20 @@ def _should_retry_post_status(status_code: int) -> bool:
     return status_code in _POST_RETRY_STATUS_CODES
 
 
-def _post_retry_delay(attempt: int) -> float:
+def _post_retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
     """
     Return the retry delay for a failed Omnigent event POST attempt.
 
+    A rate limit's ``Retry-After`` is a floor; every wait is jittered so
+    sessions limited together don't retry together.
+
     :param attempt: One-based failed attempt number, e.g. ``1``.
+    :param response: The retryable response, or ``None`` for a transport failure.
     :returns: Delay in seconds before the next attempt.
     """
     exponent = min(max(0, attempt - 1), 32)
-    return min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    backoff = min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    return retry_wait_seconds(response, backoff=backoff)
 
 
 def _turn_id_from_payload(payload: object) -> str | None:

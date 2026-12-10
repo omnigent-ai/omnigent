@@ -115,6 +115,7 @@ const KEYWORDS: Record<SessionCommandId, readonly string[]> = {
   pin: ["favorite", "keep", "top"],
   unpin: ["favorite", "remove pin"],
   share: ["permissions", "invite", "access"],
+  "copy-link": ["url", "clipboard", "share", "address"],
   fork: ["branch", "clone", "copy", "duplicate"],
   rename: ["title", "name"],
   mute: ["notifications", "silence", "quiet"],
@@ -194,6 +195,7 @@ const LABELS: Record<SessionCommandId, string> = {
   pin: "Pin",
   unpin: "Unpin",
   share: "Share",
+  "copy-link": "Copy link",
   fork: "Fork",
   rename: "Rename",
   mute: "Mute",
@@ -225,6 +227,8 @@ function availabilityOf(id: SessionCommandId, facts: SessionCommandFacts): Comma
       return pinAvailability(facts, false);
     case "share":
       return sessionShareAvailability(facts);
+    case "copy-link":
+      return AVAILABLE;
     case "fork":
       return facts.forkDisabledReason ? unavailableBecause(facts.forkDisabledReason) : AVAILABLE;
     case "rename":

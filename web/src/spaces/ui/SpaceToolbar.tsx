@@ -226,6 +226,7 @@ const CAPABILITY_LABELS: Record<string, string> = {
   "data.read": "Read its data",
   "data.write": "Change its data",
   "sessions.read": "Read your sessions",
+  "tickets.read": "Read this project's tickets",
 };
 
 /** The space's link, with Copy. */

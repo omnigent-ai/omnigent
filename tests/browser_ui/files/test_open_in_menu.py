@@ -195,22 +195,22 @@ def test_open_folder_and_file_in_app(
     rail.get_by_text("main.md", exact=True).click()
     viewer = rail.get_by_test_id("file-viewer")
     expect(viewer).to_be_visible()
-    if width == 360:
-        expect(viewer.get_by_role("button", name="More actions", exact=True)).to_be_visible()
-    # One-click opening stays visible when the other toolbar actions collapse.
-    default_file = viewer.get_by_role("button", name="Open in Cursor", exact=True)
-    expect(default_file).to_be_visible()
-    expect(viewer.get_by_role("button", name="Choose app to open in", exact=True)).to_be_visible()
-    page.screenshot(path=str(tmp_path / "file-split-button.png"), animations="disabled")
-    default_file.click()
+    # The viewer's editors are rows of its ⋯ menu, which folds into More actions once a long
+    # path leaves the narrow toolbar no room.
+    collapsed = width == 360 and host_id == "local"
+    menu_name = "More actions" if collapsed else "View settings"
+    expect(viewer.get_by_role("button", name="Open in Cursor", exact=True)).to_have_count(0)
+    expect(viewer.get_by_role("button", name="Choose app to open in", exact=True)).to_have_count(0)
+    viewer.get_by_role("button", name=menu_name, exact=True).click()
+    expect(page.get_by_role("menuitem", name="Open in VS Code", exact=True)).to_be_visible()
+    page.screenshot(path=str(tmp_path / "file-menu.png"), animations="disabled")
+    page.get_by_role("menuitem", name="Open in Cursor", exact=True).click()
     page.wait_for_function("window.__openInCalls.length === 3")
     selection = "" if host_id == "local" else ":1:1"
     expected_file = f"cursor://{location}/workspace/{quote(path, safe='/')}{selection}"
     assert page.evaluate("window.__openInCalls")[2] == expected_file
-    viewer.get_by_role("button", name="Choose app to open in", exact=True).click()
-    expect(page.get_by_role("menuitem", name="VS Code", exact=True)).to_be_visible()
-    page.screenshot(path=str(tmp_path / "file-menu.png"), animations="disabled")
-    page.get_by_role("menuitem", name="VS Code", exact=True).click()
+    viewer.get_by_role("button", name=menu_name, exact=True).click()
+    page.get_by_role("menuitem", name="Open in VS Code", exact=True).click()
     page.wait_for_function("window.__openInCalls.length === 4")
     expect(page.get_by_role("dialog")).to_have_count(0)
     expected_file = f"vscode://{location}/workspace/{quote(path, safe='/')}{selection}"

@@ -53,6 +53,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import * as sessionsApi from "@/lib/sessionsApi";
 
+// The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
+const ticketRead = vi.hoisted(() => vi.fn(async () => ({ items: [], nextCursor: null })));
+vi.mock("./spaceTickets", () => ({ createSpaceTicketReader: () => ({ read: ticketRead }) }));
+
 vi.mock("../api/spaceApi", async (importActual) => ({
   ...(await importActual<typeof spaceApi>()),
   reportSpaceFrameError: vi.fn(() => Promise.resolve()),
@@ -399,6 +403,104 @@ describe("SpaceFrame", () => {
     const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(init.context.viewer).toEqual({ id: "u_opaque", displayName: "Ada" });
     expect(JSON.stringify(init)).not.toContain("viewer@example.com");
+  });
+
+  it("tells space code only that tickets can be read here, never which project", () => {
+    const initFor = (capabilities: string[], ticketsProject?: { id: string; name: string }) => {
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={{ ...CONTENT, capabilities }}
+            onRevisionChanged={() => {}}
+            ticketsProject={ticketsProject}
+          />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const { frameId, nonce } = mountOf(frame);
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+      const channel = FakeMessageChannel.created.at(-1) as FakeMessageChannel;
+      const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      view.unmount();
+      return init;
+    };
+    const project = { id: "project-1", name: "Payments" };
+    // Any frame code can read the raw init message, so the project must not be in it at all.
+    const namesProject = (init: unknown) => /project-1|Payments/.test(JSON.stringify(init));
+
+    const bound = initFor(["data.read", "tickets.read"], project);
+    expect(bound.context.ticketsAvailable).toBe(true);
+    expect(namesProject(bound)).toBe(false);
+
+    // Without the capability the frame is not even told a project is there.
+    const withoutCapability = initFor(["data.read"], project);
+    expect(withoutCapability.context).not.toHaveProperty("ticketsAvailable");
+    expect(namesProject(withoutCapability)).toBe(false);
+
+    const standalone = initFor(["data.read", "tickets.read"], undefined);
+    expect(standalone.context).not.toHaveProperty("ticketsAvailable");
+  });
+
+  it("reads tickets as the viewer known when the page asks, not when it connected", async () => {
+    ticketRead.mockClear();
+    const frameFor = (viewerId: string | null) => (
+      <MemoryRouter>
+        <SpaceFrame
+          app={{ ...APP, permissions: { ...APP.permissions, manage: true } }}
+          content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+          onRevisionChanged={() => {}}
+          ticketsProject={{ id: "project-1", name: "Payments" }}
+          ticketsViewerId={viewerId}
+          ticketsActive
+        />
+      </MemoryRouter>
+    );
+    // The frame connects before the viewer's identity has loaded.
+    const view = render(frameFor(null));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(async () => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+
+    await list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledOnce());
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: null },
+      expect.anything(),
+      expect.anything(),
+    );
+
+    // The identity arrives; the same connection's next read uses it.
+    view.rerender(frameFor("viewer@example.com"));
+    await list("t2");
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledTimes(2));
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: "viewer@example.com" },
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(FakeMessageChannel.created.at(-1)?.port1).toBe(port);
   });
 
   describe("watch cache hand-off", () => {
@@ -1009,7 +1111,7 @@ describe("SpaceFrame", () => {
 
     function connectWithPendingInput(initial: Counts) {
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      function Tree({ sidebar }: { sidebar: never }) {
+      function Tree({ sidebar, parked = false }: { sidebar: never; parked?: boolean }) {
         return (
           <QueryClientProvider client={queryClient}>
             <SidebarDataContext.Provider value={sidebar}>
@@ -1018,12 +1120,19 @@ describe("SpaceFrame", () => {
                   app={APP}
                   content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
                   onRevisionChanged={() => {}}
+                  parked={parked}
                 />
               </MemoryRouter>
             </SidebarDataContext.Provider>
           </QueryClientProvider>
         );
       }
+      // What the tree last showed, so one of the two can change alone.
+      const shown = { counts: initial, parked: false };
+      const rerender = (next: Partial<typeof shown>) => {
+        Object.assign(shown, next);
+        view.rerender(<Tree sidebar={sidebarFor(shown.counts)} parked={shown.parked} />);
+      };
       const view = render(<Tree sidebar={sidebarFor(initial)} />);
       const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
       const frameWindow = frame.contentWindow as Window;
@@ -1077,7 +1186,9 @@ describe("SpaceFrame", () => {
         allow,
         show,
         queryClient,
-        setCounts: (counts: Counts) => view.rerender(<Tree sidebar={sidebarFor(counts)} />),
+        setCounts: (counts: Counts) => rerender({ counts }),
+        /** Takes the frame off screen, kept running, or shows it again. */
+        park: (parked: boolean) => rerender({ parked }),
       };
     }
 
@@ -1105,10 +1216,130 @@ describe("SpaceFrame", () => {
       // Answered elsewhere: the server stops counting it, the card closes, the frame hears both.
       setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: true }),
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
+      // The sidebar still lists the session with nothing waiting, so the frame hears it was answered.
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: ["sess_1"] }),
       ]);
-      expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+    });
+
+    it("reads no prompts and tells the frame nothing while it is kept off screen, then both at once", async () => {
+      const { eventsOf, allow, setCounts, park } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      await waitFor(() => expect(sessionsApi.getSession).toHaveBeenCalled());
+
+      park(true);
+      const readsBefore = vi.mocked(sessionsApi.getSession).mock.calls.length;
+      // Another session starts waiting while nobody sees the space.
+      setCounts({
+        local: { sess_1: 1, sess_2: 1 },
+        server: { sess_1: 1, sess_2: 1 },
+        serverUpdatedAt: 1_700_000_500,
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      expect(vi.mocked(sessionsApi.getSession).mock.calls).toHaveLength(readsBefore);
+      expect(eventsOf("sessions.pendingInput")).toEqual([]);
+
+      park(false);
+      // Shown again: its sessions' prompts load, and the frame hears who waits now.
+      await waitFor(() =>
+        expect(vi.mocked(sessionsApi.getSession).mock.calls.length).toBeGreaterThan(readsBefore),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "sess_2" })]),
+        }),
+      );
+    });
+
+    it("asks the frame to return focus when the viewer closes the sheet with Escape", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      // The sheet takes focus when it opens, so Escape reaches it.
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+    });
+
+    it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      act(() => elsewhere.focus());
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
+    });
+
+    it("doesn't ask for focus back when the viewer's focus is elsewhere as the sheet closes", async () => {
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      act(() => elsewhere.focus());
+
+      // Answered elsewhere while the viewer types somewhere else: the frame is not asked for focus.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
     });
 
     it("doesn't call a session answered when it only left the loaded rows", async () => {
@@ -1126,6 +1357,9 @@ describe("SpaceFrame", () => {
       await waitFor(() => expect(eventsOf("sessions.pendingInputClosed")).toHaveLength(1));
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: [] }),
       ]);
     });
 
@@ -1208,6 +1442,30 @@ describe("SpaceFrame", () => {
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
           expect.objectContaining({ token, answered: true }),
         ]),
+      );
+
+      // A mirrored child answered directly in its session or Inbox (without opening the space's
+      // popover) is still reported as answered when its parent row clears.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child_2" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "child_2" })]),
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 }, serverUpdatedAt: 1_700_000_600 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: expect.arrayContaining(["child_2"]),
+        }),
       );
     });
 
@@ -1386,18 +1644,23 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      // The card stays on screen, showing the prompt rather than Loading.
+      // The card stays on screen, showing the prompt rather than Loading, and the frame is not
+      // told the session was answered while submission is still in flight.
       const inFlightPopover = screen.getByTestId("space-pending-input-popover");
       expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
       expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [],
+        answered: [],
+      });
 
       await act(async () => {
         rejectAnswer(new Error("offline"));
         await Promise.resolve();
       });
       setCounts({ local: { sess_1: 1 }, server: { sess_1: 1 } });
-      // The card comes back to be answered again, and the frame heard nothing closed.
+      // The card comes back to be answered again, and the frame heard nothing closed or answered.
       await waitFor(() =>
         expect(
           within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
@@ -1406,12 +1669,40 @@ describe("SpaceFrame", () => {
         ).toBeEnabled(),
       );
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [expect.objectContaining({ sessionId: "sess_1" })],
+        answered: [],
+      });
 
       // Closed by the viewer before any answer landed: not answered.
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: false }),
-      ]);
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+
+      // A later in-flight answer whose local list is already empty delivers answered once the
+      // server confirms it.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: [],
+        }),
+      );
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: ["sess_1"],
+        }),
+      );
     });
 
     it("keeps a call waiting with no deadline while the viewer decides, then answers it", async () => {
@@ -1477,6 +1768,228 @@ describe("SpaceFrame", () => {
       await show("s2", "sess_1");
       expect(responseFor("s2")).toMatchObject({ ok: false, error: { code: "NOT_FOUND" } });
       expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
+    });
+  });
+
+  describe("kept off screen by the frame cache", () => {
+    const SESSIONS_CONTENT = { ...CONTENT, capabilities: ["data.read", "sessions.read"] };
+    function parkable(
+      options: { parked?: boolean; onStopped?: () => void; onStarted?: () => void } = {},
+    ) {
+      const element = (parked: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={SESSIONS_CONTENT}
+            onRevisionChanged={() => {}}
+            parked={parked}
+            onStopped={options.onStopped}
+            onStarted={options.onStarted}
+          />
+        </MemoryRouter>
+      );
+      const view = render(element(options.parked ?? false));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const mount = mountOf(frame);
+      const connect = () => {
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+        return FakeMessageChannel.created[0].port1;
+      };
+      const visibility = (port: FakePort) =>
+        port.postMessage.mock.calls
+          .map(([message]) => message as { event?: string; hidden?: boolean })
+          .filter((message) => message.event === "ui.visibility")
+          .map((message) => message.hidden);
+      return {
+        frame,
+        frameWindow,
+        mount,
+        connect,
+        visibility,
+        park: (parked: boolean) => view.rerender(element(parked)),
+      };
+    }
+    const connections = () => spaceCount(useSpaceRailRequest.getState().frameConnections, "app-1");
+
+    it("makes the frame's polls wait while parked, and counts it as coming up when shown again", () => {
+      const { connect, park, visibility, frame } = parkable();
+      const port = connect();
+      expect(connections()).toBe(1);
+
+      park(true);
+      expect(visibility(port)).toEqual([true]);
+      // The same page, still loaded.
+      expect(document.querySelector("iframe")).toBe(frame);
+      expect(connections()).toBe(1);
+
+      park(false);
+      expect(visibility(port)).toEqual([true, false]);
+      // A page waiting for this space's frame (an opening screen, a handoff) sees it come up.
+      expect(connections()).toBe(2);
+    });
+
+    it("tells its keeper when its page connects, from when it can be kept", () => {
+      const onStarted = vi.fn();
+      const { connect } = parkable({ onStarted });
+      expect(onStarted).not.toHaveBeenCalled();
+
+      connect();
+
+      expect(onStarted).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not start a page that says hello while parked, and tells its keeper", () => {
+      // Its first reads would be refused off screen, and nothing asks for them again.
+      const onStopped = vi.fn();
+      const onStarted = vi.fn();
+      const { frameWindow, mount } = parkable({ parked: true, onStopped, onStarted });
+
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+
+      expect(FakeMessageChannel.created).toHaveLength(0);
+      expect(connections()).toBe(0);
+      expect(onStarted).not.toHaveBeenCalled();
+      expect(onStopped).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps its question about the viewer's sessions off the page they went to, and asks on return", async () => {
+      const { connect, park } = parkable();
+      const port = connect();
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r1",
+              method: "sessions.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+
+      park(true);
+      await waitFor(() =>
+        expect(screen.queryByText("Let this space see your sessions?")).toBeNull(),
+      );
+      // Still undecided: nothing was answered for the viewer.
+      expect(
+        port.postMessage.mock.calls.some(
+          ([message]) => (message as { kind?: string }).kind === "response",
+        ),
+      ).toBe(false);
+
+      park(false);
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
+    it("does not open New session for an action whose session lookup ends after the viewer left", async () => {
+      Object.defineProperty(navigator, "userActivation", {
+        value: { isActive: true },
+        configurable: true,
+      });
+      // Full screen, where a space with no session opens New session and its Create session menu.
+      act(() => useSpaceRailRequest.setState({ fullScreenSpaceId: "app-1" }));
+      let answerLookup: (response: Response) => void = () => {};
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      const fetchMock = vi.fn((url: RequestInfo | URL) =>
+        String(url).endsWith("/actions")
+          ? Promise.resolve(
+              json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } }),
+            )
+          : new Promise<Response>((resolve) => {
+              answerLookup = resolve;
+            }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const element = (parked: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame app={editor} content={CONTENT} onRevisionChanged={() => {}} parked={parked} />
+        </MemoryRouter>
+      );
+      try {
+        const view = render(element(false));
+        const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+        const frameWindow = frame.contentWindow as Window;
+        vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+        const port = FakeMessageChannel.created[0].port1;
+        const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+        act(() => frame.focus());
+        act(() => {
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: "r1",
+                method: "agent.v1.request",
+                params: { action: "run_card", params: {} },
+                deadlineMs: 5_000,
+              },
+            }),
+          );
+        });
+        // Queued, and now looking for the viewer's space session.
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+        view.rerender(element(true));
+        await act(async () => {
+          answerLookup(json({ session_id: null, version: null }));
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+
+        // The request is queued for its session; nothing opens over the page the viewer went to.
+        await waitFor(() =>
+          expect(
+            port.postMessage.mock.calls
+              .map(([message]) => message as { id?: string; error?: { code: string } })
+              .find((message) => message.id === "r1"),
+          ).toMatchObject({ error: { code: "CANCELLED" } }),
+        );
+        expect(useSpaceRailRequest.getState().createSessionMenuRequested).toBe(false);
+      } finally {
+        Reflect.deleteProperty(navigator, "userActivation");
+        forgetSpaceSessionStarts();
+      }
+    });
+
+    it("tells its keeper when its page stops, so a stopped page is not kept", () => {
+      const onStopped = vi.fn();
+      const { connect, frameWindow, mount } = parkable({ onStopped });
+      connect();
+      expect(onStopped).not.toHaveBeenCalled();
+
+      greet(frameWindow, { type: SPACE_LEAVING_MESSAGE_TYPE, ...mount });
+
+      expect(onStopped).toHaveBeenCalledTimes(1);
+    });
+
+    it("tells its keeper when its page never connects", () => {
+      vi.useFakeTimers();
+      try {
+        const onStopped = vi.fn();
+        parkable({ onStopped });
+        act(() => {
+          vi.advanceTimersByTime(SPACE_LIMITS.connectTimeoutMs);
+        });
+        expect(onStopped).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -1720,6 +2233,192 @@ describe("watchSpaceTheme", () => {
   });
 });
 
+describe("ticket read consent", () => {
+  const HOME_PROJECT = { id: "project-1", name: "Payments" };
+  const MANAGER_APP: Space = { ...APP, permissions: { ...APP.permissions, manage: true } };
+  const PROMPT = "Let this space read this project’s tickets?";
+
+  beforeEach(() => {
+    ticketRead.mockClear();
+    vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
+    FakeMessageChannel.created = [];
+    vi.stubGlobal("MessageChannel", FakeMessageChannel);
+  });
+
+  function connectTickets({
+    app = MANAGER_APP,
+    info = "loading",
+    active = true,
+  }: {
+    app?: Space;
+    info?: ServerInfo | "loading";
+    active?: boolean;
+  } = {}) {
+    const frameWith = (homeShown: boolean, parked = false) => (
+      <CapabilitiesProvider info={info}>
+        <MemoryRouter>
+          <SpaceFrame
+            app={app}
+            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+            onRevisionChanged={() => {}}
+            ticketsProject={HOME_PROJECT}
+            ticketsViewerId="viewer@example.com"
+            ticketsActive={homeShown}
+            parked={parked}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    );
+    const view = render(frameWith(active));
+    const showHome = (homeShown: boolean) => view.rerender(frameWith(homeShown));
+    const park = () => view.rerender(frameWith(active, true));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = FakeMessageChannel.created.at(-1)?.port1 as FakePort;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+    const responseFor = (id: string) =>
+      port.postMessage.mock.calls
+        .map(
+          ([message]) =>
+            message as { kind: string; id: string; ok?: boolean; error?: { code: string } },
+        )
+        .find((message) => message.kind === "response" && message.id === id);
+    return { list, responseFor, showHome, park };
+  }
+
+  it("asks before the first ticket read even when the viewer manages the space, and Allow lasts for the page load", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Nothing is read before the viewer answers.
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+
+    list("t2");
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("refuses for the page load after Don't allow, without asking again", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(spaceApi.reportSpaceFrameError).toHaveBeenCalledWith("app-1", {
+      category: "consent_declined",
+      detail: "tickets_read",
+    });
+
+    list("t2");
+    await waitFor(() =>
+      expect(responseFor("t2")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks again after Not now, which only dismisses the prompt", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } }),
+    );
+
+    list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks once for two first reads that arrive together", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    list("t2");
+    expect(await screen.findAllByText(PROMPT)).toHaveLength(1);
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(responseFor("t1")).toMatchObject({ ok: true });
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses reads while the project's Home is not on screen, before any prompt", async () => {
+    const { list, responseFor } = connectTickets({ active: false });
+
+    list("t1");
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "UNAVAILABLE" },
+      }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("refuses reads from a frame kept running off screen, without a prompt", async () => {
+    const { list, responseFor, park } = connectTickets();
+
+    park();
+    list("t1");
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("hides the question while the viewer is away from Home, and asks it again on return", async () => {
+    const { list, responseFor, showHome } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Away from Home the question is not shown over the other tab; it returns with Home.
+    showHome(false);
+    await waitFor(() => expect(screen.queryByText(PROMPT)).toBeNull());
+    showHome(true);
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+  });
+});
+
 describe("frame error reports and open timing", () => {
   const reported = () => vi.mocked(spaceApi.reportSpaceFrameError);
 
@@ -1762,6 +2461,26 @@ describe("frame error reports and open timing", () => {
       ...body,
     });
   }
+
+  it("sends no report for a frame kept off screen", () => {
+    const element = (parked: boolean) => (
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} parked={parked} />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    );
+    const view = render(element(true));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+
+    report(frame, { category: "script_error", detail: "TypeError" });
+    expect(reported()).not.toHaveBeenCalled();
+
+    // Shown again, its reports go out as before.
+    view.rerender(element(false));
+    report(frame, { category: "script_error", detail: "TypeError" });
+    expect(reported()).toHaveBeenCalledTimes(1);
+  });
 
   it("sends a report from its own frame to the server, with only its enumerated values", () => {
     const { frame } = renderWithCapabilities();
