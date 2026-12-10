@@ -217,27 +217,17 @@ describe("NewTerminalButton native shell picker", () => {
     expect(launchedTerminal()).toBe("fish");
   });
 
-  it("SDK agent with multiple terminals keeps a plain dropdown (no default click)", async () => {
-    // Not a native wrapper: distinct-purpose terminals, no privileged default.
-    mockAgentAndCreate(["worker", "shell"]);
+  it("non-native sessions with multiple host shells also render the split button", async () => {
+    mockAgentAndCreate(["zsh", "bash"]);
     const onCreated = vi.fn();
 
     renderButton(onCreated, "icon", false);
 
-    // The whole control is the dropdown trigger — opening it (Radix opens on
-    // pointerdown) reveals the menu rather than launching anything, and there
-    // is no separate caret.
-    expect(screen.queryByRole("button", { name: /choose shell/i })).toBeNull();
+    // Caret is present for every host-enabled session with multiple shells.
+    expect(await screen.findByRole("button", { name: /choose shell/i })).toBeInTheDocument();
     const trigger = await screen.findByRole("button", { name: /new shell/i });
-    fireEvent.pointerDown(trigger, { button: 0 });
-    // No launch happened from opening the menu.
-    expect(
-      fetchMock.mock.calls.some((c) => (c[1] as RequestInit | undefined)?.method === "POST"),
-    ).toBe(false);
-    // Picking the first entry launches it verbatim, unlabeled.
-    const workerItem = await screen.findByRole("menuitem", { name: /^worker$/ });
-    fireEvent.click(workerItem);
-    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("terminal:terminal_worker_u-xx"));
-    expect(launchedTerminal()).toBe("worker");
+    fireEvent.click(trigger);
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("terminal:terminal_zsh_u-xx"));
+    expect(launchedTerminal()).toBe("zsh");
   });
 });

@@ -25,7 +25,6 @@ from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.responses import RangeNotSatisfiable
 
-from omnigent._platform import normalize_interactive_shells
 from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     SessionResourceView,
@@ -36,10 +35,7 @@ from omnigent.entities.session_resources import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
-from omnigent.native.native_coding_agents import (
-    native_coding_agent_for_agent_name,
-    native_coding_agent_for_terminal_name,
-)
+from omnigent.native.native_coding_agents import native_coding_agent_for_terminal_name
 from omnigent.runner.app_support import (
     _BodyRequest,
     _client_safe_error_detail,
@@ -569,17 +565,66 @@ def register_resource_routes(
         agent_spec = await _resolve_session_agent_spec(session_id)
         agent_os_env = getattr(agent_spec, "os_env", None) if agent_spec is not None else None
 
-        declared_terminal = None
-        terminals_map = {}
-        if agent_spec is not None:
-            terminals_map = getattr(agent_spec, "terminals", None) or {}
-            declared_terminal = terminals_map.get(terminal_name)
+        from omnigent._platform import normalize_interactive_shells
+        from omnigent.native.native_coding_agents import (
+            native_coding_agent_for_agent_name,
+            native_shell_terminal_specs,
+        )
+        from omnigent.runner._entry import _host_interactive_shells_from_env
+        from omnigent.tools.builtins.sys_terminal import (
+            _materialize_terminal_spec_for_launch,
+            _synthesize_parent_os_env,
+        )
 
-        if (
-            declared_terminal is None
+        host_shells = _host_interactive_shells_from_env()
+        is_internal_launch = bool(
+            body.get("ensure_native_terminal") or body.get("bridge_inject_dir")
+        )
+        declared_terminal = None
+        if not is_internal_launch and host_shells is None and agent_spec is not None:
+            declared_terminal = (getattr(agent_spec, "terminals", None) or {}).get(terminal_name)
+
+        if not is_internal_launch and host_shells is not None:
+            if terminal_name not in host_shells:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "code": ErrorCode.INVALID_INPUT,
+                            "message": (
+                                f"Shell {terminal_name!r} is not available on this host. "
+                                f"Available shells: {host_shells or 'none'}."
+                            ),
+                        }
+                    },
+                )
+
+            host_term_spec = native_shell_terminal_specs([terminal_name])[terminal_name]
+            if agent_os_env is not None and agent_os_env.sandbox is not None:
+                base_os_env = (
+                    host_term_spec.os_env
+                    if isinstance(host_term_spec.os_env, OSEnvSpec)
+                    else OSEnvSpec(type="caller_process")
+                )
+                host_term_spec = dataclasses.replace(
+                    host_term_spec,
+                    os_env=dataclasses.replace(
+                        base_os_env,
+                        sandbox=agent_os_env.sandbox,
+                    ),
+                )
+            default_root = resource_registry.compute_default_env_root(session_id, agent_spec)
+            env_spec = _materialize_terminal_spec_for_launch(host_term_spec, default_root)
+            agent_os_env = _synthesize_parent_os_env(agent_os_env, default_root)
+            cwd_override = cwd_override or spec.get("cwd")
+        elif (
+            not is_internal_launch
+            and host_shells is None
+            and declared_terminal is None
             and native_coding_agent_for_agent_name(getattr(agent_spec, "name", None)) is not None
             and normalize_interactive_shells([terminal_name])
         ):
+            terminals_map = getattr(agent_spec, "terminals", None) or {}
             return JSONResponse(
                 status_code=400,
                 content={
@@ -592,13 +637,7 @@ def register_resource_routes(
                     }
                 },
             )
-
-        if declared_terminal is not None:
-            from omnigent.tools.builtins.sys_terminal import (
-                _materialize_terminal_spec_for_launch,
-                _synthesize_parent_os_env,
-            )
-
+        elif declared_terminal is not None:
             default_root = resource_registry.compute_default_env_root(session_id, agent_spec)
             env_spec = _materialize_terminal_spec_for_launch(declared_terminal, default_root)
             agent_os_env = _synthesize_parent_os_env(agent_os_env, default_root)

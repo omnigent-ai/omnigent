@@ -30,7 +30,6 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { terminalTabKey, useCreateTerminal } from "@/hooks/useTerminals";
-import { useTerminalFirst } from "./TerminalFirstContext";
 
 interface NewTerminalButtonProps {
   conversationId: string;
@@ -58,13 +57,8 @@ export function NewTerminalButton({
 }: NewTerminalButtonProps) {
   const { data: agent } = useSessionAgent(conversationId);
   const create = useCreateTerminal(conversationId);
-  // Native-wrapper sessions declare the host's installed shells as their
-  // terminals (default `$SHELL` first); SDK agents declare distinct-purpose
-  // terminals with no default. Only the native case gets the split-button
-  // shell picker — see the file header.
-  const isNativeWrapper = useTerminalFirst()?.isNativeWrapper ?? false;
   const declared = agent?.terminals ?? [];
-  // The iff gate, UI side: no declared terminals → no affordance.
+  // Gate on the host's advertised shell inventory (empty when shells are disabled).
   if (declared.length === 0) return null;
 
   const launch = (name: string) => {
@@ -73,7 +67,9 @@ export function NewTerminalButton({
     });
   };
 
-  const isShellPicker = isNativeWrapper && declared.length > 1;
+  // Host shell inventories list the default `$SHELL` first, so multiple shells
+  // always render as a split button (primary opens default, caret picks others).
+  const isShellPicker = declared.length > 1;
 
   // Single declared name: create directly on click. Multiple: the
   // DropdownMenuTrigger wrapper below owns the click instead — except the

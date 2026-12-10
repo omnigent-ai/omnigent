@@ -1835,31 +1835,6 @@ def register_resources_routes(
             and body.get("session_key") == "main"
             and await _caller_owns_session(session_id, request)
         )
-        if not is_native_bootstrap:
-            spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
-            declared = list(spec.terminals or {}) if spec is not None else []
-            if (
-                spec is not None
-                and conv.host_id is not None
-                and host_registry is not None
-                and native_coding_agent_for_agent_name(spec.name) is not None
-            ):
-                reported = host_interactive_shells_for_request(
-                    conv.host_id,
-                    host_registry=host_registry,
-                    runner_router=runner_router or get_server_runner_router(),
-                )
-                if reported:
-                    declared = reported
-            if body.get("terminal") not in declared:
-                raise OmnigentError(
-                    (
-                        f"Terminal {body.get('terminal')!r} is not declared by this "
-                        f"agent. Terminals can only be created for agents whose spec "
-                        f"declares them; this agent declares: {declared or 'none'}."
-                    ),
-                    code=ErrorCode.INVALID_INPUT,
-                )
         timings.mark("authorize")
         # A session whose runner merely went to sleep (host still up, or a
         # resumable managed sandbox) is transparently reconnected here, so
@@ -1879,6 +1854,23 @@ def register_resources_routes(
             runner_router=runner_router or get_server_runner_router(),
         )
         timings.mark("ensure_runner")
+        if not is_native_bootstrap:
+            # Interactive shells are controlled solely by the session's bound host.
+            allowed_shells: list[str] = []
+            if conv.host_id is not None and host_registry is not None:
+                allowed_shells = host_interactive_shells_for_request(
+                    conv.host_id,
+                    host_registry=host_registry,
+                    runner_router=runner_router or get_server_runner_router(),
+                )
+            if body.get("terminal") not in allowed_shells:
+                raise OmnigentError(
+                    (
+                        f"Shell {body.get('terminal')!r} is not available on this host. "
+                        f"Available shells: {allowed_shells or 'none'}."
+                    ),
+                    code=ErrorCode.INVALID_INPUT,
+                )
         path = f"/v1/sessions/{session_id}/resources/terminals"
         router = runner_router or get_server_runner_router()
         if router is not None:

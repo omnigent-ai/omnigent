@@ -182,18 +182,16 @@ async def test_list_builtin_agents_exposes_harness_from_spec(
     assert entry["harness"] == harness
 
 
-async def test_list_builtin_agents_exposes_declared_terminals_from_spec(
+async def test_list_builtin_agents_omits_declared_terminals_from_spec(
     agent_store: SqlAlchemyAgentStore,
     artifact_store: LocalArtifactStore,
     agents_client: httpx.AsyncClient,
 ) -> None:
     """
-    ``GET /v1/agents`` reports each agent's declared ``terminals:`` names.
+    ``GET /v1/agents`` does not expose agent-declared ``terminals:`` names.
 
-    The Web UI gates its "new terminal" affordance on this list — a
-    dropped field hides creation from every agent with terminal
-    access; an invented entry offers creation the server's gate will
-    then reject.
+    Interactive shells are controlled solely by the session's bound host
+    via ``GET /v1/sessions/{id}/agent``, not by agent YAML declarations.
     """
     bundle = build_agent_bundle(
         name="terminal-agent",
@@ -211,9 +209,7 @@ async def test_list_builtin_agents_exposes_declared_terminals_from_spec(
 
     assert resp.status_code == 200, resp.text
     entry = next(a for a in resp.json()["data"] if a["id"] == "5668ffcb1258cd047cfd400e190ed38c")
-    # Both declared names in spec order — proves the spec's terminals
-    # block traversed the load → AgentObject path verbatim.
-    assert entry["terminals"] == ["shell", "py"]
+    assert entry["terminals"] == []
 
 
 async def test_list_builtin_agents_exposes_bundled_skills_from_spec(

@@ -447,14 +447,8 @@ def _to_agent_object(
             harness = loaded.spec.executor.harness_kind
             if description is None:
                 description = loaded.spec.description
-            # Declared terminal names, in spec order — the Web UI
-            # gates its "new terminal" affordance on this list.
-            terminals = (
-                list(terminals_override)
-                if terminals_override is not None
-                and native_coding_agent_for_agent_name(loaded.spec.name) is not None
-                else list(loaded.spec.terminals or {})
-            )
+            # Interactive shells are controlled solely by the session's host.
+            terminals = list(terminals_override) if terminals_override is not None else []
             # Bundled suggestions stay available while the host catalog loads.
             skills = [
                 SkillSummary(name=s.name, description=s.description, display_name=s.display_name)

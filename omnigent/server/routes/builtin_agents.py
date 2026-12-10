@@ -101,9 +101,8 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
         )
         if description is None:
             description = loaded.spec.description
-        # Declared terminal names, in spec order (mirrors the
-        # session-agent endpoint so both report it consistently).
-        terminals = list(loaded.spec.terminals or {})
+        # Interactive shells are host-controlled per session, not agent-declared.
+        terminals = []
         # Bundled suggestions stay available while the host catalog loads.
         skills = [
             SkillSummary(name=s.name, description=s.description, display_name=s.display_name)
