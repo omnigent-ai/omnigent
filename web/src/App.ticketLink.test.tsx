@@ -34,6 +34,7 @@ function LocationProbe() {
 function openLink({
   ref = "T-7",
   factory = true,
+  factoryAvailable = true,
   status = 200,
   projectStatus = 200,
   prefix = "",
@@ -41,6 +42,7 @@ function openLink({
 }: {
   ref?: string;
   factory?: boolean;
+  factoryAvailable?: boolean;
   status?: number;
   projectStatus?: number;
   prefix?: string;
@@ -64,7 +66,13 @@ function openLink({
   clients.push(client);
   render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { factory } }}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          features: { factory },
+          factory_available: factoryAvailable,
+        }}
+      >
         <RoutingProvider value={basenamedRouting(prefix)}>
           <MemoryRouter initialEntries={[`${prefix}/projects/${projectId}/${ref}`]}>
             <SidebarDataProvider identityReady={false}>
@@ -109,12 +117,36 @@ it.each([
   { projectStatus: 403 },
   { projectId: "not-an-id", status: 400 },
   { ref: "not-a-ticket" },
-  { factory: false },
 ])("uses the same not-found page for %j", async (options) => {
   const { projectRequests, client } = openLink(options);
   expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(screen.queryByText("Ticket destination")).not.toBeInTheDocument();
-  if (options.factory === false || options.ref) expect(projectRequests).toHaveLength(0);
+  if (options.ref) expect(projectRequests).toHaveLength(0);
   else expect(projectRequests).toHaveLength(options.projectStatus ? 2 : 1);
+});
+
+// Guards shared-project recipients whose personal flag is off, an easy scope mismatch to miss.
+it.each([
+  { factory: true, factoryAvailable: true },
+  { factory: false, factoryAvailable: true },
+  { factory: true, factoryAvailable: false },
+  { factory: false, factoryAvailable: false },
+])("gates short-link resolution by server availability for %j", async (options) => {
+  const { projectRequests, client } = openLink(options);
+  if (options.factoryAvailable) {
+    expect(await screen.findByText("Ticket destination")).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      `/projects/Current%20name?projectId=${PROJECT}&ticket=${TICKET}`,
+    );
+    expect(projectRequests).toEqual([
+      `/v1/projects/${PROJECT}/tickets/numbers/T-7`,
+      `/v1/projects/${PROJECT}`,
+    ]);
+  } else {
+    expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.queryByText("Ticket destination")).not.toBeInTheDocument();
+    expect(projectRequests).toEqual([]);
+  }
 });

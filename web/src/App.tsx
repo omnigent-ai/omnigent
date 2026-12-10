@@ -315,9 +315,13 @@ function AppRoutes({ basename }: AppProps) {
           <Route
             path={`${prefix}/projects/:projectId/:ticketRef`}
             element={
-              <FeatureGatedPage feature="factory">
+              info === "loading" ? (
+                <PaneLoading />
+              ) : info.factory_available !== true ? (
+                <NotFoundPage />
+              ) : (
                 <TicketLinkPage />
-              </FeatureGatedPage>
+              )
             }
           />
           <Route
