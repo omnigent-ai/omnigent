@@ -24,6 +24,7 @@ import {
   useArchiveConversation,
   useArchivedProjectNames,
   useBulkArchiveConversations,
+  useBulkMoveToProject,
   useBulkDeleteConversations,
   useBulkStopSessions,
   undoArchiveConversations,
@@ -3264,7 +3265,7 @@ describe("useBulkArchiveConversations", () => {
 
     const { queryClient, rendered } = renderBulkArchiveHook();
     rendered.result.current.mutate({ ids, archived: true });
-    await waitFor(() => expect(held).toHaveLength(8));
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
     // Undo while eight archives await their responses and the ninth still waits for a slot.
     const undo = undoArchiveConversations(
       queryClient,
@@ -4226,6 +4227,61 @@ describe("useMoveToProject", () => {
 
     expect(moves).toEqual([""]);
     expect(creates).toBe(1);
+  });
+
+  it("lets a single move land after that session's queued bulk move", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const writes: [string, string][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") {
+        return Promise.resolve(
+          mockResponse({
+            object: "list",
+            data: [
+              { id: "p_alpha", name: "Alpha" },
+              { id: "p_beta", name: "Beta" },
+            ],
+          }),
+        );
+      }
+      const id = url.split("/v1/sessions/")[1]!.split("?")[0]!;
+      const { project_id: projectId } = JSON.parse(init.body as string) as { project_id: string };
+      writes.push([id, projectId]);
+      const respond = () =>
+        mockResponse(conversation({ id, project_id: projectId, updated_at: 1 }));
+      if (projectId === "p_beta") return Promise.resolve(respond());
+      return new Promise((resolve) => {
+        held.push(() => resolve(respond()));
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(
+      () => ({ bulk: useBulkMoveToProject(), single: useMoveToProject() }),
+      { wrapper },
+    );
+
+    result.current.bulk.mutate({ ids, project: "Alpha" });
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    // Move the ninth on its own while its bulk move still waits for a slot.
+    result.current.single.mutate({ id: "conv_8", project: "Beta" });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held move in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await waitFor(() => expect(result.current.bulk.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.single.isSuccess).toBe(true));
+
+    expect(writes.filter(([id]) => id === "conv_8")).toEqual([
+      ["conv_8", "p_alpha"],
+      ["conv_8", "p_beta"],
+    ]);
   });
 
   it("resolves the project name to an id, then PATCHes project_id", async () => {

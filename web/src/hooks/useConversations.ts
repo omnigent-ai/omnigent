@@ -267,23 +267,23 @@ function limitConcurrency(limit: number): <T>(task: () => Promise<T>) => Promise
 // Callers never read usage from these PATCH responses, so skip the spawn-tree usage roll-up.
 const SKIP_USAGE_QUERY = "?include_usage=false";
 
-// Each session's archive and unarchive writes, chained in the order they were asked for.
-const sessionArchiveWrites = new Map<string, Promise<void>>();
+// Each session's archive and filing writes, chained in the order they were asked for.
+const sessionWrites = new Map<string, Promise<void>>();
 
 /**
- * Run `write` after every earlier archive or unarchive write for the same session, even one
- * still waiting in a queue, so an Undo can't overtake the archive it reverses.
+ * Run `write` after every earlier archive or filing write for the same session, even one
+ * still waiting in a queue, so a later click (Undo, a single unarchive or move) lands last.
  */
-function inSessionArchiveOrder<T>(sessionId: string, write: () => Promise<T>): Promise<T> {
-  const previous = sessionArchiveWrites.get(sessionId) ?? Promise.resolve();
+function inSessionWriteOrder<T>(sessionId: string, write: () => Promise<T>): Promise<T> {
+  const previous = sessionWrites.get(sessionId) ?? Promise.resolve();
   const result = previous.then(write);
   const settled = result.then(
     () => undefined,
     () => undefined,
   );
-  sessionArchiveWrites.set(sessionId, settled);
+  sessionWrites.set(sessionId, settled);
   void settled.then(() => {
-    if (sessionArchiveWrites.get(sessionId) === settled) sessionArchiveWrites.delete(sessionId);
+    if (sessionWrites.get(sessionId) === settled) sessionWrites.delete(sessionId);
   });
   return result;
 }
@@ -1437,7 +1437,7 @@ export function useArchiveConversation() {
       id: string;
       archived: boolean;
       deleteWorktree?: boolean;
-    }) => archiveConversation(id, archived, deleteWorktree),
+    }) => inSessionWriteOrder(id, () => archiveConversation(id, archived, deleteWorktree)),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
     onError: (err, { id, archived }, context) => {
       if (archived && context?.marked !== undefined) {
@@ -1797,7 +1797,7 @@ export function useBulkArchiveConversations() {
       const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const results = await Promise.allSettled(
         ids.map((id) =>
-          inSessionArchiveOrder(id, () =>
+          inSessionWriteOrder(id, () =>
             limit(() => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
           ),
         ),
@@ -1921,7 +1921,7 @@ export async function undoArchiveConversations(
   try {
     const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
     const results = await Promise.allSettled(
-      ids.map((id) => inSessionArchiveOrder(id, () => limit(() => archiveConversation(id, false)))),
+      ids.map((id) => inSessionWriteOrder(id, () => limit(() => archiveConversation(id, false)))),
     );
     const failed: string[] = [];
     for (let i = 0; i < results.length; i++) {
@@ -2068,7 +2068,9 @@ export function useBulkMoveToProject() {
     mutationFn: async ({ ids, project }: { ids: string[]; project: string }) => {
       const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const results = await Promise.allSettled(
-        ids.map((id) => limit(() => moveConversationToProject(id, project))),
+        ids.map((id) =>
+          inSessionWriteOrder(id, () => limit(() => moveConversationToProject(id, project))),
+        ),
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
@@ -3206,7 +3208,7 @@ export function useMoveToProject() {
 
   return useMutation({
     mutationFn: ({ id, project }: { id: string; project: string }) =>
-      moveConversationToProject(id, project),
+      inSessionWriteOrder(id, () => moveConversationToProject(id, project)),
     onMutate: async ({ id, project }) => {
       // `""` unfiles (no id needed); a file target must exist in the cached
       // projects list for the overlay to be truthful about the outcome — an
@@ -3512,7 +3514,12 @@ export function useDeleteProject() {
             (member) =>
               !member.family?.representative_id || member.family.representative_id === member.id,
           )
-          .map((member) => [member.id, limit(() => archiveAndUnfileConversation(member.id))]),
+          .map((member) => [
+            member.id,
+            inSessionWriteOrder(member.id, () =>
+              limit(() => archiveAndUnfileConversation(member.id)),
+            ),
+          ]),
       );
       const results = await Promise.allSettled(
         members.map(async (member) => {
@@ -3522,7 +3529,9 @@ export function useDeleteProject() {
           const representative = await unfile;
           return member.id === representativeId
             ? representative
-            : limit(() => archiveConversation(member.id, true));
+            : inSessionWriteOrder(member.id, () =>
+                limit(() => archiveConversation(member.id, true)),
+              );
         }),
       );
       const succeeded: string[] = [];
@@ -3654,15 +3663,17 @@ export function useRenameProject() {
               !member.family?.representative_id || member.family.representative_id === member.id,
           )
           .map(async ({ id: sid }) => {
-            const res = await limit(() =>
-              authenticatedFetch(`/v1/sessions/${encodeURIComponent(sid)}${SKIP_USAGE_QUERY}`, {
-                method: "PATCH",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  project_id: projectId,
-                  labels: { [PROJECT_LABEL_KEY]: "" },
+            const res = await inSessionWriteOrder(sid, () =>
+              limit(() =>
+                authenticatedFetch(`/v1/sessions/${encodeURIComponent(sid)}${SKIP_USAGE_QUERY}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    project_id: projectId,
+                    labels: { [PROJECT_LABEL_KEY]: "" },
+                  }),
                 }),
-              }),
+              ),
             );
             // Surface a failed re-file: a resolved-but-4xx/5xx response would
             // otherwise report success while leaving members behind.
