@@ -36,7 +36,6 @@ import json
 import logging
 import os
 import platform
-import re
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -710,11 +709,10 @@ class ChromeProfileSetup:
         first_profiles = (
             set() if already_set_up else {profile for _url, profile in pages.values() if profile}
         )
-        done = setting.setup_done_pattern
 
         def is_done() -> bool:
-            return done is not None and any(
-                re.fullmatch(done, url) and (not first_profiles or profile not in first_profiles)
+            return any(
+                setting.is_done_page(url) and (not first_profiles or profile not in first_profiles)
                 for url, profile in pages.values()
             )
 

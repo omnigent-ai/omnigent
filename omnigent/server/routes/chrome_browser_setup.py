@@ -1,11 +1,14 @@
 """Routes the Chrome browser tab calls to set up or reset its host's Chrome profile.
 
-Only the session's owner who also owns its host may call them. The server forwards each call to the
-session's host as a ``host.chrome_profile_setup*`` or ``host.chrome_profile_reset``
-frame; the host runs the setup and its runners show progress from the host's
-state file. A host too old to advertise :data:`CAP_CHROME_PROFILE_SETUP_FLOW` gets
-``not_supported`` without a frame, as does a setup with a ``start_url`` on a host
-without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
+Only the session's owner who also owns its host may call them. The server forwards
+each call to the session's host as a ``host.chrome_profile_setup*`` or
+``host.chrome_profile_reset`` frame; the host runs the setup and its runners show
+progress from the host's state file. A host too old to advertise
+:data:`CAP_CHROME_PROFILE_SETUP_FLOW` gets ``not_supported`` without a frame, as does
+a setup with a ``start_url`` on a host without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
+
+Settings reads and saves a host's own profile setup setting through
+``/hosts/{host_id}/chrome_browser/profile_setup``, for the host's owner only.
 """
 
 from __future__ import annotations
@@ -16,19 +19,22 @@ from typing import Any, Final
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.chrome_profile_setup import INVALID_START_PAGE
 from omnigent.host.frames import (
     CAP_CHROME_MANUAL_SIGN_IN,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
     HostChromeProfileSetupCancelFrame,
+    HostChromeProfileSetupConfigFrame,
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupStatusFrame,
 )
 from omnigent.runner.chrome_browser import navigable_url
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup, profile_setup_error
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
@@ -43,6 +49,7 @@ _STATUS_TIMEOUT_S: Final[float] = 15.0
 # Cancel and reset wait for the host to relaunch its Chrome.
 _CANCEL_TIMEOUT_S: Final[float] = 120.0
 _RESET_TIMEOUT_S: Final[float] = 120.0
+_CONFIG_TIMEOUT_S: Final[float] = 15.0
 
 _STATUS_CODES: Final[dict[str, int]] = {
     "started": 200,
@@ -52,6 +59,8 @@ _STATUS_CODES: Final[dict[str, int]] = {
     "busy": 409,
     "unavailable": 409,
     "not_found": 404,
+    "invalid": 422,
+    "set_by_deployment": 409,
     # Setup states, for the status route.
     "running": 200,
     "idle": 200,
@@ -67,6 +76,13 @@ class ChromeBrowserSetupStartRequest(BaseModel):
     setup setting's start page. With it, setup runs even without a setting."""
 
 
+class ChromeBrowserProfileSetupSaveRequest(BaseModel):
+    """Body for saving a host's own profile setup setting."""
+
+    profile_setup: dict[str, Any] | None
+    """The ``ChromeBrowserProfileSetup`` fields, or ``null`` to remove the saved setting."""
+
+
 def _response(status: str, http_status: int | None = None, **fields: Any) -> JSONResponse:
     content = {"status": status, **{key: value for key, value in fields.items() if value}}
     return JSONResponse(status_code=http_status or _STATUS_CODES.get(status, 502), content=content)
@@ -79,6 +95,7 @@ def create_chrome_browser_setup_router(
     host_store: HostStore | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    deployment_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> APIRouter:
     """
     Build the router for Chrome browser profile setup and reset.
@@ -93,9 +110,14 @@ def create_chrome_browser_setup_router(
         server has no hosts.
     :param auth_provider: Authenticates the caller; ``None`` when auth is off.
     :param permission_store: Session grants; ``None`` disables the owner check.
+    :param deployment_profile_setup: The profile setup setting this server sends
+        hosts, which wins over a host's own; ``None`` when it sends none.
     :returns: An :class:`APIRouter` carrying the routes.
     """
     router = APIRouter()
+    deployment = (
+        deployment_profile_setup.to_json_object() if deployment_profile_setup is not None else None
+    )
 
     async def owned_host(request: Request, session_id: str) -> HostConnection | JSONResponse:
         user_id = require_user(request, auth_provider)
@@ -264,5 +286,89 @@ def create_chrome_browser_setup_router(
             action="reset the Chrome browser",
         )
         return _response(str(result.get("status")), error=result.get("error"))
+
+    async def owned_host_by_id(request: Request, host_id: str) -> HostConnection | JSONResponse:
+        user_id = require_user(request, auth_provider)
+        if host_store is None:
+            return _response("not_found", error="This server has no hosts.")
+        host = await asyncio.to_thread(
+            resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
+        )
+        conn = host_registry.get(host_id)
+        if conn is None:
+            absent = host_absent_error(host)
+            if isinstance(absent, WrongReplicaError):
+                raise absent
+            return _response("offline", 409, error="This host isn't connected to this server.")
+        if CAP_CHROME_PROFILE_SETUP_CONFIG not in conn.hello.capabilities:
+            return _response(
+                "not_supported",
+                409,
+                error="This host is too old to save a profile setup setting. Update it.",
+            )
+        return conn
+
+    async def request_profile_setup_config(
+        conn: HostConnection, *, save: bool = False, profile_setup: dict[str, Any] | None = None
+    ) -> JSONResponse:
+        request_id = secrets.token_hex(8)
+        result = await proxy_host_rpc(
+            host_registry=host_registry,
+            host_conn=conn,
+            request_id=request_id,
+            pending=conn.pending_chrome_profile_setup_configs,
+            frame=HostChromeProfileSetupConfigFrame(
+                request_id=request_id, save=save, profile_setup=profile_setup
+            ),
+            timeout_s=_CONFIG_TIMEOUT_S,
+            action=f"{'save' if save else 'read'} the Chrome browser profile setup",
+        )
+        status = str(result.get("status"))
+        if status != "ok":
+            # "failed" here is the host's write failing, not a failed setup.
+            return _response(
+                status, 502 if status == "failed" else None, error=result.get("error")
+            )
+        return JSONResponse(
+            {
+                "status": "ok",
+                "deployment": deployment,
+                "saved": result.get("profile_setup"),
+                "environment": result.get("environment"),
+            }
+        )
+
+    @router.get("/hosts/{host_id}/chrome_browser/profile_setup")
+    async def get_host_chrome_browser_profile_setup(
+        request: Request, host_id: str
+    ) -> JSONResponse:
+        """The host's saved profile setup setting, and the server's, which wins when set."""
+        conn = await owned_host_by_id(request, host_id)
+        if isinstance(conn, JSONResponse):
+            return conn
+        return await request_profile_setup_config(conn)
+
+    @router.put("/hosts/{host_id}/chrome_browser/profile_setup")
+    async def save_host_chrome_browser_profile_setup(
+        request: Request, host_id: str, body: ChromeBrowserProfileSetupSaveRequest
+    ) -> JSONResponse:
+        """Save the host's own profile setup setting, for sessions started afterwards."""
+        conn = await owned_host_by_id(request, host_id)
+        if isinstance(conn, JSONResponse):
+            return conn
+        if deployment is not None:
+            return _response(
+                "set_by_deployment",
+                error="This server sets the profile setup for every host; it can't change here.",
+            )
+        profile_setup = None
+        if body.profile_setup is not None:
+            try:
+                profile_setup = ChromeBrowserProfileSetup.model_validate(
+                    body.profile_setup
+                ).to_json_object()
+            except ValidationError as exc:
+                return _response("invalid", error=profile_setup_error(exc))
+        return await request_profile_setup_config(conn, save=True, profile_setup=profile_setup)
 
     return router

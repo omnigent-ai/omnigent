@@ -5127,6 +5127,9 @@ def create_app(
                 host_store=host_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
+                deployment_profile_setup=(
+                    chrome_browser_profile_setup or configured_profile_setup()
+                ),
             ),
             prefix="/v1",
             tags=["chrome-browser"],

@@ -17,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
     CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
     CAP_LONG_SESSION_MESSAGES,
@@ -500,6 +501,38 @@ async def test_connect_sends_chrome_profile_setup_only_to_capable_hosts(
         assert ChromeBrowserProfileSetup.model_validate(frame.profile_setup) == setting
     else:
         assert await comm.receive_nothing(timeout=0.2)
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expects_prefix"),
+    [
+        ([CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_CONFIG], True),
+        ([CAP_CHROME_PROFILE_SETUP], False),
+    ],
+    ids=["current-host", "host-without-match-modes"],
+)
+async def test_a_prefix_setting_reaches_older_hosts_as_equivalent_regexes(
+    db_uri: str, capabilities: list[str], expects_prefix: bool
+) -> None:
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        needs_setup_patterns=["https://sso.example.com/signin"],
+        needs_setup_match="prefix",
+    )
+    app, registry, _host_store, _conversations = _build_host_api_app(
+        db_uri, chrome_profile_setup=setting
+    )
+    comm = await _connect_host(app, registry, capabilities=capabilities)
+
+    frame = decode_host_frame((await comm.receive_output(timeout=1))["text"])
+    assert isinstance(frame, HostChromeProfileSetupSettingsFrame)
+    if expects_prefix:
+        assert frame.profile_setup == setting.to_json_object()
+    else:
+        assert "needs_setup_match" not in frame.profile_setup
+        assert frame.profile_setup["needs_setup_patterns"] == [
+            r"https://sso\.example\.com/signin.*"
+        ]
 
 
 async def test_hosts_api_surfaces_gateway_inference(
