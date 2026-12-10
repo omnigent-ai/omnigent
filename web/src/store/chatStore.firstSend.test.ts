@@ -1362,38 +1362,64 @@ describe("chatStore — send (first-send ordering)", () => {
 
       const state = useChatStore.getState();
       const message = "Rate limited: not sent. Try again in 2m.";
-      expect(state.queuedMessages).toEqual([]);
+      // Kept in the queue for the user's Retry, with nothing handed to the composer.
+      expect(state.queuedMessages).toEqual([
+        expect.objectContaining({
+          text: "hi",
+          requiresRetry: true,
+          rateLimit: expect.objectContaining({ resendAt: null }),
+        }),
+      ]);
       expect(state.blocks.filter((b) => b.type === "error")).toEqual([
         expect.objectContaining({ level: "info", title: message, message, code: "rate_limited" }),
       ]);
       expect(latestActivityErrorState(state.blocks)).toBeNull();
-      expect(state.failedSendDraft).toMatchObject({ conversationId: "conv_existing", text: "hi" });
+      expect(state.failedSendDraft).toBeFalsy();
       expect(state.status).toBe("idle");
     });
 
-    it("hands a queued message back to the composer once its resends run out", async () => {
+    it("keeps a queued message for the user's Retry once its retries run out", async () => {
+      const stableId = "a".repeat(32);
       idleSession([
         {
           queueId: "q_held",
           text: "hi",
           conversationId: "conv_existing",
           agentId: "agent_xyz",
-          stableId: "a".repeat(32),
+          stableId,
           rateLimit: { retries: RATE_LIMITED_RETRIES_MAX, since: Date.now(), resendAt: null },
         },
       ]);
-      const posts = answerPosts([rateLimited]);
+      const posts = answerPosts([rateLimited, rateLimited]);
 
       useChatStore.getState().maybeFlushQueuedHead();
 
-      await vi.waitFor(() => expect(useChatStore.getState().failedSendDraft).toBeTruthy());
-      const state = useChatStore.getState();
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      let state = useChatStore.getState();
       expect(posts).toHaveLength(1);
-      expect(state.queuedMessages).toEqual([]);
-      expect(state.failedSendDraft).toMatchObject({ text: "hi", recovered: true });
+      expect(state.queuedMessages).toEqual([
+        expect.objectContaining({ text: "hi", stableId, requiresRetry: true }),
+      ]);
+      expect(state.failedSendDraft).toBeFalsy();
       expect(state.blocks.filter((b) => b.type === "error")).toEqual([
         expect.objectContaining({ level: "info", code: "rate_limited" }),
       ]);
+      expect(latestActivityErrorState(state.blocks)).toBeNull();
+
+      // The user's Retry starts a fresh budget: refused again, it waits for another try.
+      useChatStore.getState().steerMessage(state.queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+          retries: 1,
+          resendAt: expect.any(Number),
+        }),
+      );
+      state = useChatStore.getState();
+      expect(state.queuedMessages[0]).toMatchObject({ text: "hi", stableId });
+      expect(state.queuedMessages[0]?.requiresRetry).toBeFalsy();
     });
   });
 

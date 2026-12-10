@@ -6,8 +6,9 @@ it. The chat should hold the message as a pending queued message counting down
 to its resend ("Rate limited, sending in …"), send it again on its own, and get
 the agent's reply with no click, leaving no error card or sidebar error badge.
 When the limit outlasts its resends, the chat gives up calmly: a "Rate limited:
-not sent" notice that promises no wait when the limiter named none, the text
-back in the composer, and still no error badge.
+not sent" notice that promises no wait when the limiter named none, the message
+kept in the queue marked "Rate limited" for the user's Retry, and still no error
+badge.
 
 The test answers the send itself, standing in for the limiter: the server's
 own shape (``Retry-After`` plus a ``rate_limited`` envelope) for the resend, and
@@ -26,6 +27,7 @@ import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
 from tests.e2e_ui.conftest import configure_mock_llm
+from tests.e2e_ui.sessions._sidebar_helpers import sidebar_row
 
 _COMPOSER = 'textarea[aria-label="Message the agent"]'
 _USER_BUBBLE = '[data-testid="message-bubble"][data-role="user"]'
@@ -58,11 +60,6 @@ _GATEWAY_LIMIT = {
 _DESKTOP = pytest.mark.browser_context_args(
     viewport={"width": 1280, "height": 800}, record_video_size={"width": 1280, "height": 800}
 )
-
-
-def _row(page: Page, session_id: str) -> Locator:
-    """Locate the session's sidebar row by its link."""
-    return page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))
 
 
 def _error_badge(row: Locator) -> Locator:
@@ -131,7 +128,7 @@ def _open_chat(page: Page, base_url: str, session_id: str) -> tuple[Locator, Loc
     page.goto(f"{base_url}/c/{session_id}")
     composer = page.locator(_COMPOSER)
     expect(composer).to_be_visible(timeout=_TIMEOUT_MS)
-    row = _row(page, session_id)
+    row = sidebar_row(page, session_id)
     expect(row).to_be_visible(timeout=_TIMEOUT_MS)
     return composer, row
 
@@ -200,7 +197,7 @@ def test_throttled_send_gives_up_calmly_when_the_limit_outlasts_its_resends(
     seeded_session: tuple[str, str],
     mock_llm_server_url: str,
 ) -> None:
-    """Every send refused: a few resends, then a calm notice with the text kept."""
+    """Every send refused: a few resends, then a calm notice and the message kept for Retry."""
     base_url, session_id = seeded_session
     prompt = "throttled-give-up-sentinel summarize the open incidents"
     reply = "throttled-give-up-reply-after-the-limit-lifted"
@@ -245,8 +242,15 @@ def test_throttled_send_gives_up_calmly_when_the_limit_outlasts_its_resends(
     )
     _soft(
         failures,
-        "composer keeps the unsent text",
-        lambda: expect(composer).to_have_value(prompt, timeout=10_000),
+        "the message stays queued, marked rate limited",
+        lambda: expect(page.get_by_test_id("queued-message-rate-limited")).to_have_text(
+            "Rate limited", timeout=10_000
+        ),
+    )
+    _soft(
+        failures,
+        "the queued message offers Retry",
+        lambda: expect(page.get_by_role("button", name="Retry queued message")).to_be_visible(),
     )
     _soft(
         failures,
@@ -255,9 +259,9 @@ def test_throttled_send_gives_up_calmly_when_the_limit_outlasts_its_resends(
     )
     assert not failures, "throttled send:\n" + "\n".join(failures)
 
-    # The limit lifts: the same text goes out from the composer and the agent answers.
+    # The limit lifts: the user's Retry sends the kept message and the agent answers.
     page.unroute(f"**/v1/sessions/{session_id}/events")
-    page.get_by_role("button", name="Send", exact=True).click()
+    page.get_by_role("button", name="Retry queued message").click()
     expect(page.locator(_USER_BUBBLE).filter(has_text=prompt)).to_be_visible(timeout=_TIMEOUT_MS)
     expect(page.locator(_ASSISTANT_BUBBLE).filter(has_text=reply)).to_be_visible(
         timeout=_TIMEOUT_MS

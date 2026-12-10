@@ -236,9 +236,18 @@ function QueuedRow({
           </Badge>
         )}
       </div>
-      {message.requiresRetry && (
-        <span className="shrink-0 text-xs text-destructive">Send failed</span>
-      )}
+      {message.requiresRetry &&
+        (message.rateLimit === undefined ? (
+          <span className="shrink-0 text-xs text-destructive">Send failed</span>
+        ) : (
+          // Ran out of automatic retries under a rate limit: nothing failed, it waits for Retry.
+          <span
+            data-testid="queued-message-rate-limited"
+            className="shrink-0 text-xs text-muted-foreground"
+          >
+            Rate limited
+          </span>
+        ))}
       {message.waitingForHost && !message.requiresRetry && (
         <span className="shrink-0 text-xs text-muted-foreground">Waiting for host</span>
       )}

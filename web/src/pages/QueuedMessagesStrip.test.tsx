@@ -349,6 +349,30 @@ describe("QueuedMessagesStrip", () => {
     expect(onSteer).toHaveBeenCalledWith("q_failed");
   });
 
+  it("marks a message that ran out of rate-limit retries calmly, with an explicit retry", () => {
+    const onSteer = vi.fn();
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_limited", "Keep this message"),
+              requiresRetry: true,
+              rateLimit: { retries: 4, since: 1, resendAt: null },
+            },
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={onSteer}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.getByTestId("queued-message-rate-limited")).toHaveTextContent("Rate limited");
+    expect(screen.queryByText("Send failed")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry queued message" }));
+    expect(onSteer).toHaveBeenCalledWith("q_limited");
+  });
+
   it("gives every row action a 44px mobile tap target with a composer-sized icon", () => {
     render(
       <TooltipProvider>

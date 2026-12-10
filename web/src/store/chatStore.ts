@@ -2995,7 +2995,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           data: { role: "user", content, stable_id: head.stableId },
         });
       })()
-        .catch(() => {
+        .catch((err: unknown) => {
+          // Rate limited: wait and retry on the same terms as a foreground send.
+          if (err instanceof ApiError && err.status === 429) {
+            requeueRateLimited(head, err, head.rateLimit);
+            return;
+          }
           backgroundFlushCooldownUntil.set(
             conversationId,
             Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS,
@@ -3587,7 +3592,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }
       // A 429 refused the POST before the session saw it, so a resend can't duplicate it: the
       // composer's and the queue's sends wait in the queue and go again on their own. Past the
-      // resend budget they fail as usual, back into the composer as the only copy left.
+      // retry budget the message stays queued for the user's Retry, with a calm notice.
       const rateLimitedHere =
         throttled === true &&
         posting &&
@@ -3596,14 +3601,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         holdTarget !== null &&
         !(initialDraft !== undefined && !initialDispatched) &&
         (opts?.onError === undefined || opts?.rateLimitRetries !== undefined);
-      const rateLimitHold =
-        rateLimitedHere && err instanceof ApiError
-          ? rateLimitedRetryAt(err, opts?.rateLimitRetries)
-          : null;
-      if (rateLimitHold !== null && holdTarget !== null) {
-        holdRateLimitedSend(
-          holdTarget,
+      if (rateLimitedHere && holdTarget !== null && err instanceof ApiError) {
+        queueSeq += 1;
+        requeueRateLimited(
           {
+            queueId: `q_${queueSeq}`,
+            conversationId: holdTarget,
             text,
             stableId,
             ...(opts?.command ? { command: opts.command } : {}),
@@ -3612,12 +3615,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
             ...(sentOnScreen ? {} : { offScreen: true }),
           },
-          rateLimitHold,
+          err,
+          opts?.rateLimitRetries,
         );
       }
-      const rateLimitGaveUp = rateLimitedHere && rateLimitHold === null;
-      const callerHandlesError =
-        heldForHost || rateLimitHold !== null || (opts?.onError !== undefined && !rateLimitGaveUp);
+      const callerHandlesError = heldForHost || rateLimitedHere || opts?.onError !== undefined;
       // An external send hears of the failure below, once it's known.
       if (!heldForHost && !rateLimitedHere && !opts?.external) opts?.onError?.(message);
       // Hand the failed message back to the composer so the user can retry it —
@@ -3727,8 +3729,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             serverRefused,
             ...(unsettled ? { unsettled: true } : {}),
             ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
-            // It waited in the queue, so the composer may hold newer input; add it after that.
-            ...(rateLimitGaveUp ? { recovered: true } : {}),
           },
         });
       }
@@ -4872,34 +4872,59 @@ function holdSendForHost(
 }
 
 /**
- * Queue a send the server rate limited (429) ahead of its conversation's other
- * queued messages (after any held the same way, so they keep their order). The
- * queue waits until `next.at`; the release then lets its flush send it again.
- * Editing or removing it meanwhile cancels the resend.
+ * Put a message the server rate limited (429) back at the head of its conversation's
+ * queue, after any refused before it so they keep their order. While its retry budget
+ * lasts, the queue waits until the next try, then its flush sends the message again;
+ * editing or removing it meanwhile cancels that. Past the budget it waits for the
+ * user's Retry, and the conversation shows a calm notice.
  */
-function holdRateLimitedSend(
-  conversationId: string,
-  message: Omit<QueuedMessage, "queueId" | "conversationId">,
-  next: { at: number; retries: number; since: number },
+function requeueRateLimited(
+  message: QueuedMessage,
+  err: ApiError,
+  prior: RateLimitedRetries | undefined,
 ): void {
-  queueSeq += 1;
-  const queueId = `q_${queueSeq}`;
-  const rateLimit = { retries: next.retries, since: next.since, resendAt: next.at };
+  const next = rateLimitedRetryAt(err, prior);
+  const requeued: QueuedMessage =
+    next === null
+      ? {
+          ...message,
+          requiresRetry: true,
+          rateLimit: { retries: prior?.retries ?? 0, since: prior?.since, resendAt: null },
+        }
+      : {
+          ...message,
+          requiresRetry: undefined,
+          rateLimit: { retries: next.retries, since: next.since, resendAt: next.at },
+        };
   setActive((s) => {
     const at = s.queuedMessages.findIndex(
-      (m) => m.conversationId === conversationId && (m.rateLimit?.resendAt ?? null) === null,
+      (m) => m.conversationId === message.conversationId && m.rateLimit === undefined,
     );
     const index = at === -1 ? s.queuedMessages.length : at;
-    const held: QueuedMessage = { ...message, queueId, conversationId, rateLimit };
     return {
-      queuedMessages: [...s.queuedMessages.slice(0, index), held, ...s.queuedMessages.slice(index)],
+      queuedMessages: [
+        ...s.queuedMessages.slice(0, index),
+        requeued,
+        ...s.queuedMessages.slice(index),
+      ],
     };
   });
+  if (next === null) {
+    const { message: notice, code } = describeSendFailure(err);
+    setterFor(message.conversationId)((s) => ({
+      blocks: [
+        ...s.blocks,
+        { ...makeClientErrorBlock(notice, code), level: "info", title: notice },
+      ],
+    }));
+    return;
+  }
   setTimeout(
     () =>
       setActive((s) => {
-        const held = s.queuedMessages.find((m) => m.queueId === queueId);
-        if (held?.rateLimit === undefined) return {};
+        const held = s.queuedMessages.find((m) => m.queueId === message.queueId);
+        // Edited or removed since, or held again for a later try: nothing to release.
+        if (held?.rateLimit?.resendAt !== next.at) return {};
         const released = { ...held, rateLimit: { ...held.rateLimit, resendAt: null } };
         return { queuedMessages: s.queuedMessages.map((m) => (m === held ? released : m)) };
       }),
@@ -4917,7 +4942,10 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
-    rateLimitRetries: message.rateLimit ?? { retries: 0 },
+    // A manual Retry, after the budget ran out, starts a fresh one.
+    rateLimitRetries: message.requiresRetry
+      ? { retries: 0 }
+      : (message.rateLimit ?? { retries: 0 }),
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};

@@ -5,6 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
+import { RATE_LIMITED_RETRIES_MAX } from "@/lib/rateLimitedRetry";
 
 import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -15004,6 +15005,57 @@ describe("chatStore — background cross-session flush", () => {
     await tick();
     expect(posts).toBe(1);
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["flaky"]);
+  });
+
+  it("holds a rate-limited background send on the bounded retry policy, not the cooldown", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [{ queueId: "q_1", text: "throttled", conversationId: "conv_bg" }],
+    });
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+        retries: 1,
+        resendAt: expect.any(Number),
+      }),
+    );
+    expect(posts).toBe(1);
+    // Held: the next triggers send nothing before the wait is over.
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(posts).toBe(1);
+
+    // Out of retries, it waits for the user's Retry instead of retrying forever.
+    useChatStore.setState((s) => ({
+      queuedMessages: s.queuedMessages.map((m) => ({
+        ...m,
+        rateLimit: { retries: RATE_LIMITED_RETRIES_MAX, since: Date.now(), resendAt: null },
+      })),
+    }));
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+    );
+    expect(posts).toBe(2);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(posts).toBe(2);
   });
 
   it("re-queues a failed head ahead of its own successors (FIFO preserved)", async () => {
