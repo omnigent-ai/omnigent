@@ -5197,9 +5197,10 @@ function ComposerImpl(
           ref: bindTailTextarea,
           value: replyDocument ?? draft.text,
           replyQuotes: true,
-          // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
+          // Files stop the command tint, as in the textarea mirror. The CodeMirror document holds a
+          // reply's quote cards too, so it paints pills around them; the textarea's quote inputs don't.
           commandToken: highlight.input.commandToken,
-          mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
+          mentionTokens: draft.quotes.length === 0 || replyDocument !== null ? mentionTokens : [],
           onChange: (e) => handleTextChange(null, e),
           onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
           onFocus: (e) => {
