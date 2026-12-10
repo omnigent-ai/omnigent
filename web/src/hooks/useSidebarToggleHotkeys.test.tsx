@@ -7,6 +7,8 @@
 import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { COMPOSER_INPUT_ATTRIBUTE } from "@/components/composer/engine/composerInput";
+
 import { useSidebarToggleHotkeys } from "./useSidebarToggleHotkeys";
 
 /** Dispatch a keydown that reaches window from body (default: Ctrl+Alt+[). */
@@ -250,7 +252,7 @@ describe("useSidebarToggleHotkeys in the desktop app", () => {
     const { onToggleLeft, onToggleRight } = setupNative(true);
     const composer = document.createElement("div");
     composer.setAttribute("contenteditable", "true");
-    composer.setAttribute("data-composer-input", "");
+    composer.setAttribute(COMPOSER_INPUT_ATTRIBUTE, "");
     composer.tabIndex = 0;
     document.body.append(composer);
     composer.focus();
