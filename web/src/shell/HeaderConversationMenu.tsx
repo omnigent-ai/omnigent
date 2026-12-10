@@ -51,7 +51,7 @@ import {
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
-import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
+import { useFactorySessionProjectFixed } from "@/projectHome/useFactorySessionRole";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { exportSessionTranscript } from "@/lib/sessionsApi";
@@ -136,6 +136,7 @@ export function HeaderConversationMenu({
   viewItems = null,
   workspaceItems = null,
 }: HeaderConversationMenuProps) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const navigate = useNavigate();
   const info = useServerInfo();
   const queryClient = useQueryClient();
@@ -149,7 +150,7 @@ export function HeaderConversationMenu({
   // Pin writes don't overlap, so Pin/Unpin is disabled while one is saving.
   const pinSaving = useIsMutating({ mutationKey: PIN_WRITE_MUTATION_KEY }) > 0;
   const moveToProject = useMoveToProject();
-  const canMoveProject = !projectReadOnly && !isFactoryRoleSession(conversation);
+  const canMoveProject = !projectReadOnly && !hasFixedFactoryProject(conversation);
   const archive = useArchiveConversation();
   const archivePrompt = useArchivePrompt();
   const deleteConversation = useStopAndDeleteConversation();

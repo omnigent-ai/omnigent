@@ -28,7 +28,7 @@ export interface SessionCommandFacts {
   pinned: boolean;
   /** A family member shown under its leader, which pins and files with the family. */
   indentedSibling: boolean;
-  /** A Factory role session keeps the project assigned to its role. */
+  /** The operated row is a canonical role and Factory is currently available. */
   factoryRole: boolean;
   /** No pin slot is left, so pinning another session needs an unpin first. */
   atPinCapacity: boolean;

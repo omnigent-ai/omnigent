@@ -385,6 +385,7 @@ vi.mock("./TerminalsPanel", () => ({
 
 import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
 import { factoryKeys } from "@/lib/factoryApi";
+import { projectByIdKey } from "@/lib/projectsApi";
 import {
   useCreateTerminal,
   useTerminals,
@@ -1025,7 +1026,7 @@ describe("AppShell header", () => {
   });
 
   it.each([1, 3, 4])(
-    "shows the current Factory name for an off-window Lead (access=%s)",
+    "renders authorized Factory data and cache updates for an off-window Lead (access=%s)",
     async (permissionLevel) => {
       const projectId = "0123456789abcdef0123456789abcdef";
       let projectName = "Example Factory";
@@ -1087,7 +1088,7 @@ describe("AppShell header", () => {
             data: [{ id: "orchestrator", name: "Lead" }],
           });
           if (permissionLevel === 1)
-            client.setQueryData(["projects", "by-id", projectId], {
+            client.setQueryData(projectByIdKey(projectId), {
               id: projectId,
               name: projectName,
               config: {},
@@ -1109,7 +1110,7 @@ describe("AppShell header", () => {
       projectName = "Renamed Factory";
       if (permissionLevel !== 4)
         await act(() =>
-          shell.queryClient.setQueryData(["projects", "by-id", projectId], {
+          shell.queryClient.setQueryData(projectByIdKey(projectId), {
             id: projectId,
             name: projectName,
             config: {},
@@ -1129,7 +1130,7 @@ describe("AppShell header", () => {
           vi.stubGlobal("fetch", originalFetch);
         });
         await act(() =>
-          shell.queryClient.invalidateQueries({ queryKey: ["projects", "by-id", projectId] }),
+          shell.queryClient.invalidateQueries({ queryKey: projectByIdKey(projectId) }),
         );
         await waitFor(() =>
           expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
@@ -1200,11 +1201,9 @@ describe("AppShell header", () => {
         .pathname;
       if (!path.startsWith(`/v1/projects/${projectId}`)) return originalFetch(input, init);
       requests.push(path);
-      const resource = path.endsWith("/factory")
-        ? "factory"
-        : path.endsWith("/identities")
-          ? "identities"
-          : "project";
+      let resource = "project";
+      if (path.endsWith("/factory")) resource = "factory";
+      if (path.endsWith("/identities")) resource = "identities";
       if (resource === deniedResource)
         return Promise.resolve(
           Response.json({ error: { message: "Private Factory" } }, { status }),
@@ -1224,12 +1223,12 @@ describe("AppShell header", () => {
       serverInfo({ factory_available: deniedResource !== "off" }),
     );
     if (!["off", "ordinary", "unfiled", "moved"].includes(deniedResource)) {
-      const key =
-        deniedResource === "factory"
-          ? factoryKeys.settings(projectId)
-          : deniedResource === "identities"
-            ? factoryKeys.identities(projectId)
-            : ["projects", "by-id", projectId];
+      const resourceKeys = {
+        factory: factoryKeys.settings(projectId),
+        identities: factoryKeys.identities(projectId),
+        project: projectByIdKey(projectId),
+      };
+      const key = resourceKeys[deniedResource as keyof typeof resourceKeys];
       await waitFor(() => expect(shell.queryClient.getQueryState(key)?.status).toBe("error"));
     } else expect(requests).toHaveLength(0);
     expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent("Lead");

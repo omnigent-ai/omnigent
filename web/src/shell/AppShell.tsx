@@ -37,8 +37,7 @@ import {
   useState,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { getProject } from "@/lib/projectsApi";
-import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
@@ -191,7 +190,10 @@ import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
 import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
-import { useFactorySessionRole } from "@/projectHome/useFactorySessionRole";
+import {
+  useFactorySessionRole,
+  useFactorySessionProjectFixed,
+} from "@/projectHome/useFactorySessionRole";
 import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 import { apiRoleId } from "@/projectHome/factoryTicketLabels";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
@@ -421,6 +423,7 @@ function sessionActionGates({
 }
 
 function useHeaderConversation(conversationId: string | undefined, conversationsLoading: boolean) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const serverConversationId = isTempConvId(conversationId) ? undefined : conversationId;
   // By-id reads, so other sessions' row updates skip the shell.
   const activeConv = useLoadedConversation(serverConversationId) ?? null;
@@ -471,18 +474,17 @@ function useHeaderConversation(conversationId: string | undefined, conversations
   const headerProjectSummary =
     headerProjectId != null ? projectSummaries?.find((p) => p.id === headerProjectId) : undefined;
   const sharedProject = useQuery({
-    queryKey: ["projects", "by-id", leadProjectId],
+    queryKey: projectByIdKey(leadProjectId),
     queryFn: () => getProject(leadProjectId!),
     enabled: !!leadProjectId && !headerProjectSummary,
     staleTime: 30_000,
     retry: false,
   });
-  const factoryProject = leadProjectId
-    ? (headerProjectSummary ??
-      (!sharedProject.error && sharedProject.data?.id === leadProjectId
-        ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
-        : undefined))
-    : undefined;
+  const sharedFactoryProject =
+    !sharedProject.error && sharedProject.data != null && sharedProject.data.id === leadProjectId
+      ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
+      : undefined;
+  const factoryProject = leadProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
   const headerProjectName =
     factoryProject?.name ??
     headerProjectSummary?.name ??
@@ -567,7 +569,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
     showProjectName: factoryProject != null,
-    projectReadOnly: isFactoryRoleSession(activeSession) || isFactoryRoleSession(activeConv),
+    projectReadOnly: hasFixedFactoryProject(activeSession) || hasFixedFactoryProject(activeConv),
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
     canShare,

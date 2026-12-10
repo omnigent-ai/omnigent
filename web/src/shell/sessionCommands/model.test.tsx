@@ -244,6 +244,7 @@ function rowMenu(facts: SessionCommandFacts) {
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
+          factory_available: true,
           session_mute: facts.server.sessionMute,
           sibling_sessions: facts.server.siblingSessions,
         }}

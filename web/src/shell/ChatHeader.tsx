@@ -201,7 +201,7 @@ interface ChatHeaderProps {
   projectIcon?: string | null;
   /** Show the authorized Factory name before its Lead's session title. */
   showProjectName?: boolean;
-  /** Factory role sessions keep their project assignment. */
+  /** Hide project controls for the currently gated role row. */
   projectReadOnly?: boolean;
   /**
    * Route the title links to (the parent session, when inside a sub-agent),

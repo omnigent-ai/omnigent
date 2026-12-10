@@ -35,8 +35,10 @@ import {
 } from "@/lib/projectFolderPaginationPreferences";
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
-import { useFactorySessionRole } from "@/projectHome/useFactorySessionRole";
-import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
+import {
+  useFactorySessionRole,
+  useFactorySessionProjectFixed,
+} from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -6059,6 +6061,7 @@ export function ConversationMenuItems({
   /** The neighbours Move up/down swap with in the Custom order. */
   reorder?: { previousId?: string; nextId?: string };
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const info = useServerInfo();
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
@@ -6073,8 +6076,8 @@ export function ConversationMenuItems({
     !!nestMoves &&
     !isArchived &&
     !conversation.parent_session_id &&
-    !isFactoryRoleSession(conversation);
-  const canMoveProject = !isIndentedSibling(conversation) && !isFactoryRoleSession(conversation);
+    !hasFixedFactoryProject(conversation);
+  const canMoveProject = !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation);
   const moveSession = useContext(SessionReorderContext);
   const grids = useGridSessions();
   const gridLayout = grids?.enabled
@@ -7077,6 +7080,7 @@ function ConversationRowImpl({
   nextId?: string;
   reorderIndex?: number;
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   let pinTooltip = isPinned ? "Unpin" : "Pin";
@@ -7349,7 +7353,7 @@ function ConversationRowImpl({
     isOwner &&
     !isArchived &&
     !conversation.parent_session_id &&
-    !isFactoryRoleSession(conversation);
+    !hasFixedFactoryProject(conversation);
   const { setNodeRef: setNestNodeRef, isOver: isNestTarget } = useDroppable({
     id: `nest:${conversation.id}`,
     data: { type: "session-nest", destination: conversation },
@@ -7373,7 +7377,7 @@ function ConversationRowImpl({
       project: currentProject,
       isPinned,
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),
-      canMoveProject: !isIndentedSibling(conversation) && !isFactoryRoleSession(conversation),
+      canMoveProject: !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation),
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
@@ -9120,6 +9124,7 @@ function BulkActionBar({
   onExit: () => void;
   onProjectAssigned?: (projectName: string) => void;
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const quickPick = useQuickPickPaletteEnabled();
@@ -9230,7 +9235,7 @@ function BulkActionBar({
     ownedSelected.length > 0 &&
     ownedSelected.every(
       (row) =>
-        !isFactoryRoleSession(row) &&
+        !hasFixedFactoryProject(row) &&
         (!isIndentedSibling(row) ||
           ownedSelected.some((other) => other.id === row.family?.representative_id)),
     );

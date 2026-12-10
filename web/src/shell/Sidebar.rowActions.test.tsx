@@ -1541,7 +1541,10 @@ describe("two-step move menu", () => {
     (mobile) => {
       mocks.isMobile = mobile;
       mockConversations([{ ...CONV, labels: { "omnigent.project_identity_id": "reviewer-role" } }]);
-      renderSidebar(undefined, serverInfo({ sibling_sessions: true, session_nest_moves: true }));
+      renderSidebar(
+        undefined,
+        serverInfo({ factory_available: true, sibling_sessions: true, session_nest_moves: true }),
+      );
       fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
       expect(screen.queryByTestId("move-to-project")).not.toBeInTheDocument();
       expect(screen.getByTestId("rename-conversation")).toBeInTheDocument();

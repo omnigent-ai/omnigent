@@ -451,7 +451,13 @@ the header menu), and each place is a separate entry point.
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
-  [session orchestration](session-orchestration.md)).
+  [session orchestration](session-orchestration.md)). With live Factory availability,
+  canonical Factory role rows show their project as information and hide direct
+  project/nest reassignment in the header, sidebar, drag actions, bulk filing and
+  session palette. Rename, pin and reorder remain available. Factory off restores
+  the normal actions. This is a UI convenience: an ordinary nest representative
+  can still file its whole family, including a hidden role member; API and CLI
+  filing rules are unchanged.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
   sandbox provider (behind the `project_repository_creation` release feature, on by
   default; append `-project_repository_creation` to keep the folder-only dialog).
@@ -1015,7 +1021,12 @@ caller, the session is deleted alone and its automation pauses at its next run.
 Nests also offers **Remove from nest**. Drag onto a nest row's center to join;
 drop a nested session into the session list above or below a nest to remove it.
 Other rows retain pin/custom ordering. Removal targets appear over the sidebar
-footer, keeping session rows in place and available as drop targets.
+footer, keeping session rows in place and available as drop targets. While Factory
+is available, canonical role rows offer no project/nest reassignment or nest drop
+target, and selecting a role row disables bulk filing. Their project display has
+no picker; rename and pin/custom ordering still work. Factory off uses the normal
+controls. This does not enforce family-wide restrictions on ordinary representative
+rows or change server/API authority.
 
 **Mute a session:** in the sidebar row menu (three-dot or right-click) or the
 project Kanban card menu, choose Mute. In the sidebar, the title dims;

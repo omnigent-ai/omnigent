@@ -211,9 +211,14 @@ it("joins at a nest's center and detaches into the session list", async () => {
   expect(mocks.moveNest).toHaveBeenLastCalledWith({ id: "conv_member", destination: null });
 }, 15_000);
 
-it.each([false, true])(
-  "detaches ordinary project nests but keeps Factory roles filed (role=%s)",
-  async (factoryRole) => {
+it.each([
+  { factoryRole: false, factoryAvailable: true },
+  { factoryRole: true, factoryAvailable: true },
+  { factoryRole: true, factoryAvailable: false },
+])(
+  "gates project-nest filing on Factory availability: %j",
+  async ({ factoryRole, factoryAvailable }) => {
+    const projectFixed = factoryRole && factoryAvailable;
     const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
     stubNestDropZoneRects();
     mocks.projects = [{ id: "project", name: "Demo" }];
@@ -227,7 +232,12 @@ it.each([false, true])(
     ];
     vi.mocked(useConversations).mockReturnValue(conversationPage([]));
     renderSidebar({
-      info: { ...FALLBACK_SERVER_INFO, sibling_sessions: true, session_nest_moves: true },
+      info: {
+        ...FALLBACK_SERVER_INFO,
+        factory_available: factoryAvailable,
+        sibling_sessions: true,
+        session_nest_moves: true,
+      },
     });
     fireEvent.click(screen.getByRole("button", { name: "Demo" }));
     await waitFor(() =>
@@ -237,7 +247,7 @@ it.each([false, true])(
     const headStart = rowCenter("conv_d");
     fireEvent.mouseDown(head, { button: 0, ...headStart });
     fireEvent.mouseMove(document, { clientX: headStart.clientX, clientY: headStart.clientY - 10 });
-    if (factoryRole) {
+    if (projectFixed) {
       expect(screen.queryByTestId("detach-nest-target")).not.toBeInTheDocument();
       expect(screen.queryByTestId("sidebar-ungroup-drop-zone")).not.toBeInTheDocument();
     } else {
@@ -250,7 +260,7 @@ it.each([false, true])(
     await act(async () => {
       fireEvent.mouseUp(document, { clientX: 150, clientY: 515 });
     });
-    if (factoryRole) expect(mocks.moveProject).not.toHaveBeenCalled();
+    if (projectFixed) expect(mocks.moveProject).not.toHaveBeenCalled();
     else expect(mocks.moveProject).toHaveBeenLastCalledWith({ id: "conv_d", project: "" });
   },
   15_000,
@@ -271,7 +281,7 @@ describe("dropping an unpinned session onto a pinned row", () => {
       mocks.pinned[1].family = family;
       mocks.pinned.push(conv("conv_peer", { family }));
       mocks.pinFn.mockResolvedValue({});
-      renderSidebar();
+      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: true } });
 
       await dropOnto("conv_c", "conv_b");
 
