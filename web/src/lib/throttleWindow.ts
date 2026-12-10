@@ -23,6 +23,8 @@ let lastWindowMs = 0;
 let refusals = 0;
 // Every 429 since the last success; a scattered 429 among successes isn't a limit.
 let refusalsInARow = 0;
+// Every 429 the page has seen, so a caller can tell whether its request was one.
+let refusalCount = 0;
 let pageRateLimited = false;
 const rateLimitListeners = new Set<(rateLimited: boolean) => void>();
 
@@ -85,6 +87,7 @@ export function noteRateLimited(retryAfterMs: number | null): void {
     limitedUntil = now + windowMs;
     lastWindowMs = windowMs;
   }
+  refusalCount += 1;
   refusalsInARow += 1;
   if (refusalsInARow >= RATE_LIMITED_AFTER_REFUSALS) setPageRateLimited(true);
 }
@@ -104,6 +107,11 @@ function setPageRateLimited(rateLimited: boolean): void {
   if (pageRateLimited === rateLimited) return;
   pageRateLimited = rateLimited;
   for (const listener of rateLimitListeners) listener(rateLimited);
+}
+
+/** How many 429s the page has seen; it grows by one for each. */
+export function rateLimitRefusalCount(): number {
+  return refusalCount;
 }
 
 /** Whether the page's requests keep being refused with 429. */

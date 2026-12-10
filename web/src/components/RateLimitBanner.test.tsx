@@ -9,12 +9,14 @@ import {
   noteRateLimited,
   resetRateLimitWindowForTests,
 } from "@/lib/throttleWindow";
+import { ApiError } from "@/lib/sessionsApi";
 import { retryRateLimitedConversationLoads } from "@/store/chatStore";
 import { RateLimitBanner } from "./RateLimitBanner";
 
 vi.mock("@/store/chatStore", () => ({ retryRateLimitedConversationLoads: vi.fn() }));
 
 let reads = 0;
+let otherReads = 0;
 // While true, every read is refused, as by a server still enforcing its limit.
 let serverRefuses = false;
 
@@ -23,6 +25,8 @@ function FailedRead({ name = "rate-limited-read" }: { name?: string }) {
     queryKey: [name],
     queryFn: () => {
       reads += 1;
+      // A refusal passes through the page's response observer before the read fails.
+      if (serverRefuses) noteRateLimited(5_000);
       return reads === 1 || serverRefuses
         ? Promise.reject(new Error("429 Too Many Requests"))
         : Promise.resolve(1);
@@ -36,6 +40,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   resetRateLimitWindowForTests();
   reads = 0;
+  otherReads = 0;
   serverRefuses = false;
 });
 
@@ -129,4 +134,44 @@ it("reads again only one failed read when a stray success lands while the server
   expect(screen.queryByRole("status")).toBeNull();
   expect(reads).toBe(3);
   expect(retryRateLimitedConversationLoads).not.toHaveBeenCalled();
+});
+
+function AlwaysFailingRead({ name, error }: { name: string; error: Error }) {
+  useQuery({
+    queryKey: [name],
+    queryFn: () => {
+      otherReads += 1;
+      return Promise.reject(error);
+    },
+    retry: false,
+  });
+  return null;
+}
+
+it("doesn't let an unrelated failure hold back the rest of the recovery", async () => {
+  const client = new QueryClient();
+  render(
+    <QueryClientProvider client={client}>
+      {/* A read that will never succeed and that a retry can't fix: not re-read. */}
+      <AlwaysFailingRead name="gone" error={new ApiError("Not found", 404, null)} />
+      {/* A read that fails again for its own reasons, not a 429: re-read, then passed over. */}
+      <AlwaysFailingRead name="broken" error={new Error("socket hang up")} />
+      <FailedRead />
+      <RateLimitBanner />
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await vi.runOnlyPendingTimersAsync();
+  });
+  expect(otherReads).toBe(2);
+  refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
+
+  await act(async () => {
+    vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
+    noteAnswered();
+    await vi.runOnlyPendingTimersAsync();
+  });
+  expect(otherReads).toBe(3);
+  expect(reads).toBe(2);
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
 });

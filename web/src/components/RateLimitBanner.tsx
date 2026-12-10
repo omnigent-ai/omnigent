@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Spinner } from "@/components/ui/spinner";
 import { retryRateLimitedConversationLoads } from "@/store/chatStore";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import {
   isPageRateLimited,
+  rateLimitRefusalCount,
   rateLimitRemainingMs,
   subscribePageRateLimit,
 } from "@/lib/throttleWindow";
@@ -12,15 +14,20 @@ export const RATE_LIMIT_MESSAGE = "Too many requests right now.";
 
 /**
  * Read again, one at a time, what gave up during the limit, then reload rate-limited
- * conversations. It stops at the first read that fails again: one request that got
- * through doesn't mean the limit has lifted, and this way it costs one more at most.
- * Reads still retrying keep their own paced schedule.
+ * conversations. Only reads still on screen whose failure a retry can fix are re-read.
+ * It stops when one is refused with 429 again: one request that got through doesn't
+ * mean the limit has lifted, and this way it costs one more at most. Any other failure
+ * is that read's own and doesn't hold back the rest. Reads still retrying keep their
+ * own paced schedule.
  */
 async function refreshWhatFailed(queryClient: QueryClient): Promise<void> {
-  const failed = queryClient
-    .getQueryCache()
-    .findAll({ predicate: (query) => query.state.status === "error" });
+  const failed = queryClient.getQueryCache().findAll({
+    type: "active",
+    predicate: (query) =>
+      query.state.status === "error" && isRetryableRequestError(query.state.error),
+  });
   for (const query of failed) {
+    const refusalsBefore = rateLimitRefusalCount();
     try {
       // Sequential by design: stop at the first read the server refuses again.
       // eslint-disable-next-line no-await-in-loop
@@ -31,7 +38,7 @@ async function refreshWhatFailed(queryClient: QueryClient): Promise<void> {
         staleTime: 0,
       });
     } catch {
-      return;
+      if (rateLimitRefusalCount() > refusalsBefore) return;
     }
   }
   retryRateLimitedConversationLoads();
