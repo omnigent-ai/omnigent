@@ -55,6 +55,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
+from omnigent.factory.board_scan import BoardScan
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -300,6 +301,14 @@ class FactoryNotifications:
         self._election_at = 0.0
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
+        self._board_scan = BoardScan(
+            runtime,
+            owner_scope,
+            batch_writes_enabled,
+            clock=clock,
+            monotonic=monotonic,
+            enabled=lambda: self._enabled(),
+        )
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
         self._next_lane = 0
@@ -359,6 +368,8 @@ class FactoryNotifications:
                 if timed and await asyncio.to_thread(self._elect_scanner):
                     await self._run_owned_pass()
                 else:
+                    if timed and not await asyncio.to_thread(self._elect_scanner):
+                        await self._board_scan.maybe_scan(leased=True)
                     await self.run_pass()
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = (
@@ -430,6 +441,8 @@ class FactoryNotifications:
             return False
         if not await asyncio.to_thread(self._take_lease):
             return False
+        if not self._legacy_polling:
+            await self._board_scan.maybe_scan(leased=False)
         return await self.run_pass(leased=True)
 
     async def run_pass(self, *, leased: bool = False) -> bool:
