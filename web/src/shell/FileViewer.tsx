@@ -963,6 +963,13 @@ function FileViewerBody({
   // input) when the widget is already open and `searchOpen` can't change.
   const [searchFocusNonce, setSearchFocusNonce] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const findFromMenuRef = useRef(false);
+  const closeFindMenu = (event: Event) => {
+    if (!findFromMenuRef.current) return;
+    findFromMenuRef.current = false;
+    event.preventDefault();
+    searchInputRef.current?.focus();
+  };
   const openSearch = useCallback(() => {
     setSearchOpen((prev) => {
       if (prev) return false;
@@ -1737,7 +1744,10 @@ function FileViewerBody({
       label: "Find in file",
       icon: <SearchIcon className="size-4" />,
       active: false,
-      onSelect: openSearch,
+      onSelect: () => {
+        findFromMenuRef.current = !searchOpen;
+        openSearch();
+      },
       // Cmd+F only opens find on the Monaco and code surfaces (see isMonacoFindSurface).
       shortcut: isMonacoFindSurface ? [MOD_KEY, "F"] : undefined,
     },
@@ -1939,7 +1949,11 @@ function FileViewerBody({
                   <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
                 </Tooltip>
               </TooltipProvider>
-              <DropdownMenuContent align="end" className="w-auto min-w-40">
+              <DropdownMenuContent
+                align="end"
+                className="w-auto min-w-40"
+                onCloseAutoFocus={closeFindMenu}
+              >
                 {action.menu.map((item) =>
                   item.link || item.disabledReason ? (
                     renderLinkOrDisabledMenuItem(item)
@@ -2148,7 +2162,11 @@ function FileViewerBody({
                     <MoreHorizontalIcon className="size-4" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-auto min-w-40">
+                <DropdownMenuContent
+                  align="end"
+                  className="w-auto min-w-40"
+                  onCloseAutoFocus={closeFindMenu}
+                >
                   {toolbarActions.map((action) =>
                     action.options ? (
                       // Keep view-mode choices grouped in a submenu.

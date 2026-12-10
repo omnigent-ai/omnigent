@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { useState } from "react";
 import { useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { factoryKeys } from "@/lib/factoryApi";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
@@ -578,6 +579,26 @@ describe("Factory files", () => {
     expect(screen.getByText("2 / 2")).toBeVisible();
     fireEvent.keyDown(search, { key: "Escape" });
     await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
+  });
+
+  // Closing a menu must not return focus to its trigger while Find is accepting input.
+  it("keeps Find focused after the File actions menu closes", async () => {
+    vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect());
+    const state = await serve();
+    state.content = "# Search guide\n\nFind the needle here.";
+    mount();
+    await mode("Preview");
+    await screen.findByRole("heading", { name: "Search guide" }, { timeout: 2500 });
+    fireEvent.pointerDown(button("File actions"), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Find in file/i }));
+    const search = await screen.findByPlaceholderText("Find…");
+    await waitFor(() =>
+      expect(screen.queryByRole("menuitem", { name: /Find in file/i })).toBeNull(),
+    );
+    await userEvent.keyboard("needle");
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("needle");
+    await screen.findByText("1 / 1");
   });
 
   it("routes same-project links in Markdown Preview before the session-file fallback", async () => {
