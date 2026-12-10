@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -216,26 +215,18 @@ def test_large_page_reads_in_bounded_statements(
     assert limits and max(limits) <= 200
 
 
-class _RewritingStore(SqlAlchemyConversationStore):
-    """Overrides ``list_items`` to rewrite items, as a deployment's subclass may."""
-
-    def __init__(
-        self, db_uri: str, rewrite: Callable[[ConversationItem], ConversationItem]
-    ) -> None:
-        super().__init__(db_uri)
-        self._rewrite = rewrite
+class _OverridingStore(SqlAlchemyConversationStore):
+    """Overrides ``list_items``, as a deployment's subclass may (ids, item rewrites)."""
 
     def list_items(
         self, conversation_id: str, *args: Any, **kwargs: Any
     ) -> PagedList[ConversationItem]:
-        page = super().list_items(conversation_id, *args, **kwargs)
-        page.data = [self._rewrite(item) for item in page.data]
-        return page
+        return super().list_items(conversation_id, *args, **kwargs)
 
 
 def test_declines_when_a_subclass_overrides_list_items(db_uri: str) -> None:
     """A wrapping subclass gets ``None``, so callers read through its ``list_items``."""
-    store = _RewritingStore(db_uri, lambda item: item)
+    store = _OverridingStore(db_uri)
     conversation = store.create_conversation()
     store.append(conversation.id, _transcript(2))
     assert store.list_item_api_dicts(conversation.id) is None
