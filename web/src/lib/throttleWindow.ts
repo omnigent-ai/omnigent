@@ -90,6 +90,17 @@ export function noteRateLimited(retryAfterMs: number | null): void {
   refusalCount += 1;
   refusalsInARow += 1;
   if (refusalsInARow >= RATE_LIMITED_AFTER_REFUSALS) setPageRateLimited(true);
+  for (const listener of windowListeners) listener();
+}
+
+const windowListeners = new Set<() => void>();
+
+/** Call *listener* on each 429, after it opened or lengthened the page's wait. */
+export function subscribeRateLimitRefusals(listener: () => void): () => void {
+  windowListeners.add(listener);
+  return () => {
+    windowListeners.delete(listener);
+  };
 }
 
 /**

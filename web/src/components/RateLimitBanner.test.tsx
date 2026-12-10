@@ -85,7 +85,7 @@ it("clears once a request gets through and refreshes only what failed", async ()
     </QueryClientProvider>,
   );
   await act(async () => {
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(client.getQueryState(["rate-limited-read"])?.status).toBe("error");
   refuse(RATE_LIMITED_AFTER_REFUSALS, null);
@@ -94,7 +94,7 @@ it("clears once a request gets through and refreshes only what failed", async ()
   await act(async () => {
     vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
     noteAnswered();
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(screen.queryByRole("status")).toBeNull();
   expect(reads).toBe(2);
@@ -104,7 +104,7 @@ it("clears once a request gets through and refreshes only what failed", async ()
   // A later success with no limit in between refreshes nothing more.
   await act(async () => {
     noteAnswered();
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(reads).toBe(2);
   expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
@@ -121,7 +121,7 @@ it("re-reads one failed read per paced try while a stray success lands and the s
     </QueryClientProvider>,
   );
   await act(async () => {
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(reads).toBe(2);
   refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
@@ -169,7 +169,7 @@ it("recovers on the next try when the limit has lifted by then", async () => {
     </QueryClientProvider>,
   );
   await act(async () => {
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
   await act(async () => {
@@ -214,7 +214,7 @@ it("skips a queued read that recovered while an earlier one was read again", asy
     </QueryClientProvider>,
   );
   await act(async () => {
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(reads).toBe(1);
   refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
@@ -236,7 +236,13 @@ it("skips a queued read that recovered while an earlier one was read again", asy
 });
 
 it("tries again at the page's wait when a conversation load is refused again", async () => {
-  vi.mocked(retryRateLimitedConversationLoads).mockResolvedValueOnce(true).mockResolvedValue(false);
+  // A refused reload passes through the page's response observer, like any 429.
+  vi.mocked(retryRateLimitedConversationLoads)
+    .mockImplementationOnce(async () => {
+      noteRateLimited(5_000);
+      return true;
+    })
+    .mockResolvedValue(false);
   render(
     <QueryClientProvider client={new QueryClient()}>
       <RateLimitBanner />
@@ -275,7 +281,7 @@ it("re-reads what failed when the wait runs out with no other traffic, and clear
     </QueryClientProvider>,
   );
   await act(async () => {
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
   expect(screen.getByRole("status")).toBeInTheDocument();
@@ -293,6 +299,31 @@ it("re-reads what failed when the wait runs out with no other traffic, and clear
     await vi.advanceTimersByTimeAsync(8_000);
   });
   expect(reads).toBe(3);
+  expect(client.getQueryState(["rate-limited-read"])?.status).toBe("success");
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("re-reads a read that gave up at the wait's end, though the page was never marked limited", async () => {
+  const client = new QueryClient();
+  serverRefuses = true;
+  render(
+    <QueryClientProvider client={client}>
+      <RateLimitBanner />
+      <FailedRead />
+    </QueryClientProvider>,
+  );
+  // One refusal, then other requests get through: no notice, and no lift will come.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  expect(reads).toBe(1);
+  expect(screen.queryByRole("status")).toBeNull();
+
+  serverRefuses = false;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(7_000);
+  });
+  expect(reads).toBe(2);
   expect(client.getQueryState(["rate-limited-read"])?.status).toBe("success");
   expect(screen.queryByRole("status")).toBeNull();
 });
@@ -336,7 +367,7 @@ it("doesn't let an unrelated failure hold back the rest of the recovery", async 
     </QueryClientProvider>,
   );
   await act(async () => {
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(otherReads).toBe(2);
   refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
@@ -344,7 +375,7 @@ it("doesn't let an unrelated failure hold back the rest of the recovery", async 
   await act(async () => {
     vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
     noteAnswered();
-    await vi.runOnlyPendingTimersAsync();
+    await vi.advanceTimersByTimeAsync(50);
   });
   expect(otherReads).toBe(3);
   expect(reads).toBe(2);
