@@ -1332,6 +1332,46 @@ def test_append_and_list_items(conversation_store: SqlAlchemyConversationStore) 
     assert page.data[1].data.role == "assistant"
 
 
+@pytest.mark.parametrize("scheduled_run", [False, True])
+def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
+    conversation_store: SqlAlchemyConversationStore, scheduled_run: bool
+) -> None:
+    """Agent output reads the row and run labels with the lock, and still latches activity."""
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    )
+
+    conversation = conversation_store.create_conversation()
+    if scheduled_run:
+        conversation_store.set_labels(
+            conversation.id, {SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run_1"}
+        )
+    reply = NewConversationItem(
+        type="message",
+        response_id="resp_1",
+        data=MessageData(
+            role="assistant", agent="agent", content=[{"type": "output_text", "text": "done"}]
+        ),
+    )
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.append(conversation.id, [reply])
+
+    reads = [
+        statement for statement in statements if statement.lstrip().upper().startswith("SELECT")
+    ]
+    # Only the locking read loads the row; it also carries the run labels.
+    row_reads = [read for read in reads if re.search(r"\bFROM conversations\b", read)]
+    assert len(row_reads) == 1, reads
+    assert "conversation_labels" in row_reads[0]
+    # The only multi-key label read left is the latest-activity-error fold's.
+    label_set_reads = [read for read in reads if re.search(r"key\W*\s+IN\s*\(", read)]
+    assert len(label_set_reads) == 1, reads
+    labels = conversation_store.get_conversation(conversation.id).labels
+    assert labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) == ("run_1" if scheduled_run else None)
+
+
 def test_append_records_human_author_attribution(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
