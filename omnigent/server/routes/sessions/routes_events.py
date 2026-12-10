@@ -1358,9 +1358,16 @@ def register_events_routes(
         owner: str | None,
         runner_id: str,
         batch: EventBatchFrame,
+        raw_size_bytes: int | None = None,
     ) -> EventAckFrame:
-        """Apply bounded, authenticated runner events through the HTTP event logic."""
-        if len(batch.events) > 32 or len(encode_frame(batch).encode("utf-8")) > 256 * 1024:
+        """Apply bounded, authenticated runner events through the HTTP event logic.
+
+        :param raw_size_bytes: UTF-8 size of the received frame, e.g. ``4096``.
+            When ``None`` (direct callers), the batch is re-encoded to measure it.
+        """
+        if raw_size_bytes is None:
+            raw_size_bytes = len(encode_frame(batch).encode("utf-8"))
+        if len(batch.events) > 32 or raw_size_bytes > 256 * 1024:
             return EventAckFrame(batch.id, 0, "event batch exceeds count or size limit")
         request = _RunnerEventContext(app, headers, owner, runner_id)
         delta_authorization = None

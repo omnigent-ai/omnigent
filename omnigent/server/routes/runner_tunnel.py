@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -861,6 +862,27 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
             raise
 
 
+_RUNNER_EVENT_INGEST_CONCURRENCY_ENV = "OMNIGENT_RUNNER_EVENT_INGEST_CONCURRENCY"
+_RUNNER_EVENT_INGEST_CONCURRENCY_DEFAULT = 16
+_RUNNER_EVENT_INGEST_CONCURRENCY_MAX = 256
+
+
+def _runner_event_ingest_concurrency() -> int:
+    """Return how many runner event batches one server process ingests at once.
+
+    Reads ``OMNIGENT_RUNNER_EVENT_INGEST_CONCURRENCY``. Unset or non-integer
+    values use the default of 16; integers are clamped to ``[1, 256]``.
+
+    :returns: Semaphore size for concurrent runner event ingestion.
+    """
+    raw = os.environ.get(_RUNNER_EVENT_INGEST_CONCURRENCY_ENV, "")
+    try:
+        value = int(raw)
+    except ValueError:
+        return _RUNNER_EVENT_INGEST_CONCURRENCY_DEFAULT
+    return min(max(value, 1), _RUNNER_EVENT_INGEST_CONCURRENCY_MAX)
+
+
 async def _receive_tunnel_text(ws: WebSocket, runner_id: str) -> str | None:
     """Receive one tunnel text message.
 
@@ -908,7 +930,7 @@ async def _receive_loop(
     )
     slots = getattr(ws.app.state, "runner_event_ingest_slots", None)
     if slots is None:
-        slots = asyncio.Semaphore(16)
+        slots = asyncio.Semaphore(_runner_event_ingest_concurrency())
         ws.app.state.runner_event_ingest_slots = slots
     runner_active = getattr(ws.app.state, "runner_event_ingest_active_counts", None)
     if runner_active is None:
@@ -931,7 +953,7 @@ async def _receive_loop(
             runner_active.pop(runner_id)
         active.discard(task)
 
-    async def process(batch: EventBatchFrame) -> None:
+    async def process(batch: EventBatchFrame, raw_size_bytes: int) -> None:
         try:
             if registry.get(runner_id) is not session or not callable(ingest):
                 return
@@ -946,6 +968,7 @@ async def _receive_loop(
                     owner=session.owner,
                     runner_id=runner_id,
                     batch=batch,
+                    raw_size_bytes=raw_size_bytes,
                 )
         except Exception as exc:
             _logger.exception(
@@ -999,7 +1022,8 @@ async def _receive_loop(
                     continue
                 await slots.acquire()
                 runner_active[runner_id] = runner_active.get(runner_id, 0) + 1
-                task = asyncio.create_task(process(resp_frame))
+                raw_size_bytes = len(raw) if raw.isascii() else len(raw.encode("utf-8"))
+                task = asyncio.create_task(process(resp_frame, raw_size_bytes))
                 active.add(task)
                 task.add_done_callback(finished)
                 continue

@@ -2218,6 +2218,71 @@ async def test_runner_batch_reports_prefix_after_unexpected_failure(
     )
 
 
+async def test_runner_ingest_size_limit_uses_received_frame_size(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tunnel batch's received size is trusted, so it is not re-encoded."""
+    from omnigent.server.routes.sessions import routes_events
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session["id"], "runner-a")
+    batch = EventBatchFrame(
+        id="sized",
+        session_id=session["id"],
+        events=[{"type": "external_output_text_delta", "data": {"delta": "x"}}],
+    )
+    ingest = app.state.runner_event_ingest
+
+    def fail_encode(_frame: object) -> str:
+        raise AssertionError("received frame size must not re-encode the batch")
+
+    monkeypatch.setattr(routes_events, "encode_frame", fail_encode)
+    at_limit = await ingest(
+        app=app,
+        headers=Headers({}),
+        owner=None,
+        runner_id="runner-a",
+        batch=batch,
+        raw_size_bytes=256 * 1024,
+    )
+    assert at_limit.applied == 1
+    over_limit = await ingest(
+        app=app,
+        headers=Headers({}),
+        owner=None,
+        runner_id="runner-a",
+        batch=batch,
+        raw_size_bytes=256 * 1024 + 1,
+    )
+    assert over_limit.applied == 0
+    assert over_limit.error == "event batch exceeds count or size limit"
+
+
+async def test_runner_ingest_size_limit_measures_batch_without_raw_size(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """Direct callers without a received size get the encoded size enforced."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session["id"], "runner-a")
+    oversized = EventBatchFrame(
+        id="oversized",
+        session_id=session["id"],
+        events=[{"type": "external_output_text_delta", "data": {"delta": "x" * (256 * 1024)}}],
+    )
+    ack = await app.state.runner_event_ingest(
+        app=app, headers=Headers({}), owner=None, runner_id="runner-a", batch=oversized
+    )
+    assert ack.applied == 0
+    assert ack.error == "event batch exceeds count or size limit"
+
+
 async def test_runner_ingest_retries_internal_server_failures(
     client: httpx.AsyncClient,
     app: FastAPI,

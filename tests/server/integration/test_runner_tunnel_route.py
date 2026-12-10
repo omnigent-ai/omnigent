@@ -44,7 +44,10 @@ from omnigent.runner.transports.ws_tunnel.transport import WSTunnelTransport
 from omnigent.server import tunnel_handshake
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.disconnect_evidence import DisconnectEvidence
-from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
+from omnigent.server.routes.runner_tunnel import (
+    _runner_event_ingest_concurrency,
+    create_runner_tunnel_router,
+)
 from tests.budgets import budget
 from tests.runner.helpers import NullServerClient
 from tests.server.helpers import wait_for_tunnel_registration
@@ -1612,6 +1615,80 @@ async def test_ws_tunnel_loopback_unauthenticated_registers_as_local() -> None:
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
         with contextlib.suppress(asyncio.TimeoutError):
             await communicator.wait(timeout=budget(1.0))
+
+
+async def test_event_ingest_receives_frame_byte_size() -> None:
+    route = _tunnel_route_app()
+    received: list[int | None] = []
+
+    async def ingest(**kwargs: object) -> EventAckFrame:
+        batch = kwargs["batch"]
+        assert isinstance(batch, EventBatchFrame)
+        received.append(kwargs.get("raw_size_bytes"))  # type: ignore[arg-type]
+        return EventAckFrame(batch.id, len(batch.events))
+
+    route.app.state.runner_event_ingest = ingest
+    comm = await _connect_route(route.app, _TUNNEL_PATH)
+    try:
+        await comm.send_input(
+            {
+                "type": "websocket.receive",
+                "text": encode_frame(
+                    HelloFrame(
+                        runner_version="test",
+                        frame_protocol_version=1,
+                        capabilities=[EVENT_INGEST_CAPABILITY],
+                    )
+                ),
+            }
+        )
+        assert isinstance(
+            decode_frame((await comm.receive_output(timeout=budget(1.0)))["text"]), EventReadyFrame
+        )
+        text = encode_frame(
+            EventBatchFrame(
+                id="sized-ascii",
+                session_id="s",
+                events=[{"type": "external_output_text_delta", "data": {"delta": "é"}}],
+            )
+        )
+        await comm.send_input({"type": "websocket.receive", "text": text})
+        ack = decode_frame((await comm.receive_output(timeout=budget(1.0)))["text"])
+        assert isinstance(ack, EventAckFrame) and ack.id == "sized-ascii"
+        assert received == [len(text.encode("utf-8"))]
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        with contextlib.suppress(asyncio.TimeoutError):
+            await comm.wait(timeout=budget(1.0))
+
+
+async def test_runner_event_ingest_concurrency_defaults_to_sixteen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_RUNNER_EVENT_INGEST_CONCURRENCY", raising=False)
+    assert _runner_event_ingest_concurrency() == 16
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("32", 32),
+        (" 8 ", 8),
+        ("1", 1),
+        ("256", 256),
+        ("0", 1),
+        ("-5", 1),
+        ("100000", 256),
+        ("", 16),
+        ("abc", 16),
+        ("2.5", 16),
+    ],
+)
+async def test_runner_event_ingest_concurrency_parses_and_clamps(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: int
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_EVENT_INGEST_CONCURRENCY", raw)
+    assert _runner_event_ingest_concurrency() == expected
 
 
 async def test_event_ingest_does_not_block_tunnel_receive_loop() -> None:
