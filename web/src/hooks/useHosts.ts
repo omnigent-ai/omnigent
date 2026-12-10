@@ -189,6 +189,10 @@ async function fetchHostModelOptions(
     throw new Error(detail);
   }
   const body = (await res.json()) as { models?: NativeModelOption[]; error?: string };
+  // A body that is not a model list is a failed read, never a crash in a picker.
+  if (body.models != null && !Array.isArray(body.models)) {
+    throw new Error("The model list could not be read.");
+  }
   const models = body.models ?? [];
   // Backward compatibility with servers that encoded probe failure in a 200.
   if (models.length === 0 && body.error) throw new Error(body.error);

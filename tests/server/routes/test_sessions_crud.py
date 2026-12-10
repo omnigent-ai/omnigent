@@ -1920,10 +1920,10 @@ async def test_patch_rejects_forged_server_owned_labels(
 @pytest.mark.parametrize(
     "reject_effort,runner_status", [(False, 400), (True, 400), (False, 502), (False, 504)]
 )
-async def test_patch_acp_model_change_rolls_back_on_runner_rejection(
+async def test_patch_acp_model_change_rolls_back_only_on_agent_rejection(
     client: httpx.AsyncClient, db_uri: str, reject_effort: bool, runner_status: int
 ) -> None:
-    """A rejected live ACP change restores the unapplied preference without a success note."""
+    """The agent's refusal restores the old choice; an unreachable worker keeps the new one."""
     import json
 
     from omnigent.server.routes._sessions import helpers, orchestration
@@ -1976,18 +1976,23 @@ async def test_patch_acp_model_change_rolls_back_on_runner_rejection(
             },
         )
 
-    assert response.status_code == (400 if runner_status == 400 else 503), response.text
-    assert (
-        "model rejected by ACP" if runner_status == 400 else "did not confirm"
-    ) in response.text
-    persist_note.assert_not_called()
     after = conv_store.get_conversation(conv.id)
     assert after is not None
     assert [call.args[2]["type"] for call in forward.await_args_list] == (
         ["model_change", "effort_change"] if reject_effort else ["model_change"]
     )
-    assert after.model_override == ("new-model" if reject_effort else "good-model")
     assert after.reasoning_effort is None
+    if runner_status != 400:
+        # Unconfirmed is not refused: the request succeeds as it did before live
+        # switching existed, and the saved model applies at the next turn start.
+        assert response.is_success, response.text
+        assert after.model_override == "new-model"
+        persist_note.assert_called_once()
+        return
+    assert response.status_code == 400, response.text
+    assert "model rejected by ACP" in response.text
+    persist_note.assert_not_called()
+    assert after.model_override == ("new-model" if reject_effort else "good-model")
 
     if reject_effort:
         conv_store.update_conversation(conv.id, reasoning_effort="high")
@@ -1995,26 +2000,16 @@ async def test_patch_acp_model_change_rolls_back_on_runner_rejection(
             patch.object(
                 routes_core,
                 "_forward_session_change_to_runner",
-                new=AsyncMock(
-                    side_effect=[
-                        helpers._RunnerForwardResult(status_code=504, body=""),
-                        helpers._RunnerForwardResult(
-                            status_code=200, body=json.dumps({"acp_active_effort": "low"})
-                        ),
-                    ]
-                ),
+                new=AsyncMock(return_value=helpers._RunnerForwardResult(status_code=504, body="")),
             ) as reset,
             patch.object(orchestration, "_load_agent_spec_for_session", return_value=acp_spec),
         ):
             url = f"/v1/sessions/{conv.id}"
-            failed = await client.patch(url, json={"reasoning_effort": "default"})
-            assert failed.status_code == 503
-            after_failure = conv_store.get_conversation(conv.id)
-            assert after_failure is not None and after_failure.reasoning_effort == "high"
-            confirmed = await client.patch(url, json={"reasoning_effort": "default"})
-            assert confirmed.is_success
+            # A reset the worker could not confirm is kept too.
+            unconfirmed = await client.patch(url, json={"reasoning_effort": "default"})
+            assert unconfirmed.is_success, unconfirmed.text
             after_reset = conv_store.get_conversation(conv.id)
             assert after_reset is not None and after_reset.reasoning_effort is None
             assert [call.args[2] for call in reset.await_args_list] == [
                 {"type": "effort_change", "effort": None}
-            ] * 2
+            ]

@@ -5402,11 +5402,14 @@ def register_core_routes(
                 {"type": "model_change", "model": updated.model_override},
                 timeout_s=settings_forward_timeout,
             )
-            if (
-                _model_forward is not None
-                and _model_forward.status_code >= 400
-                and conv is not None
-            ):
+            # Only the agent's own refusal fails the request. An unreachable
+            # worker keeps the saved choice, which applies at the next turn.
+            refused_model = (
+                _unsupported_model_detail(_model_forward)
+                if _model_forward is not None and _model_forward.status_code == 400
+                else None
+            )
+            if refused_model is not None and conv is not None:
                 await _restore_refused_settings(
                     conversation_store,
                     session_id,
@@ -5417,13 +5420,7 @@ def register_core_routes(
                     began=began,
                     saved=saved,
                 )
-                raise OmnigentError(
-                    _unsupported_model_detail(_model_forward)
-                    or "The runner did not confirm the model change.",
-                    code=ErrorCode.INVALID_INPUT
-                    if _model_forward.status_code == 400
-                    else ErrorCode.RUNNER_UNAVAILABLE,
-                )
+                raise OmnigentError(refused_model, code=ErrorCode.INVALID_INPUT)
         if (
             live_forward
             and (effort is not None or clear_effort)
@@ -5472,15 +5469,11 @@ def register_core_routes(
                     )
             if effort_forward is not None and conv is not None:
                 refusal = _unsupported_model_detail(effort_forward)
-                acp_unavailable = effort_forward.status_code >= 500 and (
-                    acp_model_first
-                    or await asyncio.to_thread(_resolve_harness_impl_is_acp, updated, agent_store)
-                )
                 if (
                     refusal
                     and _runner_reply_field(effort_forward.body, "error")
                     == "session_settings_rejected"
-                ) or acp_unavailable:
+                ):
                     await _restore_refused_settings(
                         conversation_store,
                         session_id,
@@ -5491,12 +5484,7 @@ def register_core_routes(
                         began=began,
                         saved=saved,
                     )
-                    raise OmnigentError(
-                        refusal or "The runner did not confirm the effort change.",
-                        code=ErrorCode.RUNNER_UNAVAILABLE
-                        if acp_unavailable
-                        else ErrorCode.INVALID_INPUT,
-                    )
+                    raise OmnigentError(refusal, code=ErrorCode.INVALID_INPUT)
                 actual = _runner_reply_field(effort_forward.body, "acp_active_effort")
                 if effort and not clear_effort and isinstance(actual, str) and actual != effort:
                     await asyncio.to_thread(
@@ -5619,12 +5607,7 @@ def register_core_routes(
                     if _model_forward is not None and _model_forward.status_code == 400
                     else None
                 )
-                acp_unavailable = (
-                    _model_forward is not None
-                    and _model_forward.status_code >= 500
-                    and await asyncio.to_thread(_resolve_harness_impl_is_acp, updated, agent_store)
-                )
-                if unsupported is not None or acp_unavailable:
+                if unsupported is not None:
                     if conv is not None:
                         await _restore_refused_settings(
                             conversation_store,
@@ -5637,12 +5620,7 @@ def register_core_routes(
                             began=began,
                             saved=saved,
                         )
-                    raise OmnigentError(
-                        unsupported or "The runner did not confirm the model change.",
-                        code=ErrorCode.RUNNER_UNAVAILABLE
-                        if acp_unavailable
-                        else ErrorCode.INVALID_INPUT,
-                    )
+                    raise OmnigentError(unsupported, code=ErrorCode.INVALID_INPUT)
                 await _persist_model_change_note(
                     session_id,
                     updated.model_override,

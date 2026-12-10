@@ -49,7 +49,11 @@ function renderOpenSessionPicker(paletteSettingsSource?: string) {
   return render(openSessionPicker(paletteSettingsSource));
 }
 
-function openSessionPicker(paletteSettingsSource?: string, kind: "claude" | "acp" = "claude") {
+function openSessionPicker(
+  paletteSettingsSource?: string,
+  kind: "claude" | "acp" = "claude",
+  options: ComponentProps<typeof SessionHarnessPicker>["codexModelOptions"] = OPTIONS,
+) {
   return (
     <CapabilitiesProvider
       info={{ ...FALLBACK_SERVER_INFO, features: { quick_pick_palette: true } }}
@@ -66,8 +70,8 @@ function openSessionPicker(paletteSettingsSource?: string, kind: "claude" | "acp
           effortLevels={["low", "high"]}
           modelPickerKind={kind}
           supportsModelReset={false}
-          codexModelOptions={OPTIONS}
-          modelLabelOptions={OPTIONS}
+          codexModelOptions={options}
+          modelLabelOptions={options}
           modelLabelHostId={null}
           costRoutingEligible
           modelPickWakesSession={false}
@@ -153,6 +157,29 @@ it("with a ⌘K source, offers Model and Reasoning Effort that change the sessio
   });
   await act(async () => chooseSettingValue(effort, "High"));
   await waitFor(() => expect(setEffort).toHaveBeenCalledWith("high"));
+});
+
+it("offers Default for a live ACP effort, which clears the override", async () => {
+  useChatStore.setState({
+    conversationId: "active",
+    llmModel: "opus",
+    sessionReasoningEffort: "high",
+  });
+  const setEffort = vi.spyOn(useChatStore.getState(), "setEffort").mockResolvedValue();
+  const efforts = [{ reasoningEffort: "low" }, { reasoningEffort: "high" }];
+  render(
+    openSessionPicker("composer:active", "acp", [
+      { id: "opus", displayName: "Opus", supportedReasoningEfforts: efforts },
+    ]),
+  );
+
+  const effort = expectSetting(registeredPaletteCommands(), "Reasoning Effort", {
+    current: "High",
+    choices: ["Default", "Low", "High"],
+  });
+  await act(async () => chooseSettingValue(effort, "Default"));
+  // The reset is submitted as a cleared override, not as the current default level.
+  await waitFor(() => expect(setEffort).toHaveBeenCalledWith(null));
 });
 
 it("shows and changes the given session, not the active conversation", async () => {

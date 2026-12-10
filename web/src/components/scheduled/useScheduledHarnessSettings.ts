@@ -20,7 +20,7 @@ import {
 } from "@/lib/nativeHarnessModes";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { isAcpHarnessAgent } from "@/lib/agentGrouping";
-import { hostModelsBlockedOnHost } from "@/lib/harnessSetup";
+import { harnessUnconfiguredOnHost, hostModelsBlockedOnHost } from "@/lib/harnessSetup";
 import type { NativeModelOption } from "@/lib/types";
 
 const EMPTY_MODELS: NativeModelOption[] = [];
@@ -54,7 +54,8 @@ export function useScheduledHarnessSettings(
       !sandbox &&
       host?.status === "online" &&
       (nativeModelSettings || (isAcp && (modelMenuOpen || fieldOpen))) &&
-      !hostModelsBlockedOnHost(harness, host),
+      // Native harnesses keep their existing readiness rule.
+      !(isAcp ? hostModelsBlockedOnHost(harness, host) : harnessUnconfiguredOnHost(harness, host)),
     ...acpPollOpts,
   );
   const provider = info === "loading" ? null : info.sandbox_provider;

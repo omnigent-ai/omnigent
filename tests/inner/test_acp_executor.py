@@ -3149,11 +3149,6 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
 # ---------------------------------------------------------------------------
 
 
-def test_supports_live_model_options_is_true() -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x"))
-    assert ex.supports_live_model_options() is True
-
-
 def test_config_options_parses_grouped_models_and_thought_level_efforts() -> None:
     """Grouped ``model`` + ``thought_level`` configOptions populate options and efforts."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
@@ -3486,6 +3481,64 @@ async def test_apply_effort_override_preserves_clamped_echoed_effort() -> None:
     await ex._apply_effort_override("sid-1", "high")
     assert ex._active_effort_wire == "medium"
     assert ex._active_effort == "medium"
+    # The catalog names the replaced request, so the runner can adopt the clamp.
+    assert ex._build_model_options_payload()["clamped_effort"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_unrequested_effort_is_never_sent_to_the_agent() -> None:
+    """Without a user choice the agent keeps its own effort, even after it changes it."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    thinking = {"id": "thinking", "category": "thought_level"}
+    choices = [{"value": "low"}, {"value": "medium"}, {"value": "high"}]
+    ex._note_config_options([{**thinking, "currentValue": "low", "options": choices}])
+    # The agent moves itself to "high"; no choice was made in Omnigent.
+    ex._note_config_options([{**thinking, "currentValue": "high", "options": choices}])
+
+    async def accept_rpc(method: str, params: dict, timeout: float = 30.0) -> dict:
+        del method, timeout
+        return {"result": {"configOptions": [{**thinking, "currentValue": params["value"]}]}}
+
+    ex._rpc = AsyncMock(side_effect=accept_rpc)  # type: ignore[assignment]
+    await ex._apply_effort_override("sid-1", None)
+    ex._rpc.assert_not_awaited()
+    assert ex._active_effort == "high"
+
+    # A user choice is sent, and clearing it restores the agent's first effort.
+    await ex._apply_effort_override("sid-1", "medium")
+    await ex._apply_effort_override("sid-1", None)
+    assert [call.args[1]["value"] for call in ex._rpc.await_args_list] == ["medium", "low"]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_catalog_does_not_fail_the_session() -> None:
+    """A catalog the parser cannot read costs the pickers, never the session or the turn."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
+    ex._rpc = AsyncMock(  # type: ignore[assignment]
+        return_value={"result": {"sessionId": "sid-1", "configOptions": [{"id": "model"}]}}
+    )
+    ex._apply_config_options = Mock(side_effect=TypeError("unexpected shape"))  # type: ignore[method-assign]
+
+    assert await ex._ensure_session() == "sid-1"
+    # The same guard covers an update that arrives during a turn.
+    assert ex._note_config_options([{"id": "model"}]) is None
+
+
+@pytest.mark.asyncio
+async def test_curated_session_defers_a_pick_made_during_a_turn() -> None:
+    """A curated session sends nothing mid-turn; the pick applies at the next turn start."""
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x", omnigent_mcp=False, available_models=("m1", "m2"))
+    )
+    ex._session_id = "sid-busy"
+    ex._prompt_in_flight = True
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+
+    result = await ex.apply_live_settings(
+        model="m2", effort="high", apply_model=True, apply_effort=True
+    )
+    assert result == {"active_model": None, "active_effort": None, "applied": False}
+    ex._rpc.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -3528,18 +3581,3 @@ async def test_delayed_initial_effort_captured_until_overridden() -> None:
     # Resetting effort restores the delayed initial effort.
     await ex._apply_effort_override("sid-1", None)
     assert ex._active_effort == "low"
-
-
-@pytest.mark.asyncio
-async def test_live_model_options_preserves_existing_session_when_tools_empty() -> None:
-    """Probing model options must not clear a pre-existing session id."""
-    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=True))
-    ex._proc = type("P", (), {"returncode": None})()  # type: ignore[assignment]
-    ex._initialized = True
-    ex._session_id = "sid-existing"
-    ex._omnigent_tools = []
-    ex._rpc = AsyncMock()  # type: ignore[assignment]
-
-    await ex.live_model_options()
-    assert ex._session_id == "sid-existing"
-    ex._rpc.assert_not_awaited()

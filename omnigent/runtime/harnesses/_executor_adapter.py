@@ -1482,8 +1482,6 @@ class ExecutorAdapter(HarnessApp):
             active_model = self._executor.reported_model() if self._executor is not None else None
             if isinstance(active_model, str) and active_model:
                 ctx.reported_model = active_model
-            elif isinstance(event.usage, dict) and isinstance(event.usage.get("model"), str):
-                ctx.reported_model = event.usage["model"]
         elif isinstance(event, CompactionStarted):
             from omnigent.server.schemas import CompactionInProgressEvent
 

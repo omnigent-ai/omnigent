@@ -587,6 +587,8 @@ class AcpExecutor(Executor):
         self._initial_effort: str | None = None
         self._model_effort_defaults: dict[str, str] = {}
         self._effort_overridden: bool = False
+        # Last effort Omnigent asked for; differs from the active one when clamped.
+        self._requested_effort: str | None = None
         self._active_effort: str | None = None
         self._active_effort_wire: str | None = None
         self._effort_config_option_id: str | None = None
@@ -1075,8 +1077,14 @@ class AcpExecutor(Executor):
         # applying configOptions second so ACP's newer configOptions shape takes
         # precedence over the deprecated models field when both are present.
         if isinstance(result, dict):
-            self._note_session_models(result.get("models"))
-            self._note_config_options(result.get("configOptions"))
+            try:
+                self._note_session_models(result.get("models"))
+                self._note_config_options(result.get("configOptions"))
+            except Exception:
+                # The catalog only feeds the pickers; the session itself is usable.
+                logger.warning(
+                    "acp[%s] ignoring unreadable model catalog", self._config.name, exc_info=True
+                )
         # Drain notifications queued ahead of/alongside session/new (e.g., an
         # agent emitting config_option_update right before its session/new reply)
         # before snapshotting the session's initial model and effort defaults.
@@ -1700,6 +1708,7 @@ class AcpExecutor(Executor):
         self._initial_effort = None
         self._model_effort_defaults.clear()
         self._effort_overridden = False
+        self._requested_effort = None
         self._active_effort = None
         self._active_effort_wire = None
         self._effort_config_option_id = None
@@ -1815,17 +1824,18 @@ class AcpExecutor(Executor):
 
     def _note_config_options(self, options: object) -> str | None:
         """Record session config options and return any echoed model ``currentValue``."""
-        echoed_model, _ = self._apply_config_options(options)
+        try:
+            echoed_model, _ = self._apply_config_options(options)
+        except Exception:
+            # An unreadable update must not fail the turn that delivered it.
+            logger.warning(
+                "acp[%s] ignoring unreadable config options", self._config.name, exc_info=True
+            )
+            return None
         return echoed_model
 
     def _apply_config_options(self, options: object) -> tuple[str | None, bool]:
-        """Record advertised config options and return ``(echoed_model, echoed_effort)``.
-
-        ACP agents advertise settable options (``mode``, ``model``, ``thought_level``, …)
-        via ``session/new`` and ``config_option_update``. Capturing both the model
-        choices and thought/reasoning effort choices lets Omnigent render dynamic
-        pickers and warm-switch both dimensions via ``session/set_config_option``.
-        """
+        """Record advertised choices; return ``(echoed_model, echoed_effort)``."""
         if not isinstance(options, list):
             return (None, False)
         model_option: _AcpJsonObject | None = None
@@ -1976,11 +1986,10 @@ class AcpExecutor(Executor):
             if available or explicit:
                 raise _AcpModelSwitchError(f"ACP agent cannot switch to model {model!r}.")
             return
-        # When the agent advertised a ``model`` configOption, prefer
-        # ``session/set_config_option`` (ACP's standard mechanism superseding
-        # deprecated ``models``). Otherwise use ``session/set_model`` when a
-        # ``session/new.models`` catalog was returned.
-        if self._session_model_ids and self._model_config_option_id is None:
+        # An agent that returned a model catalog from ``session/new`` selects
+        # models with ``session/set_model``. Take the catalog route first when we
+        # have one; the config-option path below serves agents without a catalog.
+        if self._session_model_ids:
             await self._set_model_via_catalog(session_id, model, explicit=explicit)
             return
         # Before the first config update, the RPC response determines support.
@@ -2044,6 +2053,7 @@ class AcpExecutor(Executor):
     def _clear_effort_options(self) -> None:
         self._effort_config_option_id = None
         self._active_effort = self._active_effort_wire = self._initial_effort = None
+        self._requested_effort = None
         self._effort_options = []
         self._effort_canonical_to_wire.clear()
         self._effort_wire_to_canonical.clear()
@@ -2058,7 +2068,13 @@ class AcpExecutor(Executor):
 
     async def _apply_effort_override(self, session_id: str, effort: str | None) -> None:
         """Warm-switch the agent's thought/reasoning effort via ``session/set_config_option``."""
-        target = _canonicalize_acp_effort(effort) if effort else self._initial_effort
+        if effort:
+            target = _canonicalize_acp_effort(effort)
+        elif self._effort_overridden:
+            target = self._initial_effort
+        else:
+            # Nothing was overridden, so the agent keeps whatever effort it chose.
+            return
         if not target:
             return
         config_id = self._effort_config_option_id
@@ -2080,6 +2096,7 @@ class AcpExecutor(Executor):
         if "error" in response:
             raise _AcpModelSwitchError(f"ACP agent rejected reasoning effort {target!r}.")
         self._effort_overridden = True
+        self._requested_effort = target if effort else None
         result = response.get("result")
         echoed_effort = False
         if isinstance(result, dict) and isinstance(result.get("configOptions"), list):
@@ -2144,6 +2161,8 @@ class AcpExecutor(Executor):
             payload["active_model"] = self._active_model
         if self._active_effort:
             payload["active_effort"] = self._active_effort
+            if self._requested_effort and self._requested_effort != self._active_effort:
+                payload["clamped_effort"] = self._requested_effort
         return payload
 
     def reported_model(self) -> str | None:
@@ -2179,6 +2198,13 @@ class AcpExecutor(Executor):
         async with self._control_lock:
             session_id = self._session_id
             if session_id is None:
+                return {
+                    "active_model": self._active_model,
+                    "active_effort": self._active_effort,
+                    "applied": False,
+                }
+            if self._prompt_in_flight and self._config.available_models:
+                # Curated sessions apply a pick at the next turn start, as before.
                 return {
                     "active_model": self._active_model,
                     "active_effort": self._active_effort,

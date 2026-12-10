@@ -241,6 +241,43 @@ async def test_acp_events_forward_model_and_effort_changes_and_mirror_model() ->
     ]
 
 
+@pytest.mark.parametrize("worker_live", [False, True], ids=["cold", "unconfirmed"])
+@pytest.mark.asyncio
+async def test_acp_catalog_read_adopts_an_effort_clamped_at_turn_start(worker_live: bool) -> None:
+    """A request applied at turn start is replaced by the agent's clamp on the next read."""
+    harness_client = _FakeAcpHarnessClient(
+        models_payload={"models": [], "active_effort": "medium", "clamped_effort": "high"},
+        # A live worker that cannot confirm the change still leaves it requested.
+        settings_status=500,
+    )
+    pm = _AcpControlProcessManager(harness_client, initially_live=worker_live)
+    server_client = _RecordingServerClient()
+    app = await _build_acp_app(pm, server_client=server_client)
+    session_url = "/v1/sessions/sess_acp_clamp"
+
+    async with _runner_client(app) as client:
+        await client.post(
+            "/v1/sessions", json={"session_id": "sess_acp_clamp", "agent_id": "agent_1"}
+        )
+        if not worker_live:
+            await pm.release("sess_acp_clamp")
+        requested = await client.post(
+            f"{session_url}/events", json={"type": "effort_change", "effort": "high"}
+        )
+        assert requested.status_code == (502 if worker_live else 204)
+        await pm.get_client("sess_acp_clamp", "acp")
+        for _ in range(2):
+            assert (await client.get(f"{session_url}/model-options")).status_code == 200
+
+    # Mirrored once: after adopting "medium" the session no longer holds "high".
+    assert server_client.posted == [
+        (
+            f"{session_url}/events",
+            {"type": "external_reasoning_effort_change", "data": {"reasoning_effort": "medium"}},
+        )
+    ]
+
+
 @pytest.mark.asyncio
 async def test_acp_events_preserve_400_session_settings_rejected() -> None:
     """Runner preserves HTTP 400 error/detail JSON when live ACP settings reject a model."""

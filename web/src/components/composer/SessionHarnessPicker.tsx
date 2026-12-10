@@ -276,7 +276,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     cancelCycle();
     void apply(() => changeModel(modelId), modelPickWakesSession);
   };
-  const selectEffort = (effort: string) => {
+  const selectEffort = (effort: string | null) => {
     cancelCycle();
     void apply(() => useChatStore.getState().setEffort(effort, ...target));
   };
@@ -354,22 +354,44 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     current: string | null,
     routed: boolean,
     onSelect: (effort: string) => void,
+    onReset?: () => void,
   ): ComposerConfigSection => ({
     testId: "composer-agent-efforts",
     header: modelPickerKind === "pi" ? "Thinking level" : "Effort",
-    choices: levels.map((effort) => ({
-      key: effort,
-      label: formatStatusEffortLabel(effort) ?? effort,
-      checked: !routed && effort === current,
-      disabled: routed || busy || pendingModelChange !== null,
-      onSelect: () => onSelect(effort),
-      testId: `composer-agent-effort-${effort}`,
-      data: { "data-effort-level": effort },
-    })),
+    choices: [
+      ...(onReset
+        ? [
+            {
+              key: "__default__",
+              label: "Default",
+              checked: !routed && current === null,
+              disabled: routed || busy || pendingModelChange !== null,
+              onSelect: onReset,
+              testId: "composer-agent-effort-default",
+            },
+          ]
+        : []),
+      ...levels.map((effort) => ({
+        key: effort,
+        label: formatStatusEffortLabel(effort) ?? effort,
+        checked: !routed && effort === current,
+        disabled: routed || busy || pendingModelChange !== null,
+        onSelect: () => onSelect(effort),
+        testId: `composer-agent-effort-${effort}`,
+        data: { "data-effort-level": effort },
+      })),
+    ],
   });
   const effortSection =
     showEffort && availableEfforts.length > 0
-      ? buildEffortSection(availableEfforts, selectedEffort, routingOn, selectEffort)
+      ? buildEffortSection(
+          availableEfforts,
+          selectedEffort,
+          routingOn,
+          selectEffort,
+          // The agent owns its default effort, so Default clears the override.
+          modelPickerKind === "acp" ? () => selectEffort(null) : undefined,
+        )
       : undefined;
   const fusionSections: readonly ComposerConfigSection[] | undefined =
     composerFusion !== undefined && fusionSelected && !routingOn

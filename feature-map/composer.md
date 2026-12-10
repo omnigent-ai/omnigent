@@ -99,16 +99,23 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Equivalent model-ID spellings use the catalog's display name consistently,
   including case, gateway-prefix, and version-punctuation differences; context
   variants keep their own labels and checked rows, including in side chats.
+  Generic ACP agents (`acp`, `acp:<slug>`, Grok, Jcode) list the models the
+  agent advertises, read only when model settings open. An agent with a
+  configured shortlist keeps that list. A failed or empty read leaves the
+  agent's default and never blocks starting a session or sending.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
-  Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
-  change (the pill keeps the applied level).
+  Pi, Devin, ACP). States: available, unavailable placeholder, max/ultra levels, refused
+  change (the pill keeps the applied level). ACP offers the levels its agent
+  advertises for the selected model, plus Default to return to the agent's own.
 - `side-chat-settings`: the side-chat model/effort pill uses the same catalog
   and capability rules. Draft selections apply when the child is created;
   live selections update that child's session. A live Claude picker follows
   the runner's reported model if a requested change is refused. Native Codex
   side chats show these controls after creation; selections apply to the next
   turn without changing the parent;
-  older runners hide these controls.
+  older runners hide these controls. An ACP side chat reads its own child
+  session's catalog when settings open, and shows the applied model again if
+  only part of a combined change is accepted.
 - `project-session-defaults`: Project settings store a default agent and, for
   Claude Code, Codex, and Pi, a default model and reasoning effort; the
   new-session composer opened in that project (`/?project=<name>`) starts with

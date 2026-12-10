@@ -9132,11 +9132,13 @@ def create_runner_app(
                 result = await _handle_acp_session_settings_change(
                     conversation_id, effort=effort, apply_effort=True
                 )
-                if result.status_code >= 400:
+                if result.status_code == 400:
                     return result
+                # Unless the agent confirmed a value, remember the request: the
+                # next turn start applies it, also after an unconfirmed attempt.
                 if effort is None:
                     _session_reasoning_effort.pop(conversation_id, None)
-                elif result.status_code == 204:
+                elif result.status_code != 200:
                     _session_reasoning_effort[conversation_id] = effort
                 return result
             # In-process harnesses apply the effort on their next turn, from the
@@ -9805,24 +9807,33 @@ def create_runner_app(
                 model or (active_model if isinstance(active_model, str) else None),
             )
         if apply_model and isinstance(active_model, str) and active_model:
-            try:
-                await server_client.post(
-                    f"/v1/sessions/{urllib.parse.quote(conversation_id, safe='')}/events",
-                    json={"type": "external_model_change", "data": {"model": active_model}},
-                    timeout=5.0,
-                )
-            except Exception:
-                _logger.debug(
-                    "Could not mirror ACP active model for session=%s",
-                    conversation_id,
-                    exc_info=True,
-                    extra={"session_id": conversation_id},
-                )
+            await _mirror_acp_setting(
+                conversation_id, "external_model_change", {"model": active_model}
+            )
         if apply_effort and isinstance(active_effort := resp_json.get("active_effort"), str):
             if effort is not None:
                 _session_reasoning_effort[conversation_id] = active_effort
             return JSONResponse({"acp_active_effort": active_effort})
         return Response(status_code=204)
+
+    async def _mirror_acp_setting(
+        conversation_id: str, event_type: str, data: _JsonObject
+    ) -> None:
+        """Tell the server what the agent runs. Best-effort: never fails the caller."""
+        try:
+            await server_client.post(
+                f"/v1/sessions/{urllib.parse.quote(conversation_id, safe='')}/events",
+                json={"type": event_type, "data": data},
+                timeout=5.0,
+            )
+        except Exception:
+            _logger.debug(
+                "Could not mirror ACP %s for session=%s",
+                event_type,
+                conversation_id,
+                exc_info=True,
+                extra={"session_id": conversation_id},
+            )
 
     async def _acp_model_options(session_id: str) -> list[_JsonObject] | None:
         client = process_manager.registered_client(session_id) if process_manager else None
@@ -9839,6 +9850,18 @@ def create_runner_app(
         raw_models = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(raw_models, list):
             raise ValueError("Malformed ACP model catalog")
+        # An effort applied at turn start has no reply to carry the agent's clamp,
+        # so adopt it here, and only if the session still holds that request.
+        clamped, active = payload.get("clamped_effort"), payload.get("active_effort")
+        if (
+            isinstance(active, str)
+            and clamped
+            and _session_reasoning_effort.get(session_id) == clamped
+        ):
+            _session_reasoning_effort[session_id] = active
+            await _mirror_acp_setting(
+                session_id, "external_reasoning_effort_change", {"reasoning_effort": active}
+            )
         return [dict(item) for item in raw_models if isinstance(item, dict)]
 
     _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {

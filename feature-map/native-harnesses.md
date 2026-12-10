@@ -127,6 +127,8 @@ implements them separately, so a fix for one harness does not reach the others.
   drops rows that cannot launch.
 - `model-and-effort`: the harness's own model catalog, and reasoning effort where
   the harness declares it. The web picker should offer what the CLI offers.
+  The ACP CLI harnesses (Grok, Jcode) read the catalog their agent advertises
+  over ACP, on demand, like any generic ACP agent.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
 - `approvals`: tool calls the harness gates show an approval card in chat, and

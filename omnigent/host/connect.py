@@ -4867,13 +4867,15 @@ class HostProcess:
 
     async def _probed_acp_model_options(self, harness: str) -> ModelOptionsResult | None:
         """Return TTL-cached + single-flight live ACP model options for *harness*."""
-        cache_ttl_s = 300.0
         cached = self._acp_model_options_cache.get(harness)
         if cached is not None:
             cached_at, rows = cached
-            if rows is None:
-                return None
+            # A failure is remembered briefly, so repeated requests do not respawn
+            # a broken agent, yet a fixed one is found without a host restart.
+            cache_ttl_s = 300.0 if rows is not None else 30.0
             if (time.monotonic() - cached_at) < cache_ttl_s:
+                if rows is None:
+                    return None
                 routable = [
                     row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]
                 ]

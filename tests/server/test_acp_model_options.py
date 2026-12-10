@@ -183,23 +183,18 @@ async def test_load_acp_model_options_caches_and_serves() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("curated", [(), ("only-model",)])
-async def test_load_acp_model_options_caches_empty_or_single_catalog(
-    curated: tuple[str, ...],
-) -> None:
+async def test_load_acp_model_options_caches_empty_catalog() -> None:
     """An uncurated session does not reread configuration on every snapshot."""
     conv = _conv()
 
     with (
         patch.object(orch, "_load_agent_spec_for_session", return_value=MagicMock()) as mock_load,
-        patch("omnigent.models.model_catalog.acp_curated_models", return_value=curated) as resolve,
-        patch("omnigent.models.model_catalog._acp_launch_model", return_value="only-model"),
+        patch("omnigent.models.model_catalog.acp_curated_models", return_value=()) as resolve,
         patch.object(orch, "_publish_model_options"),
     ):
-        for _ in range(2):
-            options = await orch._load_acp_model_options("conv_acp", conv, MagicMock())
-            assert [row["id"] for row in options] == list(curated)
-        assert orch._model_options_cache["conv_acp"] == options
+        assert await orch._load_acp_model_options("conv_acp", conv, MagicMock()) == []
+        assert await orch._load_acp_model_options("conv_acp", conv, MagicMock()) == []
+        assert orch._model_options_cache["conv_acp"] == []
         mock_load.assert_called_once()
         resolve.assert_called_once()
 
