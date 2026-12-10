@@ -261,7 +261,11 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board
             and "project_ticket_events" in statement
         ):
             plans.extend(
-                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+                connection.exec_driver_sql(
+                    ("EXPLAIN QUERY PLAN " if engine.dialect.name == "sqlite" else "EXPLAIN ")
+                    + statement,
+                    parameters,
+                ).all()
             )
 
     sa.event.listen(engine, "before_cursor_execute", plan_query)
@@ -279,11 +283,15 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board
     print(f"BOARD SCAN: {len(queries)} queries; names={dict(query_names)}")
     assert len(activity) == 5
     assert len(queries) <= 100
-    assert plans and any("ix_project_ticket_events_position" in str(row) for row in plans)
-    print(
-        "BOARD SCAN PLAN: "
-        + next(str(row) for row in plans if "ix_project_ticket_events_position" in str(row))
-    )
+    assert plans
+    if engine.dialect.name == "sqlite":
+        assert any("ix_project_ticket_events_position" in str(row) for row in plans)
+        print(
+            "BOARD SCAN PLAN: "
+            + next(str(row) for row in plans if "ix_project_ticket_events_position" in str(row))
+        )
+    else:
+        print(f"BOARD SCAN PLAN ({engine.dialect.name}): {plans[0]}")
     assert _reminders(board, project, oldest) == []
     clock.now += 61
     await board.worker._board_scan.maybe_scan(leased=False)
@@ -355,3 +363,44 @@ def test_reminder_identity_is_workspace_scoped():
     assert reminder_id(1, project, ticket, generation) != reminder_id(
         2, project, ticket, generation
     )
+
+
+@pytest.mark.asyncio
+async def test_project_read_failure_does_not_stall_other_projects(scan_board, caplog):
+    # A real connection fault must not starve later boards or prevent cursor continuation.
+    board, clock = scan_board
+    projects = [board.project(f"{number:x}" + "0" * 31) for number in range(1, 6)]
+    broken, following, _, _, last = projects
+    role = board.role(following, "Engineer", running=False)
+    next_ticket = _ticket(board, following, role)
+    last_role = board.role(last, "Engineer", running=False)
+    last_ticket = _ticket(board, last, last_role)
+    await _flush_usage(board)
+    clock.now += 1801
+    engine = get_or_create_engine(board.db_uri)
+
+    def fail_project_read(_connection, _cursor, statement, parameters, _context, _many):
+        parameter_sets = _context.compiled_parameters or [parameters]
+        values = [
+            value
+            for bound in parameter_sets
+            for value in (bound.values() if isinstance(bound, dict) else bound)
+        ]
+        keys = [
+            value.hex() if isinstance(value, (bytes, memoryview)) else str(value).replace("-", "")
+            for value in values
+        ]
+        if "projects.config" in statement and broken.id in keys:
+            raise RuntimeError("Project metadata read unavailable")
+
+    sa.event.listen(engine, "before_cursor_execute", fail_project_read)
+    try:
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len(_reminders(board, following, next_ticket)) == 1
+        assert _reminders(board, last, last_ticket) == []
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        assert len(_reminders(board, last, last_ticket)) == 1
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_project_read)
+    assert broken.id in caplog.text

@@ -368,9 +368,9 @@ class FactoryNotifications:
                 if timed and await asyncio.to_thread(self._elect_scanner):
                     await self._run_owned_pass()
                 else:
+                    await self.run_pass()
                     if timed and not await asyncio.to_thread(self._elect_scanner):
                         await self._board_scan.maybe_scan(leased=True)
-                    await self.run_pass()
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = (
                         DIGEST_POLL_SECONDS
@@ -441,9 +441,13 @@ class FactoryNotifications:
             return False
         if not await asyncio.to_thread(self._take_lease):
             return False
+        again = await self.run_pass(leased=True)
         if not self._legacy_polling:
-            await self._board_scan.maybe_scan(leased=False)
-        return await self.run_pass(leased=True)
+            await self._board_scan.maybe_scan(
+                leased=False,
+                renew=lambda: self._take_lease() and not self._legacy_polling,
+            )
+        return again
 
     async def run_pass(self, *, leased: bool = False) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.

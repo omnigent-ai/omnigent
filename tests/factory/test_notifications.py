@@ -2051,14 +2051,17 @@ async def test_outbox_election_statement_budget(
         lease = [s for s in queries if "beta_factory_queue" in s]
         boards = [s for s in queries if "FROM projects" in s]
         assert len(outbox) == (0 if background_closed or state == "loser" else scans)
-        assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(
-            state, 0
+        renewal = int(digests and state in {"holder", "flip-off"})
+        assert (
+            len(lease)
+            == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(state, 0)
+            + 2 * renewal
         )
         assert len(boards) == int(digests and state in {"holder", "flip-off"})
         assert len(queries) == len(outbox) + len(lease) + len(boards)
-        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
-            db_uri.startswith("sqlite") and state in {"holder", "loser", "flip-off", "unavailable"}
-        )
+        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == (
+            int(state in {"holder", "loser", "flip-off", "unavailable"}) + renewal
+        ) * int(db_uri.startswith("sqlite"))
         if state == "flip-off":
             assert worker._lease_until > clock()
             election_features = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})

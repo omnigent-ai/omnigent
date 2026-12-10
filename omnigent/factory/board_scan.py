@@ -62,7 +62,7 @@ class BoardScan:
     def _open(self) -> bool:
         return self._enabled() and self._runtime.background_enabled() and self._digest_writes()
 
-    async def maybe_scan(self, *, leased: bool) -> None:
+    async def maybe_scan(self, *, leased: bool, renew: Callable[[], bool] | None = None) -> None:
         """Use the notification election, or take a separate lease for sharded ticks."""
         if not await asyncio.to_thread(self._open) or self._monotonic() < self._next_at:
             return
@@ -79,6 +79,8 @@ class BoardScan:
                     )
                 if saved is None:
                     return
+            elif renew is not None and not await asyncio.to_thread(renew):
+                return
             if not await asyncio.to_thread(self._open):
                 return
             keys = await asyncio.to_thread(
@@ -90,7 +92,7 @@ class BoardScan:
                 try:
                     with background_scope(workspace):
                         await self._project(workspace, project_id, deadline)
-                except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
+                except Exception:
                     _logger.warning(
                         "Board stall scan deferred project %s", project_id, exc_info=True
                     )
