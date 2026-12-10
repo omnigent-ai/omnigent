@@ -410,9 +410,13 @@ export function ChromeBrowserPane({
     [],
   );
 
-  /** Drop the rail's queued new tabs, which this host or viewer can't open. */
-  const dropNewTabs = useCallback(() => {
-    if (takeChromeBrowserNewTabs(sessionRef.current).length > 0) onNewTabsDroppedRef.current?.();
+  /**
+   * Drop the rail's queued new tabs, which this host or viewer can't open. Once the pane stops
+   * dialing for good, the ones already sent can't be answered either, so the rail hears of it.
+   */
+  const dropNewTabs = useCallback((stoppedDialing = false) => {
+    const dropped = takeChromeBrowserNewTabs(sessionRef.current).length > 0;
+    if (dropped || stoppedDialing) onNewTabsDroppedRef.current?.();
   }, []);
 
   /** Send what the rail asked of the host: its pick, its new tabs, then its closes. */
@@ -727,7 +731,7 @@ export function ChromeBrowserPane({
           if (keyless) {
             fallBackFromLink();
             setStatus("unroutable");
-            dropNewTabs();
+            dropNewTabs(true);
             return;
           }
           keyless = true;
@@ -761,7 +765,7 @@ export function ChromeBrowserPane({
         if (stopReason !== null) {
           setStatus(stopReason);
           // This pane won't connect again, so nothing it waits to send will go.
-          dropNewTabs();
+          dropNewTabs(true);
           return;
         }
         failedAttempts += 1;

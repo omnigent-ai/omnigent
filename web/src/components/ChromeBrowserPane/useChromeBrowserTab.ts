@@ -26,6 +26,8 @@ export interface OpeningChromeTab {
   blank: boolean;
   /** Sent to the host, on a connection that may since have gone. */
   sent: boolean;
+  /** The remembered tab this one reopens, after the host lost the session's tabs. */
+  restoreId?: string;
 }
 
 /** How a requested new tab ended. */
@@ -44,6 +46,23 @@ interface RailState {
   /** Tabs closed here whose close the host hasn't carried out. */
   closing: string[];
   opening: OpeningChromeTab[];
+  /** Remembered pages being reopened, until each does; kept across reloads. */
+  restoring: ChromeBrowserTab[];
+  /** Which of those was shown. */
+  restoringShown: string | null;
+  /** The host's own blank tabs, closed once a reopened page stands in for them. */
+  replacing: string[];
+}
+
+/** A session's new tabs still opening, kept while another session is shown. */
+const pendingBySession = new Map<string, Pick<RailState, "opening" | "replacing">>();
+/** Who waits on each requested new tab, by opening key. */
+const newTabWaiters = new Map<string, ((result: ChromeNewTabResult) => void)[]>();
+
+/** Forget every session's new tabs still opening. */
+export function resetChromeBrowserTabsForTests(): void {
+  pendingBySession.clear();
+  newTabWaiters.clear();
 }
 
 function readRailState(conversationId: string): RailState {
@@ -55,7 +74,10 @@ function readRailState(conversationId: string): RailState {
     shown: saved.shownChromeBrowserTab ?? null,
     pick: null,
     closing: saved.closingChromeBrowserTabs ?? [],
-    opening: [],
+    opening: pendingBySession.get(conversationId)?.opening ?? [],
+    restoring: saved.restoringChromeBrowserTabs ?? [],
+    restoringShown: saved.restoringShownChromeBrowserTab ?? null,
+    replacing: pendingBySession.get(conversationId)?.replacing ?? [],
   };
 }
 
@@ -94,8 +116,6 @@ export function useChromeBrowserTab(conversationId: string) {
   // Commands in one event, such as Close all tabs, each build on the one before.
   const latestRef = useRef(current);
   if (latestRef.current.conversationId !== conversationId) latestRef.current = current;
-  // Who waits on each requested new tab, by opening key.
-  const waitersRef = useRef(new Map<string, ((result: ChromeNewTabResult) => void)[]>());
 
   const update = useCallback(
     (change: (previous: RailState) => RailState) => {
@@ -111,7 +131,10 @@ export function useChromeBrowserTab(conversationId: string) {
         chromeBrowserTabs: next.tabs,
         shownChromeBrowserTab: next.shown,
         closingChromeBrowserTabs: next.closing,
+        restoringChromeBrowserTabs: next.restoring,
+        restoringShownChromeBrowserTab: next.restoringShown,
       });
+      pendingBySession.set(conversationId, { opening: next.opening, replacing: next.replacing });
       setState(next);
     },
     [conversationId],
@@ -119,8 +142,8 @@ export function useChromeBrowserTab(conversationId: string) {
 
   const settle = useCallback((results: [string, ChromeNewTabResult][]) => {
     for (const [key, result] of results) {
-      const waiters = waitersRef.current.get(key) ?? [];
-      waitersRef.current.delete(key);
+      const waiters = newTabWaiters.get(key) ?? [];
+      newTabWaiters.delete(key);
       for (const waiter of waiters) waiter(result);
     }
   }, []);
@@ -197,7 +220,7 @@ export function useChromeBrowserTab(conversationId: string) {
               ],
         };
       });
-      if (onResult) waitersRef.current.set(key, [...(waitersRef.current.get(key) ?? []), onResult]);
+      if (onResult) newTabWaiters.set(key, [...(newTabWaiters.get(key) ?? []), onResult]);
       if (queued) queueChromeBrowserNewTab(conversationId, options.url);
     },
     [conversationId, update],
@@ -238,12 +261,16 @@ export function useChromeBrowserTab(conversationId: string) {
         const opening = previous.opening.map((tab) =>
           tab.key === key ? { ...tab, cancelled: true, show: false } : tab,
         );
+        // A remembered page taken off the rail isn't reopened again.
+        const restoreId = previous.opening.find((tab) => tab.key === key)?.restoreId;
+        const restoring = previous.restoring.filter((tab) => tab.id !== restoreId);
         const listed = (previous.tabs ?? []).filter((tab) => !previous.closing.includes(tab.id));
         const stillOpening = opening.some((tab) => !tab.cancelled);
         return {
           ...previous,
           open: previous.open && (listed.length > 0 || stillOpening),
           opening,
+          restoring,
         };
       });
       settle([[key, { ok: false, reason: "cancelled" }]]);
@@ -298,30 +325,37 @@ export function useChromeBrowserTab(conversationId: string) {
           opening = opening.filter((tab) => !tab.sent);
         }
         // After a Stop or a Chrome restart the host has none of the saved tabs, so reopen them
-        // at their pages, as Browser pages restore, in place of the host's blank tab.
-        const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
-        if (
-          report.firstOfConnection &&
-          saved.length > 0 &&
-          !saved.some((tab) => listed.has(tab.id))
-        ) {
-          const restorable = saved.filter((tab) => isPersistableBrowserUrl(tab.url));
-          if (restorable.length > 0) {
+        // at their pages, as Browser pages restore. They stay remembered until each reopens,
+        // so one the host refuses is tried again on the next connection, even after a reload.
+        let { restoring, restoringShown, replacing } = previous;
+        if (report.firstOfConnection) {
+          const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
+          if (
+            restoring.length === 0 &&
+            saved.length > 0 &&
+            !saved.some((tab) => listed.has(tab.id))
+          ) {
+            restoring = saved.filter((tab) => isPersistableBrowserUrl(tab.url));
+            restoringShown = previous.shown;
+          }
+          const underway = new Set(opening.map((tab) => tab.restoreId));
+          const again = restoring.filter((tab) => !underway.has(tab.id));
+          if (again.length > 0) {
             opening = [
               ...opening.map((tab) => ({ ...tab, show: false })),
-              ...restorable.map((tab) => ({
+              ...again.map((tab) => ({
                 key: `opening-${++lastOpeningKey}`,
                 title: tab.title,
-                show: tab.id === previous.shown,
+                show: tab.id === restoringShown,
                 cancelled: false,
                 blank: false,
                 sent: false,
+                restoreId: tab.id,
               })),
             ];
-            restore.push(...restorable.map((tab) => tab.url));
-            const blanks = report.tabs.filter((tab) => tab.url === "about:blank");
-            closing = [...closing, ...blanks.map((tab) => tab.id)];
-            wake = blanks.length > 0;
+            restore.push(...again.map((tab) => tab.url));
+            // The host's blank tab stands in for them until one has reopened.
+            replacing = report.tabs.filter((tab) => tab.url === "about:blank").map((tab) => tab.id);
           }
         }
         const [oldest, ...later] = opening;
@@ -333,6 +367,15 @@ export function useChromeBrowserTab(conversationId: string) {
           } else {
             if (oldest.show) pick = report.openedTabId;
             results.push([oldest.key, { ok: true }]);
+          }
+          // A reopened page stands in for the host's blank tab, unless it was taken off the rail.
+          if (oldest.restoreId !== undefined && !oldest.cancelled) {
+            restoring = restoring.filter((tab) => tab.id !== oldest.restoreId);
+            if (restoring.length === 0) restoringShown = null;
+            const openedId = report.openedTabId;
+            closing = [...closing, ...replacing.filter((id) => id !== openedId)];
+            wake = wake || replacing.length > 0;
+            replacing = [];
           }
         }
         if (report.failed?.action === "new_tab" && opening.length > 0) {
@@ -360,6 +403,9 @@ export function useChromeBrowserTab(conversationId: string) {
           pick,
           closing,
           opening,
+          restoring,
+          restoringShown,
+          replacing,
         };
       });
       for (const url of restore) queueChromeBrowserNewTab(conversationId, url);

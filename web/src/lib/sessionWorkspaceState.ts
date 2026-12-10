@@ -54,6 +54,10 @@ export interface SessionWorkspaceState {
   shownChromeBrowserTab?: string | null;
   /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
   closingChromeBrowserTabs?: string[];
+  /** Pages the rail is reopening because the host lost the session's tabs, until each reopens. */
+  restoringChromeBrowserTabs?: SavedChromeBrowserTab[];
+  /** Which of those was shown, to show again. */
+  restoringShownChromeBrowserTab?: string | null;
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -273,6 +277,14 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (Array.isArray(record.closingChromeBrowserTabs)) {
     state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
   }
+  const restoring = sanitizeSavedChromeBrowserTabs(record.restoringChromeBrowserTabs);
+  if (restoring) state.restoringChromeBrowserTabs = restoring;
+  if (
+    record.restoringShownChromeBrowserTab === null ||
+    typeof record.restoringShownChromeBrowserTab === "string"
+  ) {
+    state.restoringShownChromeBrowserTab = record.restoringShownChromeBrowserTab;
+  }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;
   }
@@ -357,6 +369,11 @@ export function saveSessionWorkspaceState(
   // What the host reported goes through the same checks a read applies.
   if (patch.chromeBrowserTabs) {
     next.chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(patch.chromeBrowserTabs);
+  }
+  if (patch.restoringChromeBrowserTabs) {
+    next.restoringChromeBrowserTabs = sanitizeSavedChromeBrowserTabs(
+      patch.restoringChromeBrowserTabs,
+    );
   }
   if (patch.closingChromeBrowserTabs) {
     next.closingChromeBrowserTabs = uniqueIds(patch.closingChromeBrowserTabs).slice(

@@ -118,6 +118,23 @@ describe("sessionWorkspaceState", () => {
     expect(tabs.slice(3, 5).map((tab) => tab.title)).toEqual(["", "https://example.org/plain"]);
     expect(tabs).toHaveLength(100);
     const stored = localStorage.getItem(STORAGE_KEY) ?? "";
+    // An unsafe address already in storage is dropped on read too.
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "conv_chrome_seeded",
+          state: {
+            chromeBrowserTabs: [
+              { id: "s1", title: "Callback", url: "https://example.com/cb?access_token=x" },
+            ],
+          },
+        },
+      ]),
+    );
+    expect(readSessionWorkspaceState("conv_chrome_seeded").chromeBrowserTabs).toEqual([
+      { id: "s1", title: "Callback", url: "" },
+    ]);
     expect(stored).not.toContain("access_token");
     expect(stored).not.toContain("jsessionid");
     expect(stored).not.toContain("code=synthetic");

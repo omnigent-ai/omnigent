@@ -49,6 +49,7 @@ import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrow
 import { writeDefaultBrowser } from "@/lib/linkOpenPreferences";
 import type { ChromeBrowserPaneProps } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
 import { takeChromeBrowserNewTabs } from "@/lib/chromeBrowserCommands";
+import { resetChromeBrowserTabsForTests } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 
 // The server info links read when they open; null leaves the cached value as it is.
 const cachedInfo = vi.hoisted(() => ({ value: null as ServerInfo | null }));
@@ -1540,6 +1541,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     beforeEach(() => {
       chromePane.props = null;
       takeChromeBrowserNewTabs("conv_ws");
+      resetChromeBrowserTabsForTests();
     });
 
     function renderChromeTabs(tabs = TABS) {
@@ -3633,6 +3635,7 @@ describe("WorkspacePanel desktop menu commands", () => {
     ];
     beforeEach(() => {
       takeChromeBrowserNewTabs("conv_ws");
+      resetChromeBrowserTabsForTests();
       vi.mocked(toast.error).mockClear();
       writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
     });
@@ -3680,6 +3683,44 @@ describe("WorkspacePanel desktop menu commands", () => {
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
       expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ url: "https://example.org/guide" }]);
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+    });
+
+    it("finishes a reopen started before switching to another session and back", () => {
+      writeSessionWorkspaceState("conv_switch", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: TABS,
+      });
+      const { rerender } = renderWorkspace({
+        conversationId: "conv_switch",
+        showChromeBrowser: true,
+        rightRailTab: "chrome-browser",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+      act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+      expect(takeChromeBrowserNewTabs("conv_switch")).toEqual([
+        { url: "https://example.org/guide" },
+      ]);
+
+      rerender({ conversationId: "conv_other" });
+      rerender({ conversationId: "conv_switch" });
+      // Still opening after the round trip, then settled by the host.
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+      const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
+      act(() =>
+        chromePane.props?.onTabsChange?.({
+          tabs: [TABS[0], reopened],
+          shownTabId: "t9",
+          tabControls: true,
+          firstOfConnection: false,
+          openedTabId: "t9",
+        }),
+      );
+
+      expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
+      expect(toast.error).not.toHaveBeenCalled();
+      // The history entry went with it.
+      act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+      expect(takeChromeBrowserNewTabs("conv_switch")).toEqual([]);
     });
 
     it("keeps a closed Chrome tab reopenable until the host opens it again", () => {
