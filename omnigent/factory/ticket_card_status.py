@@ -209,6 +209,11 @@ def _quiet(session: Conversation, now: int) -> bool:
     return session.updated_at is not None and now - session.updated_at >= CARD_STALL_S
 
 
+def _quiet_running(session_id: str, named: _NamedSessions, now: int) -> bool:
+    session = _running(session_id, named, now)
+    return session is not None and _quiet(session, now)
+
+
 def _looks_stalled(session_ids: list[str], named: _NamedSessions, now: int) -> bool:
     running = [
         session
@@ -227,7 +232,7 @@ def _promote_working(
     named: _NamedSessions,
     now: int,
 ) -> tuple[dict[str, list[str]], _NamedSessions]:
-    """Send a stalled-looking card's newest-active unsent session in place of its oldest link."""
+    """Send a stalled-looking card's newest-active unsent session for its oldest quiet one."""
     stalled = [
         ticket_id
         for ticket_id, session_ids in links.items()
@@ -252,7 +257,14 @@ def _promote_working(
             and not _quiet(session, now)
         ]
         if active:
-            promoted[ticket_id] = [*links[ticket_id][:-1], max(active)[1]]
+            sent = links[ticket_id]
+            # Waiting, failed and hidden rows stay; the card has at least one quiet running row.
+            drop = max(
+                index
+                for index, session_id in enumerate(sent)
+                if _quiet_running(session_id, named, now)
+            )
+            promoted[ticket_id] = [*sent[:drop], *sent[drop + 1 :], max(active)[1]]
     return promoted, named
 
 

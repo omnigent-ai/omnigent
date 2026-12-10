@@ -1210,7 +1210,11 @@ async def test_list_card_status_sends_a_working_session_past_the_newest_links(
     board: Any, db_uri: str
 ) -> None:
     """A card whose sent sessions look stalled sends a readable unsent one that still works."""
-    from omnigent.db.db_models import SqlConversation, SqlProjectTicketSession
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationMetadata,
+        SqlProjectTicketSession,
+    )
     from omnigent.db.utils import get_or_create_engine, now_epoch
     from omnigent.factory.ticket_card_status import CARD_STALL_S
     from omnigent.server.auth import SharingMode
@@ -1266,6 +1270,22 @@ async def test_list_card_status_sends_a_working_session_past_the_newest_links(
     # A card whose newest session still works sends the newest three, as before.
     last_updated({linked[4]: 60, linked[1]: 60})
     assert [session_id for session_id, _ in await sent()] == linked[:1:-1]
+    # The promoted session takes a quiet row's place, so one waiting for approval stays.
+    last_updated({linked[4]: quiet})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == 0,
+                SqlConversationMetadata.id == linked[2],
+            )
+            .values(pending_elicitation_count=1)
+        )
+    assert await sent() == [
+        (linked[4], "running"),
+        (linked[2], "waiting for approval"),
+        (linked[1], "running"),
+    ]
 
 
 @pytest.mark.parametrize(
