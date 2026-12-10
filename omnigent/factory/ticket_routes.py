@@ -199,8 +199,18 @@ LaneValues = Annotated[
 ]
 
 
-def _listing(page: dict[str, Any]) -> dict[str, Any]:
-    return {"object": "list", "data": page["data"], "next_cursor": page["next_cursor"]}
+def _owner_echo(values: list[str] | None) -> dict[str, Any]:
+    selected = sorted(set(values or []))
+    return {"applied_owners": selected} if len(selected) > 1 else {}
+
+
+def _listing(page: dict[str, Any], owner: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "object": "list",
+        "data": page["data"],
+        "next_cursor": page["next_cursor"],
+        **_owner_echo(owner),
+    }
 
 
 def create_ticket_router(access: FactoryAccess) -> APIRouter:
@@ -315,7 +325,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         )
         factory = factory_for(request, caller.project.user_id)
         page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
-        listing = _listing(page)
+        listing = _listing(page, owner)
         if kind is not None:
             listing.update(group="kind", value=kind)
         return listing
@@ -355,7 +365,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             after=after,
             limit=limit,
         )
-        return _listing(page)
+        return _listing(page, owner)
 
     @router.get(tickets_path + "/summary")
     async def ticket_summary(
@@ -373,9 +383,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         at least 101 matches. Otherwise ``count=null, complete=false`` means unknown.
         Unfiltered summaries retain their existing 500 cap per stage.
         """
-        return await run(
+        page = await run(
             request, caller, tickets.ticket_summary, needs=needs, owner=_owners(owner), query=q
         )
+        return {**page, **_owner_echo(owner)}
 
     @router.get(tickets_path + "/lanes")
     async def ticket_lanes(
@@ -414,7 +425,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         All requested cells share 500 candidates: counts are exact when complete,
         capped at 100 only after 101 matches, or null when the total is unknown.
         """
-        return await run(
+        page = await run(
             request,
             caller,
             tickets.ticket_counts,
@@ -424,6 +435,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             owner=_owners(owner),
             query=q,
         )
+        return {**page, **_owner_echo(owner)}
 
     @router.get(tickets_path + "/owner-candidates")
     async def list_owner_candidates(

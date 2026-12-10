@@ -81,6 +81,7 @@ export function TicketFilterMenu({
           <FactoryAvatar name={personName(id)} colorKey={id} />
         ),
       checked: ownerIds.includes(id),
+      disabled: ownerIds.length >= 100 && !ownerIds.includes(id),
     })),
     note: !ownerCandidatesAvailable
       ? "Other owners are unavailable for this account or server."

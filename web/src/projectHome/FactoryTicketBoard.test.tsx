@@ -6526,6 +6526,7 @@ describe("Factory board groups", () => {
     let groups = ["owner"];
     let ownerHandoffs = true;
     let permission = LEVEL_MANAGE;
+    let ownerEcho: "valid" | "missing" | "different" = "valid";
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
@@ -6538,16 +6539,25 @@ describe("Factory board groups", () => {
       }),
       override: (_method, path, _body, url) => {
         const owners = url.searchParams.getAll("owner");
-        const filtered = rows.filter((row) => !owners.length || owners.includes(row.owner_id));
+        const applied = ownerEcho === "valid" ? owners : owners.slice(-1);
+        const filtered = rows.filter((row) => !applied.length || applied.includes(row.owner_id));
+        const echo =
+          owners.length > 1 && ownerEcho !== "missing"
+            ? { applied_owners: ownerEcho === "valid" ? owners : ["other@example.test"] }
+            : {};
         if (path.endsWith("/tickets/summary"))
           return [
             200,
-            { stages: [{ id: "open", name: "Open", count: filtered.length, more: false }] },
+            {
+              ...echo,
+              stages: [{ id: "open", name: "Open", count: filtered.length, more: false }],
+            },
           ];
         if (path.endsWith("/tickets"))
           return [
             200,
             {
+              ...echo,
               data: url.searchParams.get("stage_id") === "open" ? filtered : [],
               next_cursor: null,
             },
@@ -6619,6 +6629,27 @@ describe("Factory board groups", () => {
     for (const owners of refreshOwners(filteredRefresh)) {
       expect(owners.slice().sort()).toEqual([firstOwner, secondOwner].sort());
     }
+    const assertUnsupportedOwner = async (mode: "missing" | "different") => {
+      ownerEcho = mode;
+      await act(async () => {
+        await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+      });
+      expect(
+        await screen.findByText(
+          "This server can filter by one owner at a time. Kept the first selected owner.",
+        ),
+      ).toHaveAttribute("role", "status");
+      expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
+      await screen.findByRole("link", { name: /Second owner's ticket/ });
+      expect(screen.queryByRole("link", { name: /First owner's ticket/ })).toBeNull();
+      expect(screen.getByRole("heading", { name: "Open1" })).toBeInTheDocument();
+      ownerEcho = "valid";
+      await toggleFilter("Owner", `Sam ${firstOwner}`);
+      await screen.findByRole("link", { name: /First owner's ticket/ });
+      expect(screen.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
+    };
+    await assertUnsupportedOwner("missing");
+    await assertUnsupportedOwner("different");
     expect(candidates()).toHaveLength(3);
     expect(candidates()[1].path).toContain("after=next%2F%2B");
     fireEvent.keyDown(screen.getByRole("button", { name: /^Filter tickets/ }), {

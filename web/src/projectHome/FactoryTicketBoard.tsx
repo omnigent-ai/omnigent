@@ -996,7 +996,10 @@ export function FactoryTicketBoard({
     projectId: string;
     viewerId: string | null | undefined;
     ids: string[];
+    limited?: boolean;
   } | null>(null);
+  const ownerSelection = useRef(chosenOwner);
+  ownerSelection.current = chosenOwner;
   const ownerSupported = groupings.includes("owner");
   const ownerScopeMatches =
     chosenOwner?.projectId === projectId && chosenOwner?.viewerId === viewerId;
@@ -1013,6 +1016,12 @@ export function FactoryTicketBoard({
     ? {
         ...chosenActions,
         owner: ownerSupported && ownerScopeMatches && ownerAllowed ? chosenOwner?.ids : undefined,
+        onUnsupportedOwnerFilter: () => {
+          if (!chosenOwner || ownerSelection.current !== chosenOwner) return;
+          const next = { ...chosenOwner, ids: chosenOwner.ids.slice(0, 1), limited: true };
+          ownerSelection.current = next;
+          setChosenOwner(next);
+        },
       }
     : {};
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
@@ -1160,6 +1169,11 @@ export function FactoryTicketBoard({
         </div>
       )}
       {betaViews}
+      {ownerScopeMatches && chosenOwner?.limited && (
+        <p role="status" className="text-sm text-muted-foreground">
+          This server can filter by one owner at a time. Kept the first selected owner.
+        </p>
+      )}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}

@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs
 
 import pytest
 import pytest_asyncio
@@ -1998,10 +1999,17 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         ("owner=unknown@example.test", []),
         ("", [other["id"], second["id"], asked["id"]]),
     ):
+        selected = sorted(set(parse_qs(query, keep_blank_values=True).get("owner", [])))
+        echoed = {"applied_owners": selected} if len(selected) > 1 else {}
         for endpoint in ("?", "/search?q=needle&"):
-            assert [row["id"] for row in (await call("GET", endpoint + query))["data"]] == expected
+            listed = await call("GET", endpoint + query)
+            assert [row["id"] for row in listed["data"]] == expected
+            assert listed.keys() == {"object", "data", "next_cursor"} | echoed.keys()
+            assert listed.get("applied_owners") == echoed.get("applied_owners")
         summary = await call("GET", "/summary?" + query)
         assert summary["stages"][0]["count"] == len(expected)
+        assert summary.keys() == {"stages", "delivered", "cancelled"} | echoed.keys()
+        assert summary.get("applied_owners") == echoed.get("applied_owners")
         for group, values in (("owner", [ALICE, BOB, ""]), ("kind", [""])):
             counts = await call(
                 "GET",
@@ -2013,6 +2021,8 @@ async def test_board_action_filters_page_and_count_the_same_asks(
                 + query,
             )
             assert sum(lane["stages"][0]["count"] for lane in counts["lanes"]) == len(expected)
+            assert counts.keys() == {"group", "lanes"} | echoed.keys()
+            assert counts.get("applied_owners") == echoed.get("applied_owners")
     both = "owner=" + ALICE + "&owner=" + BOB
     first = await call("GET", "?limit=1&" + both)
     assert [row["id"] for row in first["data"]] == [second["id"]]
