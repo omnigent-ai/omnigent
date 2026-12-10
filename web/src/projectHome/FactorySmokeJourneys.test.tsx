@@ -1467,7 +1467,7 @@ it.each(["", "login"])(
     fireEvent.click(settingsFields.getByRole("button", { name: "Cancel" }));
     const controls = within(await screen.findByRole("region", { name: "Board controls" }));
     expect(controls.getByRole("navigation", { name: "Project views" })).toBeVisible();
-    // One funnel beside Group holds the filters; with none checked the board shows every ticket.
+    // One Filter menu beside Group holds the filters; no selection shows every ticket.
     const funnel = controls.getByRole("button", { name: "Filter tickets" });
     expect(funnel.nextElementSibling).toBe(
       controls.getByRole("button", { name: "Group tickets into lanes" }),
@@ -1501,7 +1501,11 @@ it.each(["", "login"])(
       button: 0,
     });
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
-    fireEvent.click(controls.getByRole("button", { name: "Edit stages" }));
+    expect(controls.queryByRole("button", { name: "Edit stages" })).toBeNull();
+    fireEvent.pointerDown(header.getByRole("button", { name: /^Project actions for/ }), {
+      button: 0,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit stages" }));
     const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
     const stage = await within(dialog).findByRole("textbox", { name: "Stage name 1" });
     fireEvent.change(stage, { target: { value: "Queued" } });
