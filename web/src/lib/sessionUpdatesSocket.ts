@@ -16,7 +16,12 @@
 // id list is NEVER trusted from the client for authorization — the server
 // access-checks every watched id against the connection's user.
 
-import { getCachedServerInfo, isFeatureEnabled, resolveServerInfo } from "@/lib/capabilities";
+import {
+  getCachedServerInfo,
+  isFeatureEnabled,
+  resolveServerInfo,
+  refreshServerInfoIfStale,
+} from "@/lib/capabilities";
 import { getOmnigentServerIdentity, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { getCurrentUserId } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
@@ -452,6 +457,9 @@ export const sessionUpdatesSocket = new SharedSessionUpdates(
   // The app renders before the server's features have loaded, so the flag may not be readable yet.
   () => (getCachedServerInfo() === null ? resolveServerInfo() : null),
 );
+sessionUpdatesSocket.subscribeStatus(() => {
+  if (sessionUpdatesSocket.isConnected()) refreshServerInfoIfStale();
+});
 
 /** Factory watches use their own connection and tab-sharing scope. */
 export const factoryUpdatesSocket = new SharedSessionUpdates(
