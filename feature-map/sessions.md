@@ -2085,8 +2085,9 @@ feature overrides cannot enable unavailable ticket routes.
   in. Another session should be signed out. Log out and refresh the same-session
   tabs; all should be signed out. Chrome cookie import needs a real Keychain and
   Chrome profile, so it is manual: sign into two sites in Chrome, open one in
-  the pane, click the cookie button, confirm the native prompt for all websites,
-  and check both sites are signed in. In another session pick the current site
+  the pane, click the cookie button (in a narrow pane, More tools > Import
+  cookies from Chrome), confirm the native prompt for all websites, and check
+  both sites are signed in. In another session pick the current site
   as Site scope instead, and check the page is signed in while the unrelated
   site is not.
 - **`canvas-workspace` (sidebar entry, project cards, chat, focus, and history):**
