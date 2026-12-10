@@ -43,8 +43,11 @@ WARMUP = 3
 REPEATS = 15
 PROBE_INTERVAL_S = 0.02
 
-# Median across repeats of the longest probe request that overlapped the page request.
-PROBE_STALL_BUDGET_MS = 150.0
+# Median across repeats of the longest probe request that overlapped the page request. Set from
+# matched-load runs on a shared 32-core host (load 36-97): the fix's legs reach 92.6 ms; main
+# measured 170-353 ms, and main with the leaner item read (#16912) 150-187 ms. 120 ms is the
+# midpoint of 92.6 and 150, rounded down, so the budget holds whichever lands first.
+PROBE_STALL_BUDGET_MS = 120.0
 # Median across repeats of the page request itself.
 PAGE_BUDGET_MS = 250.0
 
