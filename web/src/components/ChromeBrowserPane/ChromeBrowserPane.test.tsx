@@ -1,10 +1,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { getHostChrome } from "@/pages/settings/chromeBrowserHostChromeApi";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import {
   cancelChromeBrowserSetup,
@@ -25,6 +27,8 @@ vi.mock("./chromeBrowserSetupApi", () => ({
   previewCopySignIns: vi.fn(),
   copySignIns: vi.fn(),
 }));
+
+vi.mock("@/pages/settings/chromeBrowserHostChromeApi", () => ({ getHostChrome: vi.fn() }));
 
 const NO_MENU_OPTIONS = { signIn: false, copySignIns: false };
 const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
@@ -169,6 +173,14 @@ beforeEach(() => {
     vi.mocked(call).mockReset();
   }
   serverHasSetup = true;
+  vi.mocked(getHostChrome).mockReset().mockResolvedValue({
+    status: "not_supported",
+    enabled: false,
+    saved: false,
+    requestedByFlag: false,
+    external: false,
+    answered: false,
+  });
   vi.mocked(startChromeBrowserSetup).mockResolvedValue({ status: "started" });
   vi.mocked(getChromeBrowserSetup).mockResolvedValue({ status: "idle" });
   vi.mocked(cancelChromeBrowserSetup).mockResolvedValue({ status: "ok" });
@@ -395,6 +407,48 @@ describe("ChromeBrowserPane", () => {
       "No Chrome browser is set up on this session's host.",
     );
     expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("points the host's owner to the Settings switch when the host can run a Chrome", async () => {
+    setSessionHost("conv_hint", "host_hint");
+    const answer = {
+      status: "ok",
+      enabled: false,
+      saved: false,
+      requestedByFlag: false,
+      external: false,
+      answered: true,
+    };
+    vi.mocked(getHostChrome).mockResolvedValue(answer);
+    const { unmount } = render(
+      <MemoryRouter>
+        <ChromeBrowserPane conversationId="conv_hint" />
+      </MemoryRouter>,
+    );
+
+    act(() => socket().drop(4404));
+
+    expect(await screen.findByText(/Run a Chrome browser on this host/)).toBeInTheDocument();
+    expect(getHostChrome).toHaveBeenCalledWith("host_hint");
+    expect(screen.getByRole("link", { name: "Open Settings" })).toHaveAttribute(
+      "href",
+      "/settings/general#chrome-browser-host-chrome",
+    );
+    unmount();
+
+    // Turned on after the session's runner started: it shows at the next start.
+    vi.mocked(getHostChrome).mockResolvedValue({ ...answer, enabled: true, saved: true });
+    render(
+      <MemoryRouter>
+        <ChromeBrowserPane conversationId="conv_hint" />
+      </MemoryRouter>,
+    );
+    act(() => socket(1).drop(4404));
+    expect(await screen.findByText(/Chrome browser is on now/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Open Settings" })).not.toBeInTheDocument();
+    // Retry dials the runner again, which sees the host's Chrome once it runs.
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(FakeWebSocket.instances).toHaveLength(3);
   });
 
   it("tells a viewer who isn't the owner that the browser is owner-only", async () => {

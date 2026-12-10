@@ -14,7 +14,9 @@ from omnigent.runner.chrome_browser_state import (
     SETUP_RUNNING,
     ChromeBrowserSetup,
     ChromeBrowserState,
+    host_chrome_turned_off,
     read_state,
+    record_host_chrome_turned_off,
     state_file_path,
     update_state,
     write_state,
@@ -38,6 +40,7 @@ def test_round_trip_keeps_every_field(tmp_path: Path) -> None:
         tabs={"session-a": ["TAB1", "TAB2"]},
         closing_tabs=["TAB3"],
         session_runners={"session-a": "runner-1"},
+        turned_off=True,
     )
 
     write_state(path, state)
@@ -110,3 +113,17 @@ def test_concurrent_updates_do_not_lose_changes(tmp_path: Path) -> None:
     assert {session: len(tabs) for session, tabs in state.tabs.items()} == {
         f"s{n}": 20 for n in range(4)
     }
+
+
+def test_turning_host_chrome_off_and_on_keeps_the_rest_of_the_state(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    write_state(path, ChromeBrowserState(port=45123, tabs={"session-a": ["TAB1"]}))
+    assert not host_chrome_turned_off(path)
+    assert not host_chrome_turned_off(None)
+
+    record_host_chrome_turned_off(path, True)
+    assert host_chrome_turned_off(path)
+    assert read_state(path).port == 45123 and read_state(path).tabs == {"session-a": ["TAB1"]}
+
+    record_host_chrome_turned_off(path, False)
+    assert not host_chrome_turned_off(path)

@@ -83,6 +83,8 @@ from omnigent.host.frames import (
     SERVER_CAP_DISK_STATUS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeBrowserConfigFrame,
+    HostChromeBrowserConfigResultFrame,
     HostChromeCopySignInsFrame,
     HostChromeCopySignInsResultFrame,
     HostChromeProfileResetFrame,
@@ -1410,6 +1412,12 @@ class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
 
+_CHROME_BROWSER_EXTERNAL = (
+    "This host uses the Chrome that OMNIGENT_CHROME_BROWSER_CDP_URL names, so it doesn't "
+    "start its own."
+)
+
+
 class HostProcess:
     """Manages the host daemon lifecycle.
 
@@ -1429,6 +1437,8 @@ class HostProcess:
         interactive_shells: list[str] | None = None,
         server_still_ours: Callable[[], bool] | None = None,
         chrome_browser: ChromeBrowserHost | None = None,
+        chrome_browser_requested: bool = False,
+        config_path: Path | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1444,30 +1454,19 @@ class HostProcess:
             it is ``False`` each attempt is treated as refused instead of dialing.
         :param chrome_browser: The Chrome this host owns for the Chrome browser
             tab, or ``None`` when host-owned Chrome is off.
+        :param chrome_browser_requested: Whether ``--chrome-browser`` was passed.
+        :param config_path: The host's ``config.yaml``, where Settings turns
+            host-owned Chrome on or off; the global config when ``None``.
         """
-        self._chrome_browser = chrome_browser
+        self._chrome_browser: ChromeBrowserHost | None = None
         self._chrome_profile_setup: ChromeProfileSetup | None = None
         self._chrome_sign_in_copier: SignInCopier | None = None
         if chrome_browser is not None:
-            from omnigent.host.chrome_profile_setup import ChromeProfileSetup
-
-            self._chrome_profile_setup = ChromeProfileSetup(
-                chrome_browser,
-                setting=self._current_chrome_profile_setup,
-                on_completed=self._report_chrome_profile_setup,
-                copying=lambda: (
-                    self._chrome_sign_in_copier is not None and self._chrome_sign_in_copier.copying
-                ),
-            )
-        if chrome_browser is not None and self._chrome_profile_setup is not None:
-            from omnigent.host.chrome_sign_in_copy import SignInCopier
-
-            setup = self._chrome_profile_setup
-            self._chrome_sign_in_copier = SignInCopier(
-                chrome_browser,
-                setting=self._current_copy_sign_in_domains,
-                busy=lambda: setup.busy,
-            )
+            self._attach_chrome_browser(chrome_browser)
+        self._chrome_browser_requested = chrome_browser_requested
+        self._config_path = config_path
+        # One switch at a time, so Chrome's state and config.yaml always agree.
+        self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
@@ -2407,6 +2406,8 @@ class HostProcess:
             if self._chrome_profile_setup_json is not None
             else None
         )
+        if self._chrome_browser is not None:
+            env.update(self._chrome_browser.runner_env())
         saved_setting = self._saved_chrome_profile_setup
         if self._chrome_profile_setup_json is not None and (
             server_setting is None or server_setting.guides_sign_in
@@ -4020,6 +4021,169 @@ class HostProcess:
             harness_accounts=accounts,
         )
 
+    def _attach_chrome_browser(self, chrome_browser: ChromeBrowserHost) -> None:
+        """Make *chrome_browser* the host's Chrome, with its profile setup and sign-in copy."""
+        from omnigent.host.chrome_profile_setup import ChromeProfileSetup
+        from omnigent.host.chrome_sign_in_copy import SignInCopier
+
+        setup = ChromeProfileSetup(
+            chrome_browser,
+            setting=self._current_chrome_profile_setup,
+            on_completed=self._report_chrome_profile_setup,
+            copying=lambda: (
+                self._chrome_sign_in_copier is not None and self._chrome_sign_in_copier.copying
+            ),
+        )
+        self._chrome_sign_in_copier = SignInCopier(
+            chrome_browser,
+            setting=self._current_copy_sign_in_domains,
+            busy=lambda: setup.busy,
+        )
+        self._chrome_profile_setup = setup
+        self._chrome_browser = chrome_browser
+
+    def _new_chrome_browser(self, data_dir: Path) -> ChromeBrowserHost:
+        """The Chrome the Settings switch starts; tests swap in a fake."""
+        from omnigent.host.chrome_browser_host import ChromeBrowserHost
+
+        return ChromeBrowserHost(data_dir)
+
+    def _chrome_browser_config_file(self) -> Path:
+        from omnigent.config import global_config_path
+
+        return self._config_path if self._config_path is not None else global_config_path()
+
+    async def _run_chrome_browser(self) -> None:
+        """Start the attached host-owned Chrome, at host start or from the Settings switch."""
+        from omnigent.host import crash_reporting
+        from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+        chrome_browser, setup = self._chrome_browser, self._chrome_profile_setup
+        if chrome_browser is None:
+            return
+        # A stop signal ends the host without its async teardown; stop Chrome then too.
+        crash_reporting.set_signal_exit_callback(chrome_browser.stop_for_signal_exit)
+        # Runners given its address while it was off may use it again.
+        await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, False)
+        if setup is not None:
+            await asyncio.to_thread(setup.recover_interrupted)
+        await chrome_browser.start()
+
+    async def _turn_chrome_browser_on(self) -> str | None:
+        """Start a host-owned Chrome now; returns why it can't, or ``None`` once it runs."""
+        from omnigent.host.chrome_browser_host import (
+            CHROME_NOT_INSTALLED,
+            ChromeProfileInUseError,
+            configure_chrome_browser_host,
+            find_chrome_binary,
+        )
+        from omnigent.process_logging import data_dir
+
+        if await asyncio.to_thread(find_chrome_binary) is None:
+            return CHROME_NOT_INSTALLED
+        try:
+            # The same checks as at host start; a copy, as runners get the address at launch.
+            chrome_browser = await asyncio.to_thread(
+                configure_chrome_browser_host,
+                data_dir(),
+                config_path=self._chrome_browser_config_file(),
+                requested=True,
+                environ=dict(os.environ),
+                host_factory=self._new_chrome_browser,
+            )
+        except ChromeProfileInUseError as exc:
+            return str(exc)
+        if chrome_browser is None:
+            return _CHROME_BROWSER_EXTERNAL
+        self._attach_chrome_browser(chrome_browser)
+        try:
+            await self._run_chrome_browser()
+        except Exception as exc:
+            _logger.exception("Could not start the host-owned Chrome")
+            await self._turn_chrome_browser_off()
+            return f"The host couldn't start its Chrome: {exc}"
+        _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser.cdp_url}")
+        return None
+
+    async def _turn_chrome_browser_off(self) -> None:
+        """Stop the host-owned Chrome; every runner then shows no Chrome browser."""
+        from omnigent.host import crash_reporting
+        from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+        chrome_browser, setup = self._chrome_browser, self._chrome_profile_setup
+        if chrome_browser is None:
+            return
+        # Runners launched while it ran keep its address; this tells them it's gone.
+        await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, True)
+        if setup is not None:
+            with contextlib.suppress(Exception):
+                await setup.close()
+        await chrome_browser.stop()
+        # After the stop, so a stop signal meanwhile still stops Chrome.
+        crash_reporting.set_signal_exit_callback(None)
+        # Also after it: the orphan reaper skips Chrome's pid only while it is attached.
+        self._chrome_browser = None
+        self._chrome_profile_setup = None
+        self._chrome_sign_in_copier = None
+        _print_host_status("Chrome browser: host-owned Chrome turned off")
+
+    async def _handle_chrome_browser_config(
+        self, frame: HostChromeBrowserConfigFrame
+    ) -> HostChromeBrowserConfigResultFrame:
+        """Read whether the host runs its own Chrome, or turn it on or off and save that."""
+        from omnigent.host.chrome_browser_host import (
+            chrome_browser_enabled,
+            save_chrome_browser_enabled,
+        )
+        from omnigent.runner.chrome_browser import configured_cdp_url
+
+        config_file = self._chrome_browser_config_file()
+
+        def result(status: str, error: str | None = None) -> HostChromeBrowserConfigResultFrame:
+            chrome_browser = self._chrome_browser
+            return HostChromeBrowserConfigResultFrame(
+                request_id=frame.request_id,
+                status=status,
+                enabled=chrome_browser is not None,
+                saved=chrome_browser_enabled(config_file),
+                requested_by_flag=self._chrome_browser_requested,
+                external=chrome_browser is None and configured_cdp_url() is not None,
+                error=error,
+            )
+
+        async with self._chrome_browser_switch_lock:
+            if not frame.save:
+                return await asyncio.to_thread(result, "ok")
+            if frame.enabled and self._chrome_browser is None:
+                error = await self._turn_chrome_browser_on()
+                if error is not None:
+                    return await asyncio.to_thread(result, "unavailable", error)
+            elif not frame.enabled and self._chrome_browser is not None:
+                setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
+                if (setup is not None and setup.busy) or (copier is not None and copier.copying):
+                    return await asyncio.to_thread(
+                        result,
+                        "busy",
+                        "Browser setup, a reset or a sign-in copy is running. Try again when "
+                        "it finishes.",
+                    )
+                await self._turn_chrome_browser_off()
+            # Shares the profile setup's lock: both rewrite the host: section of config.yaml.
+            async with self._chrome_profile_setup_save_lock:
+                try:
+                    await asyncio.to_thread(
+                        save_chrome_browser_enabled, config_file, frame.enabled
+                    )
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser setting")
+                    return await asyncio.to_thread(
+                        result,
+                        "failed",
+                        "The Chrome browser changed, but the host couldn't save it to its "
+                        "config.yaml, so it won't last a restart.",
+                    )
+            return await asyncio.to_thread(result, "ok")
+
     def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
         """The server's profile setup setting, the host's saved one, then its env's."""
         candidates = [
@@ -4125,9 +4289,10 @@ class HostProcess:
         """Start, cancel, report or reset the host-owned Chrome's profile setup."""
         setup = self._chrome_profile_setup
         unavailable = (
-            "This host doesn't own its Chrome, so it can't set the browser up. Turn "
-            "host-owned Chrome on with `omnigent host --chrome-browser`, or sign your own "
-            "Chrome in by hand."
+            "This host doesn't own its Chrome, so it can't set the browser up. Turn on "
+            "Run a Chrome browser on this host in Settings > General > Chrome browser (or "
+            "start the host with `omnigent host --chrome-browser`), or sign your own Chrome "
+            "in by hand."
         )
         if isinstance(frame, HostChromeProfileSetupFrame):
             if setup is None:
@@ -5695,10 +5860,7 @@ class HostProcess:
             watch_for_resume(self._on_resume_from_suspend), name="host-suspend-watch"
         )
         self._workspace_binding = self._bind_workspace_socket()
-        if self._chrome_profile_setup is not None:
-            await asyncio.to_thread(self._chrome_profile_setup.recover_interrupted)
-        if self._chrome_browser is not None:
-            await self._chrome_browser.start()
+        await self._run_chrome_browser()
         # Warm the runner zygote now: start() blocks on its one-time import
         # of the runner graph (~1-2s), which otherwise lands inside the first
         # session launch of the daemon's life. Best-effort — a failure
@@ -6954,6 +7116,10 @@ class HostProcess:
             await self._send_text(
                 ws, self._encode_frame(await self._handle_chrome_copy_sign_ins(frame))
             )
+        elif isinstance(frame, HostChromeBrowserConfigFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_browser_config(frame))
+            )
         elif isinstance(
             frame,
             HostChromeProfileSetupFrame
@@ -7366,19 +7532,17 @@ def _serve_host_until_exit(
     )
     from omnigent.process_logging import data_dir
 
-    # Before anything spawns runners, which read the Chrome's address from the env.
     chrome_browser_host: ChromeBrowserHost | None = None
     try:
+        # A copy: HostProcess gives runners Chrome's address at launch while Chrome is on.
         chrome_browser_host = configure_chrome_browser_host(
-            data_dir(), config_path=path, requested=chrome_browser
+            data_dir(), config_path=path, requested=chrome_browser, environ=dict(os.environ)
         )
     except ChromeProfileInUseError as exc:
         # Launching would kill the other host's Chrome and wipe its tab records.
         _print_host_status(f"✗ Chrome browser: {exc}", stderr=True)
     if chrome_browser_host is not None:
         _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser_host.cdp_url}")
-        # A stop signal ends the host without its async teardown; stop Chrome then too.
-        crash_reporting.set_signal_exit_callback(chrome_browser_host.stop_for_signal_exit)
 
     if lifecycle_lock is None and daemon_target is not None:
         lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
@@ -7389,6 +7553,8 @@ def _serve_host_until_exit(
         interactive_shells=interactive_shells,
         server_still_ours=server_still_ours,
         chrome_browser=chrome_browser_host,
+        chrome_browser_requested=chrome_browser,
+        config_path=path,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:

@@ -1106,6 +1106,11 @@ async def bridge_chrome_browser_to_websocket(
         profile_setup = configured_profile_setup()
         if state_path is not None:
             state = await asyncio.to_thread(read_state, state_path)
+            if state.turned_off:
+                raise ChromeBrowserError(
+                    "the host's Chrome browser is turned off",
+                    close_code=WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+                )
             if state.setup.state == SETUP_RUNNING:
                 # Setup holds Chrome, and reopens and records each session's tabs
                 # before it ends; attaching earlier would claim them. The host may

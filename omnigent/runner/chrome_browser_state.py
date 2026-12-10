@@ -80,6 +80,9 @@ class ChromeBrowserState(BaseModel):
     closing_tabs: list[str] = Field(default_factory=list)
     # Session id -> the runner that last showed its tabs, which may serve several sessions.
     session_runners: dict[str, str] = Field(default_factory=dict)
+    # The host's owner turned host-owned Chrome off; runners given its address before
+    # then treat the host as having no Chrome browser until the host starts Chrome again.
+    turned_off: bool = False
 
     def tab_owner(self, target_id: str) -> str | None:
         """Return the session that owns *target_id*, :data:`CLOSING_TAB_OWNER`, or None."""
@@ -151,3 +154,21 @@ def update_state(path: Path, change: Callable[[ChromeBrowserState], None]) -> Ch
         change(state)
         write_state(path, state)
         return state
+
+
+def host_chrome_turned_off(state_file: Path | None) -> bool:
+    """Whether the host turned off the Chrome whose state file is *state_file*.
+
+    A runner checks this before each use of the host-owned Chrome, since the
+    address it was started with stays in its environment after Chrome stops.
+    """
+    return state_file is not None and read_state(state_file).turned_off
+
+
+def record_host_chrome_turned_off(state_file: Path, turned_off: bool) -> None:
+    """Record that the host turned its Chrome off, or is starting it again."""
+
+    def mark(state: ChromeBrowserState) -> None:
+        state.turned_off = turned_off
+
+    update_state(state_file, mark)

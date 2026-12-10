@@ -734,6 +734,30 @@ async def test_bridge_closes_the_viewer_when_nothing_is_configured(
     )
 
 
+async def test_bridge_shows_no_browser_once_the_host_turned_its_chrome_off(
+    tmp_path: Path,
+) -> None:
+    """A runner keeps the address it started with, so the state file decides."""
+    from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+    state_file = tmp_path / "state.json"
+    record_host_chrome_turned_off(state_file, True)
+    viewer = _FakeViewer()
+
+    await bridge_chrome_browser_to_websocket(
+        viewer,
+        read_only=False,
+        cdp_url="http://127.0.0.1:9",
+        session_id="session-a",
+        state_file=state_file,
+    )
+
+    assert viewer.closed == (
+        WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+        "the host's Chrome browser is turned off",
+    )
+
+
 _OTHER_PAGE = {
     "targetId": "page-2",
     "type": "page",

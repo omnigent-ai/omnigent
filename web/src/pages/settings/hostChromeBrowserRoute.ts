@@ -1,0 +1,39 @@
+/** The fetch both host Chrome browser clients share; `chrome_browser_setup.py` is its other end. */
+
+import { errorText, UNREACHABLE } from "@/components/ChromeBrowserPane/chromeBrowserSetupApi";
+import { authenticatedFetch } from "@/lib/identity";
+
+export interface HostChromeBrowserAnswer {
+  /** The route's `status`; `forbidden` for anyone but the host's owner, `error` when unreachable. */
+  status: string;
+  /** The JSON body's fields; empty when there was none. */
+  fields: Record<string, unknown>;
+  /** What to show when `status` isn't `ok`. */
+  error?: string;
+}
+
+/** Call `/v1/hosts/{hostId}/chrome_browser/{route}`; *notOwner* is the text for a 403. */
+export async function callHostChromeBrowserRoute(
+  hostId: string,
+  route: string,
+  init: RequestInit,
+  notOwner: string,
+): Promise<HostChromeBrowserAnswer> {
+  let response: Response;
+  try {
+    response = await authenticatedFetch(
+      `/v1/hosts/${encodeURIComponent(hostId)}/chrome_browser/${route}`,
+      init,
+    );
+  } catch {
+    return { status: "error", fields: {}, error: UNREACHABLE };
+  }
+  const body: unknown = await response.json().catch(() => null);
+  const fields = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  // The host's owner, not the session's: errorText's own 403 text names sessions.
+  if (response.status === 403) return { status: "forbidden", fields, error: notOwner };
+  const status = typeof fields.status === "string" ? fields.status : "error";
+  return status === "ok"
+    ? { status, fields }
+    : { status, fields, error: errorText(fields, response.status) };
+}
