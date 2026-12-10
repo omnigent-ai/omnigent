@@ -7425,6 +7425,7 @@ def _start_managed_launch_task(
     tracker: ManagedLaunchTracker,
     startup: ManagedStartupInputs | None,
     held_runner_id: str | None = None,
+    registration_timeout_s: float | None = None,
 ) -> asyncio.Task[None]:
     """
     Run a managed launch in the background, failing saved inputs it can't deliver.
@@ -7442,6 +7443,8 @@ def _start_managed_launch_task(
         server has none.
     :param held_runner_id: The claim a move holds on the session's runner
         while this launch provisions, released if shutdown abandons it.
+    :param registration_timeout_s: Seconds the launch may take to bind its host
+        before it is cancelled and recorded failed, or ``None`` to wait for it.
     :returns: The launch task.
     """
     # Read before the launch settles, which forgets a superseded entry.
@@ -7543,16 +7546,18 @@ def _start_managed_launch_task(
             return None
         return lambda: startup.record_launch_failure(session_id, reason, **move_kwargs)
 
+    abandoned_reason: str | None = None
+
     async def record_unbound_launch_failure() -> None:
-        # Shutdown gave up on the launch. Bound, the host's replica finishes
-        # it; unbound, no replica can, so fail the saved inputs rather than
-        # leave them pending with nothing to deliver them.
+        # Shutdown or the registration deadline gave up on the launch. Bound, the
+        # host's replica finishes it; unbound, no replica can, so fail the saved
+        # inputs rather than leave them pending with nothing to deliver them.
         assert startup is not None
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is not None and conv.host_id is None:
             await startup.record_launch_failure(
                 session_id,
-                "the server shut down before the sandbox finished launching",
+                abandoned_reason or "the server shut down before the sandbox finished launching",
                 **move_kwargs,
             )
 
@@ -7566,6 +7571,15 @@ def _start_managed_launch_task(
         try:
             await launch
         except asyncio.CancelledError:
+            if (
+                abandoned_reason is not None
+                and entry is not None
+                and tracker.get(session_id) is entry
+                and not entry.settled.is_set()
+                and not entry.bound.is_set()
+            ):
+                tracker.fail(session_id, abandoned_reason)
+                _publish_sandbox_status(session_id, "failed", abandoned_reason)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
                     settle_cancelled(), timeout=_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S
@@ -7592,6 +7606,22 @@ def _start_managed_launch_task(
     _unbound_managed_launch_tasks.add(launch_task)
     launch_task.add_done_callback(_managed_launch_tasks.discard)
     launch_task.add_done_callback(_unbound_managed_launch_tasks.discard)
+    if registration_timeout_s is not None:
+
+        def abandon_unbound_launch() -> None:
+            nonlocal abandoned_reason
+            # The bind step untracks the task; a bound host's replica finishes the launch.
+            if launch_task.done() or launch_task not in _unbound_managed_launch_tasks:
+                return
+            abandoned_reason = (
+                f"the sandbox did not register within {registration_timeout_s:g} seconds"
+            )
+            launch_task.cancel()
+
+        deadline = asyncio.get_running_loop().call_later(
+            registration_timeout_s, abandon_unbound_launch
+        )
+        launch_task.add_done_callback(lambda _: deadline.cancel())
     return launch_task
 
 

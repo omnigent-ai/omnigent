@@ -1132,6 +1132,7 @@ def register_core_routes(
         requested_host_id: str | None = None,
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[None]] | None = None,
+        registration_timeout_s: float | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1176,6 +1177,8 @@ def register_core_routes(
             handling (startup label and tracker entry) and before it starts,
             e.g. a move detaching the old host. If it raises, the launch never
             starts and the error propagates; the caller withdraws it.
+        :param registration_timeout_s: Seconds the launch may take to bind its
+            host before it is recorded failed, or ``None`` to wait for it.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -1288,6 +1291,7 @@ def register_core_routes(
             tracker=managed_launches,
             startup=getattr(request.app.state, "startup_inputs", None),
             held_runner_id=held_runner_id,
+            registration_timeout_s=registration_timeout_s,
         )
 
     async def _withdraw_managed_launch(request: Request, session_id: str, claim: str) -> None:
@@ -2321,6 +2325,8 @@ def register_core_routes(
             launch_host_id = resolved_body.host_id
             try:
                 if resolved_body.host_type == "managed" and resp.runner_id is None:
+                    from omnigent.server.managed_hosts import SANDBOX_REGISTRATION_TIMEOUT_S
+
                     await _schedule_managed_launch(
                         request,
                         session_id=resp.id,
@@ -2329,6 +2335,13 @@ def register_core_routes(
                         sandbox_provider=resolved_body.sandbox_provider,
                         workspaces=resolved_body.managed_repo_workspaces(),
                         requested_host_id=resolved_body.requested_host_id,
+                        # Like a scheduled fire, a session another session started
+                        # launches with no one waiting on its sandbox.
+                        registration_timeout_s=(
+                            SANDBOX_REGISTRATION_TIMEOUT_S
+                            if orchestration_source is not None
+                            else None
+                        ),
                     )
             finally:
                 # Push the new session to this user's other open tabs (see the

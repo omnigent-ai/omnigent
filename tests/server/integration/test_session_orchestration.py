@@ -1325,6 +1325,64 @@ async def test_a_launch_the_automation_shares_with_no_one_stays_private(
     )
 
 
+async def test_a_worker_sandbox_that_never_registers_fails_its_task(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    """No one waits on a sandbox another session starts, so a launch that never binds a
+    host fails the worker's task, as a scheduled fire's does; a person's create still waits."""
+    import asyncio
+
+    from omnigent.entities.conversation import ErrorData
+    from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.startup_inputs import STARTUP_LABEL
+    from tests._helpers.polling import poll_until_async
+
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness="claude-native")
+    launches = {}
+
+    async def never_registers(*, session_id, **kwargs):
+        launches[session_id] = asyncio.current_task()
+        await asyncio.Future()
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", never_registers)
+    monkeypatch.setattr("omnigent.server.managed_hosts.SANDBOX_REGISTRATION_TIMEOUT_S", 0.2)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    try:
+        created = await auth_client.post(
+            "/v1/sessions", json={"agent_id": worker_agent_id, "host_type": "managed"}
+        )
+        assert created.status_code == 201, created.text
+        own_id = created.json()["id"]
+        result = await _launch_worker(auth_client, worker_agent_id, source["id"], message="Start")
+        worker_id = result.get("conversation_id")
+        assert worker_id, result
+
+        def failure_recorded():
+            worker = conversations.get_conversation(worker_id)
+            return (
+                worker.labels.get(STARTUP_LABEL) == "failed"
+                and conversations.list_items(worker_id).data
+            )
+
+        await poll_until_async(failure_recorded, timeout_s=5)
+        [pending] = conversations.list_pending_inputs(worker_id)
+        assert pending.status == "failed"
+        [error] = conversations.list_items(worker_id).data
+        assert isinstance(error.data, ErrorData) and error.data.message == (
+            "The message could not be delivered: the sandbox did not register within 0.2 seconds"
+        )
+        worker = conversations.get_conversation(worker_id)
+        assert not await auth_app.state.startup_inputs.accepts(worker, auth_app)
+        # The earlier create's deadline would have run first; it has none.
+        assert conversations.get_conversation(own_id).labels.get(STARTUP_LABEL) == "pending"
+        assert not launches[own_id].done() and not launches[own_id].cancelling()
+    finally:
+        for launch in launches.values():
+            launch.cancel()
+        await asyncio.gather(*launches.values(), return_exceptions=True)
+
+
 @pytest.mark.parametrize("placement", ["same_host", "managed"])
 @pytest.mark.parametrize("siblings_enabled", [False, True])
 @pytest.mark.parametrize(

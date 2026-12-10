@@ -392,6 +392,10 @@ SANDBOX_LOG_CAPTURE_TIMEOUT_S = 15.0
 # genuinely slow launch.
 MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S = MANAGED_HOST_ONLINE_TIMEOUT_S + 120
 
+# How long an unattended managed launch (a scheduled fire, or a session another
+# session started) waits for its sandbox to register and bind.
+SANDBOX_REGISTRATION_TIMEOUT_S = 12 * 60
+
 # Server-internal sandbox lifecycle labels — currently the repository a relaunch
 # re-clones. A client seed would forge that reconstruction, so session
 # create/patch reject any client label here, closing future keys by default.
