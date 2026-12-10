@@ -24,6 +24,7 @@ import {
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  HandIcon,
   HouseIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
@@ -89,6 +90,7 @@ import {
 } from "./FactoryProjectToolsRail";
 import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { FactoryAvatar } from "./FactoryAvatar";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
@@ -108,7 +110,11 @@ import {
   useLanePreferences,
   usePhoneLane,
 } from "./factoryBoardLanes";
-import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
+import {
+  LANE_DIVIDER_CLASS,
+  filterToggleChipClass,
+  filterViewChipClass,
+} from "./factoryBoardStyles";
 import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
@@ -1026,27 +1032,29 @@ export function FactoryTicketBoard({
       />
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
       {!tabOpen && actionsAvailable && (
-        <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
-          <Button
-            size="sm"
-            className="rounded-full"
-            variant={!actions.needs && !yoursActive ? "secondary" : "ghost"}
+        <div
+          role="group"
+          aria-label="Filter tickets"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          <button
+            type="button"
             aria-pressed={!actions.needs && !yoursActive}
+            className={filterViewChipClass(!actions.needs && !yoursActive)}
             onClick={() => {
               setChosenActions({});
               setYours(false);
             }}
           >
             All tickets
-          </Button>
+          </button>
           {(["you", "input"] as const).map((needs) => (
-            <Button
+            <button
               key={needs}
-              className="rounded-full"
-              size="sm"
-              variant={actions.needs === needs ? "secondary" : "ghost"}
+              type="button"
               aria-pressed={actions.needs === needs}
               disabled={needs === "you" && viewerId === null}
+              className={filterViewChipClass(actions.needs === needs)}
               onClick={() =>
                 setChosenActions((current) => ({
                   ...current,
@@ -1054,20 +1062,27 @@ export function FactoryTicketBoard({
                 }))
               }
             >
+              {needs === "you" && (
+                <HandIcon aria-hidden className="size-3.5 text-muted-foreground" />
+              )}
               {needs === "you" ? "Needs you" : "Needs input"}
-            </Button>
+            </button>
           ))}
           {ownerSupported && (
-            <Button
-              size="sm"
-              className="rounded-full"
-              variant={yoursActive ? "secondary" : "ghost"}
-              aria-pressed={yoursActive}
-              disabled={viewerId === null}
-              onClick={() => setYours((current) => !current)}
-            >
-              Yours
-            </Button>
+            <>
+              {/* Yours narrows whichever view shows, so it stands apart; phones wrap it instead. */}
+              <span aria-hidden className="mx-0.5 hidden h-4 w-px shrink-0 bg-border sm:block" />
+              <button
+                type="button"
+                aria-pressed={yoursActive}
+                disabled={viewerId === null}
+                className={cn(filterToggleChipClass(yoursActive), viewerId !== null && "pl-1")}
+                onClick={() => setYours((current) => !current)}
+              >
+                {viewerId !== null && <FactoryAvatar name={viewerId} />}
+                Yours
+              </button>
+            </>
           )}
         </div>
       )}

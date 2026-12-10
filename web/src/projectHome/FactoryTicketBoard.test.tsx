@@ -6714,7 +6714,10 @@ describe("Factory board groups", () => {
         expect(screen.queryByRole("button", { name: "Group tickets into lanes" })).toBeNull();
         expect(screen.queryByRole("button", { name: "Yours" })).toBeNull();
       } else {
-        expect(await screen.findByRole("button", { name: "Yours" })).toBeEnabled();
+        const yours = await screen.findByRole("button", { name: "Yours" });
+        expect(yours).toBeEnabled();
+        // Yours carries the viewer's initials, which stay out of its name.
+        expect(within(yours).getByTestId("factory-avatar")).toHaveTextContent("O");
       }
       fireEvent.click(await screen.findByRole("button", { name: "Needs you" }));
       await screen.findByRole("link", { name: /Routed ask/ });
