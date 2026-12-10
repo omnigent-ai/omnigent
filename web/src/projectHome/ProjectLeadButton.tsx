@@ -40,7 +40,7 @@ export function ProjectLeadButton({
   const latest = useRef({ projectId, search });
   latest.current = { projectId, search };
   const mounted = useRef(true);
-  const opening = useRef(false);
+  const opening = useRef<{ projectId: string; request: symbol } | null>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -72,13 +72,15 @@ export function ProjectLeadButton({
               void navigate({ search: next.size ? `?${next}` : "" }, { replace: true });
               return;
             }
-            if (opening.current) return;
-            opening.current = true;
+            if (opening.current?.projectId === projectId) return;
+            const request = Symbol();
+            opening.current = { projectId, request };
             const initialSearch = new URLSearchParams(search);
             try {
               const result = await identities.refetch();
               const current = latest.current;
               if (
+                opening.current?.request !== request ||
                 !mounted.current ||
                 current.projectId !== projectId ||
                 leadPanelSurfaceChanged(initialSearch, current.search)
@@ -100,7 +102,7 @@ export function ProjectLeadButton({
                 search: `?${projectLeadPanelSearch(current.search, nextSessionId)}`,
               });
             } finally {
-              opening.current = false;
+              if (opening.current?.request === request) opening.current = null;
             }
           }}
         >
