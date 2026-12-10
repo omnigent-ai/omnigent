@@ -17,6 +17,7 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.entities import Conversation
+from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
     UNTRUSTED_INPUT_NOTICE,
@@ -25,7 +26,11 @@ from omnigent.factory.instructions import (
     mandate_block,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.factory.role_guidance import LEAD_SKILL, TICKET_WORK_INSTRUCTIONS
+from omnigent.factory.role_guidance import (
+    LEAD_SKILL,
+    TICKET_WORK_INSTRUCTIONS,
+    helper_limit_section,
+)
 from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
@@ -47,6 +52,9 @@ from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_feature_gate import _AllowlistFlags
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 from tests.server.test_session_instructions import _initializer, _recording_runner
+
+# The helper section that role and Lead guidance ends with at the default limit.
+DEFAULT_HELPERS = helper_limit_section(DEFAULT_MAX_CONCURRENT_HELPERS)
 
 
 def _app_without_factory(db_uri: str, tmp_path: Path) -> FastAPI:
@@ -162,6 +170,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
                     UNTRUSTED_INPUT_NOTICE,
                     identity_block("Reviewer", "Review every PR."),
                     TICKET_WORK_INSTRUCTIONS,
+                    DEFAULT_HELPERS,
                 )
             )
             assert dispatch not in " ".join(ordinary_text.split())
@@ -184,10 +193,13 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             mandate_block("Ship weekly."),
             identity_block("Reviewer", "Review every PR."),
             TICKET_WORK_INSTRUCTIONS,
+            DEFAULT_HELPERS,
         )
     )
     if empty_lead:
-        expected = "\n\n".join((UNTRUSTED_INPUT_NOTICE, identity_block("Lead", ""), LEAD_SKILL))
+        expected = "\n\n".join(
+            (UNTRUSTED_INPUT_NOTICE, identity_block("Lead", ""), LEAD_SKILL, DEFAULT_HELPERS)
+        )
         assert dispatch in " ".join(text.split())
     enabled = server in {"factory", "allowlisted-owner", "factory-empty-lead"}
     assert text == (expected if enabled else "")

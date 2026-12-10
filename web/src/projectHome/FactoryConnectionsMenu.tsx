@@ -194,10 +194,16 @@ function SourceConnections({
 }) {
   const info = useServerInfo();
   const tasks = useScheduledTasks();
+  const setupReasonId = useId();
   const connections = info === "loading" ? [] : (info.enabled_connections ?? []);
   return (
     <>
       <p className="text-sm text-muted-foreground">Your automations · Runs use your accounts.</p>
+      {!initialStage && (
+        <p id={setupReasonId} className="text-sm text-muted-foreground">
+          Add a project stage before setting up intake.
+        </p>
+      )}
       {tasks.isError && (
         <div role="alert" className="text-sm">
           <p>
@@ -274,7 +280,7 @@ function SourceConnections({
                 variant="outline"
                 size="sm"
                 disabled={!initialStage}
-                title={initialStage ? undefined : "Add a project stage before setting up intake."}
+                aria-describedby={initialStage ? undefined : setupReasonId}
                 onClick={() => onSetup(provider)}
               >
                 Set up automation

@@ -16,15 +16,23 @@ import {
   type TicketOwnerChange,
 } from "@/lib/factoryApi";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { personName } from "./factoryTicketLabels";
+
+function ownerDisplay(user: string, viewerId: string | null): string {
+  const name = personName(user);
+  return user === viewerId ? `${name} (you)` : name;
+}
 
 export function FactoryTicketOwner({
   projectId,
   ticket,
+  viewerId,
   canManage,
   write,
 }: {
   projectId: string;
   ticket: Ticket;
+  viewerId: string | null;
   canManage: boolean;
   write: UseMutationResult<unknown, Error, TicketOwnerChange>;
 }) {
@@ -52,12 +60,21 @@ export function FactoryTicketOwner({
   const stale = open && expected !== ticket.owner_id;
   const conflict = reloadRequired.data !== null;
   const owner = ticket.owner_id;
+  const ownerName = owner ? personName(owner) : "Unassigned";
+  const ownerLabel = owner ? ownerDisplay(owner, viewerId) : ownerName;
   return (
     <>
       <dt className="text-muted-foreground">Owner</dt>
       <dd className="min-w-0 break-words">
         {!canManage || !supported ? (
-          <span>{supported ? owner || "Unassigned" : "Unavailable on this server"}</span>
+          supported ? (
+            <span className="inline-flex min-w-0 items-center gap-1" title={owner || undefined}>
+              {owner && <FactoryAvatar name={ownerName} colorKey={owner} />}
+              <span className="truncate">{ownerLabel}</span>
+            </span>
+          ) : (
+            <span>Unavailable on this server</span>
+          )
         ) : (
           <Popover
             open={open}
@@ -72,9 +89,15 @@ export function FactoryTicketOwner({
             }}
           >
             <PopoverTrigger asChild>
-              <Button variant="ghost" size="sm" aria-label="Ticket owner" className="max-w-full">
-                <FactoryAvatar name={owner || "Unassigned"} className="size-5" />
-                <span className="truncate">{owner || "Unassigned"}</span>
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label="Ticket owner"
+                title={owner || undefined}
+                className="max-w-full"
+              >
+                <FactoryAvatar name={ownerName} colorKey={owner || undefined} />
+                <span className="truncate">{ownerLabel}</span>
               </Button>
             </PopoverTrigger>
             <PopoverContent aria-label="Choose ticket owner" className="space-y-2">
@@ -105,6 +128,7 @@ export function FactoryTicketOwner({
                       variant={user === owner ? "secondary" : "ghost"}
                       size="sm"
                       className="w-full justify-start"
+                      aria-label={`${ownerDisplay(user, viewerId)} ${user}`}
                       disabled={write.isPending || stale || conflict || user === owner}
                       onClick={() =>
                         write.mutate(
@@ -113,8 +137,13 @@ export function FactoryTicketOwner({
                         )
                       }
                     >
-                      <FactoryAvatar name={user} className="size-5" />
-                      <span className="truncate">{user}</span>
+                      <FactoryAvatar name={personName(user)} colorKey={user} />
+                      <span className="flex min-w-0 flex-col items-start">
+                        <span className="max-w-full truncate">{ownerDisplay(user, viewerId)}</span>
+                        <span className="max-w-full truncate text-xs text-muted-foreground">
+                          {user}
+                        </span>
+                      </span>
                     </Button>
                   ))}
                   {people.data.pages.every((page) => !page.data.length) && (

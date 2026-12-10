@@ -10,9 +10,14 @@ produces quote, quote, answer, answer instead.
 
 from __future__ import annotations
 
-from playwright.sync_api import Page, expect
+import os
+import re
+from pathlib import Path
 
-from tests.e2e_ui.conftest import configure_mock_llm, seed_committed_turn
+import httpx
+from playwright.sync_api import Locator, Page, Route, expect
+
+from tests.e2e_ui.conftest import configure_mock_llm, fetch_with_retry, seed_committed_turn
 
 _PARA_1 = "The moon has no atmosphere to scatter sunlight."
 _PARA_2 = "Lunar surface temperatures swing by hundreds of degrees."
@@ -110,3 +115,85 @@ def test_reply_quotes_interleave_with_typed_answers(
             '[data-testid="message-bubble"][data-role="assistant"]', has_text="Acknowledged."
         )
     ).to_be_visible(timeout=60_000)
+
+
+_OTHER_TITLE = "Launch checklist"
+
+
+def _with_codemirror_composer(page: Page) -> None:
+    """Answer ``/v1/info`` with the server's own payload and the CodeMirror composer on."""
+
+    def answer(route: Route) -> None:
+        response = fetch_with_retry(route)
+        info = response.json()
+        info["features"] = {**(info.get("features") or {}), "chat_composer_codemirror": True}
+        route.fulfill(response=response, json=info)
+
+    page.route("**/v1/info", answer)
+
+
+def _paste_image(target: Locator, filename: str) -> None:
+    """Paste a small PNG named *filename* into *target*, as the clipboard carries one."""
+    target.evaluate(
+        """async (target, filename) => {
+            const canvas = document.createElement("canvas");
+            canvas.width = 80;
+            canvas.height = 60;
+            canvas.getContext("2d").fillRect(0, 0, 80, 60);
+            const png = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+            const transfer = new DataTransfer();
+            transfer.items.add(new File([png], filename, { type: "image/png" }));
+            target.dispatchEvent(new ClipboardEvent("paste", {
+                clipboardData: transfer, bubbles: true, cancelable: true,
+            }));
+        }""",
+        filename,
+    )
+
+
+def _capture_both_schemes(page: Page, name: str) -> None:
+    """Save the composer as ``name``-light/-dark.png under OMNIGENT_E2E_CAPTURES, when it's set."""
+    target = os.environ.get("OMNIGENT_E2E_CAPTURES")
+    if not target:
+        return
+    form = page.get_by_label("Message the agent").locator("xpath=ancestor::form")
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        page.evaluate(
+            "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        )
+        form.screenshot(path=str(Path(target, f"{name}-{scheme}.png")))
+    page.emulate_media(color_scheme="light")
+
+
+def test_a_reply_draft_shows_a_tagged_session_and_a_pasted_image_as_chips(
+    page: Page, seeded_session_pair: tuple[str, str, str]
+) -> None:
+    """With the CodeMirror composer, a session tagged with @ and an image pasted after a Reply
+    show as chips beside the quote card, as they do in a draft without one."""
+    base_url, session_id, other_id = seeded_session_pair
+    httpx.patch(
+        f"{base_url}/v1/sessions/{other_id}", json={"title": _OTHER_TITLE}, timeout=10.0
+    ).raise_for_status()
+    seed_committed_turn(session_id, prompt="Tell me a fact about the moon", reply=_PARA_1)
+
+    _with_codemirror_composer(page)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{base_url}/c/{session_id}")
+    composer = page.get_by_label("Message the agent")
+    expect(composer).to_have_class(re.compile(r"\bcm-content\b"), timeout=30_000)
+
+    _quote_passage(page, _PARA_1)
+    expect(page.get_by_test_id("composer-reply-quote")).to_have_count(1)
+    composer.press("End")
+    composer.press_sequentially("Compare with @Launch")
+    page.get_by_title(f"Tag session {_OTHER_TITLE}").click()
+    _paste_image(composer, "shot.png")
+
+    # Both tags reach the draft's text; captured before the chips are checked, so a run
+    # without them still shows the draft.
+    expect(composer).to_contain_text(f"@{_OTHER_TITLE}")
+    expect(composer).to_contain_text("@shot.png")
+    _capture_both_schemes(page, "reply-draft-chips")
+    chips = composer.get_by_test_id("composer-mention-token")
+    expect(chips).to_have_text([f"@{_OTHER_TITLE}", "@shot.png"], timeout=10_000)

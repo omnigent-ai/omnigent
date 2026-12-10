@@ -24,11 +24,15 @@
 
 "use strict";
 
+const { STATUS_CODES } = require("node:http");
+
 /** Update modes persisted in settings.json under `update_mode`. */
 const UPDATE_MODES = new Set(["none", "manual", "start", "default"]);
 const UPDATES_UNAVAILABLE_IN_DEV = "Desktop updates are unavailable in development builds.";
 /** Background re-check cadence for the "default" mode (every 6 hours). */
 const PERIODIC_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+/** Longest updater error shown in update UI; the full error stays in the log. */
+const MAX_UPDATE_ERROR_LENGTH = 300;
 
 /**
  * Normalize the raw settings object into the update config the renderer sees.
@@ -59,6 +63,42 @@ function normalizeUpdateConfig(settings) {
  */
 function isUpdateSecurityError(message) {
   return /signature|sha512|checksum|not signed|code sign/i.test(message);
+}
+
+/** The failing HTTP status of an electron-updater HTTP error, or null. */
+function failedHttpStatus(err) {
+  const statusCode = err?.statusCode;
+  return Number.isInteger(statusCode) && statusCode >= 400 ? statusCode : null;
+}
+
+/** HTTP failures are never signing failures, whatever their response page says. */
+function isSecurityFailure(err) {
+  return failedHttpStatus(err) === null && isUpdateSecurityError(String(err?.message ?? err));
+}
+
+/**
+ * Short, user-facing text for an updater error. electron-updater's HTTP errors
+ * carry the request, the whole response body, and headers in `message`, so
+ * they are reported by status; other errors keep their first line.
+ *
+ * @param {unknown} err
+ * @returns {string}
+ */
+function describeUpdateError(err) {
+  const statusCode = failedHttpStatus(err);
+  if (statusCode !== null) {
+    const reason = STATUS_CODES[statusCode];
+    const status = reason ? `HTTP ${statusCode} (${reason})` : `HTTP ${statusCode}`;
+    const retryHint = statusCode === 429 || statusCode >= 500 ? " Try again later." : "";
+    return `The update server returned ${status}.${retryHint}`;
+  }
+  const line = String(err?.message ?? err)
+    .trim()
+    .split("\n", 1)[0]
+    .trim();
+  return line.length > MAX_UPDATE_ERROR_LENGTH
+    ? `${line.slice(0, MAX_UPDATE_ERROR_LENGTH - 1)}…`
+    : line;
 }
 
 /**
@@ -238,12 +278,15 @@ function createDesktopUpdater({
     );
     autoUpdater.on("error", (err) => {
       const msg = String(err?.message ?? err);
-      const isSecurity = isUpdateSecurityError(msg);
+      const isSecurity = isSecurityFailure(err);
       const wasManualCheck = manualCheckInFlight;
       manualCheckInFlight = false;
       console[isSecurity ? "error" : "warn"]("[omnigent] update error:", msg);
       if (isSecurity || wasManualCheck) {
-        broadcast({ state: isSecurity ? "error-security" : "idle", lastError: msg });
+        broadcast({
+          state: isSecurity ? "error-security" : "idle",
+          lastError: describeUpdateError(err),
+        });
       } else if (currentUpdateStatus.state === "checking") {
         broadcast(statusBeforeCheck ?? { state: "idle" });
       }
@@ -269,18 +312,18 @@ function createDesktopUpdater({
         return undefined;
       })
       .catch((err) => {
-        const msg = String(err?.message ?? err);
+        const lastError = describeUpdateError(err);
         if (manualCheckInFlight) {
           manualCheckInFlight = false;
           broadcast({
-            state: isUpdateSecurityError(msg) ? "error-security" : "idle",
-            lastError: msg,
+            state: isSecurityFailure(err) ? "error-security" : "idle",
+            lastError,
           });
         } else if (!manual && currentUpdateStatus.state === "checking") {
           broadcast(statusBeforeCheck ?? { state: "idle" });
         }
         statusBeforeCheck = null;
-        throw err;
+        throw new Error(lastError, { cause: err });
       });
   }
 
@@ -315,12 +358,12 @@ function createDesktopUpdater({
       .downloadUpdate()
       .then(() => undefined)
       .catch((err) => {
-        const message = String(err?.message ?? err);
+        const lastError = describeUpdateError(err);
         broadcast({
-          state: isUpdateSecurityError(message) ? "error-security" : "idle",
-          lastError: message,
+          state: isSecurityFailure(err) ? "error-security" : "idle",
+          lastError,
         });
-        throw err;
+        throw new Error(lastError, { cause: err });
       });
   }
 
@@ -481,6 +524,7 @@ function createDesktopUpdater({
 
 module.exports = {
   createDesktopUpdater,
+  describeUpdateError,
   normalizeUpdateConfig,
   isUpdateSecurityError,
   UPDATE_MODES,
