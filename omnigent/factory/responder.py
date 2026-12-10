@@ -89,6 +89,7 @@ def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str
     )
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def review_turn(ticket: Ticket, stage_name: str) -> str:
     """The turn the Reviewer gets when a ticket moves into the review stage."""
     description = _ticket_text(ticket, ticket.description or "(no description)")

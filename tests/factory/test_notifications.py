@@ -47,6 +47,7 @@ from omnigent.factory.responder import (
     WORKER,
     comment_turn,
     relay_turn,
+    review_turn,
     ticket_batch_turn,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -239,6 +240,33 @@ def board(db_uri: str) -> Iterator[_Board]:
         yield board
     finally:
         board.factory.close()
+
+
+@pytest.mark.parametrize("by_agent", [False, True], ids=["person", "agent"])
+def test_question_comment_snapshots_lead_with_their_ask_flag(
+    board: _Board, by_agent: bool
+) -> None:
+    """The chat cards spot a cut asking comment by `{"ask": true` leading its sorted snapshot
+    (web/src/lib/ticketUpdateMessage.ts), so no comment key may sort before "ask"."""
+    project = board.project()
+    board.lead(project)
+    caller = board.agent(project, board.session(project)) if by_agent else board.person(project)
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        caller,
+        ticket,
+        add_labels=[{"key": "needs-human", "value": ""}],
+        comment="Which release window should we use?",
+    )
+    [comment] = [
+        event
+        for event in board.factory.tickets.list_events(project.id, ticket, limit=100).items
+        if event.kind == "comment"
+    ]
+    assert comment.payload["ask"] is True
+    snapshot = ticket_batch_turn([comment]).split("<<<TICKET_EVENT\n", 1)[1]
+    assert snapshot.startswith('{"ask": true, ')
 
 
 @pytest.mark.parametrize(
@@ -459,6 +487,21 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
                     "Address what it raises, then say on the ticket what changed.",
                 ),
             ]
+        ),
+        pytest.param(
+            review_turn(_CARD_TICKET, "Review"),
+            f"Ticket `{'b' * 32}` entered the review stage, so it's yours to review.\n\n"
+            + _card_fence("STAGE", "The stage name as people wrote it", "Review")
+            + "\n\n"
+            + _card_fence(
+                "TICKET",
+                "The ticket as people wrote it",
+                "Ticket title: Prepare release\n\n(no description)",
+            )
+            + "\n\nRead it and its activity with omnigent_factory__ticket_get and "
+            "omnigent_factory__ticket_events, review the work it hands over, and post your "
+            "findings as one comment with omnigent_factory__ticket_comment.",
+            id="review",
         ),
         pytest.param(
             ticket_batch_turn(
