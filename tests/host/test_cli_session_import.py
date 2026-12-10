@@ -298,3 +298,54 @@ def test_session_import_missing_meta_errors(tmp_path: Path) -> None:
 
     assert result.exit_code != 0
     assert "session_meta" in result.output
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("status", "headers", "body", "exit_code"),
+    [
+        (403, {}, {"detail": "Execution is temporarily disabled by an administrator."}, 77),
+        (429, {"retry-after": "120"}, {"error": {"code": "rate_limited"}}, 75),
+    ],
+    ids=["banned", "rate-limited-past-budget"],
+)
+def test_session_import_reports_a_server_rejection(
+    tmp_path: Path,
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    exit_code: int,
+) -> None:
+    """The ban, or a limit too long to wait out, ends the import after one request.
+
+    The rejection carries its own exit code, which ``main()`` exits with.
+    """
+    from omnigent.server_rejection import ServerRejectionError
+
+    src = tmp_path / "s.jsonl"
+    _write_export(
+        src,
+        meta={"id": "conv_old", "agent_id": "ag_abc", "harness": "claude-native"},
+        items=[
+            {
+                "id": "msg_1",
+                "type": "message",
+                "status": "completed",
+                "response_id": "resp_1",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}],
+            }
+        ],
+    )
+    route = respx.post(f"{_BASE}/v1/sessions").mock(
+        return_value=httpx.Response(status, headers=headers, json=body)
+    )
+
+    with _patch_server():
+        result = CliRunner().invoke(
+            cli, ["session", "import", "-i", str(src)], standalone_mode=False
+        )
+
+    assert isinstance(result.exception, ServerRejectionError), result.output
+    assert result.exception.rejection.exit_code == exit_code
+    assert route.call_count == 1

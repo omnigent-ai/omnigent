@@ -10,15 +10,23 @@ import {
   type SetStateAction,
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
-import { MessageSquareIcon } from "lucide-react";
+import { HandIcon, MessageSquareIcon } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
-import { TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
+import {
+  TicketCardActivity,
+  TicketCardAgents,
+  TicketCardStatusLine,
+  useCardStatus,
+} from "./FactoryTicketCardStatus";
+import { askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { TicketLabelChips } from "./FactoryTicketLabelControls";
-import { personName } from "./factoryTicketLabels";
+import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
+import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
+import { NEEDS_HUMAN_LABEL, personName } from "./factoryTicketLabels";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
 export interface TicketCardsProps {
@@ -208,6 +216,12 @@ export function TicketCard({
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
   const statusContext = useCardStatus();
+  // A question for the viewer shows once, as the hand mark, not also as a label chip.
+  const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
+  const chipAsk = statusContext.enabled ? ticket.ask : undefined;
+  const labels = needsYou
+    ? ticket.labels.filter((label) => label.key !== NEEDS_HUMAN_LABEL)
+    : ticket.labels;
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
@@ -245,26 +259,25 @@ export function TicketCard({
       )}
     >
       <span className="flex items-start gap-2">
-        <span
-          className={cn(
-            "line-clamp-2 min-w-0 flex-1 font-medium leading-snug break-words",
-            unread && "font-semibold",
-            cancelled && "line-through decoration-muted-foreground/60",
-          )}
-        >
-          {ticket.title}
+        <span className="min-w-0 flex-1">
+          <FactoryTicketNumberLabel number={ticket.number} className="mb-0.5" />
+          <span
+            className={cn(
+              "line-clamp-2 font-medium leading-snug break-words",
+              cancelled && "line-through decoration-muted-foreground/60",
+            )}
+          >
+            {ticket.title}
+          </span>
         </span>
         {cancelled && <span className="sr-only">Cancelled</span>}
-        {unread && (
-          <span className="mt-1.5 size-2 shrink-0 rounded-full bg-primary">
-            <span className="sr-only">Unread</span>
-          </span>
-        )}
+        {/* Needs you outranks session activity, so the corner shows one mark. */}
+        {needsYou ? <NeedsYouMark /> : <TicketCardActivity status={ticket.card_status} />}
       </span>
-      {ticket.labels.length > 0 && (
+      {labels.length > 0 && (
         <TicketLabelChips
-          labels={ticket.labels}
-          ask={statusContext.enabled ? ticket.ask : undefined}
+          labels={labels}
+          ask={chipAsk}
           viewerId={statusContext.viewerId}
           compact={desktopPresentation}
         />
@@ -272,40 +285,109 @@ export function TicketCard({
       {ticket.latest_update && (
         <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}
-      <TicketCardStatusLine status={ticket.card_status} ask={ticket.ask} />
+      <TicketCardStatusLine
+        status={ticket.card_status}
+        ask={ticket.ask}
+        // The chip names the ask's audience, as the line would: phone chips always show it,
+        // and compact ones do on coarse pointers.
+        waitChip={
+          chipAsk && labels.some((label) => label.key === NEEDS_HUMAN_LABEL)
+            ? desktopPresentation
+              ? "coarse"
+              : "shown"
+            : undefined
+        }
+      />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
-          {ticket.requested_by && (
+          {ticket.owner_id && <TicketOwner ownerId={ticket.owner_id} />}
+        </span>
+        <span className="flex shrink-0 items-center gap-2">
+          <TicketCardAgents
+            ticketId={ticket.id}
+            status={ticket.card_status}
+            activityMark={!needsYou}
+          />
+          {(ticket.comment_count > 0 || unread) && (
             <span
-              className="flex min-w-0 items-center gap-1"
-              title={`Requested by ${ticket.requested_by}`}
+              data-testid="factory-card-comments"
+              data-unread={unread || undefined}
+              // New activity shows only on the comment count, in the theme's accent.
+              className={cn(
+                "flex shrink-0 items-center gap-1 tabular-nums",
+                unread && "font-semibold text-brand-accent",
+              )}
+              title={ticket.comment_count > 0 ? commentLabel : undefined}
             >
-              <FactoryAvatar
-                name={personName(ticket.requested_by)}
-                colorKey={ticket.requested_by}
-              />
-              <span className="sr-only">Requested by </span>
-              <span className="truncate">{personName(ticket.requested_by)}</span>
+              {desktopPresentation ? (
+                <span className="relative inline-flex">
+                  <MessageSquareIcon aria-hidden className="size-3.5" />
+                  {unread && (
+                    <span
+                      aria-hidden
+                      className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-brand-accent ring-2 ring-card-solid"
+                    />
+                  )}
+                </span>
+              ) : (
+                unread && <span aria-hidden className="size-1.5 rounded-full bg-brand-accent" />
+              )}
+              {ticket.comment_count > 0 &&
+                (desktopPresentation ? (
+                  <>
+                    <span aria-hidden>{ticket.comment_count}</span>
+                    <span className="sr-only">{commentLabel}</span>
+                  </>
+                ) : (
+                  commentLabel
+                ))}
+              {unread && <span className="sr-only">Unread</span>}
             </span>
           )}
         </span>
-        {ticket.comment_count > 0 && (
-          <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
-            {desktopPresentation ? (
-              <>
-                <MessageSquareIcon aria-hidden className="size-3.5" />
-                <span aria-hidden>{ticket.comment_count}</span>
-                <span className="sr-only">{commentLabel}</span>
-              </>
-            ) : (
-              commentLabel
-            )}
-          </span>
-        )}
       </span>
     </Link>
+  );
+}
+
+/** The ticket's owner, as a small avatar; the name is in its tooltip. */
+function TicketOwner({ ownerId }: { ownerId: string }) {
+  const label = `Owner: ${personName(ownerId)}`;
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <FactoryAvatar name={personName(ownerId)} colorKey={ownerId} />
+        </TooltipTrigger>
+        <TooltipContent {...CARD_TOOLTIP_GUARDS}>{label}</TooltipContent>
+      </Tooltip>
+      <span className="sr-only">{label}</span>
+    </TooltipProvider>
+  );
+}
+
+/** The card's question waits on the viewer: the hand in the theme's accent, on a tint of it. */
+function NeedsYouMark() {
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            role="img"
+            aria-label="Needs your input"
+            data-testid="factory-card-needs-you"
+            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-full bg-brand-accent/15 text-brand-accent pointer-coarse:w-auto pointer-coarse:px-2"
+          >
+            <HandIcon aria-hidden className="size-[15px]" />
+            {/* Touch has no tooltip, so phones read the words beside the hand. */}
+            <span className="hidden text-xs font-medium pointer-coarse:inline">Needs you</span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent {...CARD_TOOLTIP_GUARDS}>Needs your input</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }

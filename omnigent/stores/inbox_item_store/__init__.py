@@ -10,6 +10,15 @@ from omnigent.entities import InboxItem
 
 # Items one session may post.
 INBOX_ITEMS_PER_SESSION = 10
+# Starts the duplicate key of a card the server posts itself, such as an owner notice
+# credited to the Lead. The session's cap never refuses one, though it counts toward it;
+# its one-key-per-topic duplicate rule keeps it from flooding.
+SERVER_CARD_KEY_PREFIX = "server:"
+
+
+def is_server_card_key(dedupe_key: str) -> bool:
+    """Whether *dedupe_key* marks a card the server posted, not the session's agent."""
+    return dedupe_key.startswith(SERVER_CARD_KEY_PREFIX)
 
 
 class DuplicateInboxItemError(Exception):
@@ -89,7 +98,8 @@ class InboxItemStore(ABC):
     def create(self, item: NewInboxItem, *, retire_item_id: str | None = None) -> InboxItem:
         """Insert *item* as an unread item, in one transaction with its admission checks.
 
-        Each session may hold :data:`INBOX_ITEMS_PER_SESSION` items. The count
+        Each session may hold :data:`INBOX_ITEMS_PER_SESSION` items; a server card
+        (:func:`is_server_card_key`) counts but is never refused. The count
         and the insert share one write transaction, which serializes them on
         SQLite; on databases with concurrent writers, posts racing for the last
         place can each commit, so the cap is a bound, not an exact limit.

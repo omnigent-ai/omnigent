@@ -376,7 +376,9 @@ async def test_tool_call_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Bash is blocked by admin policy."
+    assert (
+        body["reason"] == "Denied by policy 'admin__deny_bash': Bash is blocked by admin policy."
+    )
 
     # Read → ALLOW (the policy only denies Bash).
     resp2 = await client.post(
@@ -472,7 +474,10 @@ async def test_tool_result_deny_with_default_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Output contains sensitive data."
+    assert (
+        body["reason"]
+        == "Denied by policy 'admin__deny_sensitive_output': Output contains sensitive data."
+    )
 
     # Clean tool result → ALLOW.
     resp2 = await client.post(
@@ -612,7 +617,7 @@ async def test_evaluate_endpoint_passes_actor_to_policy(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
@@ -669,7 +674,7 @@ async def test_evaluate_server_stashed_turn_actor_overrides_request_user_id(
     assert body["result"] == "POLICY_ACTION_DENY", (
         "persisted turn actor label should override the request user_id"
     )
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 async def test_evaluate_body_actor_field_is_ignored(
@@ -754,7 +759,7 @@ async def test_evaluate_falls_back_to_request_user_id_when_no_turn_actor(
     assert resp.status_code == 200
     body = resp.json()
     assert body["result"] == "POLICY_ACTION_DENY"
-    assert body["reason"] == "Blocked user"
+    assert body["reason"] == "Denied by policy 'admin__deny_blocked_actor': Blocked user"
 
 
 # ── Native ASK gate (URL-based elicitation) ──────────────────

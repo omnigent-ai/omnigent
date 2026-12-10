@@ -316,6 +316,8 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     assert response.status_code == 200, response.text
     assert response.json()["factory_enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["factory_enabled"] is False
+    invalid = await client.get(url, params={"limit": 0}, headers=AS_ALICE)
+    assert invalid.status_code == 422, invalid.text
     assert BOB in checked
     # The allowlist limits only who creates factories: a grantee whose own flag is off
     # still uses a shared one at their level, and the flag above only tells the owner.
@@ -374,6 +376,40 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
     monkeypatch.setattr(app.state.factory, "_enabled_for", enabled_for)
     assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
     assert (await client.get(ticket_url, headers=AS_BOB)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_ticket_number_lookup_is_project_scoped_and_permission_safe(
+    server: Any, db_uri: str
+) -> None:
+    """Guards equal per-project numbers without turning them into a discovery path."""
+    client, _, _ = await server("factory")
+    first_project = await _project(client, db_uri)
+    second_project = await _project(client, db_uri)
+    first_url = f"/v1/projects/{first_project}/tickets"
+    second_url = f"/v1/projects/{second_project}/tickets"
+    first = (await client.post(first_url, json={"title": "First"}, headers=AS_ALICE)).json()
+    second = (await client.post(second_url, json={"title": "Second"}, headers=AS_ALICE)).json()
+    assert first["number"] == second["number"] == 1
+
+    resolved = await client.get(f"{first_url}/numbers/T-1", headers=AS_ALICE)
+    assert resolved.status_code == 200
+    assert resolved.json() == {
+        "id": first["id"],
+        "project_id": first_project,
+        "number": 1,
+    }
+    hidden = await client.get(f"{first_url}/numbers/T-1", headers=AS_BOB)
+    assert hidden.status_code == 404
+
+    _share(db_uri, second_project, LEVEL_READ)
+    visible = await client.get(f"{second_url}/numbers/t-1", headers=AS_BOB)
+    assert visible.status_code == 200 and visible.json()["id"] == second["id"]
+    missing = await client.get(f"{second_url}/numbers/T-99", headers=AS_BOB)
+    invalid = await client.get(f"{second_url}/numbers/T-0", headers=AS_BOB)
+    oversized = await client.get(f"{second_url}/numbers/T-1000000000000000", headers=AS_BOB)
+    assert missing.status_code == invalid.status_code == oversized.status_code == 404
+    assert missing.json() == invalid.json() == oversized.json()
 
 
 @pytest.mark.asyncio
@@ -574,10 +610,12 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_on.json()["enabled"] is True
     assert turned_on.json()["permission_level"] == LEVEL_MANAGE
     assert "board_readers" in turned_on.json()
+    assert turned_on.json()["home_space_id"] is None
     lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None
     managed = (await client.get(url, headers=AS_BOB)).json()
     assert managed["permission_level"] == LEVEL_MANAGE and "board_readers" not in managed
+    assert "home_space_id" not in managed
     # A Manager still can't turn it off; the owner can.
     assert (await client.put(url, json={"enabled": False}, headers=AS_BOB)).status_code == 404
 
@@ -611,6 +649,8 @@ async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
     disabled = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
     assert disabled.status_code == 200, disabled.text
     assert disabled.json()["enabled"] is False
+    # With Factory off, the view carries no helper limit.
+    assert "max_concurrent_helpers" not in disabled.json()
 
 
 @pytest.mark.asyncio
@@ -627,13 +667,23 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     url = f"/v1/projects/{project_id}/factory/settings"
     changed = await client.patch(url, json={"mandate": "Ship weekly."}, headers=AS_BOB)
     assert changed.status_code == status, changed.text
+    # The helper limit takes the same level as the mandate: a Manager, not a viewer or editor.
+    limited_by_bob = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_BOB)
+    assert limited_by_bob.status_code == status, limited_by_bob.text
     view = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_BOB)).json()
     assert view["mandate"] == ("Ship weekly." if status == 200 else "")
     assert view["permission_level"] == level and "board_readers" not in view
+    assert "home_space_id" not in view
     other = uuid.uuid4().hex
     # The default stages' review stage, until the owner names another.
     assert view["review_stage"] == "review"
-    for owner_only in ({"board_readers": [other]}, {"review_stage": "review"}):
+    # The helper limit defaults to ten until someone with the level sets it.
+    assert view["max_concurrent_helpers"] == (4 if status == 200 else 10)
+    for owner_only in (
+        {"board_readers": [other]},
+        {"review_stage": "review"},
+        {"home_space_id": "overview_1"},
+    ):
         refused = await client.patch(url, json=owner_only, headers=AS_BOB)
         assert refused.status_code == 403
 
@@ -644,8 +694,24 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
     assert owned.status_code == 200 and owned.json()["board_readers"] == [other]
     reviewed = await client.patch(url, json={"review_stage": "in_progress"}, headers=AS_ALICE)
     assert reviewed.status_code == 200 and reviewed.json()["review_stage"] == "in_progress"
+    linked = await client.patch(url, json={"home_space_id": "overview_1"}, headers=AS_ALICE)
+    assert linked.status_code == 200 and linked.json()["home_space_id"] == "overview_1"
+    unlinked = await client.patch(url, json={"home_space_id": None}, headers=AS_ALICE)
+    assert unlinked.status_code == 200 and unlinked.json()["home_space_id"] is None
+    limited = await client.patch(url, json={"max_concurrent_helpers": 4}, headers=AS_ALICE)
+    assert limited.status_code == 200 and limited.json()["max_concurrent_helpers"] == 4
+    for refused_limit in (0, 21):
+        out_of_range = await client.patch(
+            url, json={"max_concurrent_helpers": refused_limit}, headers=AS_ALICE
+        )
+        assert out_of_range.status_code == 400, out_of_range.text
+    assert (
+        await client.patch(url, json={"max_concurrent_helpers": "4"}, headers=AS_ALICE)
+    ).status_code == 422
     invalid = await client.patch(url, json={"board_readers": [project_id]}, headers=AS_ALICE)
     assert invalid.status_code == 400
+    invalid_space = await client.patch(url, json={"home_space_id": "Bad Space"}, headers=AS_ALICE)
+    assert invalid_space.status_code == 400
     removed = await client.patch(url, json={"mandate": None}, headers=AS_ALICE)
     assert removed.status_code == 200 and removed.json()["mandate"] == ""
     assert (await client.patch(url, json={"landing": {}}, headers=AS_ALICE)).status_code == 422
