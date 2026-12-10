@@ -271,8 +271,10 @@ from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
 from omnigent.util.tunnel_limits import (
+    TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    tunnel_auth_retry_delay_s,
 )
 from omnigent.version import VERSION
 
@@ -622,16 +624,16 @@ _OPEN_TIMEOUT_CAP_S = 30.0
 # outage and shouldn't hammer the endpoint twice a second.
 _RECYCLE_PROMPT_MAX_STREAK = 10
 # Fresh hosts get a short auth-retry window for Databricks OAuth refreshes.
-# Established hosts retry auth failures indefinitely to preserve sessions.
+# Established hosts retry auth failures indefinitely, on the slower auth backoff, to
+# preserve sessions.
 _MAX_CONSECUTIVE_AUTH_ERRORS = 3
 # Loopback refusals before exit (~5 min: prompt window, then backoff cap);
 # nothing listens on the port, so the local server is gone.
 _LOOPBACK_REFUSED_FATAL_ATTEMPTS = 160
 
-# Consecutive post-connect 401/403 (or 404) rejections (~90 s at the backoff
-# cap) before the retry loop escalates its operator message from a transient
-# hint to a "this may not self-heal" prompt. Operator-facing only — the host
-# keeps retrying and never exits.
+# Consecutive post-connect 404 rejections (~90 s at the backoff cap) before the
+# retry loop escalates its operator message from a transient hint to a "this may
+# not self-heal" prompt. Operator-facing only — the host keeps retrying.
 _AUTH_REJECT_ESCALATE_ATTEMPTS = 30
 
 # Consecutive accepted-then-silent connections (upgrade completed, then the
@@ -884,6 +886,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # The refused-tunnel backoff base, so the host's runners follow the same schedule.
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
         # Opaque request-routing headers (dev/test): a JSON header map folded by
         # cli_auth.databricks_request_headers into every client→server connection
         # so a request pins to a specific server instance/replica. Must reach the
@@ -1530,7 +1534,8 @@ class HostProcess:
         self._active_harness_logins: dict[str, _ActiveHarnessLogin] = {}
         # Consecutive login-page redirects; reset by a successful upgrade.
         self._login_redirect_streak = 0
-        # Reset by a successful upgrade or non-auth error; bounds fresh-host refresh retries.
+        # 401/403 refusals: bounds a fresh host's refresh retries (any other error starts
+        # it over) and paces a connected host's backoff (only a successful upgrade does).
         self._auth_retry_streak = 0
         # Consecutive connection-refused connect failures; reset by an accepted
         # upgrade or any non-refused error. Fatal past a bounded streak only
@@ -1847,6 +1852,23 @@ class HostProcess:
 
         return display_server_url(self._server_url)
 
+    def _print_sign_in_required(self, status: int, wait_s: float) -> None:
+        """Say that the server keeps refusing this connected host's tunnel, and when it retries.
+
+        :param status: The refusal's HTTP status, e.g. ``401``.
+        :param wait_s: Seconds until the next attempt, e.g. ``42.0``.
+        :returns: None.
+        """
+        notice = (
+            f"Sign-in required: the server has refused the host tunnel "
+            f"{self._auth_retry_streak} times in a row (HTTP {status}). Run "
+            f"`{cli_invocation()} login {self._login_hint_url()}`, or reconnect your VPN "
+            f"if this network is blocked. Retrying in {wait_s:.0f}s, backing off to about "
+            "every 5 minutes; the host reconnects on its own once the server accepts it."
+        )
+        _logger.warning("%s", notice)
+        _print_host_status(f"⚠ {notice}", stderr=True)
+
     def _credentials_fix_hint(self) -> str:
         """Build the remedy for a credential failure.
 
@@ -1983,36 +2005,17 @@ class HostProcess:
                 self._auth_retry_streak < _MAX_CONSECUTIVE_AUTH_ERRORS
             )
             if should_retry:
-                # A sustained streak (vs. a brief VPN blip) means the credential
-                # is very likely permanently rejected: escalate the operator
-                # signal and name re-auth, but keep retrying so a real outage
-                # self-heals.
-                if (
-                    self._auth_retry_streak >= _AUTH_REJECT_ESCALATE_ATTEMPTS
-                    and self._auth_retry_streak % _AUTH_REJECT_ESCALATE_ATTEMPTS == 0
-                ):
-                    escalated = (
-                        f"{cause} The server has rejected it "
-                        f"{self._auth_retry_streak} times in a row — this is no "
-                        "longer a transient network blip. If it persists, the "
-                        "stored credential is likely no longer valid: run "
-                        f"`{cli_invocation()} login {self._login_hint_url()}` and restart the "
-                        "host. Still retrying."
+                _logger.warning("%s Retrying — check your VPN/network.", cause)
+                if self._auth_retry_streak == 1:
+                    # The warning above lands only in the CLI log file;
+                    # print once per outage so a foreground `omnigent host`
+                    # isn't silent.
+                    _print_host_status(
+                        f"⚠ {cause} Retrying — this usually means the VPN or "
+                        "network dropped. It will reconnect automatically "
+                        "once connectivity returns.",
+                        stderr=True,
                     )
-                    _logger.warning("%s", escalated)
-                    _print_host_status(f"⚠ {escalated}", stderr=True)
-                else:
-                    _logger.warning("%s Retrying — check your VPN/network.", cause)
-                    if self._auth_retry_streak == 1:
-                        # The warning above lands only in the CLI log file;
-                        # print once per outage so a foreground `omnigent host`
-                        # isn't silent.
-                        _print_host_status(
-                            f"⚠ {cause} Retrying — this usually means the VPN or "
-                            "network dropped. It will reconnect automatically "
-                            "once connectivity returns.",
-                            stderr=True,
-                        )
                 return None
         if status == 401:
             return HostConnectError(
@@ -5603,10 +5606,10 @@ class HostProcess:
                         # riding out a messy restart isn't killed by
                         # redirects accumulated across unrelated errors.
                         self._login_redirect_streak = 0
-                    if not (
+                    if not self._ever_connected and not (
                         isinstance(exc, InvalidStatus) and exc.response.status_code in (401, 403)
                     ):
-                        # Keep the refresh window limited to consecutive auth rejections.
+                        # Keep a fresh host's refresh window to consecutive auth rejections.
                         self._auth_retry_streak = 0
                     if not (isinstance(exc, InvalidStatus) and exc.response.status_code == 404):
                         # The 404 streak counts CONSECUTIVE restart-window
@@ -5745,6 +5748,17 @@ class HostProcess:
                         )
                     else:
                         wait_s = backoff * (1 + random.random() * _RECONNECT_JITTER)
+                    if (
+                        self._ever_connected
+                        and isinstance(exc, InvalidStatus)
+                        and exc.response.status_code in (401, 403)
+                    ):
+                        # Retry the first refusal promptly, then back off for as long as the
+                        # refusals last. A fresh host keeps its quick failure after a few.
+                        auth_wait_s = tunnel_auth_retry_delay_s(self._auth_retry_streak)
+                        if auth_wait_s is not None:
+                            wait_s = auth_wait_s
+                            self._print_sign_in_required(exc.response.status_code, wait_s)
                     log_level = logging.WARNING
                     if not recycle and self._refused_since is not None:
                         refused_window_s = (
