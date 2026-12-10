@@ -28,6 +28,7 @@ import { ElicitationMessage } from "@/components/blocks/ElicitationMessage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { authenticatedFetch } from "@/lib/identity";
+import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { formatPreview } from "@/lib/previewFormat";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
 
@@ -156,8 +157,15 @@ export function ApprovePage() {
             }),
           },
         );
-        if (!res.ok && submission.current === submitted) {
-          setState({ kind: "error", message: `Resolve failed: ${res.status}` });
+        if (!res.ok) {
+          const { code } = await apiErrorFromResponse(res);
+          if (submission.current === submitted) {
+            setState(
+              code === "elicitation_expired"
+                ? { kind: "resolved" }
+                : { kind: "error", message: `Resolve failed: ${res.status}` },
+            );
+          }
         }
       } catch (err) {
         if (submission.current === submitted) {
