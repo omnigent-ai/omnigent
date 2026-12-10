@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 import statistics
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -81,6 +82,16 @@ def _session_inits(collector: OtlpTraceCollector) -> list[dict[str, Any]]:
     return sorted(by_trace.values(), key=lambda span: span["start_unix_nano"])
 
 
+def _wait_until_settled(collector: OtlpTraceCollector, quiet_s: float = 2.0) -> None:
+    """Return once no new session-init span has arrived for *quiet_s* (exports batch at 200 ms)."""
+    count, quiet_since = len(_session_inits(collector)), time.monotonic()
+    while time.monotonic() - quiet_since < quiet_s:
+        time.sleep(0.2)
+        latest = len(_session_inits(collector))
+        if latest != count:
+            count, quiet_since = latest, time.monotonic()
+
+
 async def _measure(collector: OtlpTraceCollector) -> list[ColdRun]:
     journey = ALL_JOURNEYS["session_cold_restart"]
     runs: list[ColdRun] = []
@@ -92,7 +103,8 @@ async def _measure(collector: OtlpTraceCollector) -> list[ColdRun]:
                 # Report the journey's own failure rather than a span-wait timeout.
                 runs.append(ColdRun(result, []))
                 continue
-            # The warmup relaunch, then one per measured relaunch, each a fresh runner.
+            # The warmup relaunch, then one per measured relaunch, each a fresh runner; setup's
+            # own launch may add one more. Wait for every export to land, then keep the last.
             expected = seen + WARMUP + ITERATIONS
             await asyncio.to_thread(
                 poll_until,
@@ -100,6 +112,7 @@ async def _measure(collector: OtlpTraceCollector) -> list[ColdRun]:
                 timeout_s=30,
                 interval_s=0.2,
             )
+            await asyncio.to_thread(_wait_until_settled, collector)
             measured = _session_inits(collector)[seen:][-ITERATIONS:]
             runs.append(ColdRun(result, [span["duration_ms"] for span in measured]))
     return runs
