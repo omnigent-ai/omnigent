@@ -447,9 +447,14 @@ class _PerfCounters:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait(timeout=10)
+            return {}
+        try:
+            lines = self.out.read_text().splitlines()
+        except OSError:  # perf exited without counting; the counts are diagnostics only
             return {}
         counts = {}
-        for line in self.out.read_text().splitlines():
+        for line in lines:
             fields = line.split(",")
             if len(fields) > 2 and fields[0].isdigit():
                 event = next((e for e in self.EVENTS if fields[2].startswith(e)), None)
@@ -545,8 +550,8 @@ def measured(
             session_ids.append(created.json()["id"])
         # One full turn per session launches its runner; then a short unmeasured stream.
         warm = asyncio.run(_drive(base_url, session_ids, seconds=WARMUP_S))
-        assert all(turn.done is not None for turn in warm["turns"]), [
-            (turn.session_id, turn.status) for turn in warm["turns"] if turn.done is None
+        assert all(turn.status == "idle" for turn in warm["turns"]), [
+            (turn.session_id, turn.status) for turn in warm["turns"] if turn.status != "idle"
         ]
         idle_cores = idle_cpu_rate(pid, IDLE_WINDOW_S)
 
@@ -658,8 +663,8 @@ def measured(
 def test_every_turn_streams_its_scripted_reply_to_both_subscribers(measured: Measured) -> None:
     """Each turn completes with one scripted reply, delivered whole to both subscribers."""
     assert measured.turns, "no turns ran in the window"
-    failed = [(turn.session_id, turn.status) for turn in measured.turns if turn.done is None]
-    assert not failed, f"turns that never finished: {failed}"
+    failed = [(turn.session_id, turn.status) for turn in measured.turns if turn.status != "idle"]
+    assert not failed, f"turns that did not end idle: {failed}"
     used = [measured.replies.get(turn.text) for turn in measured.turns]
     assert None not in used, "a turn's streamed text is not one of the mock's replies"
     assert len(set(used)) == len(used), "a scripted reply was streamed twice"

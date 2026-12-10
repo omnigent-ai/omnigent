@@ -2053,20 +2053,17 @@ _SERVER_GC_FREEZE_ENV = "OMNIGENT_SERVER_GC_FREEZE"
 
 
 def _freeze_startup_heap() -> bool:
-    """Move the heap built during startup out of the cyclic GC's tracked set.
+    """Collect and freeze the startup heap so later full collections skip it.
 
     Imports, routes, schemas, stores and caches built at startup live as long as the
-    server, yet every full (generation-2) collection walks them again; while replies
-    stream, that makes GC a large share of server CPU. After one last collection,
-    ``gc.freeze()`` leaves later collections walking only what the server allocates
-    afterwards, as the runner does after its own startup. Runtime garbage is collected
-    as before; frozen objects are still freed by reference counting, and cyclic garbage
-    among them waits for the unfreeze at shutdown.
+    server, yet every full (generation-2) collection would walk them again. The runner
+    freezes its own startup heap the same way. Runtime garbage is collected as before;
+    frozen objects are still freed by reference counting.
 
-    ``OMNIGENT_SERVER_GC_FREEZE=0`` skips this, for a deployment that manages GC
-    freezing itself.
+    ``OMNIGENT_SERVER_GC_FREEZE=0`` skips both this and shutdown's process-wide
+    ``gc.unfreeze()``, for a deployment that manages GC freezing itself.
 
-    :returns: Whether it froze, so shutdown undoes only its own freeze.
+    :returns: Whether it froze, and so whether shutdown calls ``gc.unfreeze()``.
     """
     if not env_var_is_truthy(_SERVER_GC_FREEZE_ENV, default=True):
         return False

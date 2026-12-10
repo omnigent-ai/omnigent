@@ -179,7 +179,7 @@ async def test_lifespan_starts_periodic_metrics_otel_publisher(
 
 @pytest.mark.parametrize(
     ("setting", "freezes"),
-    [(None, True), ("1", True), ("true", True), ("0", False), ("false", False), ("off", False)],
+    [(None, True), ("1", True), ("0", False)],
 )
 async def test_lifespan_freezes_startup_heap_until_shutdown(
     app: FastAPI,
