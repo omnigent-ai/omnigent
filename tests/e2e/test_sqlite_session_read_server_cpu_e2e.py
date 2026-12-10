@@ -6,27 +6,31 @@ managed session, so whatever a managed session costs on top of its queries is pa
 several times per read.
 
 This boots a real ``omnigent server`` on SQLite, creates one session, and then sends
-interleaved batches of ``GET /v1/sessions/{id}``, of bare ``GET /health`` and of
+interleaved batches of four requests: ``GET /v1/sessions/{id}``, bare ``GET /health``,
+the web UI's session liveness poll ``GET /health?session_ids=<id>`` and
 ``GET /v1/info``. Per batch it counts the instructions every server thread retires,
 enabled exactly around the batch (:mod:`tests._helpers.instruction_count`), and the
 server's ``/proc`` CPU time (:mod:`tests._helpers.cpu_budget`).
 
 The budget is the median over batches of instructions per session read divided by
-instructions per bare ``/health``, in the same run. Bare ``/health`` runs the same
-middleware and the same handler as the sidebar's ``/health?session_ids=`` poll, but makes
-no store call, so it cancels what every request shares (HTTP, middleware, routing, the
-interpreter build) and per-machine instruction differences. ``/v1/info``, which also
-makes no store call, is measured and reported only: its per-request cost shifts by
-about 2.5% between otherwise identical source trees, enough to move the ratio, while
-bare ``/health`` stays within about 1.7%. Instructions, not CPU time, carry the
-assertion: CPU time has 10 ms tick resolution and swings with load on a shared host,
-while these requests cost a few milliseconds. CPU time per request (total and on the
-event-loop thread), latency, throughput and loadavg are printed alongside.
+instructions per bare ``/health``, in the same server. Bare ``/health`` runs the same
+middleware and handler as the liveness poll but makes no store call, so it cancels what
+every request shares (HTTP, middleware, routing, the interpreter build) and per-machine
+instruction differences. A server start fixes the process's memory layout, which moves
+a small request's instruction count by up to about 1%, so with budgets on the test
+measures 4 separately started servers and takes the median over all their batches.
+The liveness poll is reported relative to bare ``/health`` too. ``/v1/info``, which
+also makes no store call, is a diagnostic only: its per-request cost shifts by about
+2.5% between otherwise identical source trees, while bare ``/health`` stays within
+about 1.7%. Instructions, not CPU time, carry the assertion: CPU time has 10 ms tick
+resolution and swings with load on a shared host, while these requests cost a few
+milliseconds. CPU time per request (total and on the event-loop thread), latency,
+throughput and loadavg are printed alongside.
 
 Correctness always runs: every request returns 200, and each endpoint returns the same
 body every time. The budget is a constant, identical on every branch, and runs only with
 ``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's threads;
-without it the test sends fewer batches:
+without it the test starts one server and sends fewer batches:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest \
         tests/e2e/test_sqlite_session_read_server_cpu_e2e.py -q -s
@@ -60,21 +64,25 @@ pytestmark = pytest.mark.skipif(
 )
 
 WARMUP_REQUESTS = 30
+SERVER_STARTS = 4 if cpu_budgets_enabled() else 1
 BATCHES = 8 if cpu_budgets_enabled() else 2
 REQUESTS_PER_BATCH = 40
 IDLE_WINDOW_S = 2.0
-# Measured, control, then reported-only diagnostic.
-ENDPOINTS = ("session", "health", "info")
+# The asserted request, its control, then the reported-only requests.
+ENDPOINTS = ("session", "health", "poll", "info")
 
-# Median across batches of server instructions per session read over instructions per
-# bare ``GET /health``, both measured in the same interleaved batches.
-INSTRUCTION_RATIO_BUDGET = 13.75
+# Median across the batches of every server start of server instructions per session
+# read over instructions per bare ``GET /health``, measured in the same batches. Set
+# before any proof run, from calibration runs on separate server starts: the geometric
+# midpoint of the lowest base run and the highest fixed run.
+INSTRUCTION_RATIO_BUDGET = 13.70
 
 
 @dataclass(frozen=True)
 class Batch:
     """One batch of identical requests.
 
+    :param start: Which server start measured it, from 1.
     :param instructions_per_request: Server instructions per request, or ``None``
         when instruction counting is unavailable.
     :param cycles_per_request: Server cycles per request (load-sensitive), or ``None``.
@@ -85,6 +93,7 @@ class Batch:
     :param latencies_ms: Each request's latency.
     """
 
+    start: int
     instructions_per_request: float | None
     cycles_per_request: float | None
     cpu_ms_per_request: float
@@ -101,7 +110,7 @@ class Measured:
 
 
 def _measure_batch(
-    client: httpx.Client, path: str, pid: int, idle_rate: float, count: bool
+    client: httpx.Client, path: str, pid: int, idle_rate: float, count: bool, start: int
 ) -> tuple[Batch, list[bytes]]:
     bodies: list[bytes] = []
     latencies: list[float] = []
@@ -125,6 +134,7 @@ def _measure_batch(
         instructions = cycles = None
     return (
         Batch(
+            start=start,
             instructions_per_request=instructions,
             cycles_per_request=cycles,
             cpu_ms_per_request=window.cpu_s * 1000 / REQUESTS_PER_BATCH,
@@ -163,9 +173,13 @@ def _summary(name: str, batches: list[Batch]) -> str:
     )
 
 
-@pytest.fixture(scope="module")
-def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
-    tmp_path = tmp_path_factory.mktemp("session-read-cpu")
+def _measure_server_start(
+    tmp_path_factory: pytest.TempPathFactory,
+    start: int,
+    batches: dict[str, list[Batch]],
+    bodies: dict[str, list[bytes]],
+) -> tuple[str | None, float]:
+    tmp_path = tmp_path_factory.mktemp(f"session-read-cpu-{start}")
     with (
         isolated_local_server(tmp_path) as base_url,
         httpx.Client(base_url=base_url, timeout=60, trust_env=False) as client,
@@ -175,9 +189,11 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
         agents = agents if isinstance(agents, list) else agents.get("data", [])
         created = client.post("/v1/sessions", json={"agent_id": agents[0]["id"], "title": "read"})
         created.raise_for_status()
+        session_id = created.json()["id"]
         paths = {
-            "session": f"/v1/sessions/{created.json()['id']}",
+            "session": f"/v1/sessions/{session_id}",
             "health": "/health",
+            "poll": f"/health?session_ids={session_id}",
             "info": "/v1/info",
         }
         for name in ENDPOINTS:
@@ -185,47 +201,71 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
                 client.get(paths[name]).raise_for_status()
         unavailable = instruction_counting_unavailable(pid)
         idle_rate = idle_cpu_rate(pid, IDLE_WINDOW_S)
-        batches: dict[str, list[Batch]] = {name: [] for name in ENDPOINTS}
-        bodies: dict[str, list[bytes]] = {name: [] for name in ENDPOINTS}
         for index in range(BATCHES):
             # Alternate the order so no request always follows the same one.
             for name in ENDPOINTS if index % 2 == 0 else reversed(ENDPOINTS):
                 batch, batch_bodies = _measure_batch(
-                    client, paths[name], pid, idle_rate, count=unavailable is None
+                    client, paths[name], pid, idle_rate, count=unavailable is None, start=start
                 )
                 batches[name].append(batch)
-                bodies[name].extend(batch_bodies)
-    loadavg = os.getloadavg()
-    for index in range(BATCHES):
-        session, health, info = (batches[name][index] for name in ENDPOINTS)
-        ratio, info_ratio = _ratio(session, health), _ratio(session, info)
-        print(
-            f"[session-read-cpu] batch {index + 1}:"
-            + (f" ratio={ratio:.3f} (diagnostic session/info={info_ratio:.3f})" if ratio else "")
-            + "".join(
-                f" {name} Minstr={(batch.instructions_per_request or 0) / 1e6:.3f}"
-                f" cpu={batch.cpu_ms_per_request:.2f} ms;"
-                for name, batch in (("session", session), ("health", health), ("info", info))
-            )
+                # Bodies carry the start's own session id; compare within one start.
+                bodies[f"{name}#{start}"] = bodies.get(f"{name}#{start}", []) + batch_bodies
+    return unavailable, idle_rate
+
+
+@pytest.fixture(scope="module")
+def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
+    batches: dict[str, list[Batch]] = {name: [] for name in ENDPOINTS}
+    bodies: dict[str, list[bytes]] = {}
+    unavailable: str | None = None
+    for start in range(1, SERVER_STARTS + 1):
+        start_unavailable, idle_rate = _measure_server_start(
+            tmp_path_factory, start, batches, bodies
         )
+        unavailable = unavailable or start_unavailable
+        first = (start - 1) * BATCHES
+        for index in range(first, first + BATCHES):
+            batch = {name: batches[name][index] for name in ENDPOINTS}
+            ratio = _ratio(batch["session"], batch["health"])
+            poll_ratio = _ratio(batch["poll"], batch["health"])
+            info_ratio = _ratio(batch["session"], batch["info"])
+            print(
+                f"[session-read-cpu] start {start} batch {index - first + 1}:"
+                + (
+                    f" ratio={ratio:.3f} (reported poll/health={poll_ratio:.4f},"
+                    f" diagnostic session/info={info_ratio:.3f})"
+                    if ratio and poll_ratio and info_ratio
+                    else ""
+                )
+                + "".join(
+                    f" {name} Minstr={(batch[name].instructions_per_request or 0) / 1e6:.3f}"
+                    f" cpu={batch[name].cpu_ms_per_request:.2f} ms;"
+                    for name in ENDPOINTS
+                )
+            )
+        print(f"[session-read-cpu] start {start}: idle={idle_rate:.4f} cores")
+    loadavg = os.getloadavg()
     print(_summary("GET session", batches["session"]))
     print(_summary("GET /health", batches["health"]))
+    print(_summary("GET /health?session_ids", batches["poll"]))
     print(_summary("GET /v1/info (diagnostic)", batches["info"]))
     print(
-        f"[session-read-cpu] idle={idle_rate:.4f} cores"
-        f" counting={unavailable or 'perf_event_open'}"
+        f"[session-read-cpu] starts={SERVER_STARTS} counting={unavailable or 'perf_event_open'}"
         f" loadavg={loadavg[0]:.1f}/{loadavg[1]:.1f}/{loadavg[2]:.1f}"
     )
     yield Measured(bodies=bodies, batches=batches, unavailable=unavailable)
 
 
-def test_session_reads_return_the_same_session(measured: Measured) -> None:
-    """Every read returns the created session, byte-identical; each control likewise."""
-    for name in ENDPOINTS:
-        assert len(measured.bodies[name]) == BATCHES * REQUESTS_PER_BATCH, name
-        assert len(set(measured.bodies[name])) == 1, name
-    assert b'"title":"read"' in measured.bodies["session"][0]
-    assert measured.bodies["health"][0] == b'{"status":"ok"}'
+def test_requests_return_the_same_body_every_time(measured: Measured) -> None:
+    """Every request succeeds and, per server, each endpoint returns the same body."""
+    assert len(measured.bodies) == SERVER_STARTS * len(ENDPOINTS)
+    for key, bodies in measured.bodies.items():
+        assert len(bodies) == BATCHES * REQUESTS_PER_BATCH, key
+        assert len(set(bodies)) == 1, key
+    for start in range(1, SERVER_STARTS + 1):
+        assert measured.bodies[f"health#{start}"][0] == b'{"status":"ok"}'
+        assert b'"title":"read"' in measured.bodies[f"session#{start}"][0]
+        assert b'"runner_online"' in measured.bodies[f"poll#{start}"][0]
 
 
 @requires_cpu_budgets
@@ -240,9 +280,10 @@ def test_session_read_server_instructions_within_budget(measured: Measured) -> N
         )
         if session.instructions_per_request and health.instructions_per_request
     ]
-    assert len(ratios) == BATCHES
+    assert len(ratios) == SERVER_STARTS * BATCHES
     ratio = statistics.median(ratios)
     assert ratio <= INSTRUCTION_RATIO_BUDGET, (
-        f"median server instructions per session read / per bare /health = {ratio:.3f}"
-        f" > budget {INSTRUCTION_RATIO_BUDGET}; per batch: {[round(r, 3) for r in ratios]}"
+        f"median server instructions per session read / per bare /health over"
+        f" {SERVER_STARTS} server starts = {ratio:.3f} > budget {INSTRUCTION_RATIO_BUDGET};"
+        f" per batch: {[round(r, 3) for r in ratios]}"
     )
