@@ -864,28 +864,6 @@ async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_ite
     assert app.state.factory.file_lifecycle._page(project_id, "deleting", limit=10) == []
 
 
-async def test_empty_replacement_keeps_identity_and_new_empty_uploads_stay_invalid(
-    board: Any,
-) -> None:
-    """Clearing an editor must preserve the file; creation and access checks still apply."""
-    client, _app, project_id = board
-    url = f"/v1/projects/{project_id}/files"
-    original = _created(await _upload(client, url, folder="notes", description="Keep metadata"))
-    assert (await _upload(client, url, content=b"")).status_code == 400
-    assert (
-        await _upload(client, url, content=b"", replace_id=original["id"], headers=AS_BOB)
-    ).status_code in (403, 404)
-    replaced = _created(await _upload(client, url, content=b"", replace_id=original["id"]))
-    for field in ("id", "url", "folder", "description", "session_id", "user_id"):
-        assert replaced[field] == original[field]
-    downloaded = await client.get(original["url"], headers=AS_ALICE)
-    assert downloaded.status_code == 200 and downloaded.content == b""
-    assert replaced["bytes"] == 0
-    assert [row["id"] for row in _ok(await client.get(url, headers=AS_ALICE))["data"]] == [
-        original["id"]
-    ]
-
-
 @pytest.mark.parametrize("window", ["before-get", "before-open"])
 @pytest.mark.parametrize("replacements", [1, 2, 4], ids=["one-swap", "two-swaps", "busy"])
 async def test_content_read_refreshes_metadata_when_replacement_removes_captured_blob(

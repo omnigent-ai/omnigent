@@ -8,7 +8,6 @@
 
 import { useCallback, useEffect, useRef } from "react";
 import type { RefObject } from "react";
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import { useWriteFileContent } from "@/hooks/useWriteFileContent";
 import { fetchFileContent } from "@/hooks/useFileContent";
 import { useWorkspaceServeable } from "@/hooks/useWorkspaceChangedFiles";
@@ -82,7 +81,6 @@ export function useEditorAutoSave({
   getContent,
   isEditorDirty,
 }: UseEditorAutoSaveOptions): UseEditorAutoSaveResult {
-  const readRecoveryRevision = useProjectFileScope(conversationId)?.readRecoveryRevision;
   const writeFile = useWriteFileContent(conversationId);
   const writeFileRef = useRef(writeFile);
   writeFileRef.current = writeFile;
@@ -203,17 +201,11 @@ export function useEditorAutoSave({
   // again (the workspace is reachable again, or the conflict is resolved via
   // "Keep mine").
   const prevAutoSaveEnabledRef = useRef(autoSaveEnabled);
-  const lastEnabledRecoveryRef = useRef(readRecoveryRevision);
   useEffect(() => {
     const wasEnabled = prevAutoSaveEnabledRef.current;
     prevAutoSaveEnabledRef.current = autoSaveEnabled;
-    if (!canEdit) return;
-    const recoveredRead = lastEnabledRecoveryRef.current !== readRecoveryRevision;
-    lastEnabledRecoveryRef.current = readRecoveryRevision;
-    // Revalidating read access must not retry a refused write without a user action.
-    if (recoveredRead) autoSave.cancel();
-    else if (!wasEnabled && autoSaveEnabled && isDirty) autoSave.flush();
-  }, [autoSaveEnabled, canEdit, isDirty, autoSave, readRecoveryRevision]);
+    if (!wasEnabled && autoSaveEnabled && isDirty) autoSave.flush();
+  }, [autoSaveEnabled, isDirty, autoSave]);
 
   return { autoSave, saveDisabled, writeFile };
 }

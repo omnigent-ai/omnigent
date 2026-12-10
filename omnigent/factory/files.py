@@ -262,7 +262,7 @@ def save_file(
     require_level(caller, LEVEL_EDIT)
     _stores(factory)
     content_type, limit = upload_type(upload.filename, upload.content_type)
-    if not upload.content and replace_id is None:
+    if not upload.content:
         raise _invalid("The file is empty")
     if len(upload.content) > limit:
         raise _invalid(f"This file is larger than the {limit // (1024 * 1024)} MB limit")

@@ -1,11 +1,9 @@
 import { createContext, useContext } from "react";
-import type { FileContentResponse } from "@/hooks/useFileContent";
 import type { ProjectFile } from "@/lib/factoryApi";
 
 export interface ProjectFileScope {
   projectId: string;
   file: ProjectFile;
-  contentPresentation?: FileContentResponse;
   /** The active viewer's MIME-selected path, including a retained dirty presentation. */
   renderPath?: string;
   level: number;
@@ -29,15 +27,6 @@ export function projectFileScopeId(projectId: string, fileId: string): string {
 export function useProjectFileScope(id?: string | null): ProjectFileScope | null {
   const scope = useContext(ProjectFileScopeContext);
   return scope && id === projectFileScopeId(scope.projectId, scope.file.id) ? scope : null;
-}
-
-export function projectTextEditable(file: ProjectFile): boolean {
-  const mime = file.content_type.split(";", 1)[0].trim().toLowerCase();
-  return (
-    (mime.startsWith("text/") && mime !== "text/html") ||
-    mime === "application/json" ||
-    mime === "application/xml"
-  );
 }
 
 export function projectFileContentUrl(id: string): string | null {

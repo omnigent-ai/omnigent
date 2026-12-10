@@ -1,5 +1,3 @@
-import { useProjectFileScope, projectTextEditable } from "@/projectHome/projectFileViewerScope";
-import { replaceProjectFileText, factoryKeys, type ProjectFile } from "@/lib/factoryApi";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { browseLocationBase, browseLocationSegment } from "@/hooks/useWorkspaceChangedFiles";
@@ -71,57 +69,22 @@ async function writeFileContent(
  */
 export function useWriteFileContent(conversationId: string) {
   const queryClient = useQueryClient();
-  const project = useProjectFileScope(conversationId);
   return useMutation({
-    mutationKey: project
-      ? [...factoryKeys.file(project.projectId, project.file.id), "write"]
-      : undefined,
     mutationFn: ({ path, content }: { path: string; content: string }) => {
-      void queryClient.cancelQueries({
-        queryKey: project
-          ? [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"]
-          : ["file-content", conversationId, path],
-      });
-      if (project) {
-        const currentFile =
-          queryClient.getQueryData<ProjectFile>(
-            factoryKeys.file(project.projectId, project.file.id),
-          ) ?? project.file;
-        if (project.level < 2 || !projectTextEditable(currentFile))
-          return Promise.reject(new Error("This file is read-only."));
-        const write = replaceProjectFileText(project.projectId, currentFile, content).then(
-          (file) => {
-            queryClient.setQueryData(factoryKeys.file(project.projectId, file.id), file);
-            void queryClient.invalidateQueries({
-              queryKey: factoryKeys.fileList(project.projectId),
-            });
-          },
-        );
-        return trackFileWrite(conversationId, path, write);
-      }
+      void queryClient.cancelQueries({ queryKey: ["file-content", conversationId, path] });
       return trackFileWrite(conversationId, path, writeFileContent(conversationId, path, content));
     },
     onSuccess: (_, { path, content }) => {
       queryClient.setQueryData<FileContentResponse>(
-        project
-          ? [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"]
-          : ["file-content", conversationId, path],
+        ["file-content", conversationId, path],
         (old) => (old ? { ...old, content } : undefined),
       );
-      queryClient.invalidateQueries({
-        queryKey: project
-          ? [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"]
-          : ["file-content", conversationId, path],
-      });
+      queryClient.invalidateQueries({ queryKey: ["file-content", conversationId, path] });
       queryClient.invalidateQueries({ queryKey: ["workspace-changed-files", conversationId] });
     },
     // The write cancelled any read in flight; re-read so its result isn't lost.
     onError: (_, { path }) => {
-      // Keep a refused project save mounted with its unsaved editor buffer.
-      if (project) return;
-      void queryClient.invalidateQueries({
-        queryKey: ["file-content", conversationId, path],
-      });
+      void queryClient.invalidateQueries({ queryKey: ["file-content", conversationId, path] });
     },
   });
 }

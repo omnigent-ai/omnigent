@@ -1,4 +1,3 @@
-import { projectFileContentUrl } from "@/projectHome/projectFileViewerScope";
 // Workspace-aware TipTap Image extension.
 //
 // The stock @tiptap/extension-image renders `<img src>` directly, which only
@@ -276,10 +275,7 @@ export function createWorkspaceImageExtension(
         const src: string = node.attrs.src ?? "";
         let cancelled = false;
         let objectUrl: string | null = null;
-        if (projectFileContentUrl(conversationId)) {
-          // Project documents have no session workspace and never load embedded remote assets.
-          img.setAttribute("title", "Image preview unavailable");
-        } else if (src === "") {
+        if (src === "") {
           // No src (e.g. `![]()`): leave the img srcless — the alt text
           // renders as the fallback. Fetching would request the file's
           // own directory, a guaranteed-failing call.

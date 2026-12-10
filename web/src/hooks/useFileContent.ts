@@ -128,23 +128,6 @@ export async function fetchFileContent(
   signal?: AbortSignal,
   options: { scope?: FileReadScope; sshTarget?: string | null } = {},
 ): Promise<FileContentResponse> {
-  const projectUrl = projectFileContentUrl(conversationId);
-  if (projectUrl) {
-    const response = await authenticatedFetch(projectUrl, { signal });
-    if (!response.ok) throw await apiErrorFromResponse(response);
-    const blob = await response.blob();
-    if (blob.size > 2 * 1024 * 1024) throw new Error("File is too large to edit.");
-    const content = await decodeProjectText(blob);
-    return {
-      object: "session.environment.filesystem.file_content",
-      path,
-      content_type: blob.type,
-      encoding: content === null ? "base64" : "utf-8",
-      content: content ?? "",
-      blob: content === null ? blob : undefined,
-      bytes: blob.size,
-    };
-  }
   const { sshTarget, ...query } = options;
   // The workspace API reads only inside the workspace, so it serves either scope.
   if (!browseLocationBase(path)) {
@@ -462,7 +445,7 @@ export function useFileContent(
     }
   }, [serverId, path, sessionActive, visible, queryClient]);
 
-  const contentQuery = useQuery({
+  return useQuery({
     ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
     ...(project
       ? {
@@ -507,7 +490,4 @@ export function useFileContent(
     ...(project ? { gcTime: 0 } : {}),
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
-  return project?.contentPresentation && contentQuery.data
-    ? { ...contentQuery, data: project.contentPresentation }
-    : contentQuery;
 }

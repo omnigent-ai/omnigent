@@ -1251,10 +1251,12 @@ function FileViewerBody({
       : undefined;
   // Citations preserve diff mode; previewable files need source to expose line numbers.
   const viewMode: "editor" | "preview" | "source" | "diff" =
-    project && !isPdf && !isImage && !isVideo && !markdownSourceFallback
-      ? isPreviewable && previewableViewMode !== "editor"
-        ? fileViewMode
-        : previewableViewMode
+    project && !isPdf && !isImage && !isVideo
+      ? !isPreviewable || filePosition
+        ? "source"
+        : fileViewMode === "editor"
+          ? "preview"
+          : fileViewMode
       : effectiveDiffActive && isDiffAvailable
         ? "diff"
         : isSpreadsheet
@@ -1600,12 +1602,12 @@ function FileViewerBody({
       ),
       largeMarkdown
         ? modeOption(
-            project && !canEdit ? "md-source" : "md-edit",
-            project && !canEdit ? "Source" : "Edit",
-            project && !canEdit
+            project ? "md-source" : "md-edit",
+            project ? "Source" : "Edit",
+            project
               ? "Raw Markdown source"
               : "Edit Markdown source (too large for the rich text editor)",
-            project && !canEdit ? <CodeIcon className="size-4" /> : editIcon,
+            project ? <CodeIcon className="size-4" /> : editIcon,
             "source",
           )
         : modeOption("md-edit", "Edit", "Rich text editor", editIcon, "editor"),
@@ -1621,10 +1623,9 @@ function FileViewerBody({
             ),
           ]),
     ];
-    const offeredModes =
-      project && (!canEdit || isBinary)
-        ? modeOptions.filter((option) => option.key !== "md-edit")
-        : modeOptions;
+    const offeredModes = project
+      ? modeOptions.filter((option) => option.key !== "md-edit")
+      : modeOptions;
     const activeMode = offeredModes.find((o) => o.active) ?? offeredModes[0];
     toolbarActions.push({
       key: "md-view-mode",
@@ -2384,7 +2385,6 @@ function FileViewerBody({
               ) : (
                 (!isEditorDirty && projectFallback) || (
                   <CodeViewer
-                    preserveProjectEditor={projectDocument && isEditorDirty}
                     position={filePosition}
                     conversationId={conversationId}
                     path={path}

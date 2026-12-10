@@ -35,7 +35,8 @@ and the recording protocol for comparing revisions.
   Deleted files stay in diff; select another file to continue editing.
 - `direct-link`: open a session URL with a selected Markdown file.
 - `project-files`: open Markdown from a project's Files or a ticket's uploaded
-  files to use the shared editor with project permissions and comment links.
+  files to view Preview or Source and comment with project permissions. Document
+  editing is deferred; project files never mount the rich-text or code editor.
 - Desktop with `workspace_direct_access` on, for a host on another machine:
   the first file opened may ask, in a native dialog, to read that host's files
   over SSH. "Not now" keeps reading through the server.

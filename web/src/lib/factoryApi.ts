@@ -1723,18 +1723,6 @@ export function uploadProjectFile(
   );
 }
 
-/** Replace bytes without changing the file's identity, provenance or ticket association. */
-export function replaceProjectFileText(
-  projectId: string,
-  file: ProjectFile,
-  content: string,
-): Promise<ProjectFile> {
-  const body = new FormData();
-  body.append("file", new File([content], file.filename, { type: file.content_type }));
-  body.append("replace_id", file.id);
-  return request(projectPath(projectId, "/files"), { method: "POST", body });
-}
-
 export interface ProjectLinkFields {
   title: string;
   link_url: string;

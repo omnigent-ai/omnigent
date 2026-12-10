@@ -1,16 +1,13 @@
-// Guards project viewer permissions, lossless rendering, live edits and HTTP lifecycle contracts.
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+// Guards read-only project viewing, comment permissions and HTTP lifecycle contracts.
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { BrowserRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { factoryKeys } from "@/lib/factoryApi";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { SidebarDataProvider } from "@/hooks/useSidebarData";
-import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import {
   holdRequest,
@@ -23,8 +20,6 @@ import {
   serve,
   mount,
   mode,
-  editor,
-  edit,
   select,
   manage,
   writes,
@@ -49,6 +44,48 @@ const navigation = {
 };
 
 describe("Factory files", () => {
+  // Persisted Edit preferences must never enable document writes or suppress comment permissions.
+  it.each([
+    ["notes.md", "text/markdown", false, 1],
+    ["notes.md", "text/markdown", false, 2],
+    ["notes.txt", "text/plain", false, 2],
+    ["notes.md", "text/markdown", true, 2],
+  ] as const)(
+    "keeps project content read-only: %s (%s), large=%s, level=%s",
+    async (filename, mime, large, level) => {
+      const state = await serve();
+      Object.assign(state.file, { filename, content_type: mime });
+      if (large) state.content = "Release checklist. ".repeat(15000);
+      window.localStorage.setItem(
+        "omnigent:file-view-preferences",
+        '{"previewableViewMode":"editor"}',
+      );
+      mount(view(level));
+      if (filename.endsWith(".md")) {
+        fireEvent.pointerDown(await screen.findByRole("button", { name: /View mode:/ }), {
+          button: 0,
+        });
+        expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();
+        fireEvent.keyDown(document, { key: "Escape" });
+        await mode("Source");
+      }
+      await waitFor(() =>
+        expect(screen.getByRole("dialog").querySelector("[data-line]")).not.toBeNull(),
+      );
+      expect(document.querySelector(".tiptap,.monaco-editor,[contenteditable=true]")).toBeNull();
+      fireEvent.keyDown(screen.getByRole("dialog"), { key: "s", ctrlKey: true });
+      expect(!!screen.queryByLabelText("File comment")).toBe(level >= 2);
+      if (level >= 2) {
+        fill("File comment", "Still allowed to comment");
+        click("Post comment");
+        await waitFor(() => expect(state.posted).toHaveLength(1));
+      }
+      expect(
+        state.requests.filter((r) => r.method === "POST" && r.url.pathname.endsWith("/files")),
+      ).toEqual([]);
+    },
+  );
+
   it.each(["files", "folders", "attachments", "text", "video", "move", "delete"])(
     "enforces the hosted permission boundary: %s",
     async (source) => {
@@ -233,9 +270,7 @@ describe("Factory files", () => {
     mount();
     await select(0, 7);
     fill("File comment", "Keep original");
-    fireEvent.click(
-      screen.getByRole("dialog").querySelector('.tiptap [data-comment-id="comment"]')!,
-    );
+    fireEvent.click(screen.getByText("Review this"));
     click("Post comment");
     await waitFor(() => expect(state.posted).toHaveLength(1));
     expect(state.posted[0]).toMatchObject({
@@ -427,139 +462,6 @@ describe("Factory files", () => {
     },
   );
 
-  // Each input is a distinct refusal or navigation boundary that previously lost an editor buffer.
-  it.each([
-    "push",
-    "back",
-    "content-read",
-    "metadata-read",
-    "retry",
-    "conflict",
-    "plain-type",
-    "binary-type",
-    "rename",
-    "settings",
-  ])("keeps the same dirty editor through %s", async (surface) => {
-    const state = await serve();
-    state.writeStatus = 403;
-    window.history.replaceState({ idx: 0 }, "", "/earlier");
-    window.history.pushState({ idx: 1 }, "", "/project?artifact=file");
-    let navigate!: ReturnType<typeof useNavigate>;
-    let authorize!: (value: boolean) => void;
-    function Surface() {
-      navigate = useNavigate();
-      const [allowed, setAllowed] = useState(true);
-      authorize = setAllowed;
-      if (surface !== "settings") return view();
-      return (
-        <ProjectFileViewerHost projectId={allowed ? "project" : null} level={allowed ? 2 : null} />
-      );
-    }
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-    });
-    render(
-      <QueryClientProvider client={client}>
-        <BrowserRouter>
-          <SidebarDataProvider identityReady={false}>
-            <Routes>
-              <Route path="/project" element={<Surface />} />
-              <Route path="/elsewhere" element={<p>Other route</p>} />
-              <Route path="/earlier" element={<p>earlier</p>} />
-            </Routes>
-          </SidebarDataProvider>
-        </BrowserRouter>
-      </QueryClientProvider>,
-    );
-    const current = await edit();
-    await screen.findByText("Retry", { exact: true });
-    const buffer = current.getHTML();
-    const before = writes(state).length;
-    if (surface === "push") {
-      const opened: string[] = [];
-      vi.spyOn(window, "open").mockImplementation((url) => {
-        opened.push(String(url));
-        return null;
-      });
-      click("Open in new tab");
-      expect(opened).toHaveLength(1);
-      expect(screen.queryByRole("heading", { name: "Unsaved changes" })).toBeNull();
-      expect(writes(state)).toHaveLength(before);
-    } else if (surface === "settings") {
-      act(() => authorize(false));
-      await waitFor(() => expect(current.isEditable).toBe(false));
-      expect(screen.getByText(/Retain my edit/)).not.toBeVisible();
-      expect(current.isDestroyed).toBe(false);
-      act(() => authorize(true));
-      await waitFor(() => expect(current.isEditable).toBe(true));
-      expect(editor()).toBe(current);
-      expect(current.getHTML()).toBe(buffer);
-    } else if (["plain-type", "binary-type", "rename"].includes(surface)) {
-      Object.assign(state.file, {
-        filename: surface === "binary-type" ? "renamed.pdf" : "renamed.txt",
-        content_type:
-          surface === "binary-type"
-            ? "application/pdf"
-            : surface === "rename"
-              ? "text/markdown"
-              : "text/plain",
-      });
-      await client.invalidateQueries({ queryKey: key, exact: true });
-      await screen.findByText(/This file was renamed or changed type/);
-      expect(current.getHTML()).toBe(buffer);
-      expect(current.isDestroyed).toBe(false);
-      state.writeStatus = 200;
-      fireEvent.click(screen.getByText("Retry", { exact: true }));
-      if (surface === "binary-type") {
-        await screen.findByText("Retry", { exact: true });
-        expect(writes(state)).toHaveLength(before);
-        expect(current.getHTML()).toBe(buffer);
-      } else await waitFor(() => expect(state.savedName).toBe("renamed.txt"));
-      return;
-    } else if (surface !== "back") {
-      if (surface === "content-read") state.commentStatus = 403;
-      else state.metadataStatus = 403;
-      await client.invalidateQueries({
-        queryKey: surface === "content-read" ? [...key, "comments"] : key,
-      });
-      await waitFor(() => expect(current.isEditable).toBe(false));
-      expect(current.getHTML()).toBe(buffer);
-      expect(current.isDestroyed).toBe(false);
-      expect(screen.getByText(/Retain my edit/)).not.toBeVisible();
-      if (["retry", "conflict"].includes(surface)) {
-        const reads = state.requests.length;
-        click("Retry file");
-        await waitFor(() =>
-          expect(screen.getByRole("button", { name: "Retry file" })).toBeEnabled(),
-        );
-        expect(state.requests.slice(reads).filter((r) => r.method === "GET")).toHaveLength(3);
-        expect(writes(state)).toHaveLength(before);
-      }
-      state.metadataStatus = 200;
-      state.commentStatus = 200;
-      if (surface === "conflict") state.content = "Other writer's replacement";
-      click("Retry file");
-      await waitFor(() => expect(current.isEditable).toBe(true));
-      if (surface === "conflict") {
-        fireEvent.click(await screen.findByRole("button", { name: "Keep mine" }));
-        await screen.findByText("Retry", { exact: true });
-      }
-    }
-    const leave = () =>
-      surface === "back" ? window.history.back() : act(() => navigate("/elsewhere"));
-    leave();
-    const keep = await screen.findByRole("button", { name: "Keep editing" });
-    fireEvent.click(keep);
-    expect(current.getHTML()).toBe(buffer);
-    expect(current.isDestroyed).toBe(false);
-    await waitFor(() =>
-      expect(screen.queryByRole("heading", { name: "Unsaved changes" })).toBeNull(),
-    );
-    leave();
-    fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
-    await screen.findByText(/Other route|earlier/);
-  });
-
   // Read failures must remain distinct from an empty list, including after a loaded page.
   it("retries failed comment reads without losing loaded pages", async () => {
     const state = await serve();
@@ -659,18 +561,6 @@ describe("Factory files", () => {
     },
   );
 
-  // The replacement endpoint must accept deleting every character without creating another file.
-  it("saves an empty document as a replacement", async () => {
-    const state = await serve();
-    mount();
-    const current = await edit();
-    act(() => void current.commands.clearContent());
-    await waitFor(() => expect(state.content).toBe(""));
-    const form = writes(state).at(-1)!.body as FormData;
-    expect(form.get("replace_id")).toBe("file");
-    expect((form.get("file") as File).size).toBe(0);
-  });
-
   // A renderer's early return can silently bypass Preview's shared search controls.
   it("finds text through File actions in project Markdown Preview", async () => {
     vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect());
@@ -690,25 +580,11 @@ describe("Factory files", () => {
     await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
   });
 
-  it("routes same-project links in real Markdown Edit before the session-file fallback", async () => {
+  it("routes same-project links in Markdown Preview before the session-file fallback", async () => {
     const state = await serve();
     state.content =
       "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)";
     paths.length = 0;
-    const embedded: string[] = [];
-    const external: string[] = [];
-    vi.stubGlobal("omnigentDesktop", {
-      kind: "electron",
-      browserOpenOrNavigate: async (id: string) => {
-        embedded.push(id);
-        return { ok: true };
-      },
-    });
-    vi.spyOn(window, "open").mockImplementation((url) => {
-      external.push(String(url));
-      return null;
-    });
-    writeOpenLinksInApp(true);
     mount(
       <FileViewerContext.Provider value={navigation}>
         <URLState />
@@ -717,10 +593,7 @@ describe("Factory files", () => {
       undefined,
       ["/?artifact=file&comment=comment"],
     );
-    await mode("Edit");
-    fireEvent.click(await screen.findByText("External guide"));
-    await waitFor(() => expect(external).toEqual(["https://example.com/guide"]));
-    expect(embedded).toEqual([]);
+    await mode("Preview");
     fireEvent.click(await screen.findByText("Relative notes"));
     expect(paths).toEqual([]);
     expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");

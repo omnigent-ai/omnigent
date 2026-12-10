@@ -1,4 +1,4 @@
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
+import { useProjectFileScope, ProjectFileScopeContext } from "@/projectHome/projectFileViewerScope";
 // Syntax-highlighted file body with find-in-file, text-selection comments,
 // and interleaved comment indicators.
 //
@@ -581,6 +581,39 @@ function ImageViewer({ data, path }: { data: FileContentResponse; path: string }
 // CodeViewer — syntax-highlighted file body with interleaved comment threads
 // ---------------------------------------------------------------------------
 
+function ProjectMarkdownLink({
+  href,
+  children,
+  node: _node,
+  ...props
+}: ComponentPropsWithoutRef<"a"> & { node?: unknown; "data-omnigent-file"?: string }) {
+  const project = useContext(ProjectFileScopeContext);
+  const target = props["data-omnigent-file"] ?? href;
+  if (!target || !/^(https?:|mailto:|#|\/[^?#]*v1\/projects\/)/i.test(target))
+    return <span>{children}</span>;
+  return (
+    <a
+      {...props}
+      href={target}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        if (
+          project?.onOpenLink?.(
+            target,
+            event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !!props.download,
+          )
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
 const ProjectMarkdown = lazy(() =>
   import("@/projectHome/FactoryTicketMarkdown").then((module) => ({
     default: module.TicketMarkdown,
@@ -592,8 +625,6 @@ export interface CodeViewerProps {
   conversationId: string;
   path: string;
   fileQuery: ReturnType<typeof useFileContent>;
-  /** Keep a project editor's newer unsaved buffer when a size-limited refresh fails. */
-  preserveProjectEditor?: boolean;
   comments: Comment[];
   /** Addressed comments are available for temporarily revealing a selected anchor. */
   addressedComments?: Comment[];
@@ -673,7 +704,6 @@ function SessionCodeViewer(props: CodeViewerProps) {
 
 function CodeViewerBody({
   canEdit,
-  preserveProjectEditor = false,
   position,
   conversationId,
   path,
@@ -777,13 +807,7 @@ function CodeViewerBody({
   const lang = detectLang(path);
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
   const showMonaco =
-    viewMode !== "preview" &&
-    !(
-      projectFile &&
-      viewMode === "source" &&
-      (!markdownSourceFallback || (!canEdit && !preserveProjectEditor))
-    ) &&
-    (markdownSourceFallback || lang !== "markdown");
+    !projectFile && viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
   // HTML, markdown, and notebook previews render through their own surfaces and
   // never read the Shiki tokens, so skipping them avoids a wasted full-file pass.
   const isHtmlPreview = viewMode === "preview" && lang === "html";
@@ -889,7 +913,8 @@ function CodeViewerBody({
     matchLineRefs.current.get(idx)?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [searchQuery, currentMatchIdx]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const isMarkdownEditor = viewMode === "editor" && lang === "markdown" && !markdownSourceFallback;
+  const isMarkdownEditor =
+    !projectFile && viewMode === "editor" && lang === "markdown" && !markdownSourceFallback;
 
   // Markdown editor mode has its own find bar (MarkdownSearchBar), driven by the
   // shared `searchOpen` toggle. Cmd+F opens it and Escape closes it; the bar
@@ -1075,7 +1100,7 @@ function CodeViewerBody({
     };
   }, [content]);
 
-  if (projectFile && fileQuery.isError && !(preserveProjectEditor && fileQuery.data))
+  if (projectFile && fileQuery.isError)
     return (
       <p role="alert">
         {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
@@ -1294,7 +1319,7 @@ function CodeViewerBody({
         renderedContent={
           projectFile ? (
             <Suspense fallback={<p>Loading Markdown…</p>}>
-              <ProjectMarkdown>{content}</ProjectMarkdown>
+              <ProjectMarkdown linkComponent={ProjectMarkdownLink}>{content}</ProjectMarkdown>
             </Suspense>
           ) : undefined
         }

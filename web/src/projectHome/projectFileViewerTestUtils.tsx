@@ -211,15 +211,28 @@ export async function edit(text = "Retain my edit. ") {
   return current;
 }
 export async function select(start: number, end: number) {
-  await waitFor(() => {
-    if (!screen.getByRole("dialog").querySelector(".tiptap")) throw new Error("Editor not loaded");
+  await mode("Source");
+  const line = await waitFor(() => {
+    const found = screen.getByRole("dialog").querySelector('[data-line="1"]');
+    if (!found) throw new Error("Source not loaded");
+    return found;
   });
-  const current = editor();
-  act(() => {
-    current.commands.setTextSelection({ from: start + 1, to: end + 1 });
-    current.emit("selectionUpdate", { editor: current, transaction: current.state.tr });
-  });
-  fireEvent.mouseDown(await screen.findByRole("button", { name: "Add comment" }));
+  const point = (offset: number): [Node, number] => {
+    const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    let remaining = offset;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (remaining <= node.textContent!.length) return [node, remaining];
+      remaining -= node.textContent!.length;
+    }
+    throw new Error("Selection exceeds source line");
+  };
+  const range = document.createRange();
+  range.setStart(...point(start));
+  range.setEnd(...point(end));
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  fireEvent.mouseUp(line);
+  fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
 }
 export async function manage() {
   fireEvent.pointerDown(await screen.findByRole("button", { name: "File actions" }), {
@@ -236,6 +249,10 @@ beforeEach(() => {
   window.localStorage.removeItem("omnigent:open-links-in-app");
   window.localStorage.removeItem("omnigent:file-view-preferences");
   window.history.replaceState({ idx: 0 }, "", "/");
+  Object.defineProperty(Range.prototype, "getClientRects", {
+    configurable: true,
+    value: () => [],
+  });
   Object.defineProperty(Range.prototype, "getBoundingClientRect", {
     configurable: true,
     value: () => new DOMRect(0, 0, 50, 20),

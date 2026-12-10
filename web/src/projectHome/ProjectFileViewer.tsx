@@ -1,4 +1,3 @@
-import type { FileContentResponse } from "@/hooks/useFileContent";
 import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
 import { FileViewer } from "@/shell/FileViewer";
@@ -390,11 +389,6 @@ function ProjectFileDialog({
       ? linkReadRefused || fileReadDenied(recovery.error)
       : recovery.isError);
   const documentKey = JSON.stringify([owner, projectId, fileId]);
-  const [dirtyDocument, setDirtyDocument] = useState<string | null>(null);
-  const onDocumentDirtyChange = useCallback(
-    (dirty: boolean) => setDirtyDocument(dirty ? documentKey : null),
-    [documentKey],
-  );
   const writePending =
     useIsMutating({
       mutationKey: [...factoryKeys.file(projectId, fileId), "write"],
@@ -514,7 +508,7 @@ function ProjectFileDialog({
           </>
         )}
         {file.data &&
-          (!accessLost || dirtyDocument === documentKey || projectReadRefused) &&
+          (!accessLost || projectReadRefused) &&
           (file.data.type !== "link" ? (
             <div
               className={accessLost || recovery.isPending ? "hidden" : "contents"}
@@ -523,7 +517,6 @@ function ProjectFileDialog({
             >
               <ProjectDocumentBody
                 key={documentKey}
-                onDirtyChange={onDocumentDirtyChange}
                 projectReadError={
                   hostAccessLost ? hostReadError : projectReadRefused ? projectReadError : undefined
                 }
@@ -571,9 +564,8 @@ function ProjectDocumentBody({
   onRetryRead,
   readRecoveryPending,
   readRecoveryRevision,
-  onDirtyChange,
   projectId,
-  file: liveFile,
+  file,
   level,
   onClose,
   onDeleted,
@@ -588,7 +580,6 @@ function ProjectDocumentBody({
   onRetryRead: () => void;
   readRecoveryPending: boolean;
   readRecoveryRevision?: number;
-  onDirtyChange: (dirty: boolean) => void;
   portalContainer: HTMLElement | null;
   projectId: string;
   file: ProjectFile;
@@ -602,45 +593,6 @@ function ProjectDocumentBody({
 }) {
   const owner = useWorkspaceDraftOwner();
   const client = useQueryClient();
-  const currentFile = useRef(liveFile);
-  currentFile.current = liveFile;
-  const [presentation, setPresentation] = useState<{
-    file: ProjectFile;
-    content?: FileContentResponse;
-  } | null>(null);
-  const presentationChanged =
-    !!presentation &&
-    (liveFile.filename !== presentation.file.filename ||
-      liveFile.content_type !== presentation.file.content_type ||
-      liveFile.type !== presentation.file.type);
-  const file = presentationChanged
-    ? {
-        ...liveFile,
-        filename: presentation.file.filename,
-        content_type: presentation.file.content_type,
-        type: presentation.file.type,
-        bytes: presentation.file.bytes,
-      }
-    : liveFile;
-  const contentPresentation = presentationChanged ? presentation.content : undefined;
-  const reportDirty = useCallback(
-    (dirty: boolean) => {
-      setPresentation((previous) =>
-        dirty
-          ? (previous ?? {
-              file: currentFile.current,
-              content: client.getQueryData<FileContentResponse>([
-                ...factoryKeys.file(projectId, currentFile.current.id),
-                "content",
-                "viewer",
-              ]),
-            })
-          : null,
-      );
-      onDirtyChange(dirty);
-    },
-    [client, projectId, onDirtyChange],
-  );
   const [readRefused, setReadRefused] = useState(false);
   const mime = mimeEssence(file.content_type);
   // Project uploads are inert unless their served MIME explicitly supports a preview.
@@ -664,8 +616,7 @@ function ProjectDocumentBody({
     () => ({
       projectId,
       portalContainer,
-      file: liveFile,
-      contentPresentation,
+      file,
       renderPath,
       level: readRefused ? 0 : level,
       owner,
@@ -680,8 +631,7 @@ function ProjectDocumentBody({
     [
       projectId,
       projectReadError,
-      liveFile,
-      contentPresentation,
+      file,
       renderPath,
       level,
       owner,
@@ -756,13 +706,7 @@ function ProjectDocumentBody({
   return (
     <FileViewerContext.Provider value={null}>
       <ProjectFileScopeContext.Provider value={scope}>
-        {presentationChanged && (
-          <p role="status" className="px-4 py-2 text-sm">
-            This file was renamed or changed type. Save or discard to see the new version
-          </p>
-        )}
         <FileViewer
-          onDirtyChange={reportDirty}
           open
           frameless
           syncUrl={false}

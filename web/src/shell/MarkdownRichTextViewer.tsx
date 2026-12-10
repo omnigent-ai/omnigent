@@ -25,7 +25,6 @@ import { useCanEdit } from "@/hooks/usePermissions";
 import { useSessionActive } from "@/hooks/useWorkspaceChangedFiles";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { useFileViewer } from "./FileViewerContext";
-import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import { ToolbarPlugin } from "./MarkdownEditorToolbar";
 import { TableHandles } from "./TableBubbleMenu";
@@ -236,7 +235,6 @@ function MarkdownRichTextViewerInner({
   setContentRef,
 }: InnerProps) {
   const openFile = useFileViewer();
-  const project = useProjectFileScope(conversationId);
   const [isCopied, setIsCopied] = useState(false);
   const copyTimeoutRef = useRef<number>(0);
   useEffect(
@@ -515,26 +513,13 @@ function MarkdownRichTextViewerInner({
             event.preventDefault();
             return;
           }
-          if (
-            project?.onOpenLink?.(
-              href,
-              event.metaKey ||
-                event.ctrlKey ||
-                event.shiftKey ||
-                event.altKey ||
-                anchor.hasAttribute("download"),
-            )
-          ) {
-            event.preventDefault();
-            return;
-          }
           if (isWorkspaceRelativeSrc(href)) {
             event.preventDefault();
             const filePath = resolveWorkspacePath(path, href);
             if (filePath) openFile?.(filePath);
             return;
           }
-          followLinkWithPopupFallback(event, href, project ? undefined : conversationId);
+          followLinkWithPopupFallback(event, href, conversationId);
           // Contenteditable anchors have no native navigation, including
           // modified clicks and the desktop shell's external-browser path.
           if (!event.defaultPrevented) {
