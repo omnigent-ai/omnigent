@@ -948,6 +948,66 @@ export async function servesWorkingCopySnapshotsViaWorkspaceApi(
   return served === true;
 }
 
+/** One file of a comparison's patch: its `diff --git` text, or none when over the host's limit. */
+export interface ComparisonFilePatch {
+  path: string;
+  /** Null when the patch isn't UTF-8, or the file's patch is over the host's limit. */
+  patch: string | null;
+}
+
+/** One page of a comparison's patch, and where the next one starts; empty when it's the last. */
+export interface ComparisonPatchPage {
+  files: ComparisonFilePatch[];
+  nextStartAfter: string;
+}
+
+const patchText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Read one page of the patch between two commits of a listed comparison.
+ *
+ * :returns: Null when no route's host serves the method, or the host refused this
+ *     comparison, e.g. a snapshot no longer kept; the caller then reads files one by one.
+ */
+export function readComparisonPatchViaWorkspaceApi(
+  sessionId: string,
+  request: { base: string; head: string; startAfter: string; ignoreWhitespace: boolean },
+  signal?: AbortSignal,
+  repository = "",
+): Promise<ComparisonPatchPage | null> {
+  return viaWorkspaceApi(
+    sessionId,
+    "readComparisonPatch",
+    async (client) => {
+      const files: ComparisonFilePatch[] = [];
+      let nextStartAfter: string | null = null;
+      for await (const message of client.readComparisonPatch(
+        { ...request, repository },
+        { signal },
+      )) {
+        if (message.part.case === "file") {
+          const { path, patch, tooLarge } = message.part.value;
+          let text: string | null = null;
+          if (!tooLarge) {
+            try {
+              text = patchText.decode(patch);
+            } catch {
+              text = null; // not UTF-8: that file is read whole instead
+            }
+          }
+          files.push({ path, patch: text });
+        } else if (message.part.case === "page") {
+          nextStartAfter = message.part.value.nextStartAfter;
+        }
+      }
+      // Skips this method on the route only; its other reads keep it.
+      if (nextStartAfter === null) throw new UnusableAnswerError("The patch page ended early");
+      return { files, nextStartAfter };
+    },
+    { signal, answerCodes: FILE_STATE_ANSWER_CODES, features: repositoryFeatures(repository) },
+  );
+}
+
 /**
  * Read a file's content at a commit, in the REST file payload's shape.
  *

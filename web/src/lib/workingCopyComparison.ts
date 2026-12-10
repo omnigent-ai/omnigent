@@ -9,6 +9,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 
 import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
+import type { ComparisonPatchPage } from "@/lib/workspaceApi";
 import { type RevisionField, type RevisionSpec, sameRevisions } from "@/lib/customComparison";
 import { workspacePathInRepository } from "@/lib/repositoryFolder";
 import type { WorkingCopyBaseIntent } from "@/lib/workingCopyBasePreference";
@@ -233,6 +234,8 @@ interface ListedComparison {
   files: Map<string, ComparedFile>;
   /** The folder relative to the workspace the files were listed in; empty for the workspace. */
   repository: string;
+  /** Both sides are commits, so the host can answer the patch between them. */
+  patchable: boolean;
 }
 
 /** The latest listings by session and comparison, newest last; old ones go past the limit. */
@@ -371,6 +374,8 @@ export function branchPointListingFrom(
     headOid: snapshotCommit ?? base.head,
     files,
     repository,
+    // A live working-copy listing's head side is the working tree, not a commit.
+    patchable: !(headIsWorkingCopy && !snapshot),
   });
   return {
     kind: "comparison",
@@ -601,6 +606,129 @@ export async function fetchComparisonFileText(
   } catch (error) {
     throw fileReadError(error);
   }
+}
+
+// ── A listed comparison's patch ─────────────────────────────────────────────
+
+/** Files of one comparison's patch, read page by page once and shared by every file's load. */
+class ComparisonPatch {
+  private readonly patches = new Map<string, string | null>();
+  private readonly waiting = new Map<string, Set<(patch: string | null) => void>>();
+  private done = false;
+  readonly controller = new AbortController();
+  private readonly read: (
+    startAfter: string,
+    signal: AbortSignal,
+  ) => Promise<ComparisonPatchPage | null>;
+
+  constructor(
+    read: (startAfter: string, signal: AbortSignal) => Promise<ComparisonPatchPage | null>,
+  ) {
+    this.read = read;
+    void this.readAll();
+  }
+
+  /** The file's patch; null when it has none to give, and the file is read whole instead. */
+  patchFor(path: string, signal?: AbortSignal): Promise<string | null> {
+    if (this.patches.has(path)) return Promise.resolve(this.patches.get(path)!);
+    if (this.done) return Promise.resolve(null);
+    return new Promise((resolve, reject) => {
+      const waiters = this.waiting.get(path) ?? new Set();
+      this.waiting.set(path, waiters);
+      const onAbort = () => {
+        waiters.delete(resolve);
+        reject(signal!.reason);
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      waiters.add((patch) => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(patch);
+      });
+    });
+  }
+
+  private settle(path: string, patch: string | null): void {
+    this.patches.set(path, patch);
+    for (const resolve of this.waiting.get(path) ?? []) resolve(patch);
+    this.waiting.delete(path);
+  }
+
+  private async readAll(): Promise<void> {
+    let startAfter = "";
+    try {
+      // Each page starts after the last file of the one before.
+      /* oxlint-disable no-await-in-loop */
+      do {
+        const page = await this.read(startAfter, this.controller.signal);
+        if (page === null || page.files.length === 0) break;
+        for (const file of page.files) this.settle(file.path, file.patch);
+        startAfter = page.nextStartAfter;
+      } while (startAfter);
+      /* oxlint-enable no-await-in-loop */
+    } catch {
+      // The files not read yet are read whole, as on a host without the patch.
+    } finally {
+      this.done = true;
+      for (const path of [...this.waiting.keys()]) this.settle(path, null);
+    }
+  }
+}
+
+/** Recent comparisons' patches, newest last, by session, comparison and whitespace setting. */
+const comparisonPatches = new Map<string, ComparisonPatch>();
+const COMPARISON_PATCH_LIMIT = 4;
+
+/**
+ * One file's patch in a listed comparison, from the host's patch between its two commits.
+ * The first file asked for starts reading the whole patch, page by page, for all of them.
+ *
+ * :returns: Null when the file is read whole instead: the listing's head is the working
+ *     tree, the host doesn't serve the patch or refused it, the file's patch is over its
+ *     limit or isn't UTF-8, or Git shows no change for it.
+ */
+export async function fetchComparisonFilePatch(
+  sessionId: string,
+  comparisonId: string,
+  path: string,
+  ignoreWhitespace: boolean,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const listed = listedComparisons.get(listingKey(sessionId, comparisonId));
+  const source = workspaceSidebarSource();
+  if (!listed?.patchable || !listed.files.has(path) || !source.readComparisonPatch) return null;
+  const key = JSON.stringify([sessionId, comparisonId, ignoreWhitespace]);
+  let patch = comparisonPatches.get(key);
+  if (!patch) {
+    const { baseOid, headOid, repository } = listed;
+    const read = source.readComparisonPatch;
+    patch = new ComparisonPatch((startAfter, patchSignal) =>
+      read(
+        sessionId,
+        { base: baseOid, head: headOid, startAfter, ignoreWhitespace },
+        patchSignal,
+        repository,
+      ),
+    );
+    comparisonPatches.set(key, patch);
+    while (comparisonPatches.size > COMPARISON_PATCH_LIMIT) {
+      const [oldestKey, oldest] = comparisonPatches.entries().next().value!;
+      oldest.controller.abort();
+      comparisonPatches.delete(oldestKey);
+    }
+  }
+  const text = await patch.patchFor(path, signal);
+  // An empty patch, e.g. a whitespace change with whitespace ignored, has nothing to parse.
+  return text ? text : null;
+}
+
+/** Forget every comparison's patch, for tests. */
+export function resetComparisonPatchesForTests(): void {
+  for (const patch of comparisonPatches.values()) patch.controller.abort();
+  comparisonPatches.clear();
 }
 
 // ── What the user reads ────────────────────────────────────────────────────
