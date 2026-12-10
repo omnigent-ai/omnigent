@@ -449,6 +449,7 @@ export function useFileContent(
     ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
     ...(project
       ? {
+          retry: false,
           queryKey: [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"],
           queryFn: async ({ signal }: { signal: AbortSignal }): Promise<FileContentResponse> => {
             await fileWritesSettled(conversationId!, path!);
