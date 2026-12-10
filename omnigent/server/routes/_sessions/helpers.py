@@ -7605,11 +7605,16 @@ def _start_managed_launch_task(
                 and entry is not None
                 and tracker.get(session_id) is entry
                 and not entry.settled.is_set()
-                and not entry.bound.is_set()
             ):
-                tracker.fail(session_id, abandoned_reason)
-                _publish_sandbox_status(session_id, "failed", abandoned_reason)
-                abandoned_host_id = entry.registering_host_id
+                if entry.bound.is_set():
+                    # The binding committed as the deadline passed: the host's replica
+                    # starts the runner, as for a host bound on another replica.
+                    tracker.finish(session_id)
+                    _publish_sandbox_status(session_id, "ready")
+                else:
+                    tracker.fail(session_id, abandoned_reason)
+                    _publish_sandbox_status(session_id, "failed", abandoned_reason)
+                    abandoned_host_id = entry.registering_host_id
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(
                     settle_cancelled(), timeout=_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S
