@@ -3505,7 +3505,11 @@ async def _persist_external_antigravity_subagent_start(
     )
     labels = _antigravity_subagent_labels_from_body(cascade_id, body)
     existing = await asyncio.to_thread(
-        _find_subagent_child_by_title, conversation_store, parent_id, title
+        _find_subagent_child_by_title,
+        conversation_store,
+        parent_id,
+        title,
+        include_archived=True,
     )
     if existing is not None:
         await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
