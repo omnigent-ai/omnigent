@@ -349,6 +349,34 @@ describe("MessageResponse", () => {
     });
   });
 
+  // Each edit keeps the source positions of every Markdown element it touches.
+  it.each([
+    ["a paragraph", "Ran on abc1234 today.", "Ran on def5678 today.", "abc1234", "def5678"],
+    [
+      "a table cell",
+      "| Case | Pass |\n| --- | --- |\n| alerts | 72/75 |\n| pages | 20/20 |",
+      "| Case | Pass |\n| --- | --- |\n| alerts | 74/75 |\n| pages | 20/20 |",
+      "72/75",
+      "74/75",
+    ],
+    [
+      "a list item",
+      "- ran on abc1234\n- last item",
+      "- ran on def5678\n- last item",
+      "abc1234",
+      "def5678",
+    ],
+    ["a code block", "```\nrun abc1234\n```", "```\nrun def5678\n```", "abc1234", "def5678"],
+  ])("renders the new text of %s edited in place", (_case, before, after, stale, fresh) => {
+    const { container, rerender } = render(<MessageResponse>{before}</MessageResponse>);
+    expect(container).toHaveTextContent(stale);
+
+    rerender(<MessageResponse>{after}</MessageResponse>);
+
+    expect(container).toHaveTextContent(fresh);
+    expect(container).not.toHaveTextContent(stale);
+  });
+
   it("explains an invalid mermaid fence instead of dumping the parser error", async () => {
     vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
     render(
