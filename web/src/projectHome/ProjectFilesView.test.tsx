@@ -839,3 +839,130 @@ describe("Factory files", () => {
     expect(new URL(opened[0]).searchParams.get("full")).toBe("1");
   });
 });
+
+// These cases cross real renderers; mapped positions, not callback counts, establish the contract.
+describe("project document anchors", () => {
+  it.each([
+    ["csv", 1],
+    ["tsv", 1],
+    ["csv", 2],
+    ["tsv", 2],
+  ] as const)("reveals table anchors in Source with permission %s/%s", async (extension, level) => {
+    const state = await serve();
+    const separator = extension === "csv" ? "," : "\t";
+    state.content = `name${separator}city\nRiley${separator}Oslo`;
+    Object.assign(state.file, {
+      filename: `people.${extension}`,
+      content_type: extension === "csv" ? "text/csv" : "text/tab-separated-values",
+    });
+    state.comments = [{ ...comment, start_index: 10, end_index: 15, anchor_content: "Riley" }];
+    mount(view(level), undefined, ["/?comment=comment"]);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("dialog").querySelector('[data-line="2"] .bg-yellow-400\\/25'),
+      ).not.toBeNull(),
+    );
+    await mode("Preview");
+    fireEvent.click(screen.getByText("Review this"));
+    await screen.findByRole("button", { name: "View mode: Source" });
+    fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), { button: 0 });
+    expect(!!screen.queryByRole("menuitem", { name: "Edit" })).toBe(level === 2);
+  });
+  it.each(["Riley", "Morgan", null])(
+    "reanchors a paged resolved quote or detaches an unavailable range: %s",
+    async (quote) => {
+      const missing = quote !== "Riley";
+      const state = await serve();
+      state.content = "name,city\nRiley,Oslo";
+      Object.assign(state.file, { filename: "people.csv", content_type: "text/csv" });
+      state.comments = [{ ...comment, status: "addressed", anchor_content: quote }];
+      state.onRequest = (r) =>
+        r.method === "GET" && r.url.pathname.endsWith("/comments")
+          ? json(
+              page(
+                r.url.searchParams.has("after") ? state.comments : [],
+                r.url.searchParams.has("after") ? null : "next",
+              ),
+            )
+          : undefined;
+      mount();
+      fireEvent.click(await screen.findByRole("button", { name: "Load more comments" }));
+      fireEvent.click(await screen.findByRole("button", { name: /^Resolved/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "Reply" }));
+      fireEvent.click(screen.getByRole("button", { name: /^Open\s*\d*$/ }));
+      fill("File comment", "Resolved reply");
+      if (missing) {
+        expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+      } else {
+        click("Post comment");
+        await waitFor(() => expect(state.posted[0]?.anchor_content).toBe("Riley"));
+        expect(state.posted[0]).toMatchObject({ start_index: 10, end_index: 15 });
+      }
+    },
+  );
+  it.each(["Source", "Edit"])(
+    "detaches a live selection on refresh and restores it by quote in %s",
+    async (display) => {
+      const state = await serve();
+      state.content = "alpha tail";
+      const client = mount();
+      await select(0, 5);
+      fill("File comment", "Keep draft");
+      await mode(display);
+      const dialog = screen.getByRole("dialog");
+      const highlights = () =>
+        dialog.querySelectorAll(".md-comment-pending,.md-comment-active,.bg-yellow-400\\/25");
+      expect(highlights().length).toBeGreaterThan(0);
+      state.content = "omega tail";
+      await client.invalidateQueries({ queryKey: [...key, "content"] });
+      await waitFor(() => expect(highlights()).toHaveLength(0));
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep draft");
+      expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+      if (display === "Edit") {
+        const current = await edit("!");
+        expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+        act(() => void current.commands.undo());
+      }
+      state.content = "prefix alpha tail";
+      await client.invalidateQueries({ queryKey: [...key, "content"] });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Post comment" })).toBeEnabled(),
+      );
+      click("Post comment");
+      await waitFor(() =>
+        expect(state.posted[0]).toMatchObject({
+          body: "Keep draft",
+          start_index: 7,
+          end_index: 12,
+          anchor_content: "alpha",
+        }),
+      );
+    },
+  );
+  it("uses the Markdown MIME for duplicate quotes in Edit and Source", async () => {
+    const state = await serve();
+    state.file.filename = "notes.txt";
+    state.content = "**key** term\n\nkey term";
+    state.comments = [{ ...comment, start_index: 2, end_index: 12, anchor_content: "key term" }];
+    mount();
+    fireEvent.click(await screen.findByText("Review this"));
+    await mode("Edit");
+    const paragraphs = screen.getByRole("dialog").querySelectorAll(".tiptap p");
+    expect(paragraphs[0].querySelector('[data-comment-id="comment"]')).not.toBeNull();
+    expect(paragraphs[1].querySelector('[data-comment-id="comment"]')).toBeNull();
+    await mode("Source");
+    expect(
+      screen.getByRole("dialog").querySelector('[data-line="1"] .bg-yellow-400\\/25'),
+    ).not.toBeNull();
+  });
+  it("refuses a quoted selection larger than the comment contract", async () => {
+    const state = await serve();
+    state.content = "Q".repeat(2001);
+    mount();
+    await select(0, 2001);
+    fill("File comment", "Too large");
+    expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+    fireEvent.submit(screen.getByLabelText("File comment").closest("form")!);
+    expect(state.posted).toEqual([]);
+  });
+});
