@@ -624,6 +624,7 @@ class SessionResourceRegistry:
         runner_workspace: Path | None = None,
         *,
         per_session_workspace: bool = False,
+        allow_filesystem: bool = True,
     ) -> None:
         self._feature_flags = resolve_feature_flags()
         self._terminal_registry = terminal_registry
@@ -631,6 +632,7 @@ class SessionResourceRegistry:
             terminal_registry.environment_resolver = self._resolve_terminal_environment
         self._runner_workspace = runner_workspace
         self._per_session_workspace = per_session_workspace
+        self._allow_filesystem = allow_filesystem
         self._primary_envs: dict[str, OSEnvironment] = {}
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
         self._client_surfaces: dict[str, str] = {}
@@ -1160,6 +1162,11 @@ class SessionResourceRegistry:
         with self._lock:
             return self._terminal_roles.get((session_id, terminal_id))
 
+    @property
+    def allow_filesystem(self) -> bool:
+        """Whether this runner's host permits workspace filesystem browsing."""
+        return self._allow_filesystem
+
     def list_resources(
         self,
         session_id: str,
@@ -1169,28 +1176,23 @@ class SessionResourceRegistry:
     ) -> PagedList[SessionResourceView]:
         """List all resources for a session.
 
-        Includes the logical default environment, running terminals,
-        and terminal-specific environments.  When *agent_spec* is
-        provided and has no ``os_env``, the default environment
-        resource is omitted from the listing.
+        Includes the logical default environment when the host permits
+        filesystem browsing, plus running terminals and terminal-specific
+        environments.
 
         :param session_id: Session/conversation identifier.
         :param resource_type: Optional filter by resource type.
-        :param agent_spec: Optional agent spec.  When provided and
-            ``agent_spec.os_env`` is ``None``, the logical default
-            environment resource is suppressed.  ``None`` (the default)
-            preserves legacy behaviour and always includes the default
-            environment.
+        :param agent_spec: Optional agent spec.  When ``agent_spec.os_env``
+            is present, its metadata enriches the default environment.
         :returns: Paginated list of session resources.
         """
         primary_os_env_spec = (
             getattr(agent_spec, "os_env", None) if agent_spec is not None else None
         )
-        has_os_env = agent_spec is None or primary_os_env_spec is not None
         page = list_session_resources_from_terminal_registry(
             session_id,
             self._terminal_registry,
-            has_os_env=has_os_env,
+            has_os_env=self._allow_filesystem,
             primary_os_env_spec=primary_os_env_spec,
         )
         if resource_type is not None:
@@ -1212,6 +1214,7 @@ class SessionResourceRegistry:
         page = list_session_resources_from_terminal_registry(
             session_id,
             self._terminal_registry,
+            has_os_env=self._allow_filesystem,
         )
         return get_resource_by_id(page, resource_id)
 
@@ -1532,14 +1535,12 @@ class SessionResourceRegistry:
             os.makedirs(default_cwd, mode=0o700, exist_ok=True)
             os.chmod(default_cwd, 0o700)  # ensure mode even if pre-existing
 
-        if agent_spec is not None or os_env_spec is not None:
-            spec_os_env = (
-                os_env_spec if os_env_spec is not None else getattr(agent_spec, "os_env", None)
-            )
-            if spec_os_env is None:
-                raise ValueError(
-                    "Agent spec has no os_env; cannot create a primary filesystem environment."
-                )
+        spec_os_env = (
+            os_env_spec
+            if os_env_spec is not None
+            else (getattr(agent_spec, "os_env", None) if agent_spec is not None else None)
+        )
+        if spec_os_env is not None:
             effective_spec = self._effective_primary_spec(session_id, spec_os_env)
             env = create_os_environment(
                 effective_spec,
@@ -1547,6 +1548,8 @@ class SessionResourceRegistry:
             )
             if env is not None:
                 return env
+        elif not self._allow_filesystem:
+            raise ValueError("Workspace filesystem access is disabled by this host.")
 
         default_spec = OSEnvSpec(
             type="caller_process",
@@ -1597,13 +1600,8 @@ class SessionResourceRegistry:
         :returns: Resolved absolute root path string, or ``None`` when the
             session has no filesystem.
         """
-        # No-os_env agents have no filesystem regardless of how the
-        # runner was launched — keep that signal so the route layer
-        # 404s on filesystem endpoints for headless agents.
-        if agent_spec is not None:
-            spec_os_env = getattr(agent_spec, "os_env", None)
-            if spec_os_env is None:
-                return None
+        if not self._allow_filesystem:
+            return None
 
         # Runner workspace wins when set. Per-session subdirectory
         # isolation is preserved so concurrent sessions

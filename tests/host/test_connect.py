@@ -13901,3 +13901,47 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
     assert sent[0].runners == ["surviving"]
     assert sent[-1].runners == []
+
+
+async def test_host_allow_filesystem_config_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Setting host.allow_filesystem=false disables host FS ops and propagates env."""
+    from omnigent.host.connect import _build_runner_env
+    from omnigent.host.frames import HostFsRequestFrame
+    from omnigent.runner.identity import RUNNER_ALLOW_FILESYSTEM_ENV_VAR
+
+    monkeypatch.setattr(
+        "omnigent.onboarding.provider_config.load_config",
+        lambda: {"host": {"allow_filesystem": False}},
+    )
+    host = _make_host_process()
+    try:
+        assert host._allow_filesystem is False
+        assert host._bind_workspace_socket() is None
+        result = host._handle_fs_request(
+            HostFsRequestFrame(
+                request_id="req_fs_disabled",
+                op="list_or_read",
+                workspace=str(tmp_path),
+                session_id="conv_fs_disabled",
+                params={"path": ""},
+            )
+        )
+        assert result.status == "error"
+        assert result.error_status == 404
+        assert "disabled by this host" in (result.error or "")
+
+        env = _build_runner_env(
+            {},
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_test",
+            binding_token="tok_test",
+            workspace=str(tmp_path),
+            parent_pid=1234,
+            allow_filesystem=host._allow_filesystem,
+        )
+        assert env[RUNNER_ALLOW_FILESYSTEM_ENV_VAR] == "0"
+    finally:
+        _cleanup_host(host)

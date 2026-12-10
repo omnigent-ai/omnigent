@@ -865,6 +865,7 @@ def test_hello_frame_round_trip() -> None:
         name="corey-laptop",
         runners=["runner_token_aaa", "runner_token_bbb"],
         interactive_shells=["zsh", "bash"],
+        allow_filesystem=False,
         connection_id="host-connection-1",
         workspace_socket="/tmp/omnigent-workspace-x/workspace.sock",
         workspace_token_key="key-abc",
@@ -876,6 +877,7 @@ def test_hello_frame_round_trip() -> None:
     assert decoded.name == "corey-laptop"
     assert decoded.runners == ["runner_token_aaa", "runner_token_bbb"]
     assert decoded.interactive_shells == ["zsh", "bash"]
+    assert decoded.allow_filesystem is False
     assert decoded.connection_id == "host-connection-1"
     assert decoded.workspace_socket == "/tmp/omnigent-workspace-x/workspace.sock"
     assert decoded.workspace_token_key == "key-abc"
@@ -897,6 +899,7 @@ def test_hello_frame_without_interactive_shells_is_backward_compatible() -> None
     )
     assert isinstance(decoded, HostHelloFrame)
     assert decoded.interactive_shells is None
+    assert decoded.allow_filesystem is True
     # An older host advertises no capabilities — the server must read this as an
     # empty set (feature unsupported), not choke on the missing key.
     assert decoded.capabilities == []

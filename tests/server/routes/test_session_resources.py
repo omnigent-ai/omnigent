@@ -11237,6 +11237,90 @@ async def test_offline_environment_advertises_the_same_reach_as_the_runner(
     }
 
 
+@pytest.mark.asyncio
+async def test_offline_environment_without_os_env_reports_workspace_reach(
+    offline_env_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline default environment resolves workspace reach even when spec.os_env is None."""
+    from types import SimpleNamespace
+
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(
+        routes_resources,
+        "_load_agent_spec_for_session",
+        lambda _conv, _store: SimpleNamespace(os_env=None),
+    )
+
+    resp = await offline_env_client.get(
+        f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default"
+    )
+
+    assert resp.status_code == 200, resp.text
+    metadata = resp.json()["metadata"]
+    assert metadata["root"] == _OFFLINE_WORKSPACE
+    assert metadata["reachable"] == {
+        "unconfined": False,
+        "roots": [{"path": _OFFLINE_WORKSPACE, "access": "write", "origin": "cwd"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_offline_routes_return_404_when_host_disables_filesystem(
+    runner_globals_reset: None,
+) -> None:
+    """When host.allow_filesystem=False, offline env and host-tunnel FS routes return 404."""
+    del runner_globals_reset
+    from types import SimpleNamespace
+
+    conv = Conversation(
+        id=_OFFLINE_SESSION,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=_OFFLINE_SESSION,
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+        host_id="host_no_fs",
+        workspace=_OFFLINE_WORKSPACE,
+    )
+    set_runner_router(_FakeRunnerRouter(_OfflineRunnerClient()))  # type: ignore[arg-type]
+
+    host_conn = SimpleNamespace(hello=SimpleNamespace(allow_filesystem=False))
+    application = FastAPI()
+
+    @application.exception_handler(OmnigentError)
+    async def _handle(request: Request, exc: OmnigentError) -> JSONResponse:
+        del request
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
+    application.include_router(
+        create_sessions_router(
+            SimpleNamespace(get_conversation=lambda _sid: conv),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            host_registry=SimpleNamespace(get=lambda _host_id: host_conn),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    transport = httpx.ASGITransport(app=application)
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        env_resp = await client.get(
+            f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default"
+        )
+        fs_resp = await client.get(
+            f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/filesystem"
+        )
+        changes_resp = await client.get(
+            f"/v1/sessions/{_OFFLINE_SESSION}/resources/environments/default/changes"
+        )
+
+    assert env_resp.status_code == 404, env_resp.text
+    assert fs_resp.status_code == 404, fs_resp.text
+    assert changes_resp.status_code == 404, changes_resp.text
+
+
 @pytest.mark.parametrize("sandbox_type", [None, "linux_bwrap", "darwin_seatbelt", "none"])
 @pytest.mark.asyncio
 async def test_offline_environment_reach_does_not_require_server_sandbox(

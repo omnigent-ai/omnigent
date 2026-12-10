@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from omnigent.harness_aliases import is_claude_sdk_harness_name
-from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.spec.types import AgentSpec
 from omnigent.terminals import TerminalRegistry
@@ -236,9 +236,13 @@ def _synthesize_parent_os_env(
     if resolved_cwd is None:
         return spec_os_env
     if spec_os_env is None:
-        # Spec has no os_env; synthesize a minimal one so the
-        # workspace fallback flows through the inner builder.
-        return OSEnvSpec(type="caller_process", cwd=resolved_cwd)
+        # Spec has no os_env; keep the unsandboxed default while passing
+        # the resolved workspace cwd through the inner builder.
+        return OSEnvSpec(
+            type="caller_process",
+            cwd=resolved_cwd,
+            sandbox=OSEnvSandboxSpec(type="none"),
+        )
     if not _has_meaningful_cwd(spec_os_env.cwd):
         # Spec has the placeholder; substitute the resolved cwd.
         # Use ``replace`` so we don't mutate the original spec and

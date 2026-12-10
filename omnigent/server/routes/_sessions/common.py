@@ -1131,6 +1131,22 @@ def host_interactive_shells_for_request(
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
+def host_allow_filesystem_for_request(
+    host_id: str,
+    *,
+    host_registry: HostRegistry,
+    runner_router: RunnerRouter | None,
+) -> bool:
+    """Return whether this replica's host allows workspace filesystem browsing."""
+    if (
+        host_registry.get(host_id) is None
+        and runner_router is not None
+        and runner_router.host_is_on_another_replica(host_id)
+    ):
+        raise WrongReplicaError("host filesystem policy is on another replica", host_id=host_id)
+    return host_registry.allow_filesystem(host_id)
+
+
 def set_server_host_registry(host_registry: HostRegistry | None) -> None:
     """Stash the live host registry for asleep-session catalog refills.
 
@@ -1362,6 +1378,7 @@ __all__ = [
     "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",
+    "host_allow_filesystem_for_request",
     "host_interactive_shells_for_request",
     "running_session_ids",
     "set_server_host_registry",

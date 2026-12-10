@@ -848,7 +848,7 @@ def register_resources_routes(
         :returns: ``(roots, unconfined, workspace)``, or ``None`` when the
             session has no workspace or spec to resolve.
         """
-        from omnigent.inner.sandbox import declared_filesystem_reach
+        from omnigent.inner.sandbox import ReachableRoot, declared_filesystem_reach
 
         workspace = workspace or conversation.workspace
         if not workspace:
@@ -860,7 +860,11 @@ def register_resources_routes(
         )
         spec_os_env = getattr(spec, "os_env", None) if spec is not None else None
         if spec_os_env is None:
-            return None
+            return (
+                [ReachableRoot(path=Path(workspace), access="write", origin="cwd", kind="tree")],
+                False,
+                workspace,
+            )
         roots, unconfined = declared_filesystem_reach(Path(workspace), spec_os_env)
         return roots, unconfined, workspace
 
@@ -1208,6 +1212,11 @@ def register_resources_routes(
         except PathUnreachable as exc:
             raise HTTPException(status_code=403, detail=exc.message) from exc
 
+    def _host_allows_filesystem(host_conn: HostConnection) -> bool:
+        """Return whether *host_conn* permits workspace filesystem browsing."""
+        hello = getattr(host_conn, "hello", None)
+        return getattr(hello, "allow_filesystem", True) is not False
+
     async def _read_workspace_via_host(
         session_id: str,
         conversation: Conversation,
@@ -1240,6 +1249,11 @@ def register_resources_routes(
         host_conn = host_registry.get(conversation.host_id)
         if host_conn is None:
             return None
+        if not _host_allows_filesystem(host_conn):
+            raise OmnigentError(
+                "Workspace filesystem access is disabled by this host.",
+                code=ErrorCode.NOT_FOUND,
+            )
         try:
             return await read_workspace_from_host(
                 host_registry=host_registry,
@@ -1305,6 +1319,11 @@ def register_resources_routes(
         host_conn = host_registry.get(conversation.host_id)
         if host_conn is None:
             return None
+        if not _host_allows_filesystem(host_conn):
+            raise OmnigentError(
+                "Workspace filesystem access is disabled by this host.",
+                code=ErrorCode.NOT_FOUND,
+            )
         try:
             return await write_workspace_from_host(
                 host_registry=host_registry,
@@ -1645,8 +1664,14 @@ def register_resources_routes(
             return None
         if not conversation.host_id or not conversation.workspace:
             return None
-        if host_registry.get(conversation.host_id) is None:
+        host_conn = host_registry.get(conversation.host_id)
+        if host_conn is None:
             return None
+        if not _host_allows_filesystem(host_conn):
+            raise OmnigentError(
+                "Workspace filesystem access is disabled by this host.",
+                code=ErrorCode.NOT_FOUND,
+            )
 
         from omnigent.inner.sandbox import reach_payload
 
@@ -3084,6 +3109,11 @@ def register_resources_routes(
         host_id, host, workspace = await _session_host(conv, request)
         if host_id is None or host is None:
             raise HTTPException(status_code=404, detail="The session's host is not connected")
+        if not _host_allows_filesystem(host):
+            raise HTTPException(
+                status_code=404,
+                detail="Workspace filesystem access is disabled by this host.",
+            )
         socket_path = host.hello.workspace_socket
         key = host.hello.workspace_token_key
         if not socket_path or not key:
@@ -3184,6 +3214,11 @@ def register_resources_routes(
             target = ConnectError(Code.UNAVAILABLE, "The session's host is not connected")
         elif CAP_WORKSPACE_API not in host.hello.capabilities:
             target = ConnectError(Code.UNIMPLEMENTED, "The session's host needs an update")
+        elif not _host_allows_filesystem(host):
+            target = ConnectError(
+                Code.FAILED_PRECONDITION,
+                "Workspace filesystem access is disabled by this host.",
+            )
         elif reach is None or not reach[1]:
             target = ConnectError(
                 Code.FAILED_PRECONDITION, "The workspace API serves unconfined sessions only"

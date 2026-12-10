@@ -235,6 +235,7 @@ from omnigent.runner.chrome_browser_profile import (
     profile_setup_error,
 )
 from omnigent.runner.identity import (
+    RUNNER_ALLOW_FILESYSTEM_ENV_VAR,
     RUNNER_AUTH_REJECTED_EXIT_CODE,
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
@@ -1092,6 +1093,7 @@ def _build_runner_env(
     harness: str | None = None,
     mcp_disabled_servers_active_harnesses: list[str] | None = None,
     interactive_shells: list[str] | None = None,
+    allow_filesystem: bool | None = None,
     host_owns_global_cleanup: bool = False,
     harness_tmp_parent: Path | None = None,
     inference_config: dict[str, object] | None = None,
@@ -1203,6 +1205,8 @@ def _build_runner_env(
         )
     if interactive_shells is not None:
         env[RUNNER_INTERACTIVE_SHELLS_ENV_VAR] = json.dumps(interactive_shells)
+    if allow_filesystem is not None:
+        env[RUNNER_ALLOW_FILESYSTEM_ENV_VAR] = "1" if allow_filesystem else "0"
     return env
 
 
@@ -1431,6 +1435,7 @@ class HostProcess:
         server_url: str,
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
+        allow_filesystem: bool | None = None,
         server_still_ours: Callable[[], bool] | None = None,
         chrome_browser: ChromeBrowserHost | None = None,
     ) -> None:
@@ -1502,6 +1507,13 @@ class HostProcess:
         from omnigent.onboarding.provider_config import load_config
 
         host_config = load_config().get("host", {})
+        self._allow_filesystem = (
+            allow_filesystem
+            if allow_filesystem is not None
+            else not (
+                isinstance(host_config, dict) and host_config.get("allow_filesystem") is False
+            )
+        )
         self._recover_interrupted_sessions = (
             isinstance(host_config, dict)
             and host_config.get("recover_interrupted_sessions") is True
@@ -2398,6 +2410,7 @@ class HostProcess:
             harness=frame.harness,
             mcp_disabled_servers_active_harnesses=frame.mcp_disabled_servers_active_harnesses,
             interactive_shells=self._interactive_shells,
+            allow_filesystem=self._allow_filesystem,
             host_owns_global_cleanup=self._maintenance_janitor is not None,
             harness_tmp_parent=self._harness_tmp_parent,
             inference_config=frame.inference_config,
@@ -4365,6 +4378,8 @@ class HostProcess:
         """
         from omnigent.host.workspace_binding import bind_workspace_socket, workspace_api_installed
 
+        if not self._allow_filesystem:
+            return None
         if not workspace_api_installed():
             _logger.debug("No `omnigent[workspace-api]`; the workspace socket is off")
             return None
@@ -4458,6 +4473,14 @@ class HostProcess:
 
         from omnigent.workspace_fs import WorkspaceReaderError, read_repository_branches
 
+        if not self._allow_filesystem:
+            return HostFsResultFrame(
+                request_id=frame.request_id,
+                status="error",
+                error_status=404,
+                error_code="not_found",
+                error="Workspace filesystem access is disabled by this host.",
+            )
         try:
             expanded = os.path.expanduser(frame.workspace)
         except (TypeError, ValueError) as exc:
@@ -5115,6 +5138,14 @@ class HostProcess:
         :param frame: The write frame (op + workspace + params).
         :returns: A result frame with the refreshed payload, or an error frame.
         """
+        if not self._allow_filesystem:
+            return HostFsResultFrame(
+                request_id=frame.request_id,
+                status="error",
+                error_status=404,
+                error_code="not_found",
+                error="Workspace filesystem access is disabled by this host.",
+            )
         try:
             expanded = os.path.expanduser(frame.workspace)
         except (TypeError, ValueError) as exc:
@@ -6473,6 +6504,7 @@ class HostProcess:
             harness_accounts=self._harness_accounts,
             gateway_inference=self._gateway_inference,
             interactive_shells=self._interactive_shells,
+            allow_filesystem=self._allow_filesystem,
             telemetry_opt_out=_tel_opt_out,
             installation_id=_tel_install_id,
             capabilities=list(HOST_CAPABILITIES),

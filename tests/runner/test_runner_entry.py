@@ -124,6 +124,26 @@ def test_host_interactive_shells_from_env_normalizes_inventory(
     assert _host_interactive_shells_from_env() == ["zsh", "bash"]
 
 
+def test_host_allow_filesystem_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Runner wiring defaults allow_filesystem to True and respects explicit opt-out."""
+    from omnigent.runner._entry import _host_allow_filesystem_from_env
+    from omnigent.runner.identity import RUNNER_ALLOW_FILESYSTEM_ENV_VAR
+
+    monkeypatch.delenv(RUNNER_ALLOW_FILESYSTEM_ENV_VAR, raising=False)
+    assert _host_allow_filesystem_from_env() is True
+
+    monkeypatch.setenv(RUNNER_ALLOW_FILESYSTEM_ENV_VAR, "1")
+    assert _host_allow_filesystem_from_env() is True
+
+    monkeypatch.setenv(RUNNER_ALLOW_FILESYSTEM_ENV_VAR, "0")
+    assert _host_allow_filesystem_from_env() is False
+
+    monkeypatch.setenv(RUNNER_ALLOW_FILESYSTEM_ENV_VAR, "false")
+    assert _host_allow_filesystem_from_env() is False
+
+
 def test_apply_host_interactive_shells_only_replaces_native_wrappers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
