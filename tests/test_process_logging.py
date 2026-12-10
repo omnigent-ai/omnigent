@@ -819,6 +819,60 @@ def test_redact_log_text_preserves_named_secret_keys(
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
+        # OpenCode's legacy auth.json entry shape (shared by the pi-coding-agent
+        # family): {"type": "oauth", "refresh": "...", "access": "...", "expires": N}.
+        # Neither bare key ends in token/secret/password/credential, and a lowercase
+        # or all-digit value also misses the shape-based patterns below.
+        (
+            '{"type": "oauth", "refresh": "rt_lowercaseonlyvalue1234567890",'
+            ' "access": "at_lowercaseonlyvalue1234567890", "expires": 1780000000}',
+            '{"type": "oauth", "refresh": "[REDACTED]",'
+            ' "access": "[REDACTED]", "expires": 1780000000}',
+        ),
+        (
+            "{'type': 'oauth', 'refresh': 'rt_lowercaseonlyvalue1234567890',"
+            " 'access': 'at_lowercaseonlyvalue1234567890'}",
+            "{'type': 'oauth', 'refresh': '[REDACTED]', 'access': '[REDACTED]'}",
+        ),
+        # Nested inside a larger structure (e.g. a dumped session/debug object).
+        (
+            'session={"id": "s1", "credentials": {"type": "oauth",'
+            ' "access": "inner_access_value_1234567890",'
+            ' "refresh": "inner_refresh_value_1234567890"}}',
+            'session={"id": "s1", "credentials": {"type": "oauth",'
+            ' "access": "[REDACTED]", "refresh": "[REDACTED]"}}',
+        ),
+        # Case-insensitive key match, mixed quote style.
+        ("{\"Access\": 'rt_mixedcaselowervalue12345'}", "{\"Access\": '[REDACTED]'}"),
+    ],
+)
+def test_redact_log_text_handles_oauth_bare_credential_fields(text: str, expected: str) -> None:
+    """A dumped OAuth auth.json entry never leaks its access/refresh values."""
+    redacted = redact_log_text(text)
+    assert redacted == expected
+    assert redact_log_text(redacted) == redacted
+    assert redact_log_text_with_hits(text) == (expected, ("oauth_bare_credential_field",))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Access: granted for this request",
+        "The page will refresh: shortly",
+        '{"data_access": "not_a_credential_field"}',
+        '{"access_log": "/var/log/access.log"}',
+        "ERROR access denied; refresh the session and retry",
+    ],
+)
+def test_redact_log_text_preserves_non_credential_access_refresh_prose(text: str) -> None:
+    """Prose or unrelated keys mentioning access/refresh are not credential fields."""
+    assert redact_log_text(text) == text
+    assert redact_log_text_with_hits(text) == (text, ())
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
         ("ERROR failed: password hunter2", "ERROR failed: password [REDACTED]"),
         (
             "ERROR authentication failed: invalid api key a1b2c3d4e5f60718293a4b5c6d7e8f90",

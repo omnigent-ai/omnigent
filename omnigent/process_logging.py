@@ -119,6 +119,17 @@ _NAMED_SECRET_PATTERN = re.compile(
     rf"(?i)((?<![\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)"
     rf"\b[\"']?\s*[:=]\s*)({_AUTHORIZATION_VALUE})"
 )
+# OAuth credential stores (OpenCode's legacy auth.json entry shape, shared by the
+# pi-coding-agent family) serialize a grant as
+# ``{"type": "oauth", "refresh": "...", "access": "...", "expires": 1234567890}``.
+# Neither bare key ends in token/secret/password/credential, so _NAMED_SECRET_PATTERN
+# above never matches them, and a value that happens to be all-lowercase or all-digit
+# (common for opaque refresh tokens) also misses the shape-based _SECRET_PATTERNS
+# below. Require the exact quoted key so prose like "access: granted" is untouched.
+_OAUTH_BARE_FIELD_PATTERN = re.compile(
+    r"""(?i)((?:"(?:access|refresh)"|'(?:access|refresh)')\s*[:=]\s*)"""
+    r"""((?:"[^"\r\n]*"|'[^'\r\n]*'))"""
+)
 _WHITESPACE_SECRET_PATTERN = re.compile(
     # Scan prefixes only from each key's start, as for assignment keys above.
     # Generic token/secret/credential labels require a prefix to distinguish them from prose.
@@ -237,6 +248,7 @@ def redact_log_text_with_hits(
     rules: list[tuple[str, re.Pattern[str], Callable[[re.Match[str]], str]]] = [
         ("authorization_header", _AUTHORIZATION_PATTERN, _replace_named_secret),
         ("labeled_secret", _NAMED_SECRET_PATTERN, _replace_named_secret),
+        ("oauth_bare_credential_field", _OAUTH_BARE_FIELD_PATTERN, _replace_named_secret),
     ]
     if include_whitespace_credentials:
         rules.append(("spaced_labeled_secret", _WHITESPACE_SECRET_PATTERN, _replace_named_secret))
