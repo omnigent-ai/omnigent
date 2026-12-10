@@ -173,7 +173,10 @@ def test_managed_sessions_reject_a_foreign_key_violation(
 def test_a_writer_waits_for_a_held_lock_instead_of_failing(
     migrated: tuple[Engine, Path], fresh_connection: bool
 ) -> None:
-    """``BEGIN IMMEDIATE`` waits out another connection's write lock (busy_timeout)."""
+    """``BEGIN IMMEDIATE`` waits out another connection's write lock instead of failing.
+
+    The read-back tests pin the 20 s busy timeout's value; this pins the wait it buys.
+    """
     engine, db_path = migrated
     write = make_managed_session_maker(engine, immediate=True)
     with write() as session:

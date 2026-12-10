@@ -314,10 +314,8 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
             **{"pool_size": 15, "max_overflow": 25, "pool_timeout": 10, **(pool or {})},
         )
 
-        # Apply WAL, busy_timeout, synchronous and foreign_keys once per
-        # fresh DBAPI connection. They are per-connection state that pooled
-        # connections keep, so this is the only place they are set: managed
-        # sessions and every other consumer of the engine rely on it.
+        # Per-connection PRAGMAs that pooled connections keep. This is the only
+        # place they are set; managed sessions and other consumers rely on it.
         import sqlite3
 
         @event.listens_for(engine, "connect")
