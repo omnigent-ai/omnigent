@@ -20,9 +20,11 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
+    CLAUDE_HOOK_CONTEXT_PART_ENV,
     CLAUDE_STARTUP_CONTEXT_FILE,
     approval_wait_marker_path,
     hold_approval_wait_marker,
+    hook_context_part_path,
     read_active_session_id,
     read_bridge_id,
     read_claude_session_id,
@@ -30,6 +32,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_permission_hook_config,
     read_seen_claude_session_ids,
     record_hook_event,
+    split_hook_context,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -1327,17 +1330,30 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
-    """Return persistent startup context or consume one pending prompt notice."""
+    """Return persistent startup context or consume one pending prompt notice.
+
+    With a part number in its environment (one command per part), a startup command
+    returns that part of the startup file and a prompt command takes its own part's
+    file. Without one, as in settings written before parts, the whole file is returned.
+    """
     args = _parse_evaluate_policy_args(argv)
     sys.stdin.read()
-    filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
-    path = Path(args.bridge_dir) / filename
+    part = os.environ.get(CLAUDE_HOOK_CONTEXT_PART_ENV, "")
+    index = int(part) if part.isdigit() else None
+    bridge_dir = Path(args.bridge_dir)
+    if startup:
+        path = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
+    else:
+        path = hook_context_part_path(bridge_dir, CLAUDE_FRAMEWORK_CONTEXT_FILE, index or 0)
     try:
         text = path.read_text(encoding="utf-8")
         if not startup:
             path.unlink(missing_ok=True)
     except OSError:
         return 0
+    if startup and index is not None:
+        parts = split_hook_context(text)
+        text = parts[index] if index < len(parts) else ""
     if text:
         sys.stdout.write(
             json.dumps(

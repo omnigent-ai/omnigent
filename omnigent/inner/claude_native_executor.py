@@ -14,7 +14,6 @@ from pathlib import Path
 
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
-    CLAUDE_FRAMEWORK_CONTEXT_FILE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
@@ -29,6 +28,7 @@ from omnigent.harnesses.claude_native.bridge import (
     TmuxSessionNotAdvertised,
     cancellable_injection,
     claude_pane_ready,
+    clear_framework_context,
     clear_instructions_update,
     has_pending_user_prompt,
     inject_slash_command,
@@ -44,6 +44,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_model_picker_values,
     read_transcript_path,
     terminal_dialog_pending,
+    write_framework_context,
 )
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.inner.executor import (
@@ -212,8 +213,7 @@ class ClaudeNativeExecutor(Executor):
         """Apply a routed ``/model`` switch, then inject the message, in one lock hold."""
         async with self._inject_lock:
             self._require_active_session()
-            context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
-            context_path.unlink(missing_ok=True)
+            clear_framework_context(self._bridge_dir)
             if wanted_model_arg is not None:
                 # Accepted trade-off: ``/model <id>`` also saves the
                 # pick as the person's global default for new Claude
@@ -390,16 +390,15 @@ class ClaudeNativeExecutor(Executor):
     async def _inject_prompt(self, text: str, notices: list[str]) -> None:
         """Inject user text with one-shot context while holding the injection lock."""
         self._require_active_session()
-        context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
-        context_path.unlink(missing_ok=True)
+        clear_framework_context(self._bridge_dir)
         update = read_instructions_update(self._bridge_dir)
         notices = [*notices, update] if update else notices
         if notices:
-            context_path.write_text("\n\n".join(notices), encoding="utf-8")
+            write_framework_context(self._bridge_dir, "\n\n".join(notices))
         try:
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
-            context_path.unlink(missing_ok=True)
+            clear_framework_context(self._bridge_dir)
             raise
         if update:
             clear_instructions_update(self._bridge_dir)

@@ -120,6 +120,18 @@ from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
+# Claude Code keeps a hook's context inline only up to 10,000 UTF-16 units; longer text
+# reaches the model as a 2,000-character preview of a saved file. So context goes out as
+# parts, each from its own hook command, and this many commands are registered per event.
+CLAUDE_HOOK_CONTEXT_PARTS = 8
+# Written at launch when the part commands are registered, so writers know to split.
+CLAUDE_HOOK_CONTEXT_PARTS_FILE = "hook_context_parts"
+# Names a command's part in its environment: an older hook ignores it rather than
+# rejecting an unknown flag, which would block the prompt.
+CLAUDE_HOOK_CONTEXT_PART_ENV = "OMNIGENT_HOOK_CONTEXT_PART"
+_HOOK_CONTEXT_PART_MAX = 9_000
+_INSTRUCTIONS_OPEN_LINE = re.compile(r'^<omnigent-project-instructions nonce="[0-9a-f]{32}">$')
+_INSTRUCTIONS_CLOSE_LINE = "</omnigent-project-instructions>"
 # Changed project instructions the runner leaves for the next injected prompt.
 CLAUDE_INSTRUCTIONS_UPDATE_FILE = "pending_instructions_update.txt"
 CLAUDE_APPEND_SYSTEM_PROMPT_FILE = "append_system_prompt.md"
@@ -2904,29 +2916,42 @@ def build_hook_settings(
     # far. Python's start-up keeps that message ahead of the Stop record; a
     # curl hook can beat it, and a native sub-agent's parent gets no output.
     turn_end_hook = {"type": "command", "command": python_command}
-    context_hooks = {}
+    context_hooks: dict[str, list[_JsonObject]] = {}
     for subcommand, filename in (
         ("framework-context", CLAUDE_FRAMEWORK_CONTEXT_FILE),
         ("startup-context", CLAUDE_STARTUP_CONTEXT_FILE),
     ):
-        context_parts = [
-            python,
-            "-I",
-            "-m",
-            "omnigent.harnesses.claude_native.hook",
-            subcommand,
-            "--bridge-dir",
-            str(bridge_dir),
-        ]
-        # Read context inside the terminal sandbox; absent files need no Python.
-        context_file = shlex.quote(str(bridge_dir / filename))
-        context_hooks[subcommand] = {
-            "type": "command",
-            "command": (
-                f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
-                f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
-            ),
-        }
+        context_hooks[subcommand] = []
+        for part in range(CLAUDE_HOOK_CONTEXT_PARTS):
+            context_parts = [
+                f"{CLAUDE_HOOK_CONTEXT_PART_ENV}={part}",
+                python,
+                "-I",
+                "-m",
+                "omnigent.harnesses.claude_native.hook",
+                subcommand,
+                "--bridge-dir",
+                str(bridge_dir),
+            ]
+            # Every startup part splits the one startup file; prompt notices are
+            # written as one file per part. Absent files need no Python.
+            read = filename if subcommand == "startup-context" else None
+            context_file = shlex.quote(
+                str(
+                    bridge_dir / read
+                    if read
+                    else hook_context_part_path(bridge_dir, filename, part)
+                )
+            )
+            context_hooks[subcommand].append(
+                {
+                    "type": "command",
+                    "command": (
+                        f"if [ ! -e {context_file} ]; then cat >/dev/null; exit 0; fi; "
+                        f"{_python_hook_command(context_parts)} 2>> {observer_stderr}"
+                    ),
+                }
+            )
     session_start_hook = {
         "type": "command",
         "command": command,
@@ -2946,7 +2971,7 @@ def build_hook_settings(
         ),
     }
     hooks: dict[str, list[_JsonObject]] = {
-        "SessionStart": [{"hooks": [session_start_hook, context_hooks["startup-context"]]}],
+        "SessionStart": [{"hooks": [session_start_hook, *context_hooks["startup-context"]]}],
         "SessionEnd": [{"hooks": [hook]}],
         "Stop": [{"hooks": [turn_end_hook]}],
         "StopFailure": [{"hooks": [turn_end_hook]}],
@@ -2955,7 +2980,7 @@ def build_hook_settings(
         # (web-UI message via tmux send-keys, or direct keystrokes
         # into the embedded terminal). The transcript forwarder
         # translates it into ``session.status: running``.
-        "UserPromptSubmit": [{"hooks": [hook, context_hooks["framework-context"]]}],
+        "UserPromptSubmit": [{"hooks": [hook, *context_hooks["framework-context"]]}],
         # ``TaskCreated`` fires when Claude creates a new native task
         # (shown with ``□`` in the TUI). The payload carries ``task_id``
         # and ``task_subject``; the forwarder converts all current tasks
@@ -3394,6 +3419,9 @@ def augment_claude_args(
     args = _merge_allowed_tools(args, allowed_tools)
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
     _write_json_file(settings_path, hook_settings)
+    _write_private_file(
+        bridge_dir / CLAUDE_HOOK_CONTEXT_PARTS_FILE, str(CLAUDE_HOOK_CONTEXT_PARTS)
+    )
     from omnigent.onboarding.ambient import claude_code_managed_mcp_present
 
     if claude_code_managed_mcp_present():
@@ -3491,6 +3519,99 @@ def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
     existing = [tool for tool in args[value_idx].split(",") if tool]
     args[value_idx] = ",".join(dict.fromkeys([*existing, *extra]))
     return args
+
+
+def hook_context_part_path(bridge_dir: Path, filename: str, part: int) -> Path:
+    """The file one part of a hook context lives in; part 0 keeps *filename* itself."""
+    if part == 0:
+        return bridge_dir / filename
+    stem, _, suffix = filename.rpartition(".")
+    return bridge_dir / f"{stem}.{part}.{suffix}"
+
+
+def hook_context_parts(bridge_dir: Path) -> int:
+    """How many context hook commands this session's launch registered; 1 before parts."""
+    try:
+        parts = int((bridge_dir / CLAUDE_HOOK_CONTEXT_PARTS_FILE).read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return 1
+    return max(1, min(parts, CLAUDE_HOOK_CONTEXT_PARTS))
+
+
+def _utf16_units(text: str) -> int:
+    """Length as Claude Code counts it: JavaScript string length."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _context_pieces(text: str, limit: int) -> list[str]:
+    """*text* cut at paragraphs, then lines, then hard, into pieces of at most *limit*."""
+    pieces: list[str] = []
+    for paragraph in text.split("\n\n"):
+        if _utf16_units(paragraph) <= limit:
+            pieces.append(paragraph)
+            continue
+        for line in paragraph.split("\n"):
+            while _utf16_units(line) > limit:
+                cut = limit // 2  # a character is at most two UTF-16 units
+                pieces.append(line[:cut])
+                line = line[cut:]
+            pieces.append(line)
+    return pieces
+
+
+def split_hook_context(text: str, parts: int = CLAUDE_HOOK_CONTEXT_PARTS) -> list[str]:
+    """Cut hook context into at most *parts* pieces that Claude Code keeps inline.
+
+    Claude runs a hook event's commands at once and joins their context as each
+    finishes, so the parts can arrive in any order: each is labelled, and a
+    nonce-carrying instructions block cut across parts is closed and reopened, so
+    every piece of it stays inside a block. Context beyond *parts* goes in the last.
+    """
+    if parts <= 1 or _utf16_units(text) <= _HOOK_CONTEXT_PART_MAX:
+        return [text] if text else []
+    # Room for the label, and for closing and reopening a block.
+    budget = _HOOK_CONTEXT_PART_MAX - 400
+    raw: list[list[str]] = [[]]
+    size = 0
+    opening: str | None = None
+    for piece in _context_pieces(text, budget):
+        if raw[-1] and size + _utf16_units(piece) + 2 > budget:
+            if opening is not None:
+                raw[-1].append(_INSTRUCTIONS_CLOSE_LINE)
+            raw.append([f"{opening}\n(continued)"] if opening is not None else [])
+            size = sum(_utf16_units(kept) + 2 for kept in raw[-1])
+        raw[-1].append(piece)
+        size += _utf16_units(piece) + 2
+        for line in piece.split("\n"):
+            if _INSTRUCTIONS_OPEN_LINE.match(line):
+                opening = line
+            elif line == _INSTRUCTIONS_CLOSE_LINE:
+                opening = None
+    chunks = ["\n\n".join(chunk) for chunk in raw]
+    if len(chunks) > parts:
+        chunks = [*chunks[: parts - 1], "\n\n".join(chunks[parts - 1 :])]
+    return [
+        f"[Omnigent context, part {index} of {len(chunks)}. The parts can arrive in any "
+        f"order; read them all as one.]\n{chunk}"
+        for index, chunk in enumerate(chunks, start=1)
+    ]
+
+
+def write_framework_context(bridge_dir: Path, text: str) -> None:
+    """Leave *text* for the next prompt's context hooks, one file per part."""
+    clear_framework_context(bridge_dir)
+    for part, chunk in enumerate(split_hook_context(text, hook_context_parts(bridge_dir))):
+        hook_context_part_path(bridge_dir, CLAUDE_FRAMEWORK_CONTEXT_FILE, part).write_text(
+            chunk, encoding="utf-8"
+        )
+
+
+def clear_framework_context(bridge_dir: Path) -> None:
+    """Drop prompt context no hook has taken yet."""
+    for part in range(CLAUDE_HOOK_CONTEXT_PARTS):
+        hook_context_part_path(bridge_dir, CLAUDE_FRAMEWORK_CONTEXT_FILE, part).unlink(
+            missing_ok=True
+        )
 
 
 def write_instructions_update(bridge_dir: Path, text: str) -> None:

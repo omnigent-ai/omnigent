@@ -195,8 +195,8 @@ PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
 PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
     "Omnigent: this session's project instructions changed after it launched. The current "
     "versions below replace the matching project instructions (mandate, role charter or "
-    "persona, and related guidance) in your system prompt and in the launch text after this "
-    "block; the rest of that text still applies. Follow them from now on. If this context "
+    "persona, and related guidance) in your system prompt and in any launch text in this "
+    "context; the rest of that text still applies. Follow them from now on. If this context "
     "shows only as a saved-output preview, read the whole saved file now.\n\n"
 )
 

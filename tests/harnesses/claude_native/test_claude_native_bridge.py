@@ -4349,6 +4349,113 @@ def test_session_start_hook_preserves_generated_startup_context(
     assert capsys.readouterr().out == ""
 
 
+_CLAUDE_INLINE_CONTEXT_MAX = 10_000  # Claude Code saves longer hook context to a file
+
+
+def _long_context() -> tuple[str, list[str]]:
+    """A role session's SessionStart text: a current-instructions block, then launch text."""
+    block = [f"Mandate rule {index}: " + "keep it reliable. " * 40 for index in range(30)]
+    launch = [
+        f"Launch guidance {index} \U0001f680: " + "stay focused. " * 50 for index in range(25)
+    ]
+    text = "\n\n".join(
+        [
+            '<omnigent-project-instructions nonce="' + "0" * 32 + '">\nOmnigent: changed.',
+            *block,
+            "Last rule.\n</omnigent-project-instructions>",
+            *launch,
+        ]
+    )
+    return text, [*block, *launch]
+
+
+def _units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def test_long_hook_context_splits_into_parts_claude_keeps_inline() -> None:
+    text, paragraphs = _long_context()
+    assert _units(text) > 4 * _CLAUDE_INLINE_CONTEXT_MAX
+    parts = claude_native_bridge.split_hook_context(text)
+    assert 4 < len(parts) <= claude_native_bridge.CLAUDE_HOOK_CONTEXT_PARTS
+    opening = '<omnigent-project-instructions nonce="' + "0" * 32 + '">'
+    for index, part in enumerate(parts, start=1):
+        assert _units(part) < _CLAUDE_INLINE_CONTEXT_MAX
+        assert part.startswith(f"[Omnigent context, part {index} of {len(parts)}.")
+        # Parts can arrive in any order, so each keeps its piece of the block inside one.
+        lines = part.split("\n")
+        assert lines.count(opening) == lines.count("</omnigent-project-instructions>")
+        if any(rule in part for rule in paragraphs[:30]):
+            assert opening in lines
+    assert all(any(paragraph in part for part in parts) for paragraph in paragraphs)
+    # Short context stays as it was; context past the last part rides in it.
+    assert claude_native_bridge.split_hook_context("Short.") == ["Short."]
+    capped = claude_native_bridge.split_hook_context(text, parts=2)
+    assert len(capped) == 2 and paragraphs[-1] in capped[-1]
+
+
+def test_each_context_hook_command_delivers_its_own_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text, paragraphs = _long_context()
+
+    def run(subcommand: str, part: int | None = None) -> str | None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
+        if part is None:
+            monkeypatch.delenv(claude_native_bridge.CLAUDE_HOOK_CONTEXT_PART_ENV, raising=False)
+        else:
+            monkeypatch.setenv(claude_native_bridge.CLAUDE_HOOK_CONTEXT_PART_ENV, str(part))
+        assert claude_native_hook.main([subcommand, "--bridge-dir", str(tmp_path)]) == 0
+        out = capsys.readouterr().out
+        return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
+
+    settings = augment_claude_args(
+        ("--resume", "s"), bridge_dir=tmp_path, append_system_prompt=text
+    )
+    hooks = json.loads(Path(settings[settings.index("--settings") + 1]).read_text())["hooks"]
+    for event, subcommand in (
+        ("SessionStart", "startup-context"),
+        ("UserPromptSubmit", "framework-context"),
+    ):
+        commands = [hook["command"] for group in hooks[event] for hook in group["hooks"]]
+        assert sum(subcommand in command for command in commands) == (
+            claude_native_bridge.CLAUDE_HOOK_CONTEXT_PARTS
+        )
+    parts = claude_native_bridge.CLAUDE_HOOK_CONTEXT_PARTS
+    startup = [run("startup-context", part) for part in range(parts)]
+    delivered = [context for context in startup if context is not None]
+    assert 4 < len(delivered) < parts
+    assert all(_units(context) < _CLAUDE_INLINE_CONTEXT_MAX for context in delivered)
+    assert all(any(paragraph in context for context in delivered) for paragraph in paragraphs)
+    # Settings written before parts run one command, which still gets everything.
+    assert run("startup-context") == text
+    # The registered command itself names its part, through its environment.
+    second = [
+        hook["command"]
+        for hook in hooks["SessionStart"][0]["hooks"]
+        if "startup-context" in hook["command"]
+    ][1]
+    shell = subprocess.run(
+        ["/bin/sh", "-c", second],
+        input="{}",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    assert json.loads(shell.stdout)["hookSpecificOutput"]["additionalContext"] == startup[1]
+
+    # A prompt's notice: one file per part, each taken once by its own command.
+    claude_native_bridge.write_framework_context(tmp_path, text)
+    prompt = [run("framework-context", part) for part in range(parts)]
+    assert [context for context in prompt if context is not None] == delivered
+    assert [run("framework-context", part) for part in range(parts)] == [None] * parts
+    # A session launched before parts has one prompt command: it gets the notice whole.
+    (tmp_path / claude_native_bridge.CLAUDE_HOOK_CONTEXT_PARTS_FILE).unlink()
+    claude_native_bridge.write_framework_context(tmp_path, text)
+    assert run("framework-context") == text
+
+
 @pytest.mark.parametrize(
     "resume_args", (("--resume", "claude-session"), ("--resume=claude-session",))
 )
