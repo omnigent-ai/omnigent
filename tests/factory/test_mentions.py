@@ -31,7 +31,10 @@ def test_resolved_person_mentions_keep_ambiguous_roles_unknown_and_code_plain() 
         {"form": "ann", "label": "Ann"}
     ]
     assert (
-        resolved_person_mentions("Then @ann.other and @ann.éclair.", ("ann.lee@example.test",))
+        resolved_person_mentions(
+            "Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.test.",
+            ("ann.lee@example.test",),
+        )
         == []
     )
     assert (

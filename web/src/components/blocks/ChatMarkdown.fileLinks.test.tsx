@@ -727,15 +727,26 @@ describe("person mention pills", () => {
     ).toBeNull();
   });
 
-  it("leaves unknown dotted identifiers plain beside a trusted short form", () => {
-    renderMarkdown("Ask @Ann. Then @ann.other and @ann.éclair.", [], FILE_VIEWER, "loading", {
-      personMentions: [{ form: "ann", label: "Ann" }],
-    });
+  it("leaves unknown identifier continuations plain beside a trusted short form", () => {
+    renderMarkdown(
+      "Ask @Ann. Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        personMentions: [
+          { form: "ann", label: "Ann" },
+          { form: "ann.lee", label: "Ann Lee" },
+        ],
+      },
+    );
 
     const [pill] = screen.getAllByTestId("person-mention-pill");
     expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
     expect(pill).toHaveTextContent("@Ann");
-    expect(document.body).toHaveTextContent("Then @ann.other and @ann.éclair.");
+    expect(document.body).toHaveTextContent(
+      "Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+    );
   });
 
   it("uses trusted Unicode forms without requiring native randomUUID", () => {
