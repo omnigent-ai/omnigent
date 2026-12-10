@@ -464,6 +464,11 @@ export interface PullRequestInfo {
   remote_host?: string;
   /** Client time this read was sent; set by the client, which orders status reads by it. */
   dispatched_at?: number;
+  /**
+   * `"failed"` when one of the host's sign-in checks for this read gave no answer (timed out or
+   * rate limited), so its accounts may be the last good ones. Never a sign-out.
+   */
+  accounts_check?: "failed";
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
   restored?: true;
   /**

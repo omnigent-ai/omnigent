@@ -1,6 +1,7 @@
 // A pull request page that has shown its PR keeps it through a read that comes back without it.
-// The host can't tell a rate-limited or timed-out `gh` from lost access, and GitHub refuses
-// whatever the account can't do, so the page keeps what it showed and says the read failed.
+// The host can't tell a rate-limited or timed-out `gh pr view` from lost access to the repository,
+// and GitHub refuses whatever the account can't do, so the page keeps what it showed and says the
+// read failed. A sign-out `gh` answered for shows, as on a first read.
 
 import { githubRecovery } from "@/lib/codeHostRecovery";
 import type { NormalizedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -14,9 +15,21 @@ export class PullRequestRefreshFailedError extends Error {
 }
 
 /**
+ * Whether `gh` answered that the host has no working sign-in: its account check gave an answer
+ * (no `accounts_check: "failed"`), listing no account, or only ones whose check failed. A check
+ * that timed out, or an older host that lists no accounts, says nothing.
+ */
+function definitelySignedOut(next: NormalizedPullRequestInfo): boolean {
+  const accounts = next.auth.accounts;
+  if (next.accounts_check === "failed" || accounts === null) return false;
+  return accounts.every((account) => account.state !== "success" && account.state !== "timeout");
+}
+
+/**
  * Whether `next` lost a PR `previous` showed: it's the same PR's read, and it found no PR because
- * the host couldn't confirm its sign-in or open the repository. An answer that the workspace has
- * no git repo, remote or CLI, or no PR for its branch, is a real change and replaces it.
+ * the host couldn't confirm its sign-in or open the repository. A definite sign-out, or an answer
+ * that the workspace has no git repo, remote or CLI, or no PR for its branch, is a real change and
+ * replaces it.
  */
 export function lostLoadedPullRequest(
   previous: NormalizedPullRequestInfo | undefined,
@@ -28,6 +41,7 @@ export function lostLoadedPullRequest(
   if (selected && selected.toLowerCase() !== shown.toLowerCase()) return false;
   const { auth, repo } = next;
   if (auth.cli?.available === false && !auth.authenticated) return false;
+  if (definitelySignedOut(next)) return false;
   return !auth.authenticated || !repo?.name_with_owner;
 }
 

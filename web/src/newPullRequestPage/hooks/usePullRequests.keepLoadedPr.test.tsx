@@ -130,6 +130,30 @@ describe("a PR's read after the page has shown it", () => {
     expect(seen.error).toBeNull();
   });
 
+  it("shows a sign-out gh answered for, as a first read would", async () => {
+    // gh's own check answered, and lists no account: the host is signed out.
+    const signedOut = { ...UNOPENED, accounts: [], selected_account: null };
+    answers = [loaded("Add offline PRs"), signedOut];
+    const client = renderProbe();
+    await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
+
+    await act(() => client.refetchQueries());
+
+    await waitFor(() => expect(seen.info?.pr).toBeNull());
+    expect(seen.error).toBeNull();
+  });
+
+  it("keeps the PR when the host's sign-in check itself gave no answer", async () => {
+    answers = [loaded("Add offline PRs"), { ...UNOPENED, accounts: [], accounts_check: "failed" }];
+    const client = renderProbe();
+    await waitFor(() => expect(seen.info?.pr?.title).toBe("Add offline PRs"));
+
+    await act(() => client.refetchQueries());
+
+    await waitFor(() => expect(seen.error).toBeInstanceOf(PullRequestRefreshFailedError));
+    expect(seen.info?.pr?.title).toBe("Add offline PRs");
+  });
+
   it("shows the host's answer on a first read that finds no PR", async () => {
     answers = [UNOPENED];
     renderProbe();

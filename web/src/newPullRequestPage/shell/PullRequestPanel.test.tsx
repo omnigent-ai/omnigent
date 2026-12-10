@@ -4593,8 +4593,10 @@ describe("on the new pull request page", () => {
         comment_posting: true,
       },
     };
-    // What the host answers once `gh pr view` fails, as when gh is rate limited.
-    const unopened = { ...loaded, authenticated: false, pr: null };
+    // What the host answers once `gh pr view` fails, as when gh is rate limited: its account
+    // still checks out, but the repository didn't open.
+    const account = { login: "octocat", host: "github.com", active: true, state: "success" };
+    const unopened = { ...loaded, authenticated: false, accounts: [account], pr: null };
     let answer: object = loaded;
     vi.stubGlobal(
       "fetch",

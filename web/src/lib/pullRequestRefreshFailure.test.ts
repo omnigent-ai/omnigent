@@ -6,6 +6,7 @@ import {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 
 const PR = "https://github.com/acme/app/pull/7";
+const ACCOUNT = { login: "octocat", host: "github.com", active: true, state: "success" };
 
 function info(overrides: Partial<PullRequestInfo> = {}) {
   return normalizePullRequestInfo({
@@ -14,7 +15,7 @@ function info(overrides: Partial<PullRequestInfo> = {}) {
     provider: "github",
     gh_available: true,
     authenticated: true,
-    accounts: [{ login: "octocat", host: "github.com", active: true, state: "success" }],
+    accounts: [ACCOUNT],
     selected_account: "octocat",
     repo: { name_with_owner: "acme/app" },
     selected_pr_url: PR,
@@ -31,7 +32,17 @@ describe("lostLoadedPullRequest", () => {
   it.each([
     ["gh pr view failed", UNOPENED, true],
     ["the repository didn't resolve", { pr: null, repo: null }, true],
-    ["the host lists no account", { ...UNOPENED, accounts: [] }, true],
+    ["the account's check gave no answer", { ...UNOPENED, accounts_check: "failed" }, true],
+    [
+      "the host kept its last account through a check with no answer",
+      { ...UNOPENED, accounts: [], accounts_check: "failed" },
+      true,
+    ],
+    ["gh's check of the account timed out", { ...UNOPENED, accounts: [{ ...ACCOUNT, state: "timeout" }] }, true],
+    ["an older host that lists no accounts", { ...UNOPENED, accounts: undefined }, true],
+    // gh's definite answers about the sign-in show, as on a first read.
+    ["gh answers the host is signed out", { ...UNOPENED, accounts: [] }, false],
+    ["gh answers the account's token fails", { ...UNOPENED, accounts: [{ ...ACCOUNT, state: "error" }] }, false],
     ["the PR came back", {}, false],
     ["the workspace has no remote", { ...UNOPENED, reason: "no_remote" }, false],
     ["the workspace isn't a git repo", { available: false, reason: "not_a_git_repo" }, false],
@@ -49,7 +60,9 @@ describe("lostLoadedPullRequest", () => {
 
   it("says why the read lost the PR", () => {
     expect(lostPullRequestReason(info(UNOPENED))).toMatch(/couldn’t open the repository/);
-    expect(lostPullRequestReason(info({ ...UNOPENED, accounts: [] }))).toMatch(/sign-in/);
+    expect(
+      lostPullRequestReason(info({ ...UNOPENED, accounts: [], accounts_check: "failed" })),
+    ).toMatch(/sign-in/);
     expect(
       lostPullRequestReason(
         info({
