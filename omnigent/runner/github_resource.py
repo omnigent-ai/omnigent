@@ -127,6 +127,7 @@ _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", def
 _PR_VIEW_FIELDS = (
     "number,title,state,url,isDraft,author,baseRefName,headRefName,statusCheckRollup,body,comments"
     ",reviews,reviewRequests,latestReviews,labels,mergeStateStatus,autoMergeRequest"
+    ",additions,deletions,changedFiles,updatedAt"
 )
 _PR_REVIEW_FIELDS = frozenset({"reviewRequests", "latestReviews"})
 _PR_COMMENTS_FIELD = "reviews"
@@ -1511,6 +1512,7 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
             "base_ref": data.get("baseRefName"),
             "head_ref": data.get("headRefName"),
             **_checks_fields(data),
+            **_size_fields(data),
             # An empty body is null so the Summary tab shows its empty state.
             "body": body if isinstance(body, str) and body.strip() else None,
             **_comments_payload(data),
@@ -1729,6 +1731,7 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
             reference, data.get("headRepository"), data.get("headRepositoryOwner")
         ),
         **_checks_fields(data),
+        **_size_fields(data),
         "body": data.get("body") or None,
         **_comments_payload(data),
         **_merge_fields(data),
@@ -1738,6 +1741,21 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     if "labels" in data:
         info["pr"]["labels"] = _shape_labels(data["labels"])
     return info
+
+
+def _size_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """The PR's diff size and last update as GitHub reports them, for the page's first paint."""
+
+    def count(value: object) -> int | None:
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    updated = data.get("updatedAt")
+    return {
+        "additions": count(data.get("additions")),
+        "deletions": count(data.get("deletions")),
+        "changed_files": count(data.get("changedFiles")),
+        "updated_at": updated if isinstance(updated, str) and updated else None,
+    }
 
 
 def _pr_title(data: dict[str, Any] | None) -> str | None:

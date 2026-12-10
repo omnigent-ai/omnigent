@@ -310,6 +310,12 @@ export interface PullRequest {
   base_sha?: string;
   /** HTTPS web URL of the source (possibly fork) repository; null when unknown or deleted. */
   head_repository_url?: string | null;
+  /** GitHub's lines added and removed and files changed across the PR; absent from older hosts. */
+  additions?: number | null;
+  deletions?: number | null;
+  changed_files?: number | null;
+  /** When GitHub last updated the PR, ISO 8601; absent from older hosts. */
+  updated_at?: string | null;
   /** PR description (GitHub-flavored markdown); null when empty. Optional: a
    *  host predating the Summary tab omits it, so treat undefined as none. */
   body?: string | null;
