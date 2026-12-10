@@ -1820,7 +1820,6 @@ def test_policies_migration_keeps_existing_tasks_and_round_trips(
     tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
     widest = b"x" * 8_191
     with engine.begin() as conn:
-        # A task saved before the migration gives its run sessions no policies.
         assert conn.execute(sa.select(tasks.c.policies)).scalar_one() is None
         conn.execute(tasks.insert().values(id=b"b" * 16, policies=widest, **values))
         stored = conn.execute(
