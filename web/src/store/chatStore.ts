@@ -1707,6 +1707,8 @@ export function releaseConversation(id: string): void {
 const racedNativeModelOptions = new Map<string, NativeModelOption[]>();
 let pendingSeq = 0;
 let queueSeq = 0;
+/** Thrown inside `send` when the queue became held while the send waited for its turn. */
+class QueueHeldError extends Error {}
 // Orders the messages a rate limit refused, by first refusal.
 let rateLimitOrderSeq = 0;
 // When a send last latched local `status` to "streaming". Stamped on the way in
@@ -3327,6 +3329,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       await waitForPrior();
       opts?.signal?.throwIfAborted();
       if (initialDraft && !initialSendPending()) return;
+      // An earlier send refused while this one waited holds the queue: wait behind it.
+      if (!opts?.external && holdsQueue(get().queuedMessages, submitConversationId)) {
+        throw new QueueHeldError();
+      }
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
       // before the new id is published — a send issued during the bind would
       // otherwise resolve that id, find an empty chain, and overtake this POST.
@@ -3622,9 +3628,27 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           opts?.rateLimitRetries,
         );
       }
-      const callerHandlesError = heldForHost || rateLimitedHere || opts?.onError !== undefined;
+      const waitsBehindHold = err instanceof QueueHeldError && holdTarget !== null;
+      if (waitsBehindHold) {
+        queueSeq += 1;
+        queueBehindHold({
+          queueId: `q_${queueSeq}`,
+          conversationId: holdTarget,
+          text,
+          stableId,
+          ...(opts?.command ? { command: opts.command } : {}),
+          ...(agentId ? { agentId } : {}),
+          ...(files && files.length > 0 ? { files } : {}),
+          ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+          ...(sentOnScreen ? {} : { offScreen: true }),
+        });
+      }
+      const callerHandlesError =
+        heldForHost || rateLimitedHere || waitsBehindHold || opts?.onError !== undefined;
       // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !rateLimitedHere && !opts?.external) opts?.onError?.(message);
+      if (!heldForHost && !rateLimitedHere && !waitsBehindHold && !opts?.external) {
+        opts?.onError?.(message);
+      }
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
       // it. Keyed by the session it was meant for, so it lands in the right
@@ -4874,6 +4898,38 @@ function holdSendForHost(
   });
 }
 
+/** Queue a refused message ahead of the conversation's others, behind those refused before it. */
+function insertRefused(message: QueuedMessage & { rateLimit: { order: number } }): void {
+  setActive((s) => {
+    const at = s.queuedMessages.findIndex(
+      (m) =>
+        m.conversationId === message.conversationId &&
+        (m.rateLimit === undefined || m.rateLimit.order > message.rateLimit.order),
+    );
+    const index = at === -1 ? s.queuedMessages.length : at;
+    return {
+      queuedMessages: [
+        ...s.queuedMessages.slice(0, index),
+        message,
+        ...s.queuedMessages.slice(index),
+      ],
+    };
+  });
+}
+
+/**
+ * Queue a send that found its conversation's queue held (a rate limit refused an
+ * earlier message while this one waited for its turn), right behind the held
+ * message, so it doesn't overtake it.
+ */
+function queueBehindHold(message: QueuedMessage): void {
+  rateLimitOrderSeq += 1;
+  insertRefused({
+    ...message,
+    rateLimit: { retries: 0, resendAt: null, order: rateLimitOrderSeq },
+  });
+}
+
 /**
  * Put a message the server rate limited (429) back at the head of its conversation's
  * queue, after any refused before it so they keep their order. While its retry budget
@@ -4888,7 +4944,7 @@ function requeueRateLimited(
 ): void {
   const next = rateLimitedRetryAt(err, prior);
   const order = prior?.order ?? (rateLimitOrderSeq += 1);
-  const requeued: QueuedMessage =
+  const requeued: QueuedMessage & { rateLimit: { order: number } } =
     next === null
       ? {
           ...message,
@@ -4900,21 +4956,7 @@ function requeueRateLimited(
           requiresRetry: undefined,
           rateLimit: { retries: next.retries, since: next.since, resendAt: next.at, order },
         };
-  setActive((s) => {
-    const at = s.queuedMessages.findIndex(
-      (m) =>
-        m.conversationId === message.conversationId &&
-        (m.rateLimit === undefined || m.rateLimit.order > order),
-    );
-    const index = at === -1 ? s.queuedMessages.length : at;
-    return {
-      queuedMessages: [
-        ...s.queuedMessages.slice(0, index),
-        requeued,
-        ...s.queuedMessages.slice(index),
-      ],
-    };
-  });
+  insertRefused(requeued);
   if (next === null) {
     const { message: notice, code } = describeSendFailure(err);
     setterFor(message.conversationId)((s) => ({

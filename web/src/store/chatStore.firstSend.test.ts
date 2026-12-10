@@ -1348,6 +1348,43 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(new Set(ids).size).toBe(1);
     });
 
+    it("keeps a send that was waiting its turn behind the refused one", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const random = vi.spyOn(Math, "random").mockReturnValue(0);
+      onTestFinished(() => random.mockRestore());
+      idleSession();
+      const posts = answerPosts([
+        rateLimited,
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+        () => mockResponse({ queued: true, item_id: "item_b" }),
+      ]);
+      const sentText = () =>
+        posts.map(
+          (post) => (post as { data: { content: { text: string }[] } }).data.content[0]!.text,
+        );
+
+      // B is sent while A is still out (steering), so it waits on A's turn in the send chain.
+      const first = useChatStore.getState().send("A", "agent_xyz");
+      const second = useChatStore.getState().send("B", "agent_xyz");
+      await Promise.all([first, second]);
+
+      expect(sentText()).toEqual(["A"]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["A", "B"]);
+
+      // A's wait ends; its resend goes first, and B only after it.
+      await vi.advanceTimersByTimeAsync(1_000);
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A"]));
+      // The turn A started ends; the queue's flush then sends B.
+      useChatStore.setState({ status: "idle", sessionStatus: "idle" });
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(sentText()).toEqual(["A", "A", "B"]));
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    });
+
     it("gives up at once when the limiter's wait outlasts the budget", async () => {
       idleSession();
       answerPosts([
