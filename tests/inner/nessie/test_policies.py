@@ -197,6 +197,8 @@ _DENY_GAP_COMMANDS = [
     "bash -c 'rm -rf /etc'",  # interpreter wrapper
     "bash -n +n -c 'rm -rf /etc'",  # +n turns no-execute back off
     "sh -o noexec +o noexec -c 'rm -rf /etc'",
+    "env -S 'rm -rf /etc'",  # env -S split string
+    "env -S 'bash -c \"rm -rf /etc\"'",
     "bash -in -c 'rm -rf /etc'",  # interactive bash ignores -n
     "bash -ni -c 'rm -rf /etc'",
     "bash -i -n -c 'rm -rf /etc'",
@@ -295,6 +297,7 @@ def test_blast_radius_recoverable_variants_ask_not_deny(command: str) -> None:
         "bash -n -c 'rm -rf /etc'",  # -n parses without executing
         "bash -n -c 'git push --force origin main'",
         "bash -nc 'rm -rf /etc'",
+        "env -S 'echo hi & rm -rf /etc'",  # env -S splits argv; `&` is a literal word
         "bash ./validate.sh -c 'rm -rf /etc'",  # -c after the script is a script argument
         "sh script.sh -c 'git push --force origin main'",
         "sh -o noexec -c 'rm -rf /etc'",

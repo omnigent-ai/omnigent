@@ -256,30 +256,51 @@ def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
             argv = shlex.split(segment)
         except ValueError:
             argv = segment.split()
-        resolved = real_invocation_tokens(argv)
-        while resolved and resolved[0] == "--":
-            # ``nohup -- rm ...``: ``--`` only ends the wrapper's options.
-            resolved = real_invocation_tokens(resolved[1:])
-        # A leading option means a wrapper's own flags were not modelled; keep
-        # the raw tokens so the sudo-aware prefix parsing below still applies.
-        if not resolved or is_unresolved_invocation(resolved):
-            resolved = argv
-        if not resolved:
-            continue
-        parsed = _interpreter_command_string(resolved)
-        if parsed is None:
-            # Not an interpreter: ``eval`` / ``env -S`` still use the shared parser.
-            inner = unwrap_shell_command(resolved)
-            if inner is not None:
-                statements.extend(_shell_statements(inner, _depth + 1))
-                continue
-        else:
-            body, syntax_only = parsed
-            if body is not None and not syntax_only:
-                statements.extend(_shell_statements(body, _depth + 1))
-                continue
-        statements.append([resolved[0].rsplit("/", 1)[-1], *resolved[1:]])
+        statements.extend(_argv_statements(argv, _depth))
     return statements
+
+
+def _argv_statements(argv: list[str], depth: int) -> list[list[str]]:
+    """
+    Classify one already-tokenized invocation, unwrapping what it really runs.
+
+    Shell interpreters (``bash -c BODY``) and ``eval`` run source text, so the
+    body is re-segmented. ``env -S STRING`` only splits STRING into argv, so
+    ``&`` / ``;`` in it are literal words and it stays one invocation.
+
+    :param argv: Tokens of one statement, e.g. ``["env", "-S", "rm -rf /etc"]``.
+    :param depth: Recursion depth of the enclosing :func:`_shell_statements`.
+    :returns: Token lists to classify, e.g. ``[["rm", "-rf", "/etc"]]``.
+    """
+    resolved = real_invocation_tokens(argv)
+    while resolved and resolved[0] == "--":
+        # ``nohup -- rm ...``: ``--`` only ends the wrapper's options.
+        resolved = real_invocation_tokens(resolved[1:])
+    # A leading option means a wrapper's own flags were not modelled; keep
+    # the raw tokens so the sudo-aware prefix parsing below still applies.
+    if not resolved or is_unresolved_invocation(resolved):
+        resolved = argv
+    if not resolved:
+        return []
+    parsed = _interpreter_command_string(resolved)
+    if parsed is None:
+        # Not an interpreter: ``eval`` / ``env -S`` still use the shared parser.
+        inner = unwrap_shell_command(resolved)
+        if inner is not None:
+            if resolved[0].rsplit("/", 1)[-1] == "env":
+                if depth > MAX_SHELL_NESTING:
+                    return [[resolved[0].rsplit("/", 1)[-1], *resolved[1:]]]
+                try:
+                    split_argv = shlex.split(inner)
+                except ValueError:
+                    split_argv = inner.split()
+                return _argv_statements(split_argv, depth + 1)
+            return _shell_statements(inner, depth + 1)
+    else:
+        body, syntax_only = parsed
+        if body is not None and not syntax_only:
+            return _shell_statements(body, depth + 1)
+    return [[resolved[0].rsplit("/", 1)[-1], *resolved[1:]]]
 
 
 def _rm_target_is_catastrophic(target: str) -> bool:
