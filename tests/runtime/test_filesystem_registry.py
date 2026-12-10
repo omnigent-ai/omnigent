@@ -1019,6 +1019,108 @@ def test_multi_repo_changes_expand_a_new_directory_inside_a_repository(tmp_path:
     assert commands == ["status", "ls-files", "diff"]
 
 
+def _new_directories_repo(repo: Path) -> None:
+    """Give *repo* brand-new directories that exercise ignore rules and unusual names.
+
+    Ignore rules come from all three standard sources: a ``.gitignore`` inside a
+    new directory, ``.git/info/exclude`` and the repository's ``core.excludesFile``.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, env=env)
+    tracked = (
+        "sub/tracked.md",
+        "sub/node_modules/tracked.js",
+        "node_modules/tracked.js",
+        "glob*x/t.md",
+    )
+    for name in tracked:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("a\n")
+    subprocess.run(["git", "add", "-f", "."], cwd=repo, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=env
+    )
+    (repo / ".git" / "info" / "exclude").write_text("*.tmp\n")
+    (repo / "user-ignore").write_text("*.bak\nuser-ignore\n")
+    subprocess.run(
+        ["git", "config", "core.excludesFile", str(repo / "user-ignore")],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    (repo / "sub" / "node_modules" / "tracked.js").write_text("b\n")
+    (repo / "node_modules" / "tracked.js").write_text("b\n")
+    (repo / "sub" / "node_modules" / "added.js").write_text("line\n")
+    files = [
+        "fresh/.gitignore",
+        "fresh/keep.md",
+        "fresh/drop.log",
+        "fresh/build/out.md",
+        "fresh/x.tmp",
+        "fresh/y.bak",
+        "fresh/caf\u00e9.md",
+        "fresh/tab\there.md",
+        'fresh/q"uote.md',
+        "fresh/arrow -> name.md",
+        "fresh/back\\slash.md",
+        "-dash/f.md",
+        "glob[*]?/g.md",
+        "glob*x/new.md",
+        "onlyignored/z.tmp",
+        "sub/new/inner/f.md",
+    ]
+    for name in files:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("line\n")
+    (repo / "fresh" / ".gitignore").write_text("*.log\nbuild/\n")
+
+
+@pytest.mark.parametrize("workspace", ["", "sub"], ids=["repository-root", "tracked-subdir"])
+def test_git_changes_keep_ignore_rules_and_unusual_names_in_new_directories(
+    tmp_path: Path, workspace: str
+) -> None:
+    """Files in brand-new directories are listed as git status ``-uall`` lists them.
+
+    Ignore rules from every standard source still hide files, unusual names
+    round-trip without matching a sibling directory as a glob, and a root skip
+    directory of the workspace stays out of the listing even for tracked files
+    changed inside it.
+    """
+    _new_directories_repo(tmp_path)
+    watch = tmp_path / workspace if workspace else tmp_path
+
+    changes = GitFilesystemRegistry(watch, tmp_path).list_changed_files("any-conv", limit=100)
+
+    expected = {
+        "fresh/.gitignore": ("created", None, 2),
+        "fresh/keep.md": ("created", None, 1),
+        "fresh/caf\u00e9.md": ("created", None, 1),
+        "fresh/tab\there.md": ("created", None, 1),
+        'fresh/q"uote.md': ("created", None, 1),
+        "fresh/arrow -> name.md": ("created", None, 1),
+        "fresh/back\\slash.md": ("created", None, 1),
+        "-dash/f.md": ("created", None, 1),
+        "glob[*]?/g.md": ("created", None, 1),
+        "glob*x/new.md": ("created", None, 1),
+        "sub/new/inner/f.md": ("created", None, 1),
+        "sub/node_modules/added.js": ("created", None, 1),
+        "sub/node_modules/tracked.js": ("modified", 1, None),
+    }
+    if workspace:
+        prefix = f"{workspace}/"
+        expected = {
+            p[len(prefix) :]: v
+            for p, v in expected.items()
+            if p.startswith(prefix) and not p.startswith(f"{prefix}node_modules/")
+        }
+    listed = {
+        r["path"]: (r["status"], r["lines_added"], r.get("untracked_lines")) for r in changes
+    }
+    assert listed == expected
+    assert len(changes) == len(listed), "a path was listed twice"
+
+
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────
 
 
