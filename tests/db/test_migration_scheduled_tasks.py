@@ -41,6 +41,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import (
     _build_alembic_config,
+    _get_current_db_revision,
     clear_engine_cache,
     get_or_create_engine,
 )
@@ -1838,3 +1839,28 @@ def test_policies_migration_keeps_existing_tasks_and_round_trips(
     _migrate_on_one_connection(engine, _POLICIES_REVISION)
     with engine.begin() as conn:
         assert conn.execute(sa.select(tasks.c.policies)).scalars().all() == [None, None]
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_POLICIES_PREVIOUS], indirect=True)
+@pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
+def test_policies_migration_retries_a_change_whose_version_stamp_was_lost(
+    dispatch_migration_engine: Engine, direction: str
+) -> None:
+    engine = dispatch_migration_engine
+    upgrading = direction == "upgrade"
+    start, target = (
+        (_POLICIES_PREVIOUS, _POLICIES_REVISION)
+        if upgrading
+        else (_POLICIES_REVISION, _POLICIES_PREVIOUS)
+    )
+    _migrate_on_one_connection(engine, start)
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+    # The schema change committed, and its version stamp did not.
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE alembic_version SET version_num = :start"), {"start": start})
+
+    _migrate_on_one_connection(engine, target, downgrade=not upgrading)
+
+    assert _get_current_db_revision(engine) == target
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert ("policies" in columns) is upgrading

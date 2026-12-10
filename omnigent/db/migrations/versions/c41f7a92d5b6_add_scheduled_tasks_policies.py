@@ -14,13 +14,14 @@ SQLite and Cloudflare D1 enforce no length, so there the column also gets a
 CHECK on its size. With it, the table's declared row size on MySQL stays under
 the 65,535-byte limit.
 
-Additive, with no default and no backfill. Deploy it before the application
-change that reads and writes the column; until then nothing uses it. Servers
-already running keep working; an older server that starts after the migration
-refuses the database revision it doesn't know. For rollback, stop every server
-that has this migration, downgrade to ``6f11a0d98172`` with one of their
-builds, then start the older release. The downgrade drops the column and every
-task's saved policies with it.
+Additive, with no default and no backfill. Each direction inspects the column,
+so a schema change that committed without its version stamp can be retried.
+Deploy it before the application change that reads and writes the column; until
+then nothing uses it. Servers already running keep working; an older server
+that starts after the migration refuses the database revision it doesn't know.
+For rollback, stop every server that has this migration, downgrade to
+``6f11a0d98172`` with one of their builds, then start the older release. The
+downgrade drops the column and every task's saved policies with it.
 """
 
 from __future__ import annotations
@@ -36,31 +37,51 @@ depends_on: tuple[str, ...] | None = None
 
 # Dialects that store a value of any size in any column.
 _SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
+_TABLE = "scheduled_tasks"
+_COLUMN = "policies"
 _MAX_STORED_BYTES = 8_191
 _SIZE_CHECK = "ck_scheduled_tasks_policies_bytes"
 
 
+def _has_column() -> bool:
+    return any(
+        column["name"] == _COLUMN for column in sa.inspect(op.get_bind()).get_columns(_TABLE)
+    )
+
+
 def upgrade() -> None:
     """Add policies to scheduled_tasks, leaving every existing task without any."""
-    with op.batch_alter_table("scheduled_tasks") as batch:
-        batch.add_column(
+    if _has_column():
+        return
+    if op.get_bind().dialect.name in _SQLITE_FAMILY:
+        # Appended in place, with its CHECK, so the table is not rebuilt.
+        op.execute(
+            f"ALTER TABLE {_TABLE} ADD COLUMN {_COLUMN} BLOB CONSTRAINT {_SIZE_CHECK} "
+            f"CHECK ({_COLUMN} IS NULL OR length(CAST({_COLUMN} AS BLOB)) <= {_MAX_STORED_BYTES})"
+        )
+    else:
+        op.add_column(
+            _TABLE,
             sa.Column(
-                "policies",
+                _COLUMN,
                 sa.LargeBinary().with_variant(VARBINARY(_MAX_STORED_BYTES), "mysql"),
                 nullable=True,
-            )
+            ),
         )
-        if op.get_bind().dialect.name in _SQLITE_FAMILY:
-            batch.create_check_constraint(
-                _SIZE_CHECK,
-                f"policies IS NULL OR length(CAST(policies AS BLOB)) <= {_MAX_STORED_BYTES}",
-            )
 
 
 def downgrade() -> None:
     """Remove policies from scheduled_tasks."""
-    with op.batch_alter_table("scheduled_tasks") as batch:
-        if op.get_bind().dialect.name in _SQLITE_FAMILY:
+    if not _has_column():
+        return
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite" and not getattr(
+        bind.connection.driver_connection, "in_transaction", False
+    ):
+        # Keep the batch table rebuild and the version stamp in one transaction.
+        bind.exec_driver_sql("BEGIN")
+    with op.batch_alter_table(_TABLE) as batch:
+        if bind.dialect.name in _SQLITE_FAMILY:
             # The rebuilt table would otherwise keep the CHECK on the dropped column.
             batch.drop_constraint(_SIZE_CHECK, type_="check")
-        batch.drop_column("policies")
+        batch.drop_column(_COLUMN)
