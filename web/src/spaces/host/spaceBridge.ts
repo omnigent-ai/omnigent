@@ -938,7 +938,6 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   // A call's deadline. A session or ticket call's deadline does not run while the viewer decides
   // whether the space may see their sessions or tickets: the call waits for that decision.
   function startDeadline(message: SpaceRequestMessage, controller: AbortController): CallDeadline {
-    // Ticket calls wait for the viewer's decision too, as session calls do.
     const consentCall =
       (SPACE_SESSION_METHODS as readonly string[]).includes(message.method) ||
       isSpaceTicketMethod(message.method);

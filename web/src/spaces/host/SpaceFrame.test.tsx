@@ -405,13 +405,13 @@ describe("SpaceFrame", () => {
     expect(JSON.stringify(init)).not.toContain("viewer@example.com");
   });
 
-  it("tells space code which Factory project it is the Home of, only when bound", () => {
-    const initFor = (ticketsProject?: { id: string; name: string }) => {
+  it("tells space code only that tickets can be read here, never which project", () => {
+    const initFor = (capabilities: string[], ticketsProject?: { id: string; name: string }) => {
       const view = render(
         <MemoryRouter>
           <SpaceFrame
             app={APP}
-            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+            content={{ ...CONTENT, capabilities }}
             onRevisionChanged={() => {}}
             ticketsProject={ticketsProject}
           />
@@ -427,13 +427,21 @@ describe("SpaceFrame", () => {
       view.unmount();
       return init;
     };
+    const project = { id: "project-1", name: "Payments" };
+    // Any frame code can read the raw init message, so the project must not be in it at all.
+    const namesProject = (init: unknown) => /project-1|Payments/.test(JSON.stringify(init));
 
-    const bound = initFor({ id: "project-1", name: "Payments" });
-    expect(bound.context.capabilities).toEqual(["data.read", "tickets.read"]);
-    expect(bound.context.ticketProject).toEqual({ id: "project-1", name: "Payments" });
+    const bound = initFor(["data.read", "tickets.read"], project);
+    expect(bound.context.ticketsAvailable).toBe(true);
+    expect(namesProject(bound)).toBe(false);
 
-    const standalone = initFor(undefined);
-    expect(standalone.context).not.toHaveProperty("ticketProject");
+    // Without the capability the frame is not even told a project is there.
+    const withoutCapability = initFor(["data.read"], project);
+    expect(withoutCapability.context).not.toHaveProperty("ticketsAvailable");
+    expect(namesProject(withoutCapability)).toBe(false);
+
+    const standalone = initFor(["data.read", "tickets.read"], undefined);
+    expect(standalone.context).not.toHaveProperty("ticketsAvailable");
   });
 
   it("reads tickets as the viewer known when the page asks, not when it connected", async () => {
@@ -1979,7 +1987,7 @@ describe("ticket read consent", () => {
     info?: ServerInfo | "loading";
     active?: boolean;
   } = {}) {
-    const view = render(
+    const frameWith = (homeShown: boolean) => (
       <CapabilitiesProvider info={info}>
         <MemoryRouter>
           <SpaceFrame
@@ -1988,11 +1996,13 @@ describe("ticket read consent", () => {
             onRevisionChanged={() => {}}
             ticketsProject={HOME_PROJECT}
             ticketsViewerId="viewer@example.com"
-            ticketsActive={active}
+            ticketsActive={homeShown}
           />
         </MemoryRouter>
-      </CapabilitiesProvider>,
+      </CapabilitiesProvider>
     );
+    const view = render(frameWith(active));
+    const showHome = (homeShown: boolean) => view.rerender(frameWith(homeShown));
     const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
     const frameWindow = frame.contentWindow as Window;
     vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
@@ -2021,7 +2031,7 @@ describe("ticket read consent", () => {
             message as { kind: string; id: string; ok?: boolean; error?: { code: string } },
         )
         .find((message) => message.kind === "response" && message.id === id);
-    return { list, responseFor };
+    return { list, responseFor, showHome };
   }
 
   it("asks before the first ticket read even when the viewer manages the space, and Allow lasts for the page load", async () => {
@@ -2110,6 +2120,20 @@ describe("ticket read consent", () => {
     );
     expect(ticketRead).not.toHaveBeenCalled();
     expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("reads nothing when the viewer leaves Home while the prompt is open, then allows", async () => {
+    const { list, responseFor, showHome } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    showHome(false);
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
   });
 });
 

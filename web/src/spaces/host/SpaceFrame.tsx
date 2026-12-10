@@ -1027,10 +1027,14 @@ export function SpaceFrame({
         },
         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
         ...(preview ? { preview: true } : {}),
-        // A preview has no project; its ticket calls are refused like any unbound space.
-        ...(latest.ticketsProject && !preview ? { ticketProject: latest.ticketsProject } : {}),
       };
+      // A preview has no project; its ticket calls are refused like any unbound space.
       const ticketsBoundTo = preview ? undefined : latest.ticketsProject;
+      // The frame learns only that tickets can be read here, and only with the capability: the
+      // project's id and name stay in the host, since any frame code can read this context.
+      if (ticketsBoundTo && context.capabilities.includes("tickets.read")) {
+        context.ticketsAvailable = true;
+      }
       // A preview's data is in memory and a different one each time, so it is never kept.
       const watchCache = preview
         ? undefined
@@ -1089,6 +1093,14 @@ export function SpaceFrame({
                     "The viewer did not allow this space to read this project's tickets.",
                   );
                 }
+                // The viewer may have left Home, or the call ended, while the prompt was open.
+                if (!latestRef.current.ticketsActive) {
+                  throw new BridgeError(
+                    "UNAVAILABLE",
+                    "Open the project's Home tab to read its tickets.",
+                  );
+                }
+                signal.throwIfAborted();
                 return ticketReader.read(
                   // Read when asked: the viewer's identity can resolve after the frame connects.
                   { projectId: ticketsBoundTo.id, viewerId: latestRef.current.ticketsViewerId },

@@ -1633,7 +1633,7 @@ describe("ticket reads", () => {
   const BOUND_CONTEXT = {
     ...CONTEXT,
     capabilities: ["data.read" as const, "tickets.read" as const],
-    ticketProject: { id: "project-1", name: "Payments" },
+    ticketsAvailable: true,
   };
   const summary = { stages: [{ id: "open", name: "Open", outcome: null, count: 3, more: false }] };
   const page = {
@@ -1707,7 +1707,7 @@ describe("ticket reads", () => {
   it("answers UNSUPPORTED without reaching the RPC route when no project is bound", async () => {
     const callRpc = vi.fn<CallRpc>();
     const { port } = start({
-      context: { ...BOUND_CONTEXT, ticketProject: undefined },
+      context: { ...BOUND_CONTEXT, ticketsAvailable: undefined },
       tickets: undefined,
       callRpc,
     });
@@ -1726,7 +1726,7 @@ describe("ticket reads", () => {
   it("answers UNSUPPORTED without the tickets.read capability", async () => {
     const read = vi.fn<NonNullable<StartSpaceBridgeOptions["tickets"]>["read"]>(async () => page);
     const { port } = start({
-      context: { ...CONTEXT, ticketProject: { id: "project-1", name: "Payments" } },
+      context: { ...CONTEXT, ticketsAvailable: true },
       tickets: { read },
     });
 

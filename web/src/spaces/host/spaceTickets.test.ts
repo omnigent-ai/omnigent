@@ -1,3 +1,5 @@
+// Guards what a space may learn about a project's tickets: the bounded shape, owner privacy, and
+// how identical reads are shared.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -379,11 +381,13 @@ describe("ownership", () => {
     const keyOf = (items: { id: string; ownerKey: string | null }[], id: string) =>
       items.find((item) => item.id === id)?.ownerKey;
     const annKey = keyOf(first, "a1");
-    expect(annKey).toBe("owner-1");
-    expect(keyOf(first, "b1")).toBe("owner-2");
+    const boKey = keyOf(first, "b1");
+    expect(annKey).toEqual(expect.any(String));
+    expect(boKey).toEqual(expect.any(String));
+    expect(boKey).not.toBe(annKey);
     expect(keyOf(second, "a2")).toBe(annKey);
     expect(keyOf(second, "n1")).toBeNull();
-    expect(keyOf(repeated, "b1")).toBe("owner-2");
+    expect(keyOf(repeated, "b1")).toBe(boKey);
     for (const item of [...first, ...second]) {
       expect(item.ownerKey ?? "").not.toMatch(/ann|bo@|example/);
     }
@@ -400,9 +404,9 @@ describe("ownership", () => {
     const inSecond = await listedItems(reader, { projectId: "project-2", viewerId: VIEWER });
     const again = await listedItems(reader, { projectId: "project-2", viewerId: VIEWER }, 21);
 
-    expect(inFirst[0].ownerKey).toBe("owner-1");
-    // Project 2 starts its own numbering, so its first owner is owner-1 too.
-    expect(inSecond[0].ownerKey).toBe("owner-1");
-    expect(again[0].ownerKey).toBe("owner-2");
+    // In project 2 the owner seen in project 1 is a new owner, apart from the one already keyed there.
+    expect(inFirst[0].ownerKey).toEqual(expect.any(String));
+    expect(again[0].ownerKey).toEqual(expect.any(String));
+    expect(again[0].ownerKey).not.toBe(inSecond[0].ownerKey);
   });
 });

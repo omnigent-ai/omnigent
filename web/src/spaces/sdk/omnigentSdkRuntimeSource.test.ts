@@ -1895,6 +1895,41 @@ describe("omnigent SDK pending input", () => {
       expect(outcome).toBe("DEADLINE_EXCEEDED");
     });
 
+    it.each(["summary", "list"] as const)(
+      "holds a tickets.%s call's deadline, started before or during the decision",
+      async (method) => {
+        const runtime = loadRuntime();
+        const { hostPort, client } = await connected(runtime, {
+          ...CONTEXT,
+          capabilities: ["tickets.read"],
+          ticketsAvailable: true,
+        });
+        const outcomes = { before: "pending", during: "pending" };
+        const start = (key: "before" | "during") =>
+          client.tickets[method]({ timeoutMs: 1_000 } as never, { timeoutMs: 1_000 }).then(
+            () => {
+              outcomes[key] = "read";
+            },
+            (error: { code: string }) => {
+              outcomes[key] = error.code;
+            },
+          );
+
+        start("before");
+        await vi.advanceTimersByTimeAsync(0);
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+        await vi.advanceTimersByTimeAsync(0);
+        start("during");
+        // Well past the ordinary deadline, both still wait for the viewer.
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(outcomes).toEqual({ before: "pending", during: "pending" });
+
+        hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(outcomes).toEqual({ before: "DEADLINE_EXCEEDED", during: "DEADLINE_EXCEEDED" });
+      },
+    );
+
     it("does not hold a data call's deadline", async () => {
       const runtime = loadRuntime();
       const { hostPort, client } = await connected(runtime);
@@ -3238,7 +3273,7 @@ describe("omnigent SDK tickets", () => {
   const BOUND_CONTEXT: SpaceInitContext = {
     ...CONTEXT,
     capabilities: ["tickets.read"],
-    ticketProject: { id: "project-1", name: "Payments" },
+    ticketsAvailable: true,
   };
   const page = {
     items: [

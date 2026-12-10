@@ -461,7 +461,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return new Promise(function (resolve, reject) {
       var timer = null;
       var onAbort = null;
-      var sessionCall = method.indexOf('sessions.v1.') === 0;
+      var sessionCall = method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
       var entry = {
         method: method,
         sessionCall: sessionCall,
@@ -500,7 +500,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
         }, deadlineMs);
       }
-      // A session call waits for the viewer's decision with no deadline, as the host's own does.
+      // A session or ticket call waits for the viewer's decision with no deadline, as the host's does.
       if (!(sessionCall && consentHeld)) arm();
       if (options.signal) {
         onAbort = function () {
@@ -1720,7 +1720,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       data: Object.freeze({ collection: makeCollection }),
       tickets: Object.freeze({
         // Only a Home space of a Factory project has a project to read; it is bound by the host.
-        canRead: hasCapability('tickets.read') && Boolean(context.ticketProject),
+        canRead: hasCapability('tickets.read') && context.ticketsAvailable === true,
         summary: function (options) {
           return call('tickets.v1.summary', {}, options);
         },

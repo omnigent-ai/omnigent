@@ -287,8 +287,11 @@ export interface SpaceInitContext {
   cachedReads?: SpaceCachedRead[];
   /** The app's look when the frame connects; a change follows as a `ui.theme` event. Older hosts omit it. */
   theme?: SpaceTheme;
-  /** The Factory project whose Home tab shows this space; ticket calls read it. Absent when unbound. */
-  ticketProject?: { id: string; name: string };
+  /**
+   * True when ticket calls can be answered here: the space is a Factory project's Home and holds
+   * `tickets.read`. The project itself is never named to the frame.
+   */
+  ticketsAvailable?: boolean;
 }
 
 /** The app's look as a frame applies it: its scheme and the values of the design tokens (`--omni-*`). */
