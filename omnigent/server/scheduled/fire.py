@@ -147,6 +147,7 @@ from omnigent.server.scheduled.run_sharing import (
     sync_continued_session,
 )
 from omnigent.server.scheduled.schedule import (
+    RATE_LIMITED_STARTUP_ERROR_CODE,
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
@@ -1248,7 +1249,7 @@ async def _run_fire_for_task(
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
         await dispatch(conv, effective)
-    except Exception:
+    except Exception as exc:
         # The session + grant are already persisted and owner-visible, so a
         # launch/dispatch failure still records a run — just a failed one.
         _logger.exception(
@@ -1256,12 +1257,7 @@ async def _run_fire_for_task(
             task.id,
             conv.id,
         )
-        await recorder.finish(
-            "failed",
-            conversation_id=conv.id,
-            error="runner launch/dispatch failed",
-            error_code="launch_failed",
-        )
+        await recorder.finish("failed", conversation_id=conv.id, **_launch_failure(exc))
         return
 
     if hand_off:
@@ -1588,12 +1584,7 @@ async def _continue_session(
         )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        await recorder.finish(
-            "failed",
-            conversation_id=session_id,
-            error="runner launch/dispatch failed",
-            error_code="launch_failed",
-        )
+        await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
         return
     else:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=True)
@@ -3127,6 +3118,59 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
+class RunnerConnectRateLimited(RuntimeError):
+    """A launched runner that its host still reports alive never connected, as under a limit."""
+
+
+_RATE_LIMITED_START_ERROR = (
+    "the runner started but couldn't connect to the server (likely rate limited); "
+    "the run starts again once it can"
+)
+
+
+def _deferred_starts_enabled(deps: FireDeps) -> bool:
+    """Whether the database scheduler defers a startup a rate limit kept from connecting."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return (
+        bool(getattr(deps.app_state, "scheduled_task_dispatch_enabled", False))
+        and flags is not None
+        and flags.enabled(Feature.AUTOMATION_DEFERRED_STARTS)
+    )
+
+
+async def _raise_if_runner_alive(deps: FireDeps, host_conn: Any, runner_id: str | None) -> None:
+    """Raise :class:`RunnerConnectRateLimited` when *runner_id* still runs on its host.
+
+    Off with ``automation_deferred_starts``: the launch fails as before, and the host
+    isn't asked.
+    """
+    from omnigent.server.routes.sessions import _query_host_runner_status
+
+    # A deployment's gate may read a remote flag service, so it's read off the event loop.
+    if not await asyncio.to_thread(_deferred_starts_enabled, deps):
+        return
+    if host_conn is None or runner_id is None or deps.host_registry is None:
+        return
+    if await _query_host_runner_status(host_conn, deps.host_registry, runner_id) == "alive":
+        raise RunnerConnectRateLimited(f"runner {runner_id} is running but couldn't connect")
+
+
+async def _stop_unused_runner(
+    deps: FireDeps, session_id: str, host_id: str, runner_id: str
+) -> None:
+    """Stop the runner a run launched for its own new session that never got the prompt."""
+    from omnigent.server.routes.sessions import _stop_session_host_runner
+
+    await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
+
+
+def _launch_failure(exc: Exception) -> dict[str, str]:
+    """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
+    if isinstance(exc, RunnerConnectRateLimited):
+        return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
+    return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
+
+
 def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
     """Build the real connected-host launch+dispatch seam.
 
@@ -3180,6 +3224,13 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                 timeout_s=_RUNNER_CONNECT_TIMEOUT_S,
             )
             if runner_client is None:
+                try:
+                    await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
+                except RunnerConnectRateLimited:
+                    # A deferred try launches its own runner, so stop this one, which never
+                    # got the prompt, rather than leave it redialing through the limit.
+                    await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
+                    raise
                 raise RuntimeError("runner did not connect before timeout")
 
             # Re-read the row: the launch wrote runner_id, and the session-init
@@ -3272,6 +3323,12 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 unattended=True,
             )
             if runner_client is None:
+                host_conn = (
+                    deps.host_registry.get(conv.host_id)
+                    if deps.host_registry is not None and conv.host_id is not None
+                    else None
+                )
+                await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
         await _send_prompt(deps, conv, runner_client, task)
 
