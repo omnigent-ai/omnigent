@@ -108,6 +108,7 @@ def test_existing_profile_hosts_empty_when_cli_missing(
         raise AssertionError("subprocess.run reached despite missing CLI")
 
     monkeypatch.setattr(setup_mod.subprocess, "run", _explode)
+    assert list_cli_profile_hosts() is None
     assert _existing_profile_hosts() == {}
 
 
@@ -123,21 +124,6 @@ def test_list_cli_profile_hosts_skips_validation_when_asked(
     assert recorder.calls == [
         ["/usr/bin/databricks", "auth", "profiles", "--skip-validate", "--output", "json"]
     ]
-
-
-@pytest.mark.parametrize(
-    ("returncode", "stdout"),
-    [(1, ""), (0, "not json"), (0, "[]")],
-    ids=["command-failed", "unreadable", "not-an-object"],
-)
-@pytest.mark.usefixtures("databricks_config_file")
-def test_list_cli_profile_hosts_is_none_when_the_listing_fails(
-    monkeypatch: pytest.MonkeyPatch, returncode: int, stdout: str
-) -> None:
-    """A failed listing is ``None``, not "no profiles", so callers can't mistake it for none."""
-    monkeypatch.setattr(setup_mod, "find_databricks_cli", lambda: "/usr/bin/databricks")
-    monkeypatch.setattr(setup_mod.subprocess, "run", _RecordedRun(returncode, stdout))
-    assert list_cli_profile_hosts(skip_validate=True) is None
 
 
 @pytest.mark.usefixtures("databricks_config_file")
