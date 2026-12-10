@@ -727,6 +727,17 @@ describe("person mention pills", () => {
     ).toBeNull();
   });
 
+  it("leaves unknown dotted identifiers plain beside a trusted short form", () => {
+    renderMarkdown("Ask @Ann. Then @ann.other and @ann.éclair.", [], FILE_VIEWER, "loading", {
+      personMentions: [{ form: "ann", label: "Ann" }],
+    });
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent("Then @ann.other and @ann.éclair.");
+  });
+
   it("uses trusted Unicode forms without requiring native randomUUID", () => {
     vi.stubGlobal("crypto", {
       getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),

@@ -159,7 +159,7 @@ def person_mention_resolver(
     role_forms = {role.casefold(): role for role in roles}
     aliases = _presentation_aliases(people, set(role_forms))
     role_matcher = _MentionMatcher(role_forms)
-    person_matcher = _MentionMatcher(aliases)
+    person_matcher = _MentionMatcher(aliases, reject_dotted_suffix=True)
     disclosed = None if visible is None else set(visible)
 
     def resolve(text: str) -> list[dict[str, str]]:
@@ -217,13 +217,14 @@ def _mention_spans(text: str, forms: Mapping[str, str]) -> list[tuple[int, int, 
 class _MentionMatcher:
     """One compiled matcher for a canonical set of case-insensitive mention forms."""
 
-    def __init__(self, forms: Mapping[str, str]) -> None:
+    def __init__(self, forms: Mapping[str, str], *, reject_dotted_suffix: bool = False) -> None:
         ordered = sorted(forms.items(), key=lambda item: (-len(item[0]), item[0]))
         alternatives = [re.escape(form) for form, _ in ordered]
         self._forms = dict(forms)
+        trailing_boundary = r"(?![\w]|\.[\w])" if reject_dotted_suffix else r"(?![\w])"
         self._pattern = (
             re.compile(
-                rf"(?=(?<![\w@])@(?P<form>{'|'.join(alternatives)})(?![\w]))",
+                rf"(?=(?<![\w@])@(?P<form>{'|'.join(alternatives)}){trailing_boundary})",
                 re.IGNORECASE,
             )
             if alternatives

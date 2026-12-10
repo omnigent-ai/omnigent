@@ -1304,7 +1304,7 @@ function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: strin
   const pattern = new RegExp(
     `(?<![\\p{L}\\p{N}_@])@(${orderedForms
       .map(({ form }) => escapeRegExp(form))
-      .join("|")})(?![\\p{L}\\p{N}_])`,
+      .join("|")})(?![\\p{L}\\p{N}_]|\\.[\\p{L}\\p{N}_])`,
     "giu",
   );
   const mentionNodes = (value: string): MarkdownTextNode[] => {

@@ -27,6 +27,19 @@ def test_resolved_person_mentions_keep_ambiguous_roles_unknown_and_code_plain() 
         {"form": "ann.lee@example.test", "label": "Ann Lee"},
         {"form": "jane", "label": "Jane"},
     ]
+    assert resolved_person_mentions("Ask @Ann.", ("ann.lee@example.test",)) == [
+        {"form": "ann", "label": "Ann"}
+    ]
+    assert (
+        resolved_person_mentions("Then @ann.other and @ann.éclair.", ("ann.lee@example.test",))
+        == []
+    )
+    assert (
+        resolved_person_mentions(
+            "Ping @reviewer.bot", ("reviewer.bot@example.test",), roles=("Reviewer",)
+        )
+        == []
+    )
 
 
 def test_resolved_person_mentions_use_full_universe_but_disclose_only_visible_people() -> None:
