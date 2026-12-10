@@ -82,7 +82,7 @@ from starlette.datastructures import Headers
 
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
-from omnigent.debug_logging import set_current_session_id
+from omnigent.debug_logging import debug_event, set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
@@ -93,6 +93,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -183,14 +184,16 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_SEEN_LABEL,
     TRIGGER_CHECK_SINCE_LABEL,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
+    PlannedCall,
     decide_check,
-    format_check_time,
     format_seen,
+    format_since,
     parse_trigger_config,
     query_since,
     seen_keys,
     trigger_check_adapter,
     trigger_check_wanted,
+    trigger_config_fingerprint,
 )
 from omnigent.server.scheduled.workflow_automations import task_workflow_id
 from omnigent.server.schemas import SessionEventInput
@@ -809,25 +812,55 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
     return busy_until
 
 
-def build_trigger_check(deps: FireDeps) -> TriggerCheck:
+def _always_enabled() -> bool:
+    return True
+
+
+def build_trigger_check(
+    deps: FireDeps, enabled: Callable[[], bool] = _always_enabled
+) -> TriggerCheck:
     """Build the check that tells the scheduler a trigger's poll can be skipped.
 
-    Any failure, timeout or unknown answer means "not unchanged", so the poll is sent as
-    it would be without the check.
+    ``enabled`` is re-read during each check, so turning the feature off stops it before
+    its next runner call or label write. Any failure, timeout or unknown answer means "not
+    unchanged", so the poll is sent as it would be without the check.
     """
 
     async def trigger_check(task: ScheduledTask, now: int) -> bool:
         try:
             return await asyncio.wait_for(
-                _run_trigger_check(deps, task, now), TRIGGER_CHECK_TIMEOUT_SECONDS
+                _run_trigger_check(deps, task, now, enabled), TRIGGER_CHECK_TIMEOUT_SECONDS
             )
+        except TimeoutError:
+            return _inconclusive(task, "timeout")
         except Exception:  # noqa: BLE001
-            _logger.warning(
-                "Trigger check for task %s did not answer; sending its prompt", task.id
-            )
-            return False
+            return _inconclusive(task, "error")
 
     return trigger_check
+
+
+# The conversation labels a check reads, in one projected read with the routing keys.
+_TRIGGER_CHECK_LABEL_KEYS = (
+    *ROUTING_LABEL_KEYS,
+    TRIGGER_CHECK_SINCE_LABEL,
+    TRIGGER_CHECK_SEEN_LABEL,
+)
+
+
+def _inconclusive(task: ScheduledTask, reason: str) -> bool:
+    """Log why a check gave no definite answer, so its poll is sent. Always returns False."""
+    _logger.info(
+        "Trigger check for task %s was inconclusive (%s); sending its prompt",
+        task.id,
+        reason,
+        extra=debug_event(
+            "scheduled_trigger_check_inconclusive",
+            task_id=task.id,
+            task_workspace_id=task.workspace_id,
+            reason=reason,
+        ),
+    )
+    return False
 
 
 def _runner_result(response: Any) -> dict[str, Any] | None:
@@ -843,62 +876,28 @@ def _runner_result(response: Any) -> dict[str, Any] | None:
     return result
 
 
-async def _run_trigger_check(deps: FireDeps, task: ScheduledTask, now: int) -> bool:
-    """Whether a trigger automation's source has nothing new since its last check.
+# The two runner calls of a check go straight to the runner's MCP route, which bypasses the
+# server's tool policy. These helpers are the only place to route checks through policy.
 
-    Returns ``True`` only for a definite "nothing new", and only then stores the check
-    time. A "new" answer stores nothing: the window keeps starting at the last sent poll
-    until a poll really goes out, so an item is not lost when that poll is skipped or fails.
-    The runner is read without waking it; with no live runner the poll is sent as usual.
-    """
-    from omnigent.server.routes.sessions import _get_runner_client
 
-    if not trigger_check_wanted(task, now):
-        return False
-    config = parse_trigger_config(task.prompt)
-    adapter = trigger_check_adapter(config.get("source")) if config is not None else None
-    if config is None or adapter is None or task.session_id is None:
-        return False
-    conversation = await asyncio.to_thread(
-        deps.conversation_store.get_conversation, task.session_id
-    )
-    if conversation is None:
-        return False
-    if task.execution_target == "managed_sandbox" and conversation.host_id != (
-        continued_task_sandbox_host_id(task)
-    ):
-        return False
-    labels = await asyncio.to_thread(
-        deps.conversation_store.get_labels,
-        conversation.id,
-        (TRIGGER_CHECK_SINCE_LABEL, TRIGGER_CHECK_SEEN_LABEL),
-    )
-    since = query_since(
-        labels.get(TRIGGER_CHECK_SINCE_LABEL),
-        labels.get(TRIGGER_CHECK_SEEN_LABEL),
-        task.last_run_at,
-        now,
-    )
-    runner_client = await _get_runner_client(
-        conversation.id, deps.runner_router, conversation=conversation
-    )
-    if runner_client is None:
-        return False
-    path = f"/v1/sessions/{conversation.id}/mcp/execute"
+async def _runner_tools(runner_client: Any, session_id: str) -> list[Any] | None:
+    """The session's tool schemas, or ``None`` when the runner did not list them."""
     listed = _runner_result(
         await runner_client.post(
-            path, json={"method": "tools/list"}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS
+            f"/v1/sessions/{session_id}/mcp/execute",
+            json={"method": "tools/list"},
+            timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
         )
     )
     tools = listed.get("schemas") if listed is not None else None
-    if not isinstance(tools, list):
-        return False
-    planned = adapter.plan(config, tools, since, datetime.fromtimestamp(now, tz=UTC))
-    if planned is None:
-        return False
+    return tools if isinstance(tools, list) else None
+
+
+async def _runner_call(runner_client: Any, session_id: str, planned: PlannedCall) -> Any | None:
+    """The output of the planned tool call, or ``None`` when the runner gave no result."""
     called = _runner_result(
         await runner_client.post(
-            path,
+            f"/v1/sessions/{session_id}/mcp/execute",
             json={
                 "method": "tools/call",
                 "params": {"name": planned.tool_name, "arguments": planned.arguments},
@@ -906,26 +905,85 @@ async def _run_trigger_check(deps: FireDeps, task: ScheduledTask, now: int) -> b
             timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
         )
     )
-    if called is None:
+    return None if called is None else called.get("output")
+
+
+async def _run_trigger_check(
+    deps: FireDeps, task: ScheduledTask, now: int, enabled: Callable[[], bool]
+) -> bool:
+    """Whether a trigger automation's source has nothing new since its last check.
+
+    Returns ``True`` only for a definite "nothing new", and then stores the check time. A
+    "new" answer stores its keys as seen when the poll goes out, so the next check does
+    not report them again. Labels written under another trigger configuration are ignored.
+    The runner is read without being woken; with no live runner the poll is sent as usual.
+    """
+    from omnigent.server.routes.sessions import _get_runner_client
+
+    if not enabled():
+        return _inconclusive(task, "disabled")
+    if not trigger_check_wanted(task, now):
         return False
-    result = adapter.items(called.get("output"), since, planned.page_size)
-    handled = seen_keys(labels.get(TRIGGER_CHECK_SEEN_LABEL), task.last_run_at)
-    outcome = decide_check(result, handled)
-    if outcome == "unknown" or result is None:
+    config = parse_trigger_config(task.prompt)
+    adapter = trigger_check_adapter(config.get("source")) if config is not None else None
+    if config is None or adapter is None or task.session_id is None:
         return False
-    if outcome == "nothing_new":
+    fingerprint = trigger_config_fingerprint(config)
+    conversation = await asyncio.to_thread(
+        deps.conversation_store.get_conversation,
+        task.session_id,
+        label_keys=_TRIGGER_CHECK_LABEL_KEYS,
+    )
+    if conversation is None:
+        return _inconclusive(task, "no_runner")
+    if task.execution_target == "managed_sandbox" and conversation.host_id != (
+        continued_task_sandbox_host_id(task)
+    ):
+        return _inconclusive(task, "no_runner")
+    labels = conversation.labels
+    since = query_since(
+        labels.get(TRIGGER_CHECK_SINCE_LABEL),
+        labels.get(TRIGGER_CHECK_SEEN_LABEL),
+        task.last_run_at,
+        now,
+        fingerprint,
+    )
+    runner_client = await _get_runner_client(
+        conversation.id, deps.runner_router, conversation=conversation
+    )
+    if runner_client is None:
+        return _inconclusive(task, "no_runner")
+    tools = await _runner_tools(runner_client, conversation.id)
+    if tools is None:
+        return _inconclusive(task, "tools_unavailable")
+    planned = adapter.plan(config, tools, since, datetime.fromtimestamp(now, tz=UTC))
+    if planned is None:
+        return _inconclusive(task, "adapter_declined")
+    if not enabled():
+        return _inconclusive(task, "disabled")
+    output = await _runner_call(runner_client, conversation.id, planned)
+    if output is None:
+        return _inconclusive(task, "call_failed")
+    result = adapter.items(output, since, planned)
+    if result is None:
+        return _inconclusive(task, "result_unknown")
+    handled = seen_keys(labels.get(TRIGGER_CHECK_SEEN_LABEL), task.last_run_at, fingerprint)
+    if decide_check(result, handled) == "nothing_new":
+        if not enabled():
+            return _inconclusive(task, "disabled")
         await asyncio.to_thread(
             deps.conversation_store.set_labels,
             conversation.id,
-            {TRIGGER_CHECK_SINCE_LABEL: format_check_time(now)},
+            {TRIGGER_CHECK_SINCE_LABEL: format_since(now, fingerprint)},
         )
         return True
+    if not enabled():
+        return _inconclusive(task, "disabled")
     # The poll is sent with these items, so the next check must not report them again.
-    # The seen label is written only here: its time is the check that preceded the poll.
     await asyncio.to_thread(
         deps.conversation_store.set_labels,
         conversation.id,
-        {TRIGGER_CHECK_SEEN_LABEL: format_seen(now, result.keys)},
+        {TRIGGER_CHECK_SEEN_LABEL: format_seen(now, result.keys, fingerprint)},
     )
     return False
 

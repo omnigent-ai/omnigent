@@ -412,31 +412,48 @@ tasks, legacy timers and a scheduler with a custom `on_fire` hook (it has no bus
 check) follow the saved schedule, and so does Run now. Of these, only an
 automation whose [overlap mode](#overlap-mode) is `skip` skips an occurrence.
 
-With the `trigger_mcp_check` feature on, a due trigger poll first asks its manager
-session's runner for one coarse search of the source. The built-in GitHub and Jira
-adapters (`trigger_check_adapters.py`) search the trigger's scope and a time window
-and ignore its conditions; a deployment can register its own adapter with
-`register_trigger_check_adapter`. The GitHub adapter checks the issue, pull request and
-review-request events; the `any` event is polled normally, since one search cannot cover
-both issues and pull requests. The poll is skipped only when the search result is
-complete and every item in it was already reported by a poll sent before this check
-began. New items, an incomplete result, an item without a key, no adapter for the source,
-no live runner (the check never wakes one), a missing tool, an error, or no answer within
-20 seconds sends the poll as usual. A skip logs `scheduled_run_skipped_trigger_check` and
-records no run. Two labels on the manager session hold the state. `omnigent.trigger_check.since`
-is the time of the last "nothing new" answer. `omnigent.trigger_check.seen` is the time of the
-last check that sent a poll, then the first 10 hex characters of the SHA-256 of each item key
-that check reported, at most 20 so the value stays within 256 characters. Reported keys count
-as handled only when `last_run_at` is no earlier than that check time, so a deferred or
-skipped poll never hides an item. The search window starts at the later of the since time and the seen check time, the latter
-only when a poll was recorded after that check, less a 2-minute overlap. `last_run_at` is not
-a window anchor, because a run stamps it when the run ends, which can be long after its search;
-an item created during the run is therefore in the next window and not in `seen`. Without either
-time the window starts an hour back. A poll is sent once an hour has passed since `last_run_at`,
-whatever the check says. One gap is accepted: a failed send still stamps `last_run_at`, so the
-items it reported count as handled until the hourly safety net sends a poll. A scope with more
-than 20 new items in one window is polled every time, since the check holds one page of keys.
-With the feature off, or with no adapter, polls are unchanged.
+With the `trigger_mcp_check` feature on, a due trigger poll of an eligible source (a registered
+adapter, a session, and a poll recorded within the last hour) first asks the session's runner
+for one coarse search. Per eligible poll the cost is one bounded conversation read (the routing
+labels and the two trigger labels), one `tools/list` and at most one `tools/call` to the runner,
+and at most one label write. The runner is read, never woken. A check runs in the background
+and defers its poll, so a slow runner holds up no other task; at most 8 checks run at once per
+server process, and a poll beyond that is sent without a check. Checks run only for the
+built-in GitHub and Jira adapters (`trigger_check_adapters.py`) and for adapters a deployment
+registers with `register_trigger_check_adapter`. Both search the trigger's scope and a time
+window and ignore its conditions.
+
+Only a complete result whose every item was already reported skips the poll. Items are keyed by
+their URL or key. For update-based events (GitHub `review`, Jira `assigned`) the key also carries
+the item's update time, so a second request or reassignment is new. Any other outcome sends the
+poll, and so does each of these: an incomplete result, an item without a usable key, a count
+that contradicts its items, no adapter, no live runner, a missing tool, an error, or no answer
+within 20 seconds. The GitHub adapter checks the issue, pull request and review-request events.
+The `any` event is polled normally, because one search cannot cover issues and pull requests.
+
+Every stored value starts with a fingerprint of the trigger's source, event, scope and scope
+operator. A value written for another configuration is ignored, and a pending check started for
+one is discarded when the trigger is edited. Two labels on the manager session hold the state:
+
+- `omnigent.trigger_check.since`: `<fingerprint> <ISO 8601 UTC>`, the time of the last "nothing
+  new" answer.
+- `omnigent.trigger_check.seen`: `<fingerprint> <ISO 8601 UTC> <hash>...`, the time of the last
+  check that sent a poll, then the first 10 hex characters of the SHA-256 of each key it reported.
+  At most 20 hashes fit the 256-character cap, so a scope with more than 20 items in one window is
+  polled every time.
+
+The search window starts at the later of the since time and a valid seen time, less a 2-minute
+overlap. A seen time is valid only when a poll was recorded after it, so a deferred or busy-skipped
+poll never hides an item. `last_run_at` is not a window anchor, since a run stamps it when it ends.
+Without a valid time the window starts an hour back. A poll is sent once an hour has passed since
+`last_run_at`, whatever the check says. A failed send still stamps `last_run_at`, so the items it
+reported count as handled until that hourly safety net sends a poll. This gap is accepted.
+
+Each check that ends without a definite answer logs `scheduled_trigger_check_inconclusive` with a
+`reason`: `disabled`, `no_runner`, `tools_unavailable`, `adapter_declined`, `call_failed`,
+`result_unknown`, `timeout`, `error` or `concurrency_limit`. The poll is sent in each case. A
+skipped check logs `scheduled_run_skipped_trigger_check` and records no run. With the feature off,
+or with no adapter, polls are unchanged.
 If the replica stops before recording, recovery finds no session on the run and
 records `failed`; it never resends. A first run of such a task records its
 session on the task once the session exists and its owner is granted, so a run

@@ -50,6 +50,8 @@ _JIRA_EVENTS: dict[str, str] = {"created": "created", "assigned": "updated"}
 _GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _GITHUB_OPERATORS = (None, "is", "in")
 _JIRA_OPERATORS = (None, "is", "in")
+# Jira's pagination fields that, when set, say more results exist beyond this page.
+_JIRA_NEXT_PAGE_FIELDS = ("nextPageToken", "nextPage")
 
 
 def _scope_entries(config: Mapping[str, Any]) -> list[str] | None:
@@ -95,28 +97,40 @@ def _text(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _github_key(item: Any) -> str | None:
-    """A GitHub item's stable key: its URL, else its node ID, else its repository and number."""
+def _github_key(item: Any, versioned: bool) -> str | None:
+    """A GitHub item's key: its URL, else its node ID, else its repository and number.
+
+    A versioned key appends the item's ``updated_at``, so a later update is a new key.
+    """
     if not isinstance(item, Mapping):
         return None
-    url = _text(item.get("html_url")) or _text(item.get("node_id"))
-    if url is not None:
-        return url
-    repository, number = _text(item.get("repository_url")), item.get("number")
-    if repository is not None and isinstance(number, int) and not isinstance(number, bool):
-        return f"{repository}#{number}"
-    return None
+    key = _text(item.get("html_url")) or _text(item.get("node_id"))
+    if key is None:
+        repository, number = _text(item.get("repository_url")), item.get("number")
+        if repository is None or not isinstance(number, int) or isinstance(number, bool):
+            return None
+        key = f"{repository}#{number}"
+    if not versioned:
+        return key
+    updated = _text(item.get("updated_at"))
+    return None if updated is None else f"{key}@{updated}"
 
 
-def _jira_key(issue: Any) -> str | None:
-    """A Jira issue's stable key: its key, else its ID."""
+def _jira_key(issue: Any, versioned: bool) -> str | None:
+    """A Jira issue's key: its key, else its ID, with its update time when versioned."""
     if not isinstance(issue, Mapping):
         return None
-    return _text(issue.get("key")) or _text(issue.get("id"))
+    key = _text(issue.get("key")) or _text(issue.get("id"))
+    if key is None or not versioned:
+        return key
+    fields = issue.get("fields")
+    updated = _text(fields.get("updated")) if isinstance(fields, Mapping) else None
+    updated = updated or _text(issue.get("updated"))
+    return None if updated is None else f"{key}@{updated}"
 
 
 class GithubSearchAdapter:
-    """Checks GitHub search for issues or pull requests created since the window."""
+    """Checks GitHub search for issues or pull requests created or updated since the window."""
 
     def plan(
         self,
@@ -141,8 +155,7 @@ class GithubSearchAdapter:
         if shape is None or "query" not in shape.properties:
             return None
         parts = [f"repo:{repo}" for repo in repos]
-        if kind is not None:
-            parts.append(kind)
+        parts.append(kind)
         parts.append(f"{time_field}:>={_github_string(since)}")
         arguments: dict[str, Any] = {"query": " ".join(parts)}
         page_size: int | None = None
@@ -153,9 +166,9 @@ class GithubSearchAdapter:
                 break
         if not shape.required <= arguments.keys():
             return None
-        return PlannedCall(shape.name, arguments, page_size)
+        return PlannedCall(shape.name, arguments, page_size, versioned=time_field == "updated")
 
-    def items(self, output: Any, _since: datetime, page_size: int | None, /) -> CheckResult | None:
+    def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
         parsed = _parse_output(output)
         if isinstance(parsed, list):
             raw, total = parsed, None
@@ -166,20 +179,23 @@ class GithubSearchAdapter:
                 return None
         else:
             return None
-        keys = [_github_key(item) for item in raw]
+        keys = [_github_key(item, call.versioned) for item in raw]
         if any(key is None for key in keys):
             return None
         if total is not None:
+            # A count below the items returned contradicts itself, so nothing can be said.
+            if total < len(raw):
+                return None
             complete = total == len(raw)
         else:
-            complete = page_size is not None and len(raw) < page_size
+            complete = call.page_size is not None and len(raw) < call.page_size
         if isinstance(parsed, dict) and parsed.get("incomplete_results") is True:
             complete = False
         return CheckResult(tuple(key for key in keys if key is not None), complete)
 
 
 class JiraSearchAdapter:
-    """Checks Jira's JQL search for a trigger's projects' tickets changed since the window."""
+    """Checks Jira JQL search for tickets created or updated since the window."""
 
     def plan(
         self,
@@ -211,25 +227,35 @@ class JiraSearchAdapter:
             arguments["searchResultMode"] = "issues"
         if not shape.required <= arguments.keys():
             return None
-        return PlannedCall(shape.name, arguments, page_size)
+        return PlannedCall(shape.name, arguments, page_size, versioned=time_field == "updated")
 
-    def items(self, output: Any, _since: datetime, page_size: int | None, /) -> CheckResult | None:
+    def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
         parsed = _parse_output(output)
         if not isinstance(parsed, dict):
             return None
         issues = parsed.get("issues")
         total = parsed.get("total")
+        is_last = parsed.get("isLast")
         if not isinstance(issues, list) or not _is_count_or_absent(total):
             return None
-        keys = [_jira_key(issue) for issue in issues]
+        # Counts and flags that contradict the returned page leave nothing to decide on.
+        if total is not None and total < len(issues):
+            return None
+        if is_last is True and total is not None and total != len(issues):
+            return None
+        keys = [_jira_key(issue, call.versioned) for issue in issues]
         if any(key is None for key in keys):
             return None
-        if parsed.get("isLast") is True:
+        if is_last is True:
             complete = True
         elif total is not None:
             complete = total == len(issues)
         else:
-            complete = page_size is not None and len(issues) < page_size
+            complete = call.page_size is not None and len(issues) < call.page_size
+        # An explicit "more pages" marker is never complete, whatever the page length.
+        has_next_page = any(_text(parsed.get(field)) for field in _JIRA_NEXT_PAGE_FIELDS)
+        if is_last is False or has_next_page:
+            complete = False
         return CheckResult(tuple(key for key in keys if key is not None), complete)
 
 

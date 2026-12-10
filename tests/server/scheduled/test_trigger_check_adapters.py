@@ -26,6 +26,7 @@ SINCE = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)
 NOW = SINCE + timedelta(minutes=10, seconds=30)
 GITHUB_TOOL = "github__search_issues"
 JIRA_TOOL = "atlassian__searchJiraIssuesUsingJql"
+ITEM_URL = "https://example.test/owner/repo/issues/1"
 PAGE = TRIGGER_CHECK_PAGE_SIZE
 
 
@@ -64,6 +65,11 @@ def _jira_config(event: str = "created", scope: str = "ES, OPS", **extra):
     return {"source": "jira", "event": event, "scope": scope, **extra}
 
 
+def _call(page_size: int | None = PAGE, *, versioned: bool = False) -> PlannedCall:
+    """The planned call that produced an output, as the adapter's ``items`` receives it."""
+    return PlannedCall("source__search", {}, page_size, versioned=versioned)
+
+
 # GitHub planning
 
 
@@ -84,7 +90,11 @@ def _jira_config(event: str = "created", scope: str = "ES, OPS", **extra):
 def test_github_plans_a_scope_and_time_query_per_event(event: str, expected: str) -> None:
     planned = GithubSearchAdapter().plan(_github_config(event), _github_tools(), SINCE, NOW)
 
-    assert planned == PlannedCall(GITHUB_TOOL, {"query": expected, "perPage": PAGE}, PAGE)
+    # Review requests are found by update time, so their keys must carry the update time.
+    versioned = "updated:>=" in expected
+    assert planned == PlannedCall(
+        GITHUB_TOOL, {"query": expected, "perPage": PAGE}, PAGE, versioned=versioned
+    )
 
 
 def test_github_uses_the_snake_case_page_size_when_that_is_the_schema() -> None:
@@ -181,6 +191,12 @@ def _issue(number: int) -> dict[str, Any]:
             id="no-count-and-no-page-size",
         ),
         pytest.param(
+            json.dumps({"total_count": 1, "items": [_issue(1), _issue(2)]}),
+            PAGE,
+            None,
+            id="count-below-items-is-contradictory",
+        ),
+        pytest.param(
             json.dumps({"items": [{"node_id": f"N{n}"} for n in range(PAGE)]}),
             PAGE,
             CheckResult(tuple(f"N{n}" for n in range(PAGE)), False),
@@ -205,7 +221,7 @@ def _issue(number: int) -> dict[str, Any]:
     ],
 )
 def test_github_items_read_keys_and_completeness(output, page_size, expected) -> None:
-    assert GithubSearchAdapter().items(output, SINCE, page_size) == expected
+    assert GithubSearchAdapter().items(output, SINCE, _call(page_size)) == expected
 
 
 def _github_pulls_tool(properties=("query", "perPage"), required=("query",)) -> dict:
@@ -275,6 +291,7 @@ def test_jira_plans_a_project_and_relative_time_clause(event, scope, operator, j
         JIRA_TOOL,
         {"jql": jql, "maxResults": PAGE, "searchResultMode": "issues"},
         PAGE,
+        versioned=" updated " in jql,
     )
 
 
@@ -374,6 +391,30 @@ def _ticket(key: str) -> dict[str, Any]:
             id="empty-and-counted",
         ),
         pytest.param(json.dumps({"issues": [{"summary": "no key"}]}), PAGE, None, id="no-key"),
+        pytest.param(
+            json.dumps({"isLast": False, "issues": []}),
+            PAGE,
+            CheckResult((), False),
+            id="explicit-not-last-with-no-issues",
+        ),
+        pytest.param(
+            json.dumps({"isLast": True, "total": 5, "issues": []}),
+            PAGE,
+            None,
+            id="last-page-that-contradicts-its-total",
+        ),
+        pytest.param(
+            json.dumps({"issues": [_ticket("ES-1")], "total": 0}),
+            PAGE,
+            None,
+            id="total-below-issues-is-contradictory",
+        ),
+        pytest.param(
+            json.dumps({"issues": [_ticket("ES-1")], "nextPageToken": "page-2"}),
+            PAGE,
+            CheckResult(("ES-1",), False),
+            id="next-page-token-means-more-results",
+        ),
         pytest.param(json.dumps({"total": 3}), PAGE, None, id="no-issues-list"),
         pytest.param("Found 1 issue.", PAGE, None, id="not-json"),
         pytest.param("[]", PAGE, None, id="top-level-list"),
@@ -381,7 +422,7 @@ def _ticket(key: str) -> dict[str, Any]:
     ],
 )
 def test_jira_items_read_keys_and_completeness(output, page_size, expected) -> None:
-    assert JiraSearchAdapter().items(output, SINCE, page_size) == expected
+    assert JiraSearchAdapter().items(output, SINCE, _call(page_size)) == expected
 
 
 # Registration
@@ -411,3 +452,56 @@ def test_a_deployment_adapter_registered_first_is_kept(empty_registry) -> None:
 
     assert trigger_check_adapter("github") is deployment
     assert isinstance(trigger_check_adapter("jira"), JiraSearchAdapter)
+
+
+# Versioned keys: update-based events report an object once per update, not once ever.
+
+
+def test_github_review_keys_carry_the_update_time() -> None:
+    item = {"html_url": ITEM_URL, "updated_at": "2030-01-01T12:05:00Z"}
+    output = json.dumps({"total_count": 1, "items": [item]})
+
+    result = GithubSearchAdapter().items(output, SINCE, _call(PAGE, versioned=True))
+
+    assert result == CheckResult((f"{ITEM_URL}@2030-01-01T12:05:00Z",), True)
+
+
+def test_github_versioned_keys_without_an_update_time_cannot_be_told() -> None:
+    output = json.dumps({"total_count": 1, "items": [{"html_url": ITEM_URL}]})
+
+    assert GithubSearchAdapter().items(output, SINCE, _call(PAGE, versioned=True)) is None
+
+
+def test_github_creation_keys_are_identities_even_with_an_update_time() -> None:
+    item = {"html_url": ITEM_URL, "updated_at": "2030-01-01T12:05:00Z"}
+    output = json.dumps({"total_count": 1, "items": [item]})
+
+    result = GithubSearchAdapter().items(output, SINCE, _call(PAGE, versioned=False))
+
+    assert result == CheckResult((ITEM_URL,), True)
+
+
+def test_jira_assigned_keys_carry_the_update_time_from_fields_or_top_level() -> None:
+    nested = {"key": "ES-1", "fields": {"updated": "2030-01-01T12:05:00.000+0000"}}
+    top = {"key": "ES-2", "updated": "2030-01-01T12:06:00.000+0000"}
+    output = json.dumps({"issues": [nested, top], "total": 2})
+
+    result = JiraSearchAdapter().items(output, SINCE, _call(PAGE, versioned=True))
+
+    assert result == CheckResult(
+        ("ES-1@2030-01-01T12:05:00.000+0000", "ES-2@2030-01-01T12:06:00.000+0000"), True
+    )
+
+
+def test_jira_versioned_keys_without_an_update_time_cannot_be_told() -> None:
+    output = json.dumps({"issues": [{"key": "ES-1"}], "total": 1})
+
+    assert JiraSearchAdapter().items(output, SINCE, _call(PAGE, versioned=True)) is None
+
+
+def test_the_github_pull_request_events_search_by_update_time_only_for_review() -> None:
+    created = GithubSearchAdapter().plan(_github_config("pr"), _github_tools(), SINCE, NOW)
+    updated = GithubSearchAdapter().plan(_github_config("review"), _github_tools(), SINCE, NOW)
+
+    assert created is not None and not created.versioned
+    assert updated is not None and updated.versioned

@@ -26,32 +26,40 @@ TRIGGER_CHECK_SEEN_LABEL = "omnigent.trigger_check.seen"
 TRIGGER_CHECK_LABEL_MAX_LENGTH = 256
 # Each reported key is kept as this many hex characters of its SHA-256.
 TRIGGER_CHECK_HASH_CHARS = 10
+# Characters of the trigger configuration's digest that prefix each stored label value.
+TRIGGER_CHECK_FINGERPRINT_CHARS = 8
 # Items requested per check; a result short of this page is complete without a count.
 TRIGGER_CHECK_PAGE_SIZE = 20
-# Queries start this long before the later of the stored time and the last sent poll.
+# Queries start this long before the later of the stored check times.
 TRIGGER_CHECK_OVERLAP = timedelta(seconds=120)
-# The window with no stored time and no sent poll, matching the lookback the trigger prompt names.
+# The window with no valid check time, matching the lookback the trigger prompt names.
 TRIGGER_CHECK_LOOKBACK = timedelta(hours=1)
-# A poll is sent when the last sent poll is at least this old, so a quiet source never stalls.
+# A poll is sent when the last recorded poll is at least this old, so a quiet source never stalls.
 TRIGGER_CHECK_MAX_SKIP_SECONDS = 60 * 60
 # Bounds the whole check: its runner calls and the adapter.
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
-
+# Checks that may run at once in one server process. A poll beyond that is sent without a check.
+TRIGGER_CHECK_MAX_IN_FLIGHT = 8
+# Fields of a trigger header that decide what is searched; a change to any restarts the check.
+TRIGGER_CONFIG_FINGERPRINT_FIELDS = ("source", "event", "scope", "scopeOperator")
 _TRIGGER_HEADER = re.compile(r"^<!-- omnigent-trigger v\d+ ([^\n]*) -->\n")
 _HASH = re.compile(rf"[0-9a-f]{{{TRIGGER_CHECK_HASH_CHARS}}}")
+_FINGERPRINT = re.compile(rf"[0-9a-f]{{{TRIGGER_CHECK_FINGERPRINT_CHARS}}}")
 
 
 @dataclass(frozen=True)
 class PlannedCall:
     """One MCP tool call that answers a trigger check, by its namespaced tool name.
 
-    ``page_size`` is the number of items the call asked for, or ``None`` when the
-    schema offered no page-size argument.
+    ``page_size`` is the number of items the call asked for, or ``None`` when the schema
+    offered no page-size argument. ``versioned`` is true when items must be keyed by their
+    update time, since the search finds objects by an update rather than a creation.
     """
 
     tool_name: str
     arguments: dict[str, Any]
     page_size: int | None = None
+    versioned: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,10 +92,12 @@ class TriggerCheckAdapter(Protocol):
         """
         ...
 
-    def items(self, output: Any, since: datetime, page_size: int | None, /) -> CheckResult | None:
+    def items(self, output: Any, since: datetime, call: PlannedCall, /) -> CheckResult | None:
         """The items in ``output``, or ``None`` when it cannot tell.
 
-        ``page_size`` is the page the call requested, or ``None`` when it requested none.
+        ``call`` is the planned call that produced ``output``: its ``page_size`` says what
+        page was requested, and its ``versioned`` flag says whether keys must carry the
+        item's update time.
         """
         ...
 
@@ -134,7 +144,8 @@ class ToolShape:
 def tool_shape(tools: Sequence[Mapping[str, Any]], bare_name: str) -> ToolShape | None:
     """The shape of the tool named ``bare_name``, or ``None`` if it is absent or malformed.
 
-    The runner lists each input schema under ``parameters``; ``inputSchema`` is read too.
+    The runner's internal listing names each input schema ``parameters``; the public proxy
+    uses ``inputSchema``. Both are read.
     """
     name = find_tool_name(tools, bare_name)
     if name is None:
@@ -164,10 +175,18 @@ def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
     return config if isinstance(config, dict) else None
 
 
-def _check_time(value: str | None) -> datetime | None:
-    """A stored ISO 8601 check time with a time zone, or ``None`` when it is missing or invalid."""
-    if not value:
-        return None
+def trigger_config_fingerprint(config: Mapping[str, Any]) -> str:
+    """A short digest of the header fields that define what a check searches.
+
+    Stored state is bound to it: state written for one configuration is ignored under another.
+    """
+    fields = {name: config.get(name) for name in TRIGGER_CONFIG_FINGERPRINT_FIELDS}
+    canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:TRIGGER_CHECK_FINGERPRINT_CHARS]
+
+
+def _check_time(value: str) -> datetime | None:
+    """A stored ISO 8601 check time with a time zone, or ``None`` when it is invalid."""
     try:
         moment = datetime.fromisoformat(value)
     except ValueError:
@@ -175,20 +194,44 @@ def _check_time(value: str | None) -> datetime | None:
     return moment if moment.tzinfo is not None else None
 
 
+def format_check_time(now: int) -> str:
+    """The stored form of a check's start time, ISO 8601 in UTC."""
+    return datetime.fromtimestamp(now, tz=UTC).isoformat()
+
+
+def format_since(now: int, fingerprint: str) -> str:
+    """The ``since`` label: the configuration's fingerprint, then the check's start time."""
+    return f"{fingerprint} {format_check_time(now)}"
+
+
+def parse_since(value: str | None, fingerprint: str) -> datetime | None:
+    """The check time of a ``since`` label written under ``fingerprint``, else ``None``."""
+    if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
+        return None
+    label_fingerprint, _, stamp = value.partition(" ")
+    if label_fingerprint != fingerprint:
+        return None
+    return _check_time(stamp)
+
+
 def query_since(
-    since_label: str | None, seen_label: str | None, last_run_at: int | None, now: int
+    since_label: str | None,
+    seen_label: str | None,
+    last_run_at: int | None,
+    now: int,
+    fingerprint: str,
 ) -> datetime:
     """The window start: the later of the since time and a valid seen check time, less overlap.
 
-    ``last_run_at`` is not an anchor: it is stamped at the end of a run, which can be long
-    after the search it follows. It only validates the seen time (see :func:`valid_seen`).
-    With neither time, the window starts an hour back, as the prompt's own lookback does.
+    Labels written under another configuration are ignored. ``last_run_at`` is not an
+    anchor: a run stamps it when it ends, so it can be long after the search it follows. It
+    only validates the seen time. With no valid time, the window starts an hour back.
     """
     starts: list[datetime] = []
-    since = _check_time(since_label)
+    since = parse_since(since_label, fingerprint)
     if since is not None:
         starts.append(since)
-    seen = valid_seen(seen_label, last_run_at)
+    seen = valid_seen(seen_label, last_run_at, fingerprint)
     if seen is not None:
         starts.append(seen[0])
     if not starts:
@@ -200,7 +243,7 @@ def trigger_check_wanted(task: ScheduledTask, now: int) -> bool:
     """Whether a due poll of ``task`` may be checked, without any I/O.
 
     The source needs a registered adapter, the task needs a session, and a poll must
-    have been sent within the safety-net window.
+    have been recorded within the safety-net window.
     """
     config = parse_trigger_config(task.prompt)
     if config is None or trigger_check_adapter(config.get("source")) is None:
@@ -210,50 +253,45 @@ def trigger_check_wanted(task: ScheduledTask, now: int) -> bool:
     return now - task.last_run_at < TRIGGER_CHECK_MAX_SKIP_SECONDS
 
 
-def format_check_time(now: int) -> str:
-    """The stored form of a check's start time, ISO 8601 in UTC."""
-    return datetime.fromtimestamp(now, tz=UTC).isoformat()
-
-
 def item_key_hash(key: str) -> str:
     """The stored form of an item key: the first hex characters of its SHA-256."""
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:TRIGGER_CHECK_HASH_CHARS]
 
 
-def format_seen(now: int, keys: Sequence[str]) -> str:
-    """The ``seen`` label for a check that sent: its start time, then the keys' hashes.
+def format_seen(now: int, keys: Sequence[str], fingerprint: str) -> str:
+    """The ``seen`` label for a sent check: fingerprint, check time, then the keys' hashes.
 
     The hash list is cut so the value stays within the label cap, keeping the first keys.
     """
-    stamp = format_check_time(now)
-    room = (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(stamp) - 1) // (TRIGGER_CHECK_HASH_CHARS + 1)
+    prefix = f"{fingerprint} {format_check_time(now)}"
+    room = (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
     hashes = list(dict.fromkeys(item_key_hash(key) for key in keys))[:room]
-    return " ".join([stamp, *hashes])
+    return " ".join([prefix, *hashes])
 
 
-def parse_seen(value: str | None) -> tuple[datetime, frozenset[str]] | None:
-    """Read a ``seen`` label, or ``None`` when it is missing or malformed."""
+def parse_seen(value: str | None, fingerprint: str) -> tuple[datetime, frozenset[str]] | None:
+    """Read a ``seen`` label written under ``fingerprint``, or ``None`` when it is not usable."""
     if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
         return None
-    stamp, *hashes = value.split(" ")
-    try:
-        moment = datetime.fromisoformat(stamp)
-    except ValueError:
+    tokens = value.split(" ")
+    if len(tokens) < 2 or tokens[0] != fingerprint:
         return None
-    if moment.tzinfo is None or not all(_HASH.fullmatch(item) for item in hashes):
+    stamp, hashes = tokens[1], tokens[2:]
+    moment = _check_time(stamp)
+    if moment is None or not all(_HASH.fullmatch(item) for item in hashes):
         return None
     return moment, frozenset(hashes)
 
 
 def valid_seen(
-    value: str | None, last_run_at: int | None
+    value: str | None, last_run_at: int | None, fingerprint: str
 ) -> tuple[datetime, frozenset[str]] | None:
     """The check time and hashes of a ``seen`` label, if a poll was recorded after that check.
 
     A label whose check had no poll recorded after it, such as a busy-deferred one, is not
     valid: nothing it lists counts as handled, and it does not move the window.
     """
-    parsed = parse_seen(value)
+    parsed = parse_seen(value, fingerprint)
     if parsed is None or last_run_at is None:
         return None
     checked_at, hashes = parsed
@@ -262,9 +300,9 @@ def valid_seen(
     return checked_at, hashes
 
 
-def seen_keys(value: str | None, last_run_at: int | None) -> frozenset[str]:
+def seen_keys(value: str | None, last_run_at: int | None, fingerprint: str) -> frozenset[str]:
     """The hashes a ``seen`` label counts as handled, or none when the label is not valid."""
-    seen = valid_seen(value, last_run_at)
+    seen = valid_seen(value, last_run_at, fingerprint)
     return frozenset() if seen is None else seen[1]
 
 

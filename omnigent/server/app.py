@@ -2766,6 +2766,10 @@ def create_app(
                 )
 
                 register_builtin_trigger_check_adapters()
+
+                def trigger_check_enabled() -> bool:
+                    return resolved_feature_flags.enabled(Feature.TRIGGER_MCP_CHECK)
+
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=dispatch_hooks.on_fire or executor.fire,
@@ -2781,11 +2785,11 @@ def create_app(
                     session_busy=build_session_busy(fire_deps),
                     # Like busy checks, the check assumes the built-in executor's delivery.
                     trigger_check=(
-                        build_trigger_check(fire_deps) if dispatch_hooks.on_fire is None else None
+                        build_trigger_check(fire_deps, trigger_check_enabled)
+                        if dispatch_hooks.on_fire is None
+                        else None
                     ),
-                    trigger_check_enabled=lambda: resolved_feature_flags.enabled(
-                        Feature.TRIGGER_MCP_CHECK
-                    ),
+                    trigger_check_enabled=trigger_check_enabled,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
