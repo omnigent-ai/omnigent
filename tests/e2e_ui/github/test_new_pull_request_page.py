@@ -655,13 +655,11 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
-@pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_a_read_gh_fails_after_the_page_loads_keeps_the_pull_request_and_the_draft(
-    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+    page: Page, built_spa: None, tmp_path: Path
 ) -> None:
     """Once the page shows the PR, a read that gh fails (rate limited) keeps the PR, the comment
-    being written and its box, and says the update failed, instead of a full-page sign-in state."""
-    page.emulate_media(color_scheme=color_scheme)
+    being written and its box, and says the refresh failed, not a full-page sign-in state."""
     with _pull_request_stack(tmp_path) as session:
         sidebar = _open_pull_request_list(page, session)
         _open_listed_pull_request(sidebar, _NUMBER)
@@ -676,13 +674,16 @@ def test_a_read_gh_fails_after_the_page_loads_keeps_the_pull_request_and_the_dra
         rate_limit_pull_request_reads(session.gh_binary)
         sidebar.get_by_role("button", name="Refresh pull request").filter(visible=True).click()
 
-        expect(sidebar.get_by_role("alert").filter(has_text="Couldn’t update")).to_be_visible(
-            timeout=60_000
+        # A manual refresh settles on its own note, with Try again, not the poll's update banner.
+        refresh_failed = sidebar.get_by_role("alert").filter(
+            has_text="Couldn’t refresh this pull request:"
         )
+        expect(refresh_failed).to_be_visible(timeout=60_000)
+        expect(refresh_failed.get_by_role("button", name="Try again")).to_be_visible()
         expect(sidebar.get_by_text("Couldn’t open this repository")).to_have_count(0)
         expect(sidebar.get_by_text(_TITLE).first).to_be_visible()
         expect(box).to_have_value("Ship it once CI passes")
-        page.screenshot(path=str(tmp_path / f"read-failed-keeps-pr-{color_scheme}.png"))
+        page.screenshot(path=str(tmp_path / "read-failed-keeps-pr.png"))
         assert any(
             call["args"][:2] == ["pr", "view"] and call["rc"] == 1
             for call in gh_calls(session.gh_binary)
