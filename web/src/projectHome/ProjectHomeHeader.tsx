@@ -248,25 +248,6 @@ function FactoryHeaderConnections({
   );
 }
 
-/** The board row opens the same stage editor and permission gates as the project menu. */
-export function FactoryEditStagesButton({ projectName }: { projectName: string }) {
-  const { projectId, canEdit, owner } = useFactoryProject(projectName);
-  const [editing, setEditing] = useState<string | null>(null);
-  if (editing !== null && (editing !== projectId || !canEdit)) setEditing(null);
-  if (projectId === null || !canEdit) return null;
-  return (
-    <>
-      <Button size="sm" variant="ghost" onClick={() => setEditing(projectId)}>
-        <Columns3Icon className="size-3.5" />
-        Edit stages
-      </Button>
-      {editing !== null && editing === projectId && (
-        <FactoryStagesDialog projectId={editing} owner={owner} onClose={() => setEditing(null)} />
-      )}
-    </>
-  );
-}
-
 /**
  * Project settings, plus an overflow menu to rename or delete the project. A Factory
  * project someone shared with the caller isn't theirs to change, so those stay

@@ -6261,7 +6261,8 @@ describe("Factory board groups", () => {
   it("isolates viewer pages and exact capped unknown totals", async () => {
     let viewer = "first@example.com";
     let visits = 0;
-    serve({
+    let projectId = PROJECT_ID;
+    const recorded = serve({
       owned: true,
       level: LEVEL_READ,
       override: (_method, path, _body, url) => {
@@ -6301,7 +6302,7 @@ describe("Factory board groups", () => {
         <TooltipProvider>
           <MemoryRouter>
             <FactoryTicketBoard
-              projectId={PROJECT_ID}
+              projectId={projectId}
               projectName="Payments"
               viewerId={viewer}
               actionFiltersSupported
@@ -6344,26 +6345,45 @@ describe("Factory board groups", () => {
     await screen.findByText("100+");
     await screen.findByRole("link", { name: /first@example.com first/ });
     expect(screen.queryByRole("link", { name: /first@example.com later/ })).toBeNull();
+    await toggleFilter("Owner", "Yours");
+    expect(screen.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
+    const beforeViewer = recorded.length;
+    viewer = "second@example.com";
+    rendered.rerender(subject());
+    await screen.findByRole("link", { name: /second@example.com first/ });
+    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
+    expect(recorded.slice(beforeViewer).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
+    await toggleFilter("Owner", "Yours");
+    const beforeProject = recorded.length;
+    projectId = "11111111111111111111111111111111";
+    rendered.rerender(subject());
+    await screen.findByRole("link", { name: /second@example.com first/ });
+    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
+    expect(recorded.slice(beforeProject).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
   });
 
   // Guards filtering across HTTP paging, count proof and real comment invalidation.
   it("keeps action filters and truthful totals through the board journey", async () => {
     identity.owner = "owner@example.com";
+    const otherOwner = "pat@example.test";
     let cleared = false;
     const row = ticket({ title: "Needle decision" });
     const next = ticket({ id: NEW_TICKET_ID, title: "Needle later decision" });
     const recorded = serve({
       owned: true,
-      level: LEVEL_EDIT,
+      level: LEVEL_MANAGE,
       extraSettings: () => ({
         ticket_filters: true,
+        ticket_owner_handoffs: true,
         ticket_filter_groups: ["owner"],
         ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
       }),
       override: (method, path, _body, url) => {
         if (path === "/v1/me") return [200, { user_id: "owner@example.com" }];
+        if (path.endsWith("/tickets/owner-candidates"))
+          return [200, { data: [{ user_id: otherOwner }], next_cursor: null }];
         const needs = url.searchParams.get("needs");
-        const yours = url.searchParams.get("owner") === "owner@example.com";
+        const yours = url.searchParams.get("owner") === otherOwner;
         const after = url.searchParams.get("after");
         const count = {
           count: cleared ? 0 : yours ? null : 1,
@@ -6385,12 +6405,9 @@ describe("Factory board groups", () => {
             },
           ];
         if (path.endsWith("/tickets/lanes"))
-          return [
-            200,
-            { group: "owner", lanes: [{ value: "owner@example.com" }], next_cursor: null },
-          ];
+          return [200, { group: "owner", lanes: [{ value: otherOwner }], next_cursor: null }];
         if (path.endsWith("/tickets/counts"))
-          return [200, { group: "owner", lanes: [{ value: "owner@example.com", stages }] }];
+          return [200, { group: "owner", lanes: [{ value: otherOwner, stages }] }];
         if (path.endsWith("/tickets/search"))
           return [
             200,
@@ -6435,11 +6452,11 @@ describe("Factory board groups", () => {
     fireEvent.click(await within(open).findByRole("button", { name: "Load more" }));
     expect(await within(open).findByRole("link", { name: /Needle decision/ })).toBeInTheDocument();
     expect(within(open).getByRole("heading")).toHaveTextContent("1");
-    await toggleFilter("Owner", "Yours");
+    await toggleFilter("Owner", `Pat ${otherOwner}`);
     open = await screen.findByRole("region", { name: "Open" });
     expect(await within(open).findByText("Count unavailable")).toBeInTheDocument();
     await chooseGroup("Group tickets into lanes", "Owner");
-    const cell = await laneCell("owner@example.com");
+    const cell = await laneCell(otherOwner);
     expect(await within(cell).findByRole("link", { name: /Needle decision/ })).toBeInTheDocument();
     expect(within(cell).getByText("Count unavailable")).toBeInTheDocument();
     act(() => useProjectBoardSearchStore.getState().setQuery("needle"));
@@ -6465,17 +6482,161 @@ describe("Factory board groups", () => {
     );
     act(() => useProjectBoardSearchStore.getState().setQuery(""));
     await toggleFilter("Ticket action", "Needs input");
-    // Needs input replaced Needs you, and Yours stayed on.
+    // Needs input replaced Needs you, and the exact owner stayed on.
     expect(screen.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
     expect(
       recorded.some(({ path }) => path.includes("needs=you") && path.includes("after=scan")),
     ).toBe(true);
     expect(
       recorded.some(
-        ({ path }) =>
-          path.includes("/tickets/counts") && path.includes("owner=owner%40example.com"),
+        ({ path }) => path.includes("/tickets/counts") && path.includes("owner=pat%40example.test"),
       ),
     ).toBe(true);
+    for (const route of [
+      "/tickets?",
+      "/tickets/summary?",
+      "/tickets/counts?",
+      "/tickets/search?",
+    ]) {
+      expect(
+        recorded.some(
+          ({ path }) => path.includes(route) && path.includes("owner=pat%40example.test"),
+        ),
+        route,
+      ).toBe(true);
+    }
+  });
+
+  it("loads owner candidates on demand, retries pages and replaces or clears one exact owner", async () => {
+    identity.owner = "owner@example.com";
+    const firstOwner = "sam@example.test";
+    const secondOwner = "sam@example.org";
+    let fail = true;
+    let release!: (reply: Reply) => void;
+    const held = new Promise<Reply>((resolve) => {
+      release = resolve;
+    });
+    let groups = ["owner"];
+    let ownerHandoffs = true;
+    let permission = LEVEL_MANAGE;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      extraSettings: () => ({
+        ticket_filters: true,
+        ticket_owner_handoffs: ownerHandoffs,
+        permission_level: permission,
+        ticket_filter_groups: groups,
+        ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+      }),
+      override: (_method, path, _body, url) => {
+        if (!path.endsWith("/tickets/owner-candidates")) return undefined;
+        if (!url.searchParams.has("after")) return held;
+        return fail
+          ? [503, { error: { message: "People unavailable" } }]
+          : [200, { data: [{ user_id: firstOwner }, { user_id: secondOwner }], next_cursor: null }];
+      },
+    });
+    const client = renderHome(true);
+    const candidates = () => recorded.filter(({ path }) => path.includes("/owner-candidates"));
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    expect(candidates()).toHaveLength(0);
+    fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
+    expect(await screen.findByText("Loading owners…")).toHaveAttribute("role", "status");
+    await act(async () =>
+      release([200, { data: [{ user_id: firstOwner }], next_cursor: "next/+" }]),
+    );
+    const firstOption = await screen.findByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` });
+    expect(within(firstOption).getByText("Sam")).toBeInTheDocument();
+    expect(within(firstOption).queryByText(firstOwner)).toBeNull();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "More owners" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("People unavailable");
+    expect(screen.getAllByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveLength(1);
+    fail = false;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Retry owners" }));
+    const secondOption = await screen.findByRole("menuitemcheckbox", {
+      name: `Sam ${secondOwner}`,
+    });
+    const ownerOrder = () =>
+      screen.getAllByRole("menuitemcheckbox").map((option) => option.getAttribute("aria-label"));
+    const order = ownerOrder();
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
+    });
+    expect(candidates()).toHaveLength(3);
+    fireEvent.click(secondOption);
+    expect(ownerOrder()).toEqual(order);
+    expect(screen.getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Yours" }));
+    expect(screen.getByRole("menuitemcheckbox", { name: `Sam ${secondOwner}` })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
+    await toggleFilter("Owner", "Yours");
+    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    await toggleFilter("Owner", `Sam ${firstOwner}`);
+    expect(candidates()).toHaveLength(3);
+    expect(candidates()[1].path).toContain("after=next%2F%2B");
+    fireEvent.keyDown(screen.getByRole("button", { name: /^Filter tickets/ }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Clear filters" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    await toggleFilter("Owner", `Sam ${firstOwner}`);
+    groups = [];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    expect(await screen.findByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    const before = recorded.length;
+    groups = ["owner"];
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await screen.findByRole("button", { name: "Group tickets into lanes" });
+    expect(recorded.slice(before).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
+    expect(candidates()).toHaveLength(3);
+    await toggleFilter("Owner", `Sam ${firstOwner}`);
+    permission = LEVEL_READ;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Filter tickets" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
+    expect(screen.queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
+    expect(screen.getByRole("menuitemcheckbox", { name: "Yours" })).toBeInTheDocument();
+    expect(
+      screen.getByText("Other owners are unavailable for this account or server."),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    permission = LEVEL_MANAGE;
+    ownerHandoffs = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
+    expect(screen.queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
+    expect(
+      screen.getByText("Other owners are unavailable for this account or server."),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Yours" }));
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(candidates()).toHaveLength(3);
   });
 
   it("groups by the server's owner lanes and filters each cell by its exact owner and stage", async () => {

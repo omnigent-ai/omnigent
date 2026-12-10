@@ -97,7 +97,6 @@ import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { ProjectFilesView } from "./ProjectFilesView";
 import {
-  FactoryEditStagesButton,
   ProjectBoardSearch,
   useProjectTicketSearchNavigation,
   useProjectComposerStore,
@@ -669,6 +668,9 @@ function FactoryProjectHome({
               projectId={projectId}
               projectName={projectName}
               viewerId={viewerId}
+              ownerCandidatesAvailable={
+                canManageShares(level) && settings.data.ticket_owner_handoffs === true
+              }
               actionFiltersSupported={
                 settings.data.ticket_action_filters?.unknown_counts === true &&
                 ["you", "input"].every((needs) =>
@@ -955,6 +957,7 @@ export function FactoryTicketBoard({
   groupingsReported,
   actionFiltersSupported = false,
   viewerId = null,
+  ownerCandidatesAvailable = false,
   searchQuery,
   selectedTicketId,
   scrollPaused,
@@ -972,6 +975,7 @@ export function FactoryTicketBoard({
   groupingsReported: boolean;
   actionFiltersSupported?: boolean;
   viewerId?: string | null;
+  ownerCandidatesAvailable?: boolean;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
   homeOpen?: boolean;
@@ -988,12 +992,27 @@ export function FactoryTicketBoard({
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const onSearchChange = useProjectTicketSearchNavigation();
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
-  const [yours, setYours] = useState(false);
+  const [chosenOwner, setChosenOwner] = useState<{
+    projectId: string;
+    viewerId: string | null | undefined;
+    id: string;
+  } | null>(null);
   const ownerSupported = groupings.includes("owner");
-  const yoursActive = yours && ownerSupported;
+  const ownerScopeMatches =
+    chosenOwner?.projectId === projectId && chosenOwner?.viewerId === viewerId;
+  const ownerAllowed = chosenOwner?.id === viewerId || ownerCandidatesAvailable;
+  if (
+    chosenOwner &&
+    (!ownerScopeMatches || !ownerAllowed || (!ownerSupported && groupingsReported))
+  ) {
+    setChosenOwner(null);
+  }
   const actionsAvailable = actionFiltersSupported && viewerId !== null;
   const actions: TicketActions = actionsAvailable
-    ? { ...chosenActions, owner: yoursActive ? (viewerId ?? undefined) : undefined }
+    ? {
+        ...chosenActions,
+        owner: ownerSupported && ownerScopeMatches && ownerAllowed ? chosenOwner?.id : undefined,
+      }
     : {};
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
@@ -1117,16 +1136,18 @@ export function FactoryTicketBoard({
       />
       {!tabOpen && (
         <div className="order-last ml-auto flex items-center gap-2">
-          {canEdit && <FactoryEditStagesButton projectName={projectName} />}
           {/* The filters apply to search results too, so they stay while Group hides. */}
           {actionFiltersSupported && viewerId !== null && (
             <TicketFilterMenu
+              key={`${projectId}:${viewerId}`}
+              projectId={projectId}
               viewerId={viewerId}
               needs={actions.needs}
               onNeedsChange={(needs) => setChosenActions((current) => ({ ...current, needs }))}
-              yours={yoursActive}
-              onYoursChange={setYours}
+              ownerId={actions.owner}
+              onOwnerChange={(id) => setChosenOwner(id ? { projectId, viewerId, id } : null)}
               ownerAvailable={ownerSupported}
+              ownerCandidatesAvailable={ownerCandidatesAvailable}
             />
           )}
           {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}

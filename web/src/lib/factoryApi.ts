@@ -611,6 +611,15 @@ export const factoryKeys = {
   mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
+  ownerFilterCandidates: (projectId: string, viewer: string) =>
+    [
+      "factory",
+      projectId,
+      "owner-filter-candidates",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
   boardView: (projectId: string, viewer: string | null, actions: TicketActions) =>
     [
       "factory",
