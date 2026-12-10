@@ -7796,7 +7796,7 @@ function ConversationRowImpl({
           }}
           className={cn(
             "flex items-center gap-0.5",
-            narrowActions ? "justify-end" : "-translate-y-1/2 absolute right-1",
+            !narrowActions && "-translate-y-1/2 absolute right-1",
             !narrowActions && overlayTop,
             !narrowActions && "group-has-[[data-session-shortcut-hint]]:hidden",
           )}
@@ -8162,7 +8162,11 @@ function ConversationRowImpl({
             align="start"
             sideOffset={0}
             data-testid="session-actions-panel"
-            className="menu-surface flex w-72 max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-2.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0"
+            // Hugs the buttons, next to the row, until the details expand below them.
+            className={cn(
+              "menu-surface flex max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-1.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0",
+              flyoutOpen ? "w-72" : "w-fit",
+            )}
             onBlur={(event) => {
               if (
                 !event.currentTarget.contains(event.relatedTarget as Node | null) &&
@@ -8181,7 +8185,7 @@ function ConversationRowImpl({
           >
             {rowActions}
             {flyoutOpen && (
-              <div className="mt-2.5 border-t border-border pt-2.5">{flyoutContents}</div>
+              <div className="mt-1.5 border-t border-border px-1 pt-2.5 pb-1">{flyoutContents}</div>
             )}
           </HoverCardContent>
         ) : (
