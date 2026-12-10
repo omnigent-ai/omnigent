@@ -8,7 +8,9 @@ frames, and sends back pointer, keyboard and navigation messages.
 Wire protocol, viewer side:
 
 - Binary, runner to viewer: one frame, see :func:`encode_frame`.
-- Text JSON, runner to viewer: ``ready``, ``state``, ``notice``, ``profile``.
+- Text JSON, runner to viewer: ``ready``, ``state``, ``notice``, ``profile``. A
+  ``notice`` about a ``select_tab`` the runner couldn't carry out names that tab
+  in ``refused_tab_id``.
 - Text JSON, viewer to runner: ``frame_ack``, ``resize``, ``mouse``, ``key``,
   ``text``, ``navigate``, ``back``, ``forward``, ``reload``, ``select_tab``,
   ``new_tab``, ``close_tab``.
@@ -1017,18 +1019,16 @@ class ChromeBrowserSession:
             return
         if self._read_only:
             return
+        # A failed switch names the tab, so the viewer can tell it from other notices.
+        refused_tab = payload.get("id") if kind == "select_tab" else None
         try:
             await self._handle_control(kind, payload)
         except CdpCommandError:
             # Chrome refuses commands while a page is being replaced; the viewer can retry.
-            await self._send_json(
-                {"type": "notice", "message": "The browser didn't accept that. Try again."}
-            )
+            await self._send_notice("The browser didn't accept that. Try again.", refused_tab)
         except TimeoutError:
             # A slow page answers a navigation late; the stream keeps going meanwhile.
-            await self._send_json(
-                {"type": "notice", "message": "The browser is taking a while to respond."}
-            )
+            await self._send_notice("The browser is taking a while to respond.", refused_tab)
 
     async def _handle_control(self, kind: object, payload: Mapping[str, Any]) -> None:
         if kind == "mouse":
@@ -1063,17 +1063,20 @@ class ChromeBrowserSession:
             tab_id = await self._pickable_tab(payload.get("id"))
             if tab_id is not None and tab_id != self._target_id:
                 if not await self._attach(tab_id):
-                    await self._send_refused_notice()
+                    await self._send_refused_notice(tab_id)
         elif kind == "new_tab":
             await self._open_new_tab(payload.get("url"))
         elif kind == "close_tab":
             await self._close_tab(payload.get("id"))
 
-    async def _send_notice(self, message: str) -> None:
-        await self._send_json({"type": "notice", "message": message})
+    async def _send_notice(self, message: str, refused_tab: object = None) -> None:
+        notice: dict[str, Any] = {"type": "notice", "message": message}
+        if isinstance(refused_tab, str):
+            notice["refused_tab_id"] = refused_tab
+        await self._send_json(notice)
 
-    async def _send_refused_notice(self) -> None:
-        await self._send_notice("Chrome doesn't allow showing that tab.")
+    async def _send_refused_notice(self, refused_tab: str | None = None) -> None:
+        await self._send_notice("Chrome doesn't allow showing that tab.", refused_tab)
         await self._send_state()
 
     async def _open_new_tab(self, raw_url: object) -> None:

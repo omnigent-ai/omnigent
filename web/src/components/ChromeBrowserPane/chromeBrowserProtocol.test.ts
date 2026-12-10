@@ -97,6 +97,11 @@ describe("parseServerMessage", () => {
       type: "notice",
       message: "hi",
     });
+    expect(parseServerMessage('{"type":"notice","message":"no","refused_tab_id":"t2"}')).toEqual({
+      type: "notice",
+      message: "no",
+      refusedTabId: "t2",
+    });
     expect(parseServerMessage('{"type":"future"}')).toBeNull();
     expect(parseServerMessage("not json")).toBeNull();
   });

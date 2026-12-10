@@ -455,7 +455,11 @@ async def test_selecting_a_tab_chrome_refuses_keeps_the_current_one() -> None:
     assert not task.done()
     assert chrome.sent("Target.detachFromTarget") == []
     assert viewer.of_type("notice") == [
-        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+        {
+            "type": "notice",
+            "message": "Chrome doesn't allow showing that tab.",
+            "refused_tab_id": "page-2",
+        }
     ]
     state = viewer.of_type("state")[-1]
     assert state["tab_id"] == "page-1"
@@ -494,7 +498,11 @@ async def test_another_attach_failure_is_not_treated_as_a_refusal() -> None:
 
     assert not task.done()
     assert viewer.of_type("notice") == [
-        {"type": "notice", "message": "The browser didn't accept that. Try again."}
+        {
+            "type": "notice",
+            "message": "The browser didn't accept that. Try again.",
+            "refused_tab_id": "page-2",
+        }
     ]
     assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "page-2"]
     await _finish(viewer, task)

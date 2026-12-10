@@ -63,7 +63,8 @@ export type ChromeBrowserServerMessage =
   /** `tabControls`: the runner opens and closes tabs; an older one only selects them. */
   | { type: "ready"; readOnly: boolean; tabControls: boolean }
   | { type: "state"; state: ChromeBrowserState }
-  | { type: "notice"; message: string }
+  /** `refusedTabId`: the tab a `select_tab` couldn't switch to. */
+  | { type: "notice"; message: string; refusedTabId?: string }
   | { type: "profile"; profile: ChromeBrowserProfile };
 
 export type ChromeBrowserClientMessage =
@@ -161,7 +162,9 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
     };
   }
   if (message.type === "notice" && typeof message.message === "string") {
-    return { type: "notice", message: message.message };
+    return typeof message.refused_tab_id === "string"
+      ? { type: "notice", message: message.message, refusedTabId: message.refused_tab_id }
+      : { type: "notice", message: message.message };
   }
   if (message.type === "profile") {
     const status = PROFILE_STATUSES.find((known) => known === message.status);
