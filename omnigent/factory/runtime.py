@@ -1516,6 +1516,12 @@ class FactoryRuntime:
         Each maps to their level, regardless of their personal rollout flag.
         Reads at most ``ceil(limit / SHARED_PROJECT_PAGE)`` pages of grants.
         """
+        return self.project_members_with_completeness(project, limit=limit)[0]
+
+    def project_members_with_completeness(
+        self, project: Project, *, limit: int
+    ) -> tuple[dict[str, int], bool]:
+        """Bounded project members and whether the final grant page was reached."""
         members: dict[str, int] = {}
         if project.user_id is not None:
             members[project.user_id] = LEVEL_MANAGE
@@ -1533,7 +1539,7 @@ class FactoryRuntime:
             )
             if (after := page.next_cursor) is None:
                 break
-        return members
+        return members, after is None
 
     def visible_projects(
         self, user_id: str | None, project_ids: Sequence[str]
