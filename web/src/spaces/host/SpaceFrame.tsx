@@ -1458,7 +1458,8 @@ export function SpaceFrame({
         />
       )}
       <Dialog
-        open={ticketsAccess !== null && !parked}
+        // Away from Home the question waits, as a parked frame's does.
+        open={ticketsAccess !== null && !parked && ticketsActive}
         onOpenChange={(open) => !open && settleTicketsAccess(false)}
       >
         <DialogContent

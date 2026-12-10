@@ -2359,18 +2359,18 @@ describe("ticket read consent", () => {
     expect(screen.queryByText(PROMPT)).toBeNull();
   });
 
-  it("reads nothing when the viewer leaves Home while the prompt is open, then allows", async () => {
+  it("hides the question while the viewer is away from Home, and asks it again on return", async () => {
     const { list, responseFor, showHome } = connectTickets();
 
     list("t1");
     expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Away from Home the question is not shown over the other tab; it returns with Home.
     showHome(false);
+    await waitFor(() => expect(screen.queryByText(PROMPT)).toBeNull());
+    showHome(true);
+    expect(await screen.findByText(PROMPT)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
-
-    await waitFor(() =>
-      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } }),
-    );
-    expect(ticketRead).not.toHaveBeenCalled();
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
   });
 });
 
