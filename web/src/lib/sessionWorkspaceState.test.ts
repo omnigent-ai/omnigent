@@ -322,6 +322,23 @@ describe("sessionWorkspaceState", () => {
     expect(readSessionWorkspaceState("conv_c")).toEqual({ open: true });
   });
 
+  it("discards saved Chrome tabs alone when they prevent workspace settings from persisting", () => {
+    const chromePage = { id: "c1", title: "Docs", url: "https://docs.example/" };
+    writeSessionWorkspaceState("conv_c", {
+      open: true,
+      chromeBrowserTabs: [chromePage],
+      restoringChromeBrowserTabs: [chromePage],
+    });
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (value.length > 80) throw new DOMException("Quota exceeded", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+
+    expect(saveSessionWorkspaceState("conv_c", { widthPx: 480 })).toBe(true);
+    expect(readSessionWorkspaceState("conv_c")).toEqual({ open: true, widthPx: 480 });
+  });
+
   it.each(["QuotaExceededError", "SecurityError"])(
     "preserves stored pages when saving still fails with %s",
     (name) => {

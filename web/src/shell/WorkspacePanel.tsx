@@ -1206,6 +1206,11 @@ function rememberClosedTab(
   closedTabsBySession.set(conversationId, next.slice(-20));
 }
 
+function forgetClosedTab(conversationId: string, tab: ClosedTab): void {
+  const closed = closedTabsBySession.get(conversationId) ?? [];
+  if (closed.includes(tab)) closed.splice(closed.indexOf(tab), 1);
+}
+
 /**
  * Where a just-opened browser tab returns when it closes before the user
  * switches away, as in a browser: the rail tab that was on screen, whether the
@@ -1422,8 +1427,13 @@ function WorkspacePanelImpl({
       chromeBrowser.cancelOpening(tab.openingKey);
     } else {
       const page = chromeBrowser.tabs?.find((each) => each.id === tab.id);
-      rememberClosedTab(conversationId, { kind: "chrome-browser", url: page?.url });
-      chromeBrowser.close(tab.id, { whileShown: chromeBrowserSelected });
+      const closed: ClosedTab = { kind: "chrome-browser", url: page?.url };
+      rememberClosedTab(conversationId, closed);
+      chromeBrowser.close(tab.id, {
+        whileShown: chromeBrowserSelected,
+        // The tab stays open, so there is nothing to reopen.
+        onRefused: () => forgetClosedTab(conversationId, closed),
+      });
     }
   };
   // With Chrome browser as the default browser, links opened in this session land in its tab.

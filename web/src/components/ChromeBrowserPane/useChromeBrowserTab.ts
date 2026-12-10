@@ -68,6 +68,9 @@ const pendingBySession = new Map<
   string,
   Pick<RailState, "opening" | "replacing" | "closingLast">
 >();
+/** What to undo when the host refuses a close, by session and tab. */
+const closeRefusedHandlers = new Map<string, () => void>();
+const MAX_CLOSE_REFUSED_HANDLERS = 200;
 /** Who waits on each requested new tab, by opening key. */
 const newTabWaiters = new Map<string, ((result: ChromeNewTabResult) => void)[]>();
 
@@ -75,6 +78,7 @@ const newTabWaiters = new Map<string, ((result: ChromeNewTabResult) => void)[]>(
 export function resetChromeBrowserTabsForTests(): void {
   pendingBySession.clear();
   newTabWaiters.clear();
+  closeRefusedHandlers.clear();
 }
 
 function readRailState(conversationId: string): RailState {
@@ -121,14 +125,30 @@ function sameAddress(a: string, b: string): boolean {
   }
 }
 
-/** Whether *tab* is what *request* asked for: a blank tab, or a page of the site asked for. */
-function isRequestedTab(request: OpeningChromeTab, tab: ChromeBrowserTab): boolean {
-  if (request.url === undefined) return tab.url === "about:blank" || tab.url === "";
-  try {
-    return new URL(request.url).host === new URL(tab.url).host;
-  } catch {
-    return false;
+/**
+ * The one tab among *candidates* that *request* asked for: a blank tab for a blank request;
+ * for a page, the one at its address, else the one page of its site. Undefined when there is
+ * none or more than one, which can't tell which.
+ */
+function soleRequestedTab(
+  request: OpeningChromeTab,
+  candidates: ChromeBrowserTab[],
+): ChromeBrowserTab | undefined {
+  const sole = (matches: ChromeBrowserTab[]) => (matches.length === 1 ? matches[0] : undefined);
+  const { url } = request;
+  if (url === undefined) {
+    return sole(candidates.filter((tab) => tab.url === "about:blank" || tab.url === ""));
   }
+  const exact = candidates.filter((tab) => sameAddress(tab.url, url));
+  if (exact.length > 0) return sole(exact);
+  const host = (address: string) => {
+    try {
+      return new URL(address).host;
+    } catch {
+      return null;
+    }
+  };
+  return sole(candidates.filter((tab) => host(tab.url) !== null && host(tab.url) === host(url)));
 }
 
 function sameRail(a: RailState, b: RailState): boolean {
@@ -273,7 +293,15 @@ export function useChromeBrowserTab(conversationId: string) {
    * is shown next, as Browser pages do; closing the last closes the Chrome browser.
    */
   const close = useCallback(
-    (id: string, options: { whileShown?: boolean } = {}) => {
+    (id: string, options: { whileShown?: boolean; onRefused?: () => void } = {}) => {
+      if (options.onRefused) {
+        closeRefusedHandlers.set(`${conversationId}\n${id}`, options.onRefused);
+        // Most closes succeed and are never answered with a refusal; keep only recent ones.
+        const oldest = closeRefusedHandlers.keys().next().value;
+        if (closeRefusedHandlers.size > MAX_CLOSE_REFUSED_HANDLERS && oldest !== undefined) {
+          closeRefusedHandlers.delete(oldest);
+        }
+      }
       let waiting = false;
       update((previous) => {
         const listed = (previous.tabs ?? []).filter((tab) => !previous.closing.includes(tab.id));
@@ -349,6 +377,12 @@ export function useChromeBrowserTab(conversationId: string) {
       const results: [string, ChromeNewTabResult][] = [];
       const restore: string[] = [];
       let wake = false;
+      if (report.failed?.action === "close_tab" && report.failed.tabId !== undefined) {
+        const key = `${conversationId}\n${report.failed.tabId}`;
+        const undo = closeRefusedHandlers.get(key);
+        closeRefusedHandlers.delete(key);
+        undo?.();
+      }
       update((previous) => {
         if (!report.tabControls) {
           for (const tab of previous.opening)
@@ -383,10 +417,14 @@ export function useChromeBrowserTab(conversationId: string) {
           }
         };
         if (report.firstOfConnection) {
+          const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
+          const lostAll = saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
           // New tabs sent on an earlier connection got no answer on it. One counts as opened
-          // only for a tab the host now has that the rail didn't and that is what it asked for.
+          // only for the one tab the host now has, that the rail didn't, which is what it asked
+          // for. Two candidates, or a blank tab after Chrome restarted (its own), can't tell.
           const known = new Set((previous.tabs ?? []).map((tab) => tab.id));
           const appeared = report.tabs.filter((tab) => !known.has(tab.id));
+          const credited = new Set<string>();
           const waiting: OpeningChromeTab[] = [];
           for (const tab of opening) {
             if (!tab.sent && !tab.failed) {
@@ -395,9 +433,11 @@ export function useChromeBrowserTab(conversationId: string) {
             }
             // A remembered page is tried again below; one taken off the rail is dropped.
             if (tab.failed || tab.cancelled) continue;
-            const match = appeared.find((each) => isRequestedTab(tab, each));
+            const candidates = appeared.filter((each) => !credited.has(each.id));
+            const match =
+              tab.url === undefined && lostAll ? undefined : soleRequestedTab(tab, candidates);
             if (match !== undefined) {
-              appeared.splice(appeared.indexOf(match), 1);
+              credited.add(match.id);
               finish(tab, match.id);
             } else if (tab.restoreId === undefined) {
               results.push([tab.key, { ok: false, reason: "failed" }]);
@@ -407,8 +447,6 @@ export function useChromeBrowserTab(conversationId: string) {
           // After a Stop or a Chrome restart the host has none of the saved tabs, so reopen
           // them at their pages, as Browser pages restore, with any still being reopened. They
           // stay remembered until each reopens, even across a reload.
-          const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
-          const lostAll = saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
           if (lostAll) {
             const lost = saved.filter(
               (tab) =>
@@ -444,7 +482,7 @@ export function useChromeBrowserTab(conversationId: string) {
             // while retrying a page the host refused before, stays.
             if (lostAll) {
               replacing = report.tabs
-                .filter((tab) => tab.url === "about:blank")
+                .filter((tab) => tab.url === "about:blank" && !credited.has(tab.id))
                 .map((tab) => tab.id);
             }
           }

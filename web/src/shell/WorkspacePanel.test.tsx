@@ -3747,22 +3747,52 @@ describe("WorkspacePanel desktop menu commands", () => {
       // Still opening after the round trip, then settled by the host.
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
-      act(() => {
-        chromePane.props?.onNewTabSent?.();
+      // The pane sends it, and the host then opens it.
+      act(() => chromePane.props?.onNewTabSent?.());
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+      act(() =>
         chromePane.props?.onTabsChange?.({
           tabs: [TABS[0], reopened],
           shownTabId: "t9",
           tabControls: true,
           firstOfConnection: false,
           openedTabId: "t9",
-        });
-      });
+        }),
+      );
 
       expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
       expect(toast.error).not.toHaveBeenCalled();
       // The history entry went with it.
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
       expect(takeChromeBrowserNewTabs("conv_switch")).toEqual([]);
+    });
+
+    it("leaves nothing to reopen for a close the host refused", () => {
+      // Its own session, so other tests' closed tabs stay out of its history.
+      writeSessionWorkspaceState("conv_refused", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: TABS,
+      });
+      renderWorkspace({
+        conversationId: "conv_refused",
+        showChromeBrowser: true,
+        rightRailTab: "chrome-browser",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
+      act(() =>
+        chromePane.props?.onTabsChange?.({
+          tabs: TABS,
+          shownTabId: "t1",
+          tabControls: true,
+          firstOfConnection: false,
+          failed: { action: "close_tab", tabId: "t2" },
+        }),
+      );
+      expect(screen.getByRole("tab", { name: "Guide" })).toBeInTheDocument();
+
+      act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
+
+      expect(takeChromeBrowserNewTabs("conv_refused")).toEqual([]);
     });
 
     it("keeps a closed Chrome tab reopenable until the host opens it again", () => {
@@ -3791,16 +3821,18 @@ describe("WorkspacePanel desktop menu commands", () => {
         { url: "https://example.org/guide" },
       ]);
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
-      act(() => {
-        chromePane.props?.onNewTabSent?.();
+      // The pane sends it, and the host then opens it.
+      act(() => chromePane.props?.onNewTabSent?.());
+      expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
+      act(() =>
         chromePane.props?.onTabsChange?.({
           tabs: [TABS[0], reopened],
           shownTabId: "t9",
           tabControls: true,
           firstOfConnection: false,
           openedTabId: "t9",
-        });
-      });
+        }),
+      );
       expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");
       reopen();
       expect(takeChromeBrowserNewTabs("conv_reopen")).toEqual([]);

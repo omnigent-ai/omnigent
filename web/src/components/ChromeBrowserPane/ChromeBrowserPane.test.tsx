@@ -2369,39 +2369,39 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(rail?.open).toBe(false);
     });
 
-    it.each(["hidden", "shown"])(
-      "closes the last tab on the host before the pane goes (%s)",
-      async (where) => {
-        writeSessionWorkspaceState("conv_1", {
-          chromeBrowserOpen: true,
-          chromeBrowserTabs: [TABS[0]],
-        });
-        render(<Rail />);
-        await act(async () => {
-          socket().receiveJson(stateOn("t1", [TABS[0]]));
-          socket().receiveJson({ type: "ready", read_only: false, tab_controls: true });
-        });
+    it.each([
+      ["at once, as off screen", "hidden"],
+      ["once the host replaces it, as on screen", "shown"],
+    ])("closes the last tab on the host before the pane goes: %s", async (_case, where) => {
+      writeSessionWorkspaceState("conv_1", {
+        chromeBrowserOpen: true,
+        chromeBrowserTabs: [TABS[0]],
+      });
+      render(<Rail />);
+      await act(async () => {
+        socket().receiveJson(stateOn("t1", [TABS[0]]));
+        socket().receiveJson({ type: "ready", read_only: false, tab_controls: true });
+      });
 
-        act(() => rail?.close("t1", { whileShown: where === "shown" }));
+      act(() => rail?.close("t1", { whileShown: where === "shown" }));
 
-        expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
-        if (where === "shown") {
-          // It stays to hear the host: a refusal brings the tab back.
-          await receive({
-            type: "notice",
-            message: "The browser didn't accept that. Try again.",
-            failed_tab_action: "close_tab",
-            tab_id: "t1",
-          });
-          expect(railTabs()).toEqual(["t1"]);
-          expect(rail?.open).toBe(true);
-          act(() => rail?.close("t1", { whileShown: true }));
-          await receive(stateOn("b1", [{ id: "b1", title: "about:blank", url: "about:blank" }]));
-        }
-        expect(rail?.open).toBe(false);
-        expect(screen.queryByRole("textbox", { name: "Address bar" })).toBeNull();
-      },
-    );
+      expect(socket().sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t1" }]);
+      if (where === "shown") {
+        // It stays to hear the host: a refusal brings the tab back.
+        await receive({
+          type: "notice",
+          message: "The browser didn't accept that. Try again.",
+          failed_tab_action: "close_tab",
+          tab_id: "t1",
+        });
+        expect(railTabs()).toEqual(["t1"]);
+        expect(rail?.open).toBe(true);
+        act(() => rail?.close("t1", { whileShown: true }));
+        await receive(stateOn("b1", [{ id: "b1", title: "about:blank", url: "about:blank" }]));
+      }
+      expect(rail?.open).toBe(false);
+      expect(screen.queryByRole("textbox", { name: "Address bar" })).toBeNull();
+    });
 
     it("reopens the saved pages when the host has none of them, as after a Stop", async () => {
       writeSessionWorkspaceState("conv_1", {
@@ -2490,6 +2490,82 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
         expect(results).toEqual([{ ok: false, reason: "failed" }]);
         // Its placeholder goes; after a restart, only the remembered pages reopen.
         expect(rail?.opening.some((tab) => tab.url === "https://example.net/")).toBe(false);
+      },
+    );
+
+    it("doesn't credit a blank tab asked for before Chrome restarted to Chrome's own blank tab", async () => {
+      vi.useFakeTimers();
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      const results: unknown[] = [];
+      act(() => rail?.openTab({}, (result) => results.push(result)));
+
+      act(() => socket(0).drop(4502));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      const b9 = { id: "b9", title: "about:blank", url: "about:blank" };
+      await act(async () => {
+        socket(1).receiveJson(stateOn("b9", [b9]));
+        socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+      });
+      expect(results).toEqual([{ ok: false, reason: "failed" }]);
+      // Chrome's blank tab stands in for the remembered pages, which close it once back.
+      await receive(
+        stateOn("n1", [b9, { id: "n1", title: "Home", url: "https://example.com/" }]),
+        1,
+      );
+      expect(socket(1).sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "b9" }]);
+    });
+
+    it.each([
+      [
+        "two blank tabs for a blank one",
+        undefined,
+        [NEW_TAB, { id: "t4", title: "about:blank", url: "about:blank" }],
+        { ok: false, reason: "failed" },
+      ],
+      [
+        "two pages of the site for a page",
+        "https://example.net/a",
+        [
+          { id: "t4", title: "A", url: "https://example.net/x" },
+          { id: "t5", title: "B", url: "https://example.net/y" },
+        ],
+        { ok: false, reason: "failed" },
+      ],
+      [
+        "the page asked for among pages of its site",
+        "https://example.net/a",
+        [
+          { id: "t4", title: "A", url: "https://example.net/a" },
+          { id: "t5", title: "B", url: "https://example.net/y" },
+        ],
+        { ok: true },
+      ],
+    ])(
+      "settles a new tab sent before the stream dropped, when the host has %s",
+      async (_case, url, appeared, expected) => {
+        vi.useFakeTimers();
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        render(<Rail />);
+        await connect();
+        const results: unknown[] = [];
+        act(() =>
+          rail?.openTab(url === undefined ? {} : { url }, (result) => results.push(result)),
+        );
+
+        act(() => socket(0).drop(4502));
+        act(() => {
+          vi.advanceTimersByTime(120_000);
+        });
+        await act(async () => {
+          socket(1).receiveJson(stateOn("t1", [...TABS, ...appeared]));
+          socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+        });
+
+        expect(results).toEqual([expected]);
       },
     );
 
@@ -2647,8 +2723,8 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       },
     );
 
-    // Home reopened in place of the host's blank tab, and the host refused Docs.
-    async function restoreHomeNotDocs() {
+    // Home reopened in place of the host's blank tab, and Docs is still being reopened.
+    async function restoreHomeWithDocsPending() {
       writeSessionWorkspaceState("conv_1", {
         chromeBrowserOpen: true,
         chromeBrowserTabs: TABS,
@@ -2662,13 +2738,14 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       });
       const n1 = { id: "n1", title: "Home", url: "https://example.com/" };
       await receive(stateOn("n1", [blank, n1]));
-      await receive({
+      return n1;
+    }
+    const refuseNewTab = () =>
+      receive({
         type: "notice",
         message: "Chrome doesn't allow showing that tab.",
         failed_tab_action: "new_tab",
       });
-      return n1;
-    }
     const reconnect = async (tabs: { id: string; title: string; url: string }[], shown: string) => {
       act(() => socket(0).drop(4502));
       act(() => {
@@ -2682,7 +2759,8 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
 
     it("lets a pick go once the host shows it, though a refused page is still remembered", async () => {
       vi.useFakeTimers();
-      const n1 = await restoreHomeNotDocs();
+      const n1 = await restoreHomeWithDocsPending();
+      await refuseNewTab();
       const other = { id: "o1", title: "Other", url: "https://example.net/" };
 
       act(() => rail?.select("n1"));
@@ -2697,7 +2775,8 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
 
     it("leaves a blank tab the user opened when retrying a page the host refused", async () => {
       vi.useFakeTimers();
-      const n1 = await restoreHomeNotDocs();
+      const n1 = await restoreHomeWithDocsPending();
+      await refuseNewTab();
       act(() => rail?.openTab());
       const mine = { id: "u1", title: "about:blank", url: "about:blank" };
       await receive(stateOn("u1", [n1, mine]));
