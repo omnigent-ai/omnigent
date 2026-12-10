@@ -150,14 +150,15 @@ export function createLruCache<V>(maxEntries: number, maxSize: number) {
 export type PreviewableViewMode = "editor" | "preview" | "source";
 
 /**
- * Resolve the surface a file opens on. Large Markdown opens in Preview and edits
- * in source; HTML and notebooks have no rich editor, so "editor" means Preview.
+ * Resolve the surface a file opens on. Markdown opens in the rich editor on every
+ * visit, and a mode picked during the visit applies only to it. Large Markdown opens
+ * in Preview and edits in source; HTML and notebooks have no rich editor, so "editor" means Preview.
  */
 export function resolveFileViewMode({
   isPreviewable,
   lang,
   largeMarkdown,
-  largeMarkdownVisitMode,
+  markdownVisitMode,
   deepLinkedComment,
   previewHidesComments = false,
   preference,
@@ -166,7 +167,7 @@ export function resolveFileViewMode({
   lang: string;
   largeMarkdown: boolean;
   /** Preview/Source picked during this visit to a large Markdown file. */
-  largeMarkdownVisitMode?: "preview" | "source";
+  markdownVisitMode?: PreviewableViewMode;
   /** A ?comment= link targets this file and needs a surface that shows anchors. */
   deepLinkedComment: boolean;
   /** The preview can't show comment anchors (a data table or chart), so such a link opens source. */
@@ -175,11 +176,11 @@ export function resolveFileViewMode({
 }): PreviewableViewMode {
   if (!isPreviewable) return "source";
   if (deepLinkedComment && previewHidesComments) return "source";
-  if (lang === "markdown" && largeMarkdown) {
-    if (largeMarkdownVisitMode) return largeMarkdownVisitMode;
-    return deepLinkedComment || preference === "source" ? "source" : "preview";
-  }
-  if (lang === "markdown") return deepLinkedComment ? "editor" : preference;
+  // Markdown ignores the shared preference: a Source pick on one file (or on an
+  // HTML file) must not make every later Markdown file open in Source.
+  if (lang === "markdown" && markdownVisitMode) return markdownVisitMode;
+  if (lang === "markdown" && largeMarkdown) return deepLinkedComment ? "source" : "preview";
+  if (lang === "markdown") return "editor";
   return preference === "editor" ? "preview" : preference;
 }
 
