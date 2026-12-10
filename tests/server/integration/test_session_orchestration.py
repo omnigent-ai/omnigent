@@ -444,7 +444,7 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
     store.update_conversation(source_id, harness_override=harness)
     editor = "bob@example.com"
     owner = "alice@example.com"
-    store.set_labels(source_id, {"omnigent.startup": "ready", _TURN_ACTOR_LABEL: editor})
+    store.set_labels(source_id, {"omnigent.startup": "ready", _TURN_ACTOR_LABEL: owner})
     _stub_late_runner_bind(monkeypatch)
     runner = await sessions_mod._get_runner_client(source_id, None)
     original_post = type(runner).post
