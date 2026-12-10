@@ -291,6 +291,34 @@ describe("ImportSessionsPanel", () => {
       ),
     );
   });
+
+  it("offers Antigravity in the harness picker and submits antigravity imports", async () => {
+    useHostsMock.mockReturnValue({
+      data: [{ host_id: "host_1", name: "mac-laptop", owner: "alice", status: "online" }],
+    } as unknown as ReturnType<typeof useHosts>);
+    importLocalSessionsMock.mockResolvedValue({
+      imported: 1,
+      alreadyImported: 0,
+      failed: 0,
+      sessions: [{ id: "agy-1", title: "Antigravity session" }],
+      failures: [],
+    });
+
+    renderPanel();
+    const harnessSelect = screen.getAllByRole("combobox")[2];
+    expect(screen.getByRole("option", { name: "Antigravity" })).toHaveValue("antigravity");
+    fireEvent.change(harnessSelect, { target: { value: "antigravity" } });
+    fireEvent.click(screen.getByTestId("import-submit"));
+
+    await waitFor(() =>
+      expect(importLocalSessionsMock).toHaveBeenCalledWith(
+        "host_1",
+        "antigravity",
+        25,
+        expect.any(Function),
+      ),
+    );
+  });
 });
 
 it("Retry failed preserves the original request after leaving Settings", async () => {

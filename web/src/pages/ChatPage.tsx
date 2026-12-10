@@ -5920,18 +5920,20 @@ export function isUnboundCodingFork(params: {
 
 // Import sources whose resume reconstructs conversation context from the
 // omnigent-stored transcript, so it carries onto any chosen host. Kimi has no
-// resume path (blank context regardless of host); kiro/qwen resume only from a
-// local recording file that exists on the original machine, so a different host
-// starts blank. The in-app resume picker is restricted to this portable set.
+// resume path (blank context regardless of host); antigravity/kiro/qwen resume
+// only from a local recording file that exists on the original machine, so a
+// different host starts blank. The in-app resume picker is restricted to this
+// portable set.
 const HOST_PORTABLE_IMPORT_SOURCES = new Set(["claude", "codex", "pi", "opencode"]);
 
 /**
  * Whether an unbound session may be resumed in-app via the "Resume on a machine"
  * picker. The picker calls `launch_runner`, which requires the caller to OWN the
  * session, and — for imported sessions — only reconstructs context for
- * host-portable harnesses. Non-owners (who would 404) and kimi/kiro/qwen imports
- * (which would launch with no context) are excluded so they route to the
- * terminal reconnect path instead of a picker that fails or starts blank.
+ * host-portable harnesses. Non-owners (who would 404) and
+ * antigravity/kimi/kiro/qwen imports (which would launch with no context) are
+ * excluded so they route to the terminal reconnect path instead of a picker
+ * that fails or starts blank.
  *
  * @param unbound - Session has no host and no runner.
  * @param isOwner - Caller holds owner level on the session.

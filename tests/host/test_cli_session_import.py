@@ -239,6 +239,7 @@ _USER_ITEM = {
         ("opencode-native", "opencode", True),
         ("kimi-native", "kimi", False),
         ("kiro-native", "kiro", False),
+        ("antigravity-native", "antigravity", False),
     ],
 )
 @respx.mock

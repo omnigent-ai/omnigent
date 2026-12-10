@@ -7487,7 +7487,7 @@ def _import_rejected_as_too_large(response: httpx.Response) -> bool:
 @click.option(
     "--harness",
     type=click.Choice(
-        ["all", "claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"],
+        ["all", "antigravity", "claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"],
         case_sensitive=False,
     ),
     required=True,
@@ -7539,14 +7539,15 @@ def import_session_command(
     """Import chats from supported local coding harnesses.
 
     The source transcript is converted to ordinary Omnigent items and stored
-    as a normal session. Qwen, Kiro, and Kimi currently preserve visible
-    messages but not native tool activity; OpenCode and Pi preserve exported
-    tool activity. Use --session for one chat or --last for a bounded batch. A
-    source session can only be imported once unless --force is used to replace
-    the previous import.
+    as a normal session. Antigravity, Qwen, Kiro, and Kimi currently preserve
+    visible messages but not native tool activity; OpenCode and Pi preserve
+    exported tool activity. Use --session for one chat or --last for a bounded
+    batch. A source session can only be imported once unless --force is used
+    to replace the previous import.
 
     \b
     Examples:
+      omnigent import --harness antigravity --session <session-id>
       omnigent import --harness claude --session <session-id>
       omnigent import --harness codex --session <session-id>
       omnigent import --harness opencode --session <session-id>
