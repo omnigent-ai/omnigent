@@ -1328,6 +1328,53 @@ it("reads activity, loads earlier history and follows an output link", async () 
   ).toEqual(["0", "1", "2", "3", "4", "5"]);
 });
 
+it("shows a question once, as its full comment, and lands a link and unread mark there", async () => {
+  // The ask's question is the comment capped at 500 characters, so only the comment has it all.
+  const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
+  const server = serve();
+  server.events.push(
+    { ...comment(1, text), payload: { text, audience: "human", ask: true } },
+    {
+      ...comment(2, ""),
+      kind: "ask",
+      payload: { reason: "question", question: text.slice(0, 500) },
+    },
+    { ...comment(3, ""), kind: "ask", payload: { reason: "question", question: "Ship it?" } },
+  );
+  server.ticket.last_position = 3;
+  await resolveIdentity();
+  mount(
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={2}
+      viewerId={OWNER}
+    />,
+    `/projects/Payments?ticket=${TICKET_ID}&event=2`,
+  );
+  const unreadBefore = () =>
+    screen.getByTestId("factory-ticket-unread-divider").nextElementSibling as HTMLElement;
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position)!;
+  // Until its comment loads, the ask shows on its own.
+  await waitFor(() => expect(entry("2")).toHaveAttribute("aria-current", "true"));
+  expect(entry("2")).toHaveTextContent(/asked a question.*Which release window/);
+  expect(unreadBefore()).toBe(entry("2"));
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+  await screen.findByText("Initial report");
+  expect(
+    screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition),
+  ).toEqual(["0", "1", "3"]);
+  expect(entry("1")).toHaveTextContent(/asked a question.*Reply by Friday\./);
+  expect(entry("1")).not.toHaveTextContent("commented");
+  expect(entry("1")).toHaveAttribute("aria-current", "true");
+  // The comment was seen before its ask loaded, so the unread mark moves to the folded entry.
+  expect(unreadBefore()).toBe(entry("1"));
+  expect(entry("3")).toHaveTextContent(/asked a question.*Ship it\?/);
+});
+
 it.each(["", "login"])(
   "uses both header rows and preserves settings drafts (pending query %j)",
   async (pendingQuery) => {

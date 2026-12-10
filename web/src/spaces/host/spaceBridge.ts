@@ -153,6 +153,11 @@ export interface SpaceBridge {
   /** Tells the frame the app's look changed, when it did. */
   setTheme: (theme: SpaceTheme) => void;
   /**
+   * Whether the frame is kept off screen. While it is, the frame is told so its polls wait, and
+   * any call it still makes is refused: a space the viewer left reads and writes nothing.
+   */
+  setHidden: (hidden: boolean) => void;
+  /**
    * Whether the viewer's decision on letting the space see their sessions is open. While it is,
    * the deadlines of `sessions.v1.*` calls wait for it; the frame is told so it holds its own.
    */
@@ -862,6 +867,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     onClosed?.(reason);
   }
 
+  // Whether Omnigent keeps the frame off screen, where its calls are refused.
+  let frameHidden = false;
+
   function recordViolation(): void {
     violations += 1;
     if (violations > SPACE_LIMITS.maxProtocolViolations) {
@@ -1160,6 +1168,11 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       recordViolation();
       return;
     }
+    if (frameHidden) {
+      // A frame kept off screen acts for no one: it reaches the server again once it shows.
+      fail(message.id, { code: "UNAVAILABLE", message: "This space is not on screen." });
+      return;
+    }
     if (revisionChanged) {
       fail(message.id, {
         code: "REVISION_CHANGED",
@@ -1241,6 +1254,16 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "ui.theme",
         theme,
+      });
+    },
+    setHidden: (hidden) => {
+      if (closed || hidden === frameHidden) return;
+      frameHidden = hidden;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "ui.visibility",
+        hidden,
       });
     },
     pendingInputClosed: (token, answered) => {

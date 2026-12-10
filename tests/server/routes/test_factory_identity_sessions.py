@@ -2276,7 +2276,7 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
 
     client = client_for("factory")
     app = client._transport.app
-    project_id, _role = await _project_with_identity(client, db_uri, factory_on=True)
+    project_id, role = await _project_with_identity(client, db_uri, factory_on=True)
     _share(db_uri, project_id, LEVEL_MANAGE)
     SqlAlchemyPermissionStore(db_uri).ensure_user(BOB)
     engine = get_or_create_engine(db_uri)
@@ -2360,6 +2360,20 @@ async def test_manager_start_preserves_actor_authority_across_the_plane(
                 )
             assert calls == [*manager_calls, ("POST", "/internal/v1/role-sessions")]
             session = app.state.factory.conversation_store.get_conversation(owner["session_id"])
+            assert session is not None and FACTORY_STARTED_BY_LABEL_KEY not in session.labels
+            with account_authority_scope(ALICE, None):
+                routed = await start_identity_session(
+                    request,
+                    app.state.factory,
+                    FactoryCaller(ALICE, project, LEVEL_OWNER, source_session_id=session.id),
+                    role,
+                )
+            assert calls == [
+                *manager_calls,
+                ("POST", "/internal/v1/role-sessions"),
+                ("POST", "/internal/v1/role-sessions"),
+            ]
+            session = app.state.factory.conversation_store.get_conversation(routed["session_id"])
             assert session is not None and FACTORY_STARTED_BY_LABEL_KEY not in session.labels
         return
 

@@ -417,6 +417,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   stranded, and not a host that reconnects on send), the message box stays
   editable and keeps its draft; only Send is disabled, and Enter, Mod+Enter and
   slash-menu commands refuse to send until the session reconnects.
+- `agent-pending-draft`: while a session's agent binding is still resolving
+  ("Waiting for agents…"), the message box and its reply-quote text stay
+  editable and selectable; only sending waits for the agent.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
@@ -587,6 +590,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - With an unreachable session, type a message: the box accepts it, Send
   stays disabled, Enter shows "The session is offline. Reconnect it to send."
   and the draft remains; once reconnected, Send delivers it.
+- While a session shows "Waiting for agents…", type and select text in a draft
+  with reply quotes: the box accepts it, Send stays disabled, and Enter says to
+  try again; once the agent resolves, Send delivers the draft.
 - Type `/n`, press Tab to complete `/new`, then Enter to open the new-session
   page in the same project. Selecting **/new** in Commands also opens it.
 - In a claude-sdk session, type `/cl` and click **/clear**, or type the whole
