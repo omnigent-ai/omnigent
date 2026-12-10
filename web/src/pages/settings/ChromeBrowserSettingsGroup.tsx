@@ -215,14 +215,18 @@ function PatternField({
 }
 
 export function ChromeBrowserSettingsGroup() {
-  const { data: hosts, isPending: hostsLoading } = useHosts({ refetchOnFocus: true });
+  // The Chrome browser tab's link names its session's host, which may be a sandbox host the
+  // picker otherwise hides.
+  const [searchParams] = useSearchParams();
+  const requestedHostId = searchParams.get("host");
+  const { data: hosts, isPending: hostsLoading } = useHosts({
+    refetchOnFocus: true,
+    sourceHostId: requestedHostId,
+  });
   const onlineHosts = useMemo(
     () => (hosts ?? []).filter((host) => host.status === "online"),
     [hosts],
   );
-  // The Chrome browser tab's link names its session's host.
-  const [searchParams] = useSearchParams();
-  const requestedHostId = searchParams.get("host");
   const [pickedHostId, setPickedHostId] = useState<string | null>(requestedHostId);
   useEffect(() => {
     if (requestedHostId !== null) setPickedHostId(requestedHostId);

@@ -1501,27 +1501,10 @@ async def test_a_saved_chrome_profile_setup_reaches_later_runners_between_server
         "needs_setup_patterns": ["https://sso.example.com/signin"],
         "needs_setup_match": "prefix",
     }
-    original_popen = subprocess.Popen
+    launch_runner = _runner_env_launcher(host, workspace)
 
     async def launched_with() -> str | None:
-        spawned_env: dict[str, str] = {}
-
-        def fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
-            spawned_env.update(kwargs["env"])  # type: ignore[arg-type]
-            return original_popen(
-                ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-
-        with patch("omnigent.host.connect.subprocess.Popen", side_effect=fake_popen):
-            result = await host._handle_launch(
-                HostLaunchRunnerFrame(
-                    request_id=f"req_{len(host._runners)}",
-                    binding_token=f"tok_{len(host._runners)}",
-                    workspace=str(workspace),
-                )
-            )
-        assert result.status == "launched", result.error
-        return spawned_env.get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP")
+        return (await launch_runner()).get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP")
 
     try:
         assert await launched_with() == _HOST_PROFILE_SETUP
@@ -1614,11 +1597,13 @@ async def test_concurrent_profile_setup_saves_agree_and_a_broken_config_fails_at
         _cleanup_host(host)
 
 
-def _launched_cdp_url(host: HostProcess, workspace: Path) -> Callable[[], Awaitable[str | None]]:
-    """Launch a runner on *host* and return the Chrome browser address it was given."""
+def _runner_env_launcher(
+    host: HostProcess, workspace: Path
+) -> Callable[[], Awaitable[dict[str, str]]]:
+    """Launch a runner on *host* in *workspace*, each call, and return the env it was given."""
     original_popen = subprocess.Popen
 
-    async def launch() -> str | None:
+    async def launch() -> dict[str, str]:
         spawned_env: dict[str, str] = {}
 
         def fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
@@ -1636,7 +1621,17 @@ def _launched_cdp_url(host: HostProcess, workspace: Path) -> Callable[[], Awaita
                 )
             )
         assert result.status == "launched", result.error
-        return spawned_env.get("OMNIGENT_CHROME_BROWSER_CDP_URL") or None
+        return spawned_env
+
+    return launch
+
+
+def _launched_cdp_url(host: HostProcess, workspace: Path) -> Callable[[], Awaitable[str | None]]:
+    """Launch a runner on *host* and return the Chrome browser address it was given."""
+    launch_runner = _runner_env_launcher(host, workspace)
+
+    async def launch() -> str | None:
+        return (await launch_runner()).get("OMNIGENT_CHROME_BROWSER_CDP_URL") or None
 
     return launch
 

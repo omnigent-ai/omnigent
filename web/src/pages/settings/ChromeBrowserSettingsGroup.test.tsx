@@ -4,6 +4,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type * as HostsModule from "@/hooks/useHosts";
 import {
   ChromeBrowserSettingsGroup,
   formFromSetting,
@@ -57,12 +58,20 @@ const hosts = vi.hoisted(() => ({
   list: [
     { host_id: "h1", name: "laptop", status: "online" },
     { host_id: "h2", name: "build-box", status: "offline" },
-  ] as { host_id: string; name: string; status: string }[],
+  ] as { host_id: string; name: string; status: string; sandbox_provider?: string }[],
 }));
 
-vi.mock("@/hooks/useHosts", () => ({
-  useHosts: () => ({ data: hosts.list, isPending: false }),
-}));
+// The real sandbox filtering, so a link to a sandbox host is checked as Settings sees it.
+vi.mock("@/hooks/useHosts", async (importOriginal) => {
+  const actual = await importOriginal<typeof HostsModule>();
+  return {
+    ...actual,
+    useHosts: (options: { sourceHostId?: string | null } = {}) => ({
+      data: actual.withoutSandboxHosts(hosts.list as HostsModule.Host[], options.sourceHostId),
+      isPending: false,
+    }),
+  };
+});
 
 function renderGroup() {
   return render(
@@ -620,20 +629,27 @@ describe("the host's own Chrome", () => {
     );
   });
 
-  it("picks the host a Chrome browser tab's link names", async () => {
+  it("picks the host a Chrome browser tab's link names, a sandbox host too", async () => {
     hosts.list = [
       { host_id: "h1", name: "laptop", status: "online" },
-      { host_id: "h3", name: "desktop", status: "online" },
+      { host_id: "h3", name: "sandbox-box", status: "online", sandbox_provider: "example" },
     ];
+    hostChromeRoute.get.mockImplementation(async (url) =>
+      hostChrome(url.includes("/h3/") ? { enabled: true, saved: true } : {}),
+    );
     render(
       <MemoryRouter initialEntries={["/settings/general?host=h3"]}>
         <ChromeBrowserSettingsGroup />
       </MemoryRouter>,
     );
 
-    await screen.findByRole("switch", { name: "Run a Chrome browser on this host" });
+    const toggle = await screen.findByRole("switch", { name: "Run a Chrome browser on this host" });
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(toggle).toBeEnabled();
+    expect(screen.getByRole("combobox", { name: "Machine" })).toHaveTextContent("sandbox-box");
     expect(hostChromeRoute.get).toHaveBeenCalledWith("/v1/hosts/h3/chrome_browser/host_chrome");
     expect(hostChromeRoute.get).not.toHaveBeenCalledWith(HOST_CHROME_URL);
+    expect(screen.queryByText(/This host went offline/)).not.toBeInTheDocument();
   });
 });
 
