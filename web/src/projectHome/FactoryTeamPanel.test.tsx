@@ -31,12 +31,14 @@ const REVIEWER: ProjectIdentity = {
 };
 let client: QueryClient;
 let unwatch: (() => void)[];
+const openSession = vi.fn();
 
 beforeEach(() => {
   client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } },
   });
   unwatch = [];
+  openSession.mockReset();
   vi.stubGlobal("fetch", () => {
     throw new Error("The Team panel must reuse loaded data without new requests");
   });
@@ -83,6 +85,7 @@ function renderTeam() {
                 focusOnOpen={false}
                 onClose={() => {}}
                 onEditTeam={() => {}}
+                onOpenSession={openSession}
               />
             }
           />
@@ -207,7 +210,10 @@ it("rebinds the status and session link when a role gets a replacement session, 
   expect(reviewer).toHaveAccessibleDescription("Idle");
   reviewer.focus();
   await userEvent.keyboard("{Enter}");
-  expect(screen.getByRole("heading", { name: "Session chat" })).toBeInTheDocument();
+  expect(openSession).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: "reviewer", active_session_id: "reviewer-2" }),
+  );
+  expect(screen.queryByRole("heading", { name: "Session chat" })).toBeNull();
 });
 
 it("reads existing global and pinned session caches for different team roles", () => {

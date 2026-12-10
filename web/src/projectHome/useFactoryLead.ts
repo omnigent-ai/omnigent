@@ -4,8 +4,8 @@ import { factoryKeys, listIdentities } from "@/lib/factoryApi";
 /** The project's Lead identity, shared by every Factory surface that needs it. */
 export function useFactoryLead(projectId: string, enabled = true) {
   const identities = useQuery({
-    // Keep Lead discovery from making lazy Team/Rules consumers look fully loaded.
-    queryKey: [...factoryKeys.identities(projectId), "lead"],
+    // The header, Team panel and board must agree on the same current roster.
+    queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
     enabled,
   });

@@ -5229,6 +5229,70 @@ describe("Factory team session panel", () => {
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
   });
 
+  it.each([
+    [
+      "retired member",
+      "archivist-1",
+      rosterIdentity({
+        id: "archivist",
+        name: "Archivist",
+        active_session_id: "archivist-1",
+        retired: { retired_at: 1_700_000_200, reason: "Work moved" },
+      }),
+    ],
+    [
+      "unknown session",
+      "missing-1",
+      rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+    ],
+  ])("does not restore a %s from the panel URL", async (_case, sessionId, member) => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster(member) });
+
+    renderHome(true, `/projects/Payments?session=${sessionId}`);
+
+    await screen.findByTestId("factory-ticket-board");
+    await screen.findByRole("button", { name: "Lead" });
+    expect(screen.queryByRole("complementary")).toBeNull();
+  });
+
+  it("returns phone session closes to the project actions trigger", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+    try {
+      renderHome(true);
+      const projectActions = await screen.findByRole("button", {
+        name: "Project actions for Payments",
+      });
+
+      async function openDesigner() {
+        openProjectMenu();
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Team" }));
+        const team = await screen.findByRole("tabpanel", { name: "Team" });
+        fireEvent.click(within(team).getByRole("link", { name: "Designer" }));
+        return screen.findByRole("complementary", { name: "Designer chat" });
+      }
+
+      let panel = await openDesigner();
+      fireEvent.click(within(panel).getByRole("button", { name: "Close panel" }));
+      await waitFor(() => expect(projectActions).toHaveFocus());
+
+      panel = await openDesigner();
+      fireEvent.keyDown(within(panel).getByRole("textbox", { name: "Message" }), {
+        key: "Escape",
+      });
+      await waitFor(() => expect(projectActions).toHaveFocus());
+    } finally {
+      viewport.phone = false;
+    }
+  });
+
   it("restores the Lead panel from the URL and fills a phone while hiding the board", async () => {
     viewport.phone = true;
     mockProjectFolderMenu();
@@ -5608,12 +5672,32 @@ describe("Factory project tools", () => {
       "href",
       "/c/lead-1",
     );
+    // Team origin belongs to this opening only. Toggling Team's Lead closed while its
+    // header trigger keeps focus must not redirect a later header opening back to Team.
+    fireEvent.click(within(members).getByRole("link", { name: "Lead" }));
+    await screen.findByRole("complementary", { name: "Lead chat" });
+    const headerLead = screen.getByRole("button", { name: "Lead" });
+    headerLead.focus();
+    fireEvent.click(headerLead);
+    await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
+    expect(headerLead).toHaveFocus();
+    fireEvent.click(headerLead);
+    const leadComposer = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.keyDown(leadComposer, { key: "Escape" });
+    await waitFor(() => expect(headerLead).toHaveFocus());
+
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
+    members = within(panel).getByRole("list", { name: "Team members" });
     const designer = within(members).getByRole("link", { name: "Designer" });
     expect(designer).toHaveAttribute("href", "/c/designer-1");
     expect(within(members).getByText("Reviewer").closest("li")).toHaveTextContent("No session");
     expect(within(members).queryByText("Archivist")).toBeNull();
     // A plain click keeps the board in place and opens this member's session. The href remains
     // the normal full-session target for modified clicks and browser link actions.
+    expect(fireEvent.click(designer, { ctrlKey: true })).toBe(true);
+    expect(screen.getByTestId("location")).toHaveTextContent("?tool=team");
+    expect(screen.queryByRole("complementary")).toBeNull();
     fireEvent.click(designer);
     await screen.findByRole("complementary", { name: "Designer chat" });
     expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
@@ -5752,10 +5836,9 @@ describe("Factory project tools", () => {
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });
     await screen.findByTestId("factory-ticket-board");
-    // Lead discovery reads roles once; an owned review project also reads them for the mark.
-    const reads = 1 + (owned && stage !== null ? 1 : 0);
+    // Lead discovery and reviewer setup share one current roster read.
     await waitFor(() =>
-      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(reads),
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1),
     );
     fireEvent.click(within(rail).getByRole("tab", { name: /^Team/ }));
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
@@ -10549,11 +10632,9 @@ describe("Rules contents", () => {
     const projectViews = within(navigation);
     const projectHeader = within(navigation.parentElement!);
     const ticketPanel = () => within(screen.getByTestId("factory-ticket-panel"));
-    // Lead discovery reads identities for everyone; the owner also reads reviewer setup.
+    // Lead discovery and reviewer setup share one current roster read.
     await waitFor(() =>
-      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(
-        owner ? 2 : 1,
-      ),
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1),
     );
     expect(recorded.filter(({ path }) => path.includes("/shares"))).toEqual([]);
     if (manager && editing) {

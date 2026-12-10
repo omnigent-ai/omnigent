@@ -252,7 +252,7 @@ function FactoryProjectHome({
   const previousTicket = useRef(ticketId);
   const previousSessionPanel = useRef<string | null>(null);
   const previousSessionWasLead = useRef(true);
-  const sessionPanelReturnToTeam = useRef(false);
+  const teamOpenedSession = useRef<string | null>(null);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -402,25 +402,33 @@ function FactoryProjectHome({
     !expanded &&
     !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
+  const sessionPanelReturnTarget = useCallback(
+    (sessionId: string, isLead: boolean) => {
+      const teamTab = toolTabs.current?.querySelector<HTMLElement>(
+        '[role="tab"][aria-label^="Team"]',
+      );
+      const projectActions = document.querySelector<HTMLElement>(
+        `[${PROJECT_ACTIONS_TRIGGER_ATTRIBUTE}]`,
+      );
+      const lead = document.querySelector<HTMLElement>(`[${PROJECT_LEAD_TRIGGER_ATTRIBUTE}]`);
+      const returnsToTeam = teamOpenedSession.current === sessionId || !isLead;
+      if (returnsToTeam)
+        return phone ? (projectActions ?? lead) : (teamTab ?? projectActions ?? lead);
+      return lead ?? projectActions ?? teamTab;
+    },
+    [phone],
+  );
   useLayoutEffect(() => {
     const active = document.activeElement;
     if (phone && sessionPanelId !== null && previousSessionPanel.current === null) {
       sessionPanelRef.current?.focus();
     }
-    if (
-      sessionPanelId === null &&
-      previousSessionPanel.current !== null &&
-      active === document.body
-    ) {
-      const teamTab = toolTabs.current?.querySelector<HTMLElement>(
-        '[role="tab"][aria-label^="Team"]',
-      );
-      const returnToTeam = sessionPanelReturnToTeam.current || !previousSessionWasLead.current;
-      (returnToTeam
-        ? teamTab
-        : document.querySelector<HTMLElement>(`[${PROJECT_LEAD_TRIGGER_ATTRIBUTE}]`)
-      )?.focus();
-      sessionPanelReturnToTeam.current = false;
+    const previousSessionId = previousSessionPanel.current;
+    if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
+      const returnTo = sessionPanelReturnTarget(previousSessionId, previousSessionWasLead.current);
+      // Team origin belongs only to the session that Team opened, even when focus stays elsewhere.
+      teamOpenedSession.current = null;
+      if (sessionPanelId === null && active === document.body) returnTo?.focus();
     }
     if (
       (phone || expanded) &&
@@ -451,7 +459,15 @@ function FactoryProjectHome({
     previousSessionPanel.current = sessionPanelId;
     if (sessionPanelIdentity !== null)
       previousSessionWasLead.current = sessionPanelIdentity.is_lead;
-  }, [ticketId, sessionPanelId, sessionPanelIdentity, phone, expanded, boardHidden]);
+  }, [
+    ticketId,
+    sessionPanelId,
+    sessionPanelIdentity,
+    phone,
+    expanded,
+    boardHidden,
+    sessionPanelReturnTarget,
+  ]);
   function viewHref(view: "home" | "board" | "summary" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
@@ -521,22 +537,20 @@ function FactoryProjectHome({
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams, ticketId]);
   const closeSessionPanel = useCallback(() => {
-    const teamTab = toolTabs.current?.querySelector<HTMLElement>(
-      '[role="tab"][aria-label^="Team"]',
-    );
-    const returnToTeam =
-      sessionPanelReturnToTeam.current || sessionPanelIdentity?.is_lead === false;
-    const returnTo = returnToTeam
-      ? teamTab
-      : document.querySelector<HTMLElement>(`[${PROJECT_LEAD_TRIGGER_ATTRIBUTE}]`);
+    if (sessionPanelId === null || sessionPanelIdentity === null) return;
+    const returnTo = sessionPanelReturnTarget(sessionPanelId, sessionPanelIdentity.is_lead);
+    teamOpenedSession.current = null;
+    returnTo?.focus();
     const next = new URLSearchParams(searchParams);
     next.delete(PROJECT_PANEL_SESSION_PARAM);
     replaceSearchParams(next);
-    window.setTimeout(() => {
-      returnTo?.focus();
-      sessionPanelReturnToTeam.current = false;
-    }, 0);
-  }, [searchParams, replaceSearchParams, sessionPanelIdentity?.is_lead]);
+  }, [
+    searchParams,
+    replaceSearchParams,
+    sessionPanelId,
+    sessionPanelIdentity,
+    sessionPanelReturnTarget,
+  ]);
   // Closing a chat returns focus to the role card that opened it.
   const [chatReturn, setChatReturn] = useState<{ ticketId: string; sessionId: string } | null>(
     null,
@@ -681,7 +695,7 @@ function FactoryProjectHome({
             onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
             onOpenSession={(identity) => {
               if (!identity.active_session_id) return;
-              sessionPanelReturnToTeam.current = true;
+              teamOpenedSession.current = identity.active_session_id;
               void navigate({
                 search: `?${projectBoardSessionPanelSearch(
                   searchParams,
