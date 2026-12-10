@@ -736,7 +736,8 @@ export async function authenticatedFetch(
 /**
  * What a PUT or PATCH replaces: its URL and the fields its JSON body sets, so
  * a rename and an archive of one session (both PATCHes of its URL) stay apart.
- * Other writes replace nothing.
+ * An object-valued field names its own fields too: pinning and muting a session
+ * both set `labels`, but different labels. Other writes replace nothing.
  */
 function replacementKey(
   input: RequestInfo | URL,
@@ -752,7 +753,14 @@ function replacementKey(
   }
   if (typeof fields !== "object" || fields === null || Array.isArray(fields)) return null;
   const url = input instanceof Request ? input.url : String(input);
-  return `${method} ${url} ${Object.keys(fields).sort().join(",")}`;
+  const names = Object.entries(fields)
+    .map(([name, value]) =>
+      typeof value === "object" && value !== null && !Array.isArray(value)
+        ? `${name}{${Object.keys(value).sort().join(",")}}`
+        : name,
+    )
+    .sort();
+  return `${method} ${url} ${names.join(",")}`;
 }
 
 /** The latest replacement write sent for each key, by its sequence number. */

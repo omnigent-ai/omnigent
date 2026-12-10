@@ -1562,6 +1562,8 @@ describe("useRenameConversation cache patching", () => {
   }
 
   it("keeps a newer rename when an older one refused with 429 would retry after it", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
     // Short real waits: no Retry-After and no jitter make the refused rename's retry due in 0.5 s.
     const random = vi.spyOn(Math, "random").mockReturnValue(0);
     onTestFinished(() => {
@@ -3500,6 +3502,8 @@ describe("useMoveToNest", () => {
 
 describe("useMoveToProject", () => {
   it("keeps a newer move when an older one refused with 429 would retry after it", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
     // Short real waits: no Retry-After and no jitter make the refused move's retry due in 0.5 s.
     const random = vi.spyOn(Math, "random").mockReturnValue(0);
     onTestFinished(() => {

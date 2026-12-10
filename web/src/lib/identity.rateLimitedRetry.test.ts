@@ -163,6 +163,28 @@ describe("authenticatedFetch rate-limited writes", () => {
       ]);
     });
 
+    it("leaves a refused pin to retry when the same session is muted: different labels", async () => {
+      const sent = answerPatches(429, 200);
+      const { authenticatedFetch } = await import("./identity");
+      const pin = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        body: '{"labels":{"omni_pinned":"1"}}',
+      });
+      await vi.advanceTimersByTimeAsync(500);
+      await authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        body: '{"labels":{"omni_muted":"1"}}',
+      });
+      await vi.runAllTimersAsync();
+
+      expect((await pin).status).toBe(200);
+      expect(sent.map(([, body]) => body)).toEqual([
+        '{"labels":{"omni_pinned":"1"}}',
+        '{"labels":{"omni_muted":"1"}}',
+        '{"labels":{"omni_pinned":"1"}}',
+      ]);
+    });
+
     it("stops one whose last try was in flight when it went out", async () => {
       // A's first retry is held in flight while B goes out, then refused too.
       const sent: [number, string][] = [];
