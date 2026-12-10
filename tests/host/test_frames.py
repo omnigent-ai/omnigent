@@ -3299,8 +3299,17 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeProfileSetupFrame(
             request_id="r1", setup_id="s1", session_id="conv_abc123"
         ),
+        lambda frames: frames.HostChromeProfileSetupFrame(
+            request_id="r1",
+            setup_id="s1",
+            session_id="conv_abc123",
+            start_url="https://sso.example.com/",
+        ),
         lambda frames: frames.HostChromeProfileSetupResultFrame(
             request_id="r1", status="already_running", setup_id="s0"
+        ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="started", setup_id="s1", close_when_done=True
         ),
         lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1", setup_id="s1"),
         lambda frames: frames.HostChromeProfileSetupCancelResultFrame(
@@ -3319,6 +3328,9 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
             message="Browser setup was cancelled.",
             setup_completed_at="2026-01-01T00:00:00+00:00",
         ),
+        lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
+            request_id="r1", status="ok", state="idle", sign_in_available=True
+        ),
         lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
         lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),
     ],
@@ -3330,3 +3342,16 @@ def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., obj
 
     assert frames.CAP_CHROME_PROFILE_SETUP_FLOW in frames.HOST_CAPABILITIES
     assert frames.decode_host_frame(frames.encode_host_frame(frame)) == frame  # type: ignore[arg-type]
+
+
+def test_a_setup_frame_without_a_start_page_is_encoded_as_before() -> None:
+    from omnigent.host import frames
+
+    encoded = json.loads(
+        frames.encode_host_frame(
+            frames.HostChromeProfileSetupFrame(request_id="r1", setup_id="s1", session_id="c1")
+        )
+    )
+
+    assert frames.CAP_CHROME_MANUAL_SIGN_IN in frames.HOST_CAPABILITIES
+    assert "start_url" not in encoded

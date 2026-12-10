@@ -193,6 +193,13 @@ def test_unknown_setting_keys_are_logged_once_without_values(
             ProfileStatus("setting_up", message="Finish signing in.", started_by_session="conv_1"),
         ),
         (
+            "https://example.com/",
+            ChromeBrowserState(
+                setup=ChromeBrowserSetup(state=SETUP_RUNNING, close_when_done=True)
+            ),
+            ProfileStatus("setting_up", close_when_done=True),
+        ),
+        (
             "https://sso.example.com/x",
             ChromeBrowserState(setup=ChromeBrowserSetup(state=SETUP_FAILED, message="Timed out.")),
             ProfileStatus("setup_failed", message="Timed out."),
@@ -209,6 +216,7 @@ def test_unknown_setting_keys_are_logged_once_without_values(
         "first-setup-page-after-setup",
         "needs-setup-page-after-setup",
         "setup-running-wins",
+        "setup-running-finishes-on-close",
         "setup-failed-on-a-setup-page",
         "setup-failed-on-a-usable-page",
     ],
@@ -226,6 +234,11 @@ def test_profile_status_message_omits_empty_fields() -> None:
         "status": "setting_up",
         "message": "Wait.",
         "started_by_session": "conv_1",
+    }
+    assert ProfileStatus("setting_up", close_when_done=True).to_message() == {
+        "type": "profile",
+        "status": "setting_up",
+        "close_when_done": True,
     }
 
 

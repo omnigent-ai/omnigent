@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from omnigent.runner.chrome_browser_state import (
     SETUP_FAILED,
     SETUP_RUNNING,
+    ChromeBrowserSetup,
     ChromeBrowserState,
     read_state,
 )
@@ -188,14 +189,27 @@ class ProfileStatus:
     status: ProfileStatusName
     message: str | None = None
     started_by_session: str | None = None
+    close_when_done: bool = False
 
-    def to_message(self) -> dict[str, str]:
-        message = {"type": "profile", "status": self.status}
+    def to_message(self) -> dict[str, str | bool]:
+        message: dict[str, str | bool] = {"type": "profile", "status": self.status}
         if self.message:
             message["message"] = self.message
         if self.started_by_session:
             message["started_by_session"] = self.started_by_session
+        if self.close_when_done:
+            message["close_when_done"] = True
         return message
+
+    @classmethod
+    def setting_up(cls, setup: ChromeBrowserSetup) -> ProfileStatus:
+        """The status for the host's running *setup*."""
+        return cls(
+            "setting_up",
+            message=setup.message,
+            started_by_session=setup.started_by_session,
+            close_when_done=setup.close_when_done,
+        )
 
 
 def page_needs_setup(
@@ -221,11 +235,7 @@ def profile_status(
     if setting is None:
         return ProfileStatus("ready")
     if state.setup.state == SETUP_RUNNING:
-        return ProfileStatus(
-            "setting_up",
-            message=state.setup.message,
-            started_by_session=state.setup.started_by_session,
-        )
+        return ProfileStatus.setting_up(state.setup)
     setup_completed = state.setup_completed_at is not None
     if not page_needs_setup(url, setting, setup_completed=setup_completed):
         return ProfileStatus("ready")

@@ -4028,12 +4028,15 @@ class HostProcess:
                 return HostChromeProfileSetupResultFrame(
                     request_id=frame.request_id, status="unavailable", error=unavailable
                 )
-            started = await setup.start(frame.setup_id, frame.session_id)
+            started = await setup.start(
+                frame.setup_id, frame.session_id, start_url=frame.start_url
+            )
             return HostChromeProfileSetupResultFrame(
                 request_id=frame.request_id,
                 status=started.status,
                 setup_id=started.setup_id,
                 error=started.error,
+                close_when_done=started.close_when_done,
             )
         if isinstance(frame, HostChromeProfileSetupStatusFrame):
             if setup is None:
@@ -4049,6 +4052,7 @@ class HostProcess:
                 started_by_session=state.setup.started_by_session,
                 message=state.setup.message,
                 setup_completed_at=state.setup_completed_at,
+                sign_in_available=await asyncio.to_thread(setup.sign_in_available),
             )
         if isinstance(frame, HostChromeProfileSetupCancelFrame):
             if setup is None or not await setup.cancel(frame.setup_id):

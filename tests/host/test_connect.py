@@ -19,6 +19,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import click
@@ -54,6 +55,7 @@ from omnigent.host.frames import (
     HostChromeProfileSetupFrame,
     HostChromeProfileSetupSettingsFrame,
     HostChromeProfileSetupStatusFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostCloneRepositoryFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
@@ -1296,6 +1298,50 @@ async def test_chrome_profile_frames_are_unavailable_without_host_owned_chrome(
     assert (started.request_id, started.status) == ("r1", "unavailable")
     assert (reset.request_id, reset.status) == ("r2", "unavailable")
     assert started.error and "--chrome-browser" in started.error
+
+
+class _RecordingProfileSetup:
+    """Stands in for the host's ChromeProfileSetup, which needs a real Chrome."""
+
+    def __init__(self) -> None:
+        self.starts: list[tuple[str, str, str | None]] = []
+
+    async def start(self, setup_id: str, session_id: str, start_url: str | None = None) -> Any:
+        from omnigent.host.chrome_profile_setup import SetupStartResult
+
+        self.starts.append((setup_id, session_id, start_url))
+        return SetupStartResult("started", setup_id=setup_id)
+
+    def status(self) -> tuple[str | None, Any]:
+        from omnigent.runner.chrome_browser_state import ChromeBrowserState
+
+        return None, ChromeBrowserState()
+
+    def sign_in_available(self) -> bool:
+        return True
+
+
+async def test_chrome_profile_setup_frames_carry_the_start_page_and_sign_in_availability() -> None:
+    host = _make_host_process()
+    setup = _RecordingProfileSetup()
+    host._chrome_profile_setup = setup  # type: ignore[assignment]
+
+    started = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupFrame(
+            request_id="r1",
+            setup_id="s1",
+            session_id="conv_1",
+            start_url="https://sso.example.com/",
+        )
+    )
+    status = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupStatusFrame(request_id="r2")
+    )
+
+    assert started.status == "started"
+    assert setup.starts == [("s1", "conv_1", "https://sso.example.com/")]
+    assert isinstance(status, HostChromeProfileSetupStatusResultFrame)
+    assert (status.status, status.state, status.sign_in_available) == ("ok", "idle", True)
 
 
 @pytest.mark.parametrize(
