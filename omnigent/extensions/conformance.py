@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.metadata
+import logging
+import sys
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 from packaging.utils import canonicalize_name
@@ -11,7 +15,9 @@ from packaging.version import Version
 
 from omnigent.extensions.api import ExtensionManifest
 from omnigent.extensions.assets import ExtensionAssetError, ResolvedBundle, resolve_bundle
-from omnigent.extensions.registry import validate_manifest
+from omnigent.extensions.registry import ENTRY_POINT_GROUP, validate_manifest
+
+_logger = logging.getLogger(__name__)
 
 
 def _validate_project_metadata(manifest: ExtensionManifest, project_root: Path) -> None:
@@ -60,3 +66,80 @@ def check_extension_package(
     if manifest.entrypoints.browser is None:
         return None
     return resolve_bundle(manifest, package=package, root_override=package_root)
+
+
+@dataclass(frozen=True)
+class ProjectEntryPointCheck:
+    """The outcome of checking one ``omnigent.extensions`` entry point in a source tree."""
+
+    entry_point: str
+    manifest: ExtensionManifest | None = None
+    bundle: ResolvedBundle | None = None
+    error: str | None = None
+
+
+def _project_entry_points(project_root: Path) -> dict[str, str]:
+    try:
+        project = tomllib.loads((project_root / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ExtensionAssetError(f"could not read pyproject.toml: {exc}") from exc
+    declared = project.get("project", {}).get("entry-points", {}).get(ENTRY_POINT_GROUP, {})
+    if not isinstance(declared, dict) or not declared:
+        raise ExtensionAssetError(f"pyproject.toml declares no {ENTRY_POINT_GROUP!r} entry points")
+    return {str(name): str(target) for name, target in declared.items()}
+
+
+def _import_source_root(project_root: Path, package: str) -> Path:
+    """The folder that holds ``package``: ``src/`` for a src layout, else the project root."""
+    for candidate in (project_root / "src", project_root):
+        if (candidate / package).is_dir() or (candidate / f"{package}.py").is_file():
+            return candidate
+    raise ExtensionAssetError(f"package {package!r} is not in {project_root} or its src/ folder")
+
+
+def _check_project_entry_point(
+    project_root: Path, name: str, target: str
+) -> ProjectEntryPointCheck:
+    module_name, _, attribute = target.partition(":")
+    package = module_name.split(".")[0]
+    source_root = _import_source_root(project_root, package)
+    sys.path.insert(0, str(source_root))
+    try:
+        module = importlib.import_module(module_name)
+        loaded = getattr(module, attribute) if attribute else module
+        manifest = loaded() if callable(loaded) else loaded
+    finally:
+        sys.path.remove(str(source_root))
+    module_file = Path(module.__file__ or "").resolve()
+    if not module_file.is_relative_to(source_root.resolve()):
+        raise ExtensionAssetError(f"{module_name} was already imported from {module_file}")
+    if not isinstance(manifest, ExtensionManifest):
+        raise ExtensionAssetError(f"{target} gave {type(manifest).__name__}, not a manifest")
+    bundle = check_extension_package(
+        manifest, package_root=source_root / package, project_root=project_root
+    )
+    return ProjectEntryPointCheck(
+        entry_point=f"{name} = {target}", manifest=manifest, bundle=bundle
+    )
+
+
+def check_extension_project(project_root: Path) -> list[ProjectEntryPointCheck]:
+    """Check every extension an uninstalled source tree declares, as the server would load it.
+
+    Imports each ``omnigent.extensions`` entry point from the project's own files,
+    so it runs the author's code. One failing entry point does not stop the others.
+
+    :param project_root: Folder holding the extension's ``pyproject.toml``.
+    :raises ExtensionAssetError: If the project declares no extension entry points.
+    """
+    results = []
+    for name, target in _project_entry_points(project_root).items():
+        try:
+            results.append(_check_project_entry_point(project_root, name, target))
+        # The author's factory may raise anything; report it and check the rest.
+        except Exception as exc:
+            _logger.warning("could not check extension entry point %s", target, exc_info=True)
+            results.append(
+                ProjectEntryPointCheck(entry_point=f"{name} = {target}", error=str(exc))
+            )
+    return results

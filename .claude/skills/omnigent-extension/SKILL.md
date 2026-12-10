@@ -1,0 +1,1 @@
+../../../omnigent/extensions/SKILL.md
