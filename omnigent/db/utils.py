@@ -262,6 +262,18 @@ _engine_cache: dict[str, Engine] = {}
 _engine_lock = threading.Lock()
 
 
+def _set_sqlite_pragma(dbapi_conn: Any, _conn_record: object) -> None:
+    """Configure one new SQLite DBAPI connection: WAL, 20 s busy timeout, foreign keys."""
+    cur = dbapi_conn.cursor()
+    try:
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=20000")  # 20s
+        cur.execute("PRAGMA synchronous=NORMAL")  # WAL-safe + fast
+        cur.execute("PRAGMA foreign_keys=ON")
+    finally:
+        cur.close()
+
+
 def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine:
     """
     Create a SQLAlchemy engine with connection pool configuration.
@@ -314,21 +326,9 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
             **{"pool_size": 15, "max_overflow": 25, "pool_timeout": 10, **(pool or {})},
         )
 
-        # Per-connection PRAGMAs that pooled connections keep. This is the only
-        # place they are set; managed sessions and other consumers rely on it.
-        import sqlite3
-
-        @event.listens_for(engine, "connect")
-        def _set_sqlite_pragma(dbapi_conn: sqlite3.Connection, _conn_record: object) -> None:
-            cur = dbapi_conn.cursor()
-            try:
-                cur.execute("PRAGMA journal_mode=WAL")
-                cur.execute("PRAGMA busy_timeout=20000")  # 20s
-                cur.execute("PRAGMA synchronous=NORMAL")  # WAL-safe + fast
-                cur.execute("PRAGMA foreign_keys=ON")
-            finally:
-                cur.close()
-
+        # Per-connection PRAGMAs that pooled connections keep, so managed
+        # sessions on this engine skip their own per-session setup.
+        event.listen(engine, "connect", _set_sqlite_pragma)
         return engine
     # Lakebase (managed Postgres) authenticates with a short-lived OAuth token
     # re-minted per connection; everything else uses the static URI as-is. The
@@ -983,6 +983,9 @@ def clear_engine_cache() -> None:
 
 # Connection-record ``info`` key, reset at every transaction begin.
 _TRANSACTION_WROTE_KEY = "omnigent.transaction_wrote"
+# Execution option for per-session setup statements (SQLite PRAGMAs) whose
+# effect does not depend on the transaction committing.
+_SESSION_SETUP_OPTION = "omnigent_session_setup"
 
 _READ_ONLY_LEADING_KEYWORDS = frozenset({"select", "with", "show", "explain", "describe", "desc"})
 _LEADING_SQL_NOISE = re.compile(r"(?:\s+|--[^\n]*|/\*.*?\*/|\()*", re.DOTALL)
@@ -1044,6 +1047,8 @@ def _record_transaction_write(
     if info.get(_TRANSACTION_WROTE_KEY):
         return
     if context is not None:
+        if context.execution_options.get(_SESSION_SETUP_OPTION):
+            return
         # ``isdelete``/``isddl`` live on the default execution context only.
         if (
             context.isinsert
@@ -1144,6 +1149,12 @@ def _close_managed_connection(connection: Connection) -> None:
         raise
 
 
+def _configure_sqlite_session(session: Session) -> None:
+    setup = {_SESSION_SETUP_OPTION: True}
+    session.execute(text("PRAGMA foreign_keys = ON"), execution_options=setup)
+    session.execute(text("PRAGMA busy_timeout = 20000"), execution_options=setup)  # 20s
+
+
 # Ambient per-engine sessions for a read-only "share one checkout" scope. When
 # active (see :func:`shared_read_scope`), ``managed_session()`` reuses the
 # scope's session for its engine instead of opening a fresh pool checkout,
@@ -1226,8 +1237,10 @@ def make_managed_session_maker(
     raises. Engines whose pool shares one DBAPI connection (StaticPool,
     SingletonThreadPool) keep sessions bound to the Engine and always COMMIT,
     so a nested session cannot roll back an outer session's writes.
-    On SQLite, foreign key enforcement and the 20-second ``busy_timeout``
-    come with every connection from :func:`_create_engine`'s setup.
+    When the underlying dialect is SQLite, each session additionally
+    enables ``PRAGMA foreign_keys`` and sets a 20-second
+    ``busy_timeout``, unless the engine comes from :func:`_create_engine`,
+    whose connections already carry both.
 
     :param engine: The SQLAlchemy engine to bind sessions to.
     :param immediate: When ``True`` and the dialect is SQLite, starts
@@ -1247,6 +1260,9 @@ def make_managed_session_maker(
     # is short-lived and single-writer, so there is no cross-session stale
     # data concern.
     is_sqlite = engine.dialect.name == "sqlite"
+    # Decided once per maker; anything but a _create_engine engine keeps the
+    # per-session setup.
+    configure_sessions = is_sqlite and not event.contains(engine, "connect", _set_sqlite_pragma)
     if isinstance(engine.pool, (StaticPool, SingletonThreadPool)):
         engine_factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -1271,6 +1287,8 @@ def make_managed_session_maker(
         Yield a managed :class:`~sqlalchemy.orm.Session`.
 
         Commits on clean exit when it may have written, otherwise rolls back.
+        For SQLite backends, enables foreign key enforcement and sets a
+        busy timeout before yielding.
 
         Inside a :func:`shared_read_scope` (and only for read makers), the
         scope's per-engine session is reused instead of a fresh checkout;
@@ -1283,11 +1301,20 @@ def make_managed_session_maker(
                 session = shared.get(key)
                 if session is None:
                     session = open_session()
+                    # Register before the PRAGMAs so that, if one raises, the
+                    # scope still closes the checked-out connection.
                     shared[key] = session
+                    if configure_sessions:
+                        _configure_sqlite_session(session)
                 yield session
                 return
         session = open_session()
         try:
+            if configure_sessions:
+                # PRAGMAs must run before BEGIN IMMEDIATE: foreign_keys is
+                # a no-op inside a transaction, and busy_timeout must be
+                # set before lock acquisition or it doesn't apply.
+                _configure_sqlite_session(session)
             if is_sqlite and immediate:
                 # Acquire write lock before any read to prevent
                 # concurrent check-then-insert races on SQLite. Counts

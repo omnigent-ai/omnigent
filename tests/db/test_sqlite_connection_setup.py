@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 from alembic import command
-from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
@@ -31,6 +31,8 @@ from omnigent.db.utils import (
     _engine_cache,
     _engine_lock,
     _run_migrations,
+    create_small_pool_engine,
+    get_or_create_conversation_engine,
     get_or_create_engine,
     make_managed_session_maker,
     shared_read_scope,
@@ -191,6 +193,91 @@ def test_managed_sessions_reject_a_foreign_key_violation(
     with engine.connect() as connection:
         rows = connection.exec_driver_sql("SELECT id, parent_id FROM fk_child").all()
     assert [tuple(row) for row in rows] == [(101, 1)]
+
+
+def _session_pragma_statements(engine: Engine, maker: Any) -> list[str]:
+    """PRAGMA statements a plain, an immediate and a shared-scope managed session run."""
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("PRAGMA"):
+            statements.append(" ".join(statement.split()))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        with maker() as session:
+            session.execute(text("SELECT 1"))
+        with make_managed_session_maker(engine, immediate=True)() as session:
+            session.execute(text("SELECT 1"))
+        with shared_read_scope(), maker() as session:
+            session.execute(text("SELECT 1"))
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    return statements
+
+
+def test_engines_the_server_builds_run_no_per_session_setup(tmp_path: Path) -> None:
+    """Store, conversation and small-pool engines get their PRAGMAs once per connection."""
+    uris = [f"sqlite:///{tmp_path / name}.db" for name in ("store", "conversations")]
+    store = get_or_create_engine(uris[0])
+    conversations = get_or_create_conversation_engine(uris[1])
+    small_pool = create_small_pool_engine(uris[0], pool_size=2, pool_timeout=5)
+    try:
+        for engine in (store, conversations, small_pool):
+            assert _session_pragma_statements(engine, make_managed_session_maker(engine)) == []
+    finally:
+        small_pool.dispose()
+        with _engine_lock:
+            for uri in uris:
+                _engine_cache.pop(uri, None)
+        store.dispose()
+        conversations.dispose()
+
+
+@pytest.mark.parametrize("kind", ["file", "memory"])
+def test_a_callers_own_engine_still_gets_the_setup_in_every_session(
+    tmp_path: Path, kind: str
+) -> None:
+    """An engine built without ``_create_engine`` gets the PRAGMAs per session, as before."""
+    if kind == "file":
+        engine = create_engine(f"sqlite:///{tmp_path / 'plain.db'}")
+    else:
+        engine = create_engine(
+            "sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False}
+        )
+    commits: list[object] = []
+    try:
+        _create_fk_tables(engine)
+        maker = make_managed_session_maker(engine)
+        assert (
+            _session_pragma_statements(engine, maker)
+            == [
+                "PRAGMA foreign_keys = ON",
+                "PRAGMA busy_timeout = 20000",
+            ]
+            * 3
+        )
+
+        def record_commit(connection: object) -> None:
+            commits.append(connection)
+
+        event.listen(engine, "commit", record_commit)
+        try:
+            with maker() as session:
+                session.execute(text("SELECT 1"))
+        finally:
+            event.remove(engine, "commit", record_commit)
+        if kind == "file":
+            # The setup statements don't make a read-only session commit.
+            assert commits == []
+        with maker() as session:
+            assert session.execute(text("PRAGMA foreign_keys")).scalar() == 1
+            assert session.execute(text("PRAGMA busy_timeout")).scalar() == 20000
+        with pytest.raises(IntegrityError, match="FOREIGN KEY constraint failed"):
+            with maker() as session:
+                session.execute(text("INSERT INTO fk_child (id, parent_id) VALUES (1, 404)"))
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("fresh_connection", [False, True], ids=["reused", "fresh"])
