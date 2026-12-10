@@ -286,6 +286,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                     "title": "Role",
                     "user_id": None,
                     "session_id": "d" * 32,
+                    "source_session_id": "f" * 32,
                     "binding_id": "e" * 32,
                     "started_by": None,
                 },
