@@ -34,6 +34,7 @@ from omnigent.runtime.tool_result_replay import (
     strip_unparseable_image_output,
     tool_result_content_blocks,
 )
+from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 # termios/tty are POSIX-only and drive the native (tmux/PTY) Claude terminal,
@@ -349,10 +350,16 @@ _RESUME_ACTION_LEAVE = "leave"
 # Capped exponential backoff for the attach-WS reconnect loop.
 _ATTACH_INITIAL_RECONNECT_DELAY_S = 0.5
 _ATTACH_MAX_RECONNECT_DELAY_S = 5.0
+# A 1013 ("try again later") close, sent while the session's runner isn't connected, backs off
+# to this cap instead, so a CLI left open against an offline runner doesn't redial for hours.
+_ATTACH_MAX_UNAVAILABLE_RECONNECT_DELAY_S = 60.0
+# An attach that stayed up this long was healthy, so a later failure starts the backoff over.
+_ATTACH_HEALTHY_S = 10.0
+_WS_CLOSE_TRY_AGAIN_LATER = 1013
 _CLAUDE_ATTACH_WS_CLOSE_TIMEOUT_S = 0.25
 _DIRECT_TMUX_ATTACH_TERMINATE_TIMEOUT_S = 5.0
 _DIRECT_TMUX_ATTACH_KILL_TIMEOUT_S = 1.0
-_CLAUDE_TERMINAL_GONE_WATCH_INTERVAL_S = 0.25
+_CLAUDE_TERMINAL_GONE_WATCH_INTERVAL_S = 2.0
 _CLAUDE_TERMINAL_GONE_WATCH_HTTP_TIMEOUT_S = 1.0
 _CLAUDE_STARTUP_PROFILE_ENV_VAR = "OMNIGENT_CLAUDE_STARTUP_PROFILE"
 
@@ -4755,7 +4762,9 @@ async def _attach_with_reconnect(
     (4405 close), or when the terminal is gone (4404 close, or
     post-close probe reports missing / not-running). Other outcomes —
     connection refused, abnormal close, clean close during a server
-    bounce — back off and reattach. ``recover=None`` disables reconnect
+    bounce — back off and reattach. A 1013 close, sent while the
+    session's runner isn't connected, is reported once and backs off to
+    a minute. ``recover=None`` disables reconnect
     entirely (the local-server flow owns the server lifecycle and has
     nothing to reconnect to); the loop runs ``attach`` once and returns.
 
@@ -4796,6 +4805,7 @@ async def _attach_with_reconnect(
     """
     delay = _ATTACH_INITIAL_RECONNECT_DELAY_S
     first_attempt = True
+    waiting_shown = False
     while True:
         current_session_id = session_id
         if active_session_id_reader is not None:
@@ -4815,6 +4825,8 @@ async def _attach_with_reconnect(
                     exc_info=True,
                 )
         first_attempt = False
+        attach_started = _attach_clock()
+        unavailable_reason: str | None = None
         try:
             if (
                 close_attach_on_terminal_gone
@@ -4869,10 +4881,13 @@ async def _attach_with_reconnect(
                 return _AttachOutcome.EXITED
             if recover is None:
                 raise
-            click.echo(
-                f"\n{session_name} session connection lost ({exc}); reconnecting...",
-                err=True,
-            )
+            if exc.rcvd is not None and exc.rcvd.code == _WS_CLOSE_TRY_AGAIN_LATER:
+                unavailable_reason = exc.rcvd.reason or "try again later"
+            else:
+                click.echo(
+                    f"\n{session_name} session connection lost ({exc}); reconnecting...",
+                    err=True,
+                )
         except (WebSocketException, OSError, ConnectionError) as exc:
             if recover is None:
                 raise
@@ -4900,8 +4915,24 @@ async def _attach_with_reconnect(
                 f"\n{session_name} session connection closed by server; reconnecting...",
                 err=True,
             )
-        await _sleep(delay)
-        delay = min(delay * 2, _ATTACH_MAX_RECONNECT_DELAY_S)
+        if _attach_clock() - attach_started >= _ATTACH_HEALTHY_S:
+            delay = _ATTACH_INITIAL_RECONNECT_DELAY_S
+            waiting_shown = False
+        if unavailable_reason is None:
+            await _sleep(min(delay, _ATTACH_MAX_RECONNECT_DELAY_S))
+            delay = min(delay * 2, _ATTACH_MAX_RECONNECT_DELAY_S)
+            continue
+        # The server says try again later, e.g. the runner is offline: say so once, then
+        # wait longer each time, with jitter so many waiting CLIs don't redial together.
+        if not waiting_shown:
+            click.echo(
+                f"\n{session_name} session unavailable ({unavailable_reason}); "
+                "waiting to reconnect...",
+                err=True,
+            )
+            waiting_shown = True
+        await _sleep(retry_wait_seconds(None, backoff=delay))
+        delay = min(delay * 2, _ATTACH_MAX_UNAVAILABLE_RECONNECT_DELAY_S)
 
 
 async def _is_terminal_resource_gone(
@@ -4986,6 +5017,10 @@ async def _sleep(seconds: float) -> None:
     :returns: None after the sleep completes.
     """
     await asyncio.sleep(seconds)
+
+
+# Stubbable clock for the reconnect loop's healthy-attach check, like :func:`_sleep`.
+_attach_clock = time.monotonic
 
 
 def _is_terminal_not_found_close(exc: ConnectionClosed) -> bool:
