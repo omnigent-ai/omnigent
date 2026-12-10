@@ -79,7 +79,10 @@ from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_MAX_AGE_SECONDS,
 )
 from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
+    RATE_LIMITED_STARTUP_ERROR_CODE,
     continued_sandbox_host_id,
+    deferred_start_delay_s,
     fits_reminder,
     is_queued_trigger_key,
     is_trigger_automation,
@@ -87,6 +90,7 @@ from omnigent.server.scheduled.schedule import (
     next_scheduled_time,
     occurrence_host_id,
     original_trigger_key,
+    previous_trigger_key,
     retry_attempt,
     retry_trigger_key,
     scheduled_trigger_key,
@@ -183,6 +187,38 @@ def _waiting_retry(
     return session.scalars(stmt).first()
 
 
+def _occurrence_due_at(session: Session, run: SqlScheduledTaskRun) -> int | None:
+    """When the occurrence *run* tries was due: its own date, or its first run's for a retry.
+
+    ``None`` when a retry's first run is gone.
+    """
+    assert run.trigger_key is not None  # guarded by the caller
+    if retry_attempt(run.trigger_key) == 0:
+        return run.scheduled_at
+    return session.scalar(
+        select(SqlScheduledTaskRun.scheduled_at).where(
+            SqlScheduledTaskRun.workspace_id == run.workspace_id,
+            SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+            SqlScheduledTaskRun.trigger_key == original_trigger_key(run.trigger_key),
+        )
+    )
+
+
+def _follows_rate_limited_start(session: Session, run: SqlScheduledTaskRun) -> bool:
+    """Whether *run* is a deferred start: the attempt before it was a rate-limited startup."""
+    assert run.trigger_key is not None  # guarded by the caller
+    return (
+        session.scalar(
+            select(SqlScheduledTaskRun.error_code).where(
+                SqlScheduledTaskRun.workspace_id == run.workspace_id,
+                SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+                SqlScheduledTaskRun.trigger_key == previous_trigger_key(run.trigger_key),
+            )
+        )
+        == RATE_LIMITED_STARTUP_ERROR_CODE
+    )
+
+
 def _has_later_occurrence(session: Session, run: SqlScheduledTaskRun) -> bool:
     """Whether a scheduled occurrence due after the one *run* tries was recorded and not skipped.
 
@@ -190,18 +226,9 @@ def _has_later_occurrence(session: Session, run: SqlScheduledTaskRun) -> bool:
     its own date, so its occurrence's time comes from the run it retries; with that run
     gone, the answer is yes.
     """
-    assert run.trigger_key is not None  # guarded by the caller
-    first_due: int | None = run.scheduled_at
-    if retry_attempt(run.trigger_key) > 0:
-        first_due = session.scalar(
-            select(SqlScheduledTaskRun.scheduled_at).where(
-                SqlScheduledTaskRun.workspace_id == run.workspace_id,
-                SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
-                SqlScheduledTaskRun.trigger_key == original_trigger_key(run.trigger_key),
-            )
-        )
-        if first_due is None:
-            return True
+    first_due = _occurrence_due_at(session, run)
+    if first_due is None:
+        return True
     later = session.scalar(
         select(SqlScheduledTaskRun.id)
         .where(
@@ -221,19 +248,29 @@ def _schedule_retry(
 ) -> None:
     """Record the next try of *run*'s occurrence if the task has a retry left.
 
-    The retry is due at once. It is left out when the task's next occurrence is due
-    or already started, since that occurrence runs the prompt anyway, and when
-    another retry is still waiting. The caller holds the task lock.
+    The retry is due at once. A rate-limited startup, which never began, is instead
+    deferred outside ``max_retries``: due after a jittered, growing delay, until
+    ``DEFERRED_START_DEADLINE_S`` after the occurrence. Either is left out when the
+    task's next occurrence is due or already started, since that occurrence runs
+    the prompt anyway, and when another retry is still waiting. The caller holds
+    the task lock.
     """
+    deferred = run.error_code == RATE_LIMITED_STARTUP_ERROR_CODE
     if (
         run.trigger_key is None
         or task.kind == _TIMER_KIND
         or task.state not in _RETRYABLE_TASK_STATES
-        or retry_attempt(run.trigger_key) >= task.max_retries
+        or (not deferred and retry_attempt(run.trigger_key) >= task.max_retries)
     ):
         return
+    retry_at = now
+    if deferred:
+        retry_at = now + int(deferred_start_delay_s(retry_attempt(run.trigger_key) + 1))
+        due_at = _occurrence_due_at(session, run)
+        if due_at is None or retry_at >= due_at + DEFERRED_START_DEADLINE_S:
+            return
     # Dated after the run it retries, so the two never sort the other way round.
-    retry_at = max(now, run.scheduled_at + 1)
+    retry_at = max(retry_at, run.scheduled_at + 1)
     if task.next_run_at is not None and retry_at >= task.next_run_at:
         return
     if _has_later_occurrence(session, run) or _waiting_retry(session, task) is not None:
@@ -2373,7 +2410,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if (attempt > 0 or queued) and task.state not in _RETRYABLE_TASK_STATES:
                 _skip_run(row, now, "task_paused")
                 return None
-            if attempt > task.max_retries:
+            if attempt > task.max_retries and not _follows_rate_limited_start(session, row):
                 _skip_run(row, now, "retry_cancelled")
                 return None
             if attempt > 0 and task.next_run_at is not None and task.next_run_at <= now:

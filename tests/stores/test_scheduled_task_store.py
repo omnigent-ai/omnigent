@@ -2474,6 +2474,45 @@ def test_a_failed_startup_is_retried_unless_something_rules_it_out(
     assert len(_pending_retries(store, task.id)) == int(retried)
 
 
+def test_a_rate_limited_startup_is_deferred_with_backoff_until_its_deadline(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled.schedule import DEFERRED_START_STEPS_S
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    # Without jitter each deferred start waits its full step.
+    monkeypatch.setattr(
+        sqlalchemy_store,
+        "deferred_start_delay_s",
+        lambda attempt: DEFERRED_START_STEPS_S[min(attempt, len(DEFERRED_START_STEPS_S)) - 1],
+    )
+    task = _due_task(store)
+    assert task.max_retries == 0
+    due = task.next_run_at
+    run = store.claim_scheduled_run(
+        task, now=due, next_run_at=due + 3600, host_id=task.host_id, lease_seconds=120
+    )
+    failed_at = due + 30
+    store.transition_starting_run(
+        run, now=lambda: failed_at, status="failed", error_code="rate_limited", retryable=True
+    )
+    waits = []
+    while pending := _pending_retries(store, task.id):
+        [retry] = pending
+        waits.append(retry.scheduled_at - failed_at)
+        _, claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
+        failed_at = retry.scheduled_at + 30
+        store.transition_starting_run(
+            claimed,
+            now=lambda failed_at=failed_at: failed_at,
+            status="failed",
+            error_code="rate_limited",
+            retryable=True,
+        )
+    # Outside max_retries, growing to the cap, and none due 30 minutes after the occurrence.
+    assert waits == [30, 60, 120, 240, 300, 300, 300]
+
+
 def test_a_retry_is_dated_after_a_run_that_failed_in_the_second_it_was_due(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:

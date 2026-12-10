@@ -28,6 +28,7 @@ from omnigent.server.scheduled.schedule import (
     manual_trigger_key,
     next_scheduled_time,
     occurrence_host_id,
+    retry_attempt,
     scheduled_trigger_key,
     timer_interval,
 )
@@ -672,6 +673,10 @@ class PersistentTaskScheduler:
             self._pending_cursor = (run.workspace_id, run.id)
             try:
                 if host_ownership_key(run.workspace_id, run.host_id) not in owned:
+                    continue
+                # A deferred start waits until it is due. An ordinary retry is due at once,
+                # though dated up to a second after the run it retries.
+                if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
                 waits, queued_task = False, None
                 if is_queued_trigger_key(run.trigger_key):
