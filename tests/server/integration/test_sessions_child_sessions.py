@@ -1088,6 +1088,69 @@ async def test_child_status_edge_fans_out_to_parent_stream(
         session_stream.close(session["id"])
 
 
+async def test_child_sessions_previews_a_mixed_page_from_each_childs_newest_ten(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    Each child previews the newest of its ten newest messages with visible text.
+
+    One page mixes children whose newest message has text with children whose
+    newest message is meta or blank, and one whose only text sits behind ten
+    newer meta messages. Every child keeps its own preview, and text older than
+    the newest ten is never shown.
+
+    :param client: The test HTTP client.
+    :param db_uri: Per-test SQLite database URI.
+    """
+    session = await _create_parent_session(client)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    def message(text: str, *, meta: bool = False) -> NewConversationItem:
+        if meta:
+            data = MessageData(
+                role="user", content=[{"type": "input_text", "text": text}], is_meta=True
+            )
+        else:
+            data = MessageData(
+                role="assistant",
+                agent="researcher",
+                content=[{"type": "output_text", "text": text}],
+            )
+        return NewConversationItem(type="message", response_id="seed", data=data)
+
+    histories = {
+        "plain": ([message("older plain"), message("newest plain")], "newest plain"),
+        "meta-newest": (
+            [message("visible text"), message("<skill>hidden</skill>", meta=True)],
+            "visible text",
+        ),
+        "blank-newest": ([message("text under a blank"), message("   ")], "text under a blank"),
+        "past-ten": (
+            [message("too old"), *(message(f"meta {i}", meta=True) for i in range(10))],
+            None,
+        ),
+        "only-meta": ([message("<skill>hidden</skill>", meta=True)], None),
+        "empty": ([], None),
+    }
+    expected: dict[str, str | None] = {}
+    for title, (items, preview) in histories.items():
+        child = _seed_child(
+            conv_store=conv_store,
+            parent_id=session["id"],
+            title=f"researcher:{title}",
+            agent_id=session["agent_id"],
+        )
+        if items:
+            conv_store.append(child.id, items)
+        expected[child.id] = preview
+
+    resp = await client.get(f"/v1/sessions/{session['id']}/child_sessions")
+    assert resp.status_code == 200
+    previews = {row["id"]: row["last_message_preview"] for row in resp.json()["data"]}
+    assert previews == expected
+
+
 async def test_child_sessions_truncates_long_message_preview(
     client: httpx.AsyncClient,
     db_uri: str,
