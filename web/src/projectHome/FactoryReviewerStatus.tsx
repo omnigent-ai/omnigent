@@ -21,7 +21,7 @@ function configuredReviewerIds(page: IdentityPage): string[] {
   return page.reviewer_identity_id ? [page.reviewer_identity_id] : [];
 }
 
-/** For the owner, who alone sets reviewers: whether tickets enter review with nobody to review. */
+/** For owner-only setup surfaces: whether tickets enter review with nobody to review. */
 export function useReviewerSetupNeeded(
   projectId: string | null,
   owner: boolean,

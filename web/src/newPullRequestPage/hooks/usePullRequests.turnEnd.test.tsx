@@ -44,7 +44,13 @@ function pullRequestInfoResponse(info: Record<string, unknown> = {}): Response {
     ok: true,
     status: 200,
     statusText: "OK",
-    json: async () => ({ object: "session.github.info", available: true, ...info }),
+    json: async () => ({
+      object: "session.github.info",
+      available: true,
+      // The host names the repository it read, with or without a PR.
+      repo: { name_with_owner: "org/repo" },
+      ...info,
+    }),
   } as unknown as Response;
 }
 

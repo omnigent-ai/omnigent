@@ -17,7 +17,11 @@ export interface UploadedFile {
 export async function uploadFile(
   sessionId: string,
   file: File,
-  guard: { signal?: AbortSignal; onUploadProgress?: UploadProgressListener } = {},
+  guard: {
+    signal?: AbortSignal;
+    onUploadProgress?: UploadProgressListener;
+    retryRateLimited?: boolean;
+  } = {},
 ): Promise<UploadedFile> {
   const form = new FormData();
   const filename = attachmentFilename(file);
@@ -29,6 +33,7 @@ export async function uploadFile(
       body: form,
       signal: guard.signal,
       onUploadProgress: guard.onUploadProgress,
+      retryRateLimited: guard.retryRateLimited ?? true,
     },
   );
   // Carry the server's reason ("Unsupported attachment type 'application/zip'…"

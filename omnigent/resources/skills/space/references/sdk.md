@@ -392,18 +392,24 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   session is busy or has not started. `running`. `needs_input`: a session doing the work waits for the viewer.
   `done`, `failed`, `cancelled`: how the agent reported it ended. `finished_unreported`: its sessions stopped
   without a report. `interrupted`: a session failed or went offline (`reason` says which). `not_found`. Keep a
-  spinner only for `pending`, `queued`, `running` and `needs_input`; treat any other status as ended.
+  spinner only for `pending`, `queued`, `running` and `needs_input`; treat any other status as ended. After a
+  `sent` or `merged` receipt, the SDK reports an older `pending` snapshot as `queued` for a bounded time
+  after the receipt.
 - **Session starting.** While the viewer's space session is being created, requests are refused with
   `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`. Show "Starting
   session…" while `agent.starting()` is true; `agent.onStarting(listener)` reports each change and returns an
-  unsubscribe function.
+  unsubscribe function. When creation ends, active action watches report `loading` and refresh before the state
+  clears, including when that refresh fails; `loading` can keep the previous items.
 - **Permissions.** `client.can(requirement)` and `client.ui.blockedReason(requirement)` tell the page what this
   viewer may do. `write` changes shared records. `own-write` changes only the viewer's own records of a per-viewer
   collection, which anyone who can view the space may do (`context.permissions.writeOwnData`). `action` runs a
   declared action. Controls marked `data-omnigent-requires` are disabled for people without that access, with the
   reason shown.
 - **Sessions.** `client.sessions` needs the `sessions.read` capability: `canList` is false without it, and calls
-  then fail with `UNSUPPORTED`. The first call asks the viewer to allow it. `onPendingInputChange` reports a failed
+  then fail with `UNSUPPORTED`. The first call asks the viewer to allow it; Allow is remembered in the viewer's browser
+  for this space, across new versions when the viewer owns it and for this version only when they don't, so the
+  question usually comes once. Don't allow lasts
+  for the page load, and Not now fails only that call. `onPendingInputChange` reports a failed
   start through its `onError`; nothing retries it, so call it again to retry. Its listener's second argument,
   `change.answeredSessionIds`, names the sessions the viewer answered since the last report; a session that only
   left the loaded window is not among them. Use `pendingInputChip(sessionId, options)`
@@ -422,10 +428,11 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   only until the space reloads, so do not store it in records. Tickets carry no description, comments, labels or
   owner identity. Pass `nextCursor` as `cursor` to continue. Identical reads share a result for about 5 seconds, so
   poll at a few seconds or more.
-  The viewer is asked before the first ticket call of a page load; the call
-  waits for the answer. Allow lasts for the page load. After Don't allow, every later ticket call fails with
-  `PERMISSION_DENIED` and nothing is read. Closing the prompt with Not now fails only that call, and the next call asks
-  again. While the project's Home tab is not on screen, a ticket call fails with `UNAVAILABLE` and reads nothing, with
+  The viewer is asked before the first ticket call; the call
+  waits for the answer. Allow is remembered in the viewer's browser for this space and project, across new versions
+  when the viewer owns the space and for this version only when they don't, so the question usually comes once. Don't allow lasts for the page load: every
+  later ticket call fails with `PERMISSION_DENIED` and nothing is read. Closing the prompt with Not now fails only that
+  call, and the next call asks again. While the project's Home tab is not on screen, a ticket call fails with `UNAVAILABLE` and reads nothing, with
   no prompt: it is retryable, so call again once the Home tab is shown. Treat `PERMISSION_DENIED` as the viewer's
   choice, not a fault, and show a message that the space needs their allowance.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`

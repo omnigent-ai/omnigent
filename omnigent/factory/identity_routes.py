@@ -8,6 +8,7 @@ Factory gate at the least level its action needs.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Annotated, Any, Self
 
@@ -16,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
@@ -35,6 +37,7 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 #: Default page of ``GET /v1/projects/{project_id}/identities``.
 IDENTITY_PAGE = 50
+_logger = logging.getLogger(__name__)
 _NAME_MAX_CHARS = 200
 _ID_MAX_CHARS = 64
 _INSTRUCTIONS = (
@@ -209,9 +212,27 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
-        return await run(
+        created = await run(
             request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
         )
+        if caller.source_session_id is None and caller.level_cap is None:
+            try:
+                started = await start_identity_session(
+                    request,
+                    factory_for(request, caller.project.user_id),
+                    caller,
+                    created["id"],
+                    created_identity_id=created["id"],
+                )
+            except Exception:
+                _logger.warning(
+                    "Role %s was created, but its initial session did not start",
+                    created["id"],
+                    exc_info=True,
+                )
+            else:
+                created["active_session_id"] = started["session_id"]
+        return created
 
     @router.get(identity_path)
     async def get_identity(
@@ -275,8 +296,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     async def set_reviewer(
         request: Request, body: ReviewerChoice, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Choose the identities whose sessions may approve changes; the owner only, in
-        person."""
+        """Choose the identities whose sessions may approve changes; a Manager in person."""
         return await run(request, caller, identities.set_reviewer, body.chosen())
 
     return router

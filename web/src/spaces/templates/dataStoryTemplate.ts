@@ -349,6 +349,7 @@ ${SPACE_KIT_HELPERS}
   var seriesDocs = dict();
   var loaded = { ideas: false, story: false };
   var actionItems = [];
+  var actionsKnown = true;
   var seen = {};
   var pending = dict();
   var openSince = dict();
@@ -472,9 +473,11 @@ ${SPACE_KIT_HELPERS}
 
   function onActions(snapshot) {
     if (snapshot.status === 'loading') return;
+    var wasUnknown = !actionsKnown;
+    actionsKnown = true;
     var items = snapshot.items || [];
     var key = items.map(function (item) { return [item.id, item.status, item.summary || ''].join(':'); }).join('|');
-    if (key === seen.actions) return;
+    if (key === seen.actions && !wasUnknown) return;
     seen.actions = key;
     actionItems = items;
     schedule();
@@ -814,9 +817,9 @@ ${SPACE_KIT_HELPERS}
     var button = $('refresh');
     button.hidden = !value || !canAct || Boolean(value.example);
     var refreshStarting = refresh.undelivered && sessionStarting();
-    button.disabled = (refresh.open && !refresh.undelivered) || refreshStarting;
-    button.toggleAttribute('aria-busy', refreshStarting);
-    button.textContent = refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
+    button.disabled = !actionsKnown || (refresh.open && !refresh.undelivered) || refreshStarting;
+    button.toggleAttribute('aria-busy', !actionsKnown || refreshStarting);
+    button.textContent = !actionsKnown ? 'Checking…' : refresh.open ? 'Refreshing…' : refreshStarting ? STARTING_TEXT : refresh.undelivered ? 'Create my space session' : 'Refresh data';
   }
 
   function stages(listId, now) {
@@ -830,11 +833,11 @@ ${SPACE_KIT_HELPERS}
   function renderFindStatus(found, find, empty, build) {
     [$('find-empty'), $('find')].forEach(function (button) {
       var findStarting = find.undelivered && sessionStarting();
-      button.disabled = !canAct || (find.open && !find.undelivered) || findStarting;
-      button.toggleAttribute('aria-busy', findStarting);
-      button.textContent = find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
+      button.disabled = !canAct || !actionsKnown || (find.open && !find.undelivered) || findStarting;
+      button.toggleAttribute('aria-busy', !actionsKnown || findStarting);
+      button.textContent = !actionsKnown ? 'Checking…' : find.open ? 'Looking…' : findStarting ? STARTING_TEXT : find.undelivered ? 'Create my space session' : button.id === 'find' ? 'Suggest others' : 'Find stories in my work';
     });
-    var buildBusy = (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    var buildBusy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
     $('empty-custom').hidden = !canAct;
     $('empty-custom-go').disabled = !canAct || buildBusy;
     // Once a story is built the page is that story: another story is a new space.
@@ -944,7 +947,7 @@ ${SPACE_KIT_HELPERS}
     if (box.hidden) return;
     if (wasHidden) box.open = !value;
     var list = ideaList();
-    var busy = (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
+    var busy = !actionsKnown || (build.open && !build.undelivered) || (build.undelivered && sessionStarting());
     var note = [];
     if (found.example) note.push('Example ideas.');
     else if (found.scanned_at) note.push('From ' + (found.sessions_read || 0) + ' sessions in the last ' + found.window_days + ' days, ' + ago(found.scanned_at) + '.');
@@ -1103,7 +1106,10 @@ ${SPACE_KIT_HELPERS}
       collections.story.watch(function (snapshot) { onSnapshot('story', snapshot); }, { intervalMs: 4000, limit: 5 });
       watchEveryPage(collections.series, onSeries, { intervalMs: 6000, limit: 50 });
       collections.layout.watch(function (snapshot) { onSnapshot('layout', snapshot); }, { intervalMs: 8000, limit: 5 });
-      if (canAct && typeof client.agent.watch === 'function') client.agent.watch(onActions, { intervalMs: 3000 });
+      if (canAct && typeof client.agent.watch === 'function') {
+        actionsKnown = false;
+        client.agent.watch(onActions, { intervalMs: 3000 });
+      }
       schedule();
     }, function (error) {
       $('loading').hidden = true;

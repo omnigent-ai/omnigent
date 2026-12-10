@@ -10,7 +10,7 @@ import itertools
 import secrets
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast
 
@@ -479,6 +479,16 @@ def _event_body_too_large() -> HTTPException:
         status_code=400,
         detail="session event request exceeds the 10 MiB limit",
     )
+
+
+class _SessionStreamResponse(StreamingResponse):
+    """Close the session generator even when streaming ends during a send."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await cast(AsyncGenerator[str, None], self.body_iterator).aclose()
 
 
 class _SessionEventBodyLimitRoute(APIRoute):
@@ -1745,10 +1755,29 @@ def register_events_routes(
             )
             if context is not None:
                 forwarding_source_id = source.id
-                from omnigent.server.factory_turn_cap import enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 
-                if enabled(request.app, user_id):
-                    forwarding_cap = LEVEL_EDIT
+            same_project = getattr(request.state, "factory_same_project_message", False) or (
+                source.project_id is not None and source.project_id == conv.project_id
+            )
+            capped_project_relay = same_project and any(
+                key in source.labels for key in (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
+            )
+            if factory_message_actor is not None or context is not None or capped_project_relay:
+                from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+                caps_enabled = enabled(request.app, user_id)
+                forwarding_cap = effective_level_cap(source.labels, forwarded=caps_enabled)
+                if context is not None and caps_enabled:
+                    forwarding_cap = (
+                        min(forwarding_cap, LEVEL_EDIT)
+                        if forwarding_cap is not None
+                        else LEVEL_EDIT
+                    )
+                if forwarding_cap is not None and not caps_enabled:
+                    raise OmnigentError(
+                        "The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN
+                    )
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
@@ -4486,6 +4515,7 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
+            factory=getattr(request.app.state, "factory", None),
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
@@ -4676,7 +4706,7 @@ def register_events_routes(
             events.append(presence.snapshot(conv.root_conversation_id, session_id))
             return events
 
-        return StreamingResponse(
+        return _SessionStreamResponse(
             _stream_live_events(
                 request,
                 session_id,

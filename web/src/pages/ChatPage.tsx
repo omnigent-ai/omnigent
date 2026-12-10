@@ -89,8 +89,9 @@ import {
 } from "@/hooks/useNativeServerSwitcher";
 import { isIOSShell, onNativeSidebarDrag, setNativeServerSwitcherHidden } from "@/lib/nativeBridge";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
-import { useCanStartSideChat, usePermissions, useSessionOwner } from "@/hooks/usePermissions";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
+import { useCanStartSideChat } from "@/hooks/usePermissions";
+import { useSessionShared } from "@/hooks/useSessionShared";
 import type { NativeModelOption, Session, SessionStatus, SkillSummary } from "@/lib/types";
 import { usePromptHistory } from "@/hooks/usePromptHistory";
 import { useReplyDraft } from "@/hooks/useReplyDraft";
@@ -104,9 +105,7 @@ import {
   isEditorLevel,
   isOwnerLevel,
   isPermissionLevelPending,
-  isSessionSharedWithOthers,
 } from "@/lib/permissionsApi";
-import { getCurrentAuthorId } from "@/lib/identity";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
 import { getProject } from "@/lib/projectsApi";
@@ -115,6 +114,7 @@ import {
   takeFailedSendDraft,
   consumePendingInitialPrompt,
   holdsInitialDraft,
+  isRateLimitHeld,
   isStaleTempConvId,
   onPendingInitialPrompt,
   returnPendingInitialPrompt,
@@ -171,7 +171,6 @@ import {
   type SessionMention,
   type TaggedMentions,
   detectMentionAt,
-  harnessSupportsFileMentions,
   type MentionItem,
   mentionMarkerFor,
   type MentionState,
@@ -829,20 +828,7 @@ export function ChatPage() {
     sandboxLaunching,
   });
 
-  // Author labels show only once a session is shared. A non-owner viewer
-  // already implies a share; the owner needs the grant list (manage-only,
-  // which the owner can read) to know they granted access to anyone else.
-  // Hooks stay above the early-return guards (rules-of-hooks).
-  const viewerId = getCurrentAuthorId();
-  const { data: directSessionOwner } = useSessionOwner(
-    viewerId !== null && activeConv?.owner == null ? (sessionConvId ?? null) : null,
-  );
-  const sessionOwner = activeConv?.owner ?? directSessionOwner ?? null;
-  const viewerOwnsSession = sessionOwner !== null && sessionOwner === viewerId;
-  const { data: ownerGrants } = usePermissions(
-    viewerOwnsSession && sessionConvId ? { kind: "session", id: sessionConvId } : null,
-  );
-  const isSessionShared = isSessionSharedWithOthers(sessionOwner, viewerId, ownerGrants);
+  const isSessionShared = useSessionShared(sessionConvId ?? null, activeSession?.projectId);
 
   // The open session's derived liveness — the single signal the chat
   // surface switches on to pick the right affordance (normal chat, a
@@ -2982,7 +2968,11 @@ function ComposerImpl(
   const composerQueuedMessages = queuedMessages.filter(
     (message) => message.conversationId === conversationId,
   );
-  const hasQueuedComposerMessages = composerQueuedMessages.length > 0;
+  // The rows the queue strip shows: a send a rate limit holds stays in the transcript instead.
+  const stripQueuedMessages = composerQueuedMessages.filter(
+    (message) => !isRateLimitHeld(message, composerQueuedMessages),
+  );
+  const hasQueuedComposerMessages = stripQueuedMessages.length > 0;
   const composerContextWindow = useChatStore((s) => s.contextWindow);
   const composerTokensUsed = useChatStore((s) => s.tokensUsed);
   const openGithubTab = useOpenGithubTab();
@@ -3092,8 +3082,11 @@ function ComposerImpl(
   // menu, so the workspace listing is never fetched for them. Codex's marker
   // says "Attached file:" while the others say "Attached:" - see
   // ``mentionMarkerFor``. FileViewer's "Attach to agent" gate uses the same helper.
-  const fileMentionHarnesses = useFileMentionHarnesses();
-  const mentionEnabled = harnessSupportsFileMentions(sessionHarness, fileMentionHarnesses);
+  const mentionEnabled = useSessionFileMentions(
+    composerSessionId,
+    sessionHarness,
+    hostMcpRoutingId,
+  );
   const valueRef = useRef(fullText);
   valueRef.current = fullText;
   const replyDraftRef = useRef(storedReplyDraft);
@@ -4768,7 +4761,7 @@ function ComposerImpl(
   // is empty and quote-free.
   const arrowUpRecallQueueId =
     !inputDisabled && composerEmptyForRecall && draft.quotes.length === 0
-      ? composerQueuedMessages.at(-1)?.queueId
+      ? stripQueuedMessages.at(-1)?.queueId
       : undefined;
 
   const handleKeyDown = (
@@ -4871,7 +4864,7 @@ function ComposerImpl(
       if (e.key === "ArrowUp" && ta.selectionStart === top) {
         // Empty-composer recall takes the last queued row before browsing history.
         if (composerEmptyForRecall) {
-          const target = queuedMessages.findLast((m) => m.conversationId === conversationId);
+          const target = stripQueuedMessages.at(-1);
           if (target !== undefined) {
             e.preventDefault();
             resetCursor();
@@ -5198,9 +5191,10 @@ function ComposerImpl(
           ref: bindTailTextarea,
           value: replyDocument ?? draft.text,
           replyQuotes: true,
-          // Same rules as the textarea mirror: quoted replies get no pills, and files stop the command tint.
+          // Files stop the command tint, as in the textarea mirror. The CodeMirror document holds a
+          // reply's quote cards too, so it paints pills around them; the textarea's quote inputs don't.
           commandToken: highlight.input.commandToken,
-          mentionTokens: draft.quotes.length === 0 ? mentionTokens : [],
+          mentionTokens: draft.quotes.length === 0 || replyDocument !== null ? mentionTokens : [],
           onChange: (e) => handleTextChange(null, e),
           onSelect: (e) => slashCompletion.onSelectionChange(e.currentTarget),
           onFocus: (e) => {

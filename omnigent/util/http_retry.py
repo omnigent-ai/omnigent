@@ -115,6 +115,41 @@ def retry_wait_seconds(
     return wait
 
 
+class RateLimitGate:
+    """Hold back every request from one client while a rate limit lasts.
+
+    Each 429 the client receives sets a wait with :func:`retry_wait_seconds`. Its
+    backoff doubles from *base_s* up to *max_s* on every consecutive 429, whichever
+    request received it, so new requests don't restart the backoff at its fastest
+    step. Only a successful request resets it.
+
+    :param base_s: First backoff step in seconds, e.g. ``1.0``.
+    :param max_s: Largest backoff step in seconds, e.g. ``60.0``.
+    """
+
+    def __init__(self, *, base_s: float = 1.0, max_s: float = 60.0) -> None:
+        self._base_s = base_s
+        self._max_s = max_s
+        self._strikes = 0
+        self._until = 0.0
+
+    def remaining_s(self) -> float:
+        """Return how many seconds requests must still wait, or ``0.0``."""
+        return max(0.0, self._until - _clock())
+
+    def record_rate_limit(self, response: httpx.Response) -> float:
+        """Record a 429 *response*; return the wait it set for every request."""
+        backoff = min(self._base_s * 2 ** min(self._strikes, 32), self._max_s)
+        self._strikes += 1
+        wait = retry_wait_seconds(response, backoff=backoff)
+        self._until = max(self._until, _clock() + wait)
+        return wait
+
+    def reset(self) -> None:
+        """Restart the backoff after a request succeeded."""
+        self._strikes = 0
+
+
 def _retry_after_seconds(response: httpx.Response) -> float | None:
     return parse_retry_after(response.headers.get("retry-after"))
 

@@ -1448,11 +1448,18 @@ class FactoryRuntime:
             return False
         if project.user_id != user_id:
             return True
+        return self.project_has_other_editors(project)
+
+    def project_has_other_editors(self, project: Project) -> bool:
+        """Whether anyone but the owner of *project* holds Edit or Manage on it.
+
+        Reads at most ``SHARES_INPUT_MAX_PAGES`` grant pages, ``MAX_LEVELS_BATCH`` each.
+        """
         after: str | None = None
         for _ in range(SHARES_INPUT_MAX_PAGES):
             page = self._access_provider.grants(project, after=after, limit=MAX_LEVELS_BATCH)
             if any(
-                grant.user_id != user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
+                grant.user_id != project.user_id and grant.level in (LEVEL_EDIT, LEVEL_MANAGE)
                 for grant in page.items
             ):
                 return True
@@ -1516,6 +1523,12 @@ class FactoryRuntime:
         Each maps to their level, regardless of their personal rollout flag.
         Reads at most ``ceil(limit / SHARED_PROJECT_PAGE)`` pages of grants.
         """
+        return self.project_members_with_completeness(project, limit=limit)[0]
+
+    def project_members_with_completeness(
+        self, project: Project, *, limit: int
+    ) -> tuple[dict[str, int], bool]:
+        """Bounded project members and whether the final grant page was reached."""
         members: dict[str, int] = {}
         if project.user_id is not None:
             members[project.user_id] = LEVEL_MANAGE
@@ -1533,7 +1546,7 @@ class FactoryRuntime:
             )
             if (after := page.next_cursor) is None:
                 break
-        return members
+        return members, after is None
 
     def visible_projects(
         self, user_id: str | None, project_ids: Sequence[str]
@@ -1569,10 +1582,18 @@ class FactoryRuntime:
             )
         return visible
 
-    def session_identity(self, session_id: str, project_id: str) -> str | None:
+    def session_identity(
+        self,
+        session_id: str,
+        project_id: str,
+        *,
+        session: Session | None = None,
+        lock: bool = False,
+    ) -> str | None:
         """The identity *session_id* works as in project *project_id*, or ``None``.
 
-        Reads the session by primary key, with its labels.
+        Reads the session by primary key, with its labels. With *session*, the identity
+        binding is read on the caller's transaction and may be locked through commit.
         """
         if self._sessions is None:
             return None
@@ -1586,7 +1607,9 @@ class FactoryRuntime:
             or is_session_closed(conversation.labels, conversation.title)
         ):
             return None
-        identity = self.identities.get_identity(project_id, identity_id)
+        identity = self.identities.get_identity(
+            project_id, identity_id, session=session, lock=lock
+        )
         return (
             identity_id
             if identity is not None and identity.active_session_id == session_id
