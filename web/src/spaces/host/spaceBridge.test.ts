@@ -1368,6 +1368,55 @@ describe("startSpaceBridge", () => {
     ).toHaveLength(2);
   });
 
+  it("tells the frame when it goes off screen and comes back, once each", () => {
+    const { port, bridge } = start();
+    const visibilityEvents = () =>
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.visibility");
+    bridge.setHidden(false);
+    bridge.setHidden(true);
+    bridge.setHidden(true);
+    bridge.setHidden(false);
+    expect(visibilityEvents()).toEqual([
+      { v: 1, kind: "event", event: "ui.visibility", hidden: true },
+      { v: 1, kind: "event", event: "ui.visibility", hidden: false },
+    ]);
+    bridge.dispose();
+    bridge.setHidden(true);
+    expect(visibilityEvents()).toHaveLength(2);
+  });
+
+  it("refuses a hidden frame's calls without reaching the server, and serves it again once shown", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const { port, bridge } = start({ callRpc });
+
+    bridge.setHidden(true);
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+    expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
+    expect(callRpc).not.toHaveBeenCalled();
+
+    bridge.setHidden(false);
+    port.fromFrame(request("r2", "data.v1.list", { collection: "cards" }));
+    await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a call the frame made before it was hidden finish", async () => {
+    let finish: (page: { items: never[]; next_cursor: null }) => void = () => {};
+    const callRpc = vi.fn<CallRpc>().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const { port, bridge } = start({ callRpc });
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+
+    bridge.setHidden(true);
+    finish({ items: [], next_cursor: null });
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+  });
+
   it("sends the app's look once with the context, then only when it changes", () => {
     const theme = { colorScheme: "dark" as const, tokens: { "--omni-bg": "#0e0b19" } };
     const { port, bridge } = start({ context: { ...CONTEXT, theme } });

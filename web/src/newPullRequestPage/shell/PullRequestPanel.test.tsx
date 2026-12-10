@@ -3190,6 +3190,35 @@ describe("PullRequestPanel", () => {
 describe("on the new pull request page", () => {
   beforeEach(() => pageV2.set(true));
 
+  it("shows the diff size and file count from the PR's first read, before its files load", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    state.changes = { data: undefined, isLoading: true, error: null, isFetching: true };
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview).getByText("+120")).toBeVisible();
+    expect(within(overview).getByText("−7")).toBeVisible();
+  });
+
+  it("keeps GitHub's totals once the files load, and sums the files where a host has none", () => {
+    Object.assign(state.info!.data!.pr!, { additions: 120, deletions: 7, changed_files: 4 });
+    renderPanel();
+    // The two listed files sum to +4 −1; the PR's own totals win.
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("4");
+    const overview = () => screen.getByRole("tabpanel", { name: "Overview" });
+    expect(within(overview()).getByText("+120")).toBeVisible();
+    expect(within(overview()).queryByText("+4")).toBeNull();
+    cleanup();
+
+    delete state.info!.data!.pr!.additions;
+    delete state.info!.data!.pr!.deletions;
+    delete state.info!.data!.pr!.changed_files;
+    renderPanel();
+    expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("2");
+    expect(within(overview()).getByText("+4")).toBeVisible();
+    expect(within(overview()).getByText("−1")).toBeVisible();
+  });
+
   it("opens the Link a PR field in the empty state's place, not the picker", async () => {
     const user = userEvent.setup();
     state.access = 2;

@@ -213,6 +213,7 @@ export function TicketCard({
   const statusContext = useCardStatus();
   // A question for the viewer shows once, as the hand mark, not also as a label chip.
   const needsYou = statusContext.enabled && askNeedsViewer(ticket.ask, statusContext.viewerId);
+  const chipAsk = statusContext.enabled ? ticket.ask : undefined;
   const labels = needsYou
     ? ticket.labels.filter((label) => label.key !== NEEDS_HUMAN_LABEL)
     : ticket.labels;
@@ -281,7 +282,7 @@ export function TicketCard({
       {labels.length > 0 && (
         <TicketLabelChips
           labels={labels}
-          ask={statusContext.enabled ? ticket.ask : undefined}
+          ask={chipAsk}
           viewerId={statusContext.viewerId}
           compact={desktopPresentation}
         />
@@ -289,7 +290,19 @@ export function TicketCard({
       {ticket.latest_update && (
         <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}
-      <TicketCardStatusLine status={ticket.card_status} ask={ticket.ask} />
+      <TicketCardStatusLine
+        status={ticket.card_status}
+        ask={ticket.ask}
+        // The chip names the ask's audience, as the line would: phone chips always show it,
+        // and compact ones do on coarse pointers.
+        waitChip={
+          chipAsk && labels.some((label) => label.key === NEEDS_HUMAN_LABEL)
+            ? desktopPresentation
+              ? "coarse"
+              : "shown"
+            : undefined
+        }
+      />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">

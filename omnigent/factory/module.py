@@ -375,6 +375,7 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     # Route modules build on this one's gate, so they're imported once it's defined.
     from omnigent.factory.board_read_routes import create_board_read_router
     from omnigent.factory.file_routes import create_file_router
+    from omnigent.factory.identity_placement import create_identity_placement_router
     from omnigent.factory.identity_routes import create_identity_router
     from omnigent.factory.identity_sessions import create_identity_session_router
     from omnigent.factory.intake_routes import create_intake_router
@@ -387,6 +388,7 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
         app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_session_defaults_router(access), prefix="/v1", tags=["factory"])
+    app.include_router(create_identity_placement_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_board_read_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_intake_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_identity_router(access), prefix="/v1", tags=["factory"])

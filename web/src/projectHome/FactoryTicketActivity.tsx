@@ -32,6 +32,7 @@ import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
 import { rolesBySession, useFactoryIdentities } from "./FactoryTicketRoles";
 import {
   agentNoteFoldKeys,
+  askingComments,
   eventBody,
   eventSummary,
   eventTag,
@@ -124,9 +125,28 @@ export function FactoryTicketActivity({
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
   const entries = query.events;
+  // A question shows once: its comment, worded as the ask it raised.
+  const askFor = useMemo(() => askingComments(entries), [entries]);
+  const [shownEntries, commentAt] = useMemo(() => {
+    const folded = new Set<string>();
+    const at = new Map<number, number>();
+    for (const entry of entries) {
+      const ask = askFor.get(entry.id);
+      if (ask === undefined) continue;
+      folded.add(ask.id);
+      at.set(ask.position, entry.position);
+    }
+    return [entries.filter((entry) => !folded.has(entry.id)), at] as const;
+  }, [entries, askFor]);
+  // A link or the unread boundary at a folded ask lands on the comment that shows it.
+  const shownTarget = target === null ? null : (commentAt.get(target) ?? target);
+  const shownUnread =
+    firstUnreadPosition === null
+      ? null
+      : (commentAt.get(firstUnreadPosition) ?? firstUnreadPosition);
   const grouped = useMemo(
-    () => groupAgentNotes(entries, firstUnreadPosition),
-    [entries, firstUnreadPosition],
+    () => groupAgentNotes(shownEntries, shownUnread),
+    [shownEntries, shownUnread],
   );
   const labelsBefore = useMemo(() => labelsBeforeChanges(entries), [entries]);
   // Folds keep their keys as pages and updates extend them, so each stays one element.
@@ -149,11 +169,11 @@ export function FactoryTicketActivity({
   // still close it after.
   const [followed, setFollowed] = useState({ ticketId, target, opened: false });
   const targetFold =
-    target === null
+    shownTarget === null
       ? undefined
       : grouped.find(
           (group): group is TicketEvent[] =>
-            Array.isArray(group) && group.some((note) => note.position === target),
+            Array.isArray(group) && group.some((note) => note.position === shownTarget),
         );
   if (followed.ticketId !== ticketId || followed.target !== target) {
     setFollowed({ ticketId, target, opened: false });
@@ -193,21 +213,21 @@ export function FactoryTicketActivity({
     if (seeking && !query.isFetching && !query.isError) void fetchNextPage();
   }, [seeking, query.isFetching, query.isError, fetchNextPage]);
   useEffect(() => {
-    if (target === null) {
+    if (shownTarget === null) {
       lastScrolled.current = null;
       return;
     }
-    if (lastScrolled.current === target) return;
-    const item = listRef.current?.querySelector(`[data-ticket-event-position="${target}"]`);
+    if (lastScrolled.current === shownTarget) return;
+    const item = listRef.current?.querySelector(`[data-ticket-event-position="${shownTarget}"]`);
     if (!item) return;
-    lastScrolled.current = target;
+    lastScrolled.current = shownTarget;
     const scroller = nearestScrollParent(item) ?? window;
     const previousTop = scrollTop(scroller);
     item.scrollIntoView({ block: "center" });
     if (scrollTop(scroller) !== previousTop) {
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
-  }, [target, entries]);
+  }, [shownTarget, entries]);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
@@ -247,10 +267,11 @@ export function FactoryTicketActivity({
               key={entry.id}
               event={entry}
               labelsBefore={labelsBefore.get(entry.id)}
+              ask={askFor.get(entry.id)}
               roles={roles}
               viewerId={viewerId}
               fileSessionId={fileSessionId}
-              current={entry.position === target}
+              current={entry.position === shownTarget}
             />
           );
           const firstEvent = Array.isArray(group) ? group[0] : group;
@@ -260,7 +281,7 @@ export function FactoryTicketActivity({
           return (
             <Fragment key={groupKey}>
               <FactoryTicketUnreadDivider
-                firstUnreadPosition={firstUnreadPosition}
+                firstUnreadPosition={shownUnread}
                 eventPosition={firstEvent.position}
               />
               {Array.isArray(group) ? (
@@ -292,6 +313,7 @@ function ActivityEntry({
   projectId,
   event,
   labelsBefore,
+  ask,
   roles,
   viewerId,
   fileSessionId,
@@ -300,6 +322,8 @@ function ActivityEntry({
   projectId: string;
   event: TicketEvent;
   labelsBefore: readonly TicketLabel[] | undefined;
+  /** The ask a question comment raised, which words its entry. */
+  ask?: TicketEvent;
   roles: ReadonlyMap<string, ProjectIdentity>;
   viewerId: string | null;
   fileSessionId: string | null;
@@ -336,7 +360,7 @@ function ActivityEntry({
             {event.session_id && event.user_id && (
               <span title={event.user_id}>, for {personLabel(event.user_id, viewerId)}</span>
             )}{" "}
-            {eventSummary(event, labelsBefore)}
+            {ask ? eventSummary(ask) : eventSummary(event, labelsBefore)}
             {tag && (
               <>
                 {" "}

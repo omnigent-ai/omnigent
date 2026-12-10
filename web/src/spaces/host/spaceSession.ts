@@ -104,6 +104,18 @@ export function onSessionSpacesChanged(listener: SessionSpacesListener): () => v
   return () => sessionSpacesListeners.delete(listener);
 }
 
+type SpaceShownForActionsListener = (appId: string, sessionId: string) => void;
+const shownForActionsListeners = new Set<SpaceShownForActionsListener>();
+
+/**
+ * Tells when this module shows a space beside a session to take its actions, which can make
+ * that session the viewer's space session.
+ */
+export function onSpaceShownForActions(listener: SpaceShownForActionsListener): () => void {
+  shownForActionsListeners.add(listener);
+  return () => shownForActionsListeners.delete(listener);
+}
+
 async function showSpaceInSession(
   appId: string,
   sessionId: string,
@@ -111,6 +123,9 @@ async function showSpaceInSession(
 ): Promise<void> {
   const apps = await linkSpaceToSession(appId, sessionId, true, options);
   sessionSpacesListeners.forEach((listener) => listener(sessionId, apps));
+  if (options.handlesActions !== false) {
+    shownForActionsListeners.forEach((listener) => listener(appId, sessionId));
+  }
 }
 
 /**
