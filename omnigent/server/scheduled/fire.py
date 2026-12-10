@@ -3090,7 +3090,8 @@ async def _raise_if_runner_alive(deps: FireDeps, host_conn: Any, runner_id: str 
     """
     from omnigent.server.routes.sessions import _query_host_runner_status
 
-    if not _deferred_starts_enabled(deps):
+    # A deployment's gate may read a remote flag service, so it's read off the event loop.
+    if not await asyncio.to_thread(_deferred_starts_enabled, deps):
         return
     if host_conn is None or runner_id is None or deps.host_registry is None:
         return

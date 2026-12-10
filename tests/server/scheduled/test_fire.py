@@ -4632,6 +4632,25 @@ async def test_a_continued_sessions_runner_that_never_connected_is_rate_limited_
     assert stopped == []
 
 
+@pytest.mark.asyncio
+async def test_the_deferred_starts_gate_is_read_off_the_event_loop() -> None:
+    """A deployment's gate may block on a remote flag service, so it's read in a thread."""
+    readers: list[int] = []
+
+    class _RecordingFlags:
+        def enabled(self, feature: Any) -> bool:
+            readers.append(threading.get_ident())
+            return False
+
+    state = SimpleNamespace(feature_flags=_RecordingFlags(), scheduled_task_dispatch_enabled=True)
+    deps = _deps(FakeScheduledTaskStore(rows={}), app_state=state)
+
+    await fire_mod._raise_if_runner_alive(deps, object(), "runner_1")
+
+    assert readers
+    assert threading.get_ident() not in readers
+
+
 @pytest.mark.parametrize(
     ("enabled", "source_length"), [(False, 5), (True, 5), (True, 256), (True, 257)]
 )
