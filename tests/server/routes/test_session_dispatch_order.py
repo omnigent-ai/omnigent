@@ -11,10 +11,10 @@ import asyncio
 
 import pytest
 
-from omnigent.server.routes.sessions.routes_events import _SendOrder
+from omnigent.server.routes.sessions.routes_events import _DispatchOrder
 
 
-async def _has_turn(order: _SendOrder, ticket: int) -> bool:
+async def _has_turn(order: _DispatchOrder, ticket: int) -> bool:
     """Whether *ticket*'s turn comes within 50 ms."""
     try:
         await asyncio.wait_for(order.wait_for_turn(ticket), timeout=0.05)
@@ -24,7 +24,7 @@ async def _has_turn(order: _SendOrder, ticket: int) -> bool:
 
 
 async def test_tickets_take_turns_in_arrival_order() -> None:
-    order = _SendOrder()
+    order = _DispatchOrder()
     first, second, third = order.take(), order.take(), order.take()
 
     assert await _has_turn(order, first)
@@ -39,7 +39,7 @@ async def test_tickets_take_turns_in_arrival_order() -> None:
 
 
 async def test_a_request_cancelled_before_its_turn_does_not_hold_up_later_ones() -> None:
-    order = _SendOrder()
+    order = _DispatchOrder()
     first, middle, last = order.take(), order.take(), order.take()
     middle_wait = asyncio.create_task(order.wait_for_turn(middle))
     await asyncio.sleep(0)
