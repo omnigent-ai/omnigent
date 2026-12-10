@@ -458,6 +458,36 @@ async def _validate_factory_role_edit(
             body.terminal_launch_args = role_permission_args(harness, None)
 
 
+async def _require_role_sessions_stay(
+    request: Request, members: list[Conversation], target_project_id: str | None
+) -> None:
+    """Refuse moving a family out of its project when it includes a Factory role session.
+
+    A role's session belongs to its Factory project, so it can't be moved to another
+    project or unfiled while the role's owner has ``factory`` on. Runs no query unless
+    the deployment may enable Factory and a role session would leave its project.
+
+    :raises OmnigentError: ``CONFLICT`` when the move would take a role session out.
+    """
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return
+    for member in members:
+        if (
+            PROJECT_IDENTITY_LABEL_KEY not in (member.labels or {})
+            or member.project_id is None
+            or member.project_id == target_project_id
+        ):
+            continue
+        owner = await asyncio.to_thread(factory.owner_of_session, member)
+        if factory.enabled_for(owner):
+            raise OmnigentError(
+                "A Factory role's session stays in its project. "
+                "Its session family can't be moved to another project or unfiled.",
+                code=ErrorCode.CONFLICT,
+            )
+
+
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
     """Drop side chats, which surface as Workspace-rail tabs rather than sidebar rows."""
     return [conv for conv in conversations if SIDE_CHAT_LABEL_KEY not in (conv.labels or {})]
@@ -5285,6 +5315,7 @@ def register_core_routes(
                         "omit the field to leave membership unchanged",
                         code=ErrorCode.INVALID_INPUT,
                     )
+                await _require_role_sessions_stay(request, members, body.project_id or None)
                 if body.project_id:
                     if project_store is None:
                         raise OmnigentError(

@@ -4442,3 +4442,64 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         )
         assert session is not None
         assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
+
+
+async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:
+    response = await client.post(
+        "/v1/sessions", json={"project_id": project_id, **fields}, headers=HEADERS
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+# A role session stays in its Factory project on every move path, which the UI's row gate
+# can't promise for a family's hidden role member or for API callers.
+async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_moves(
+    client_for: Any, db_uri: str
+) -> None:
+    on = client_for(f"factory,{Feature.SIBLING_SESSIONS.value}")
+    project_id, identity_id = await _project_with_identity(on, db_uri, factory_on=True)
+    second = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Engineer", agent_id=IDENTITY_AGENT_ID
+    )
+    elsewhere = await on.post("/v1/projects", json={"name": "Elsewhere"}, headers=HEADERS)
+    assert elsewhere.status_code == 200, elsewhere.text
+    other_id = elsewhere.json()["id"]
+    plain = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    solo_plain = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    solo_role = await _filed_session(on, project_id, project_identity_id=identity_id)
+    hidden_role = await _filed_session(on, project_id, project_identity_id=second.id)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    # The plain session was created first, so it represents the family the role joins.
+    conversations.add_new_sibling(plain, hidden_role, user_id=ALICE, move_existing=True)
+    assert [m.id for m in conversations.get_session_family(plain)] == [plain, hidden_role]
+
+    async def move(client: httpx.AsyncClient, session_id: str, target: str) -> httpx.Response:
+        return await client.patch(
+            f"/v1/sessions/{session_id}", json={"project_id": target}, headers=HEADERS
+        )
+
+    for session_id in (solo_role, plain):
+        for target in (other_id, ""):
+            refused = await move(on, session_id, target)
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["error"]["code"] == "conflict"
+            assert "Factory role's session stays in its project" in refused.text
+    kept = await move(on, solo_role, project_id)
+    assert kept.status_code == 200, kept.text
+    # A bulk move sends one request per session: only the plain session leaves.
+    bulk = await asyncio.gather(*(move(on, s, other_id) for s in (solo_plain, solo_role, plain)))
+    assert [r.status_code for r in bulk] == [200, 409, 409]
+    stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
+    assert all(row is not None and row.project_id == project_id for row in stored.values())
+
+    # With Factory off, the same moves behave as on main, at main's exact statement cost.
+    off = client_for(Feature.SIBLING_SESSIONS.value)
+    with recorded_statements(db_uri) as statements:
+        moved = await move(off, solo_role, other_id)
+    assert moved.status_code == 200, moved.text
+    # An exact real-route SQL budget: the off path reads no session owner.
+    assert len(statements) == 87, statements
+    unfiled = await move(off, plain, "")
+    assert unfiled.status_code == 200, unfiled.text
+    assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
