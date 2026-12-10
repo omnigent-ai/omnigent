@@ -11,6 +11,7 @@ import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from functools import partial
 from itertools import batched
 from typing import Any
 
@@ -498,19 +499,20 @@ async def _refuse_role_project_move(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     project_store: ProjectStore | None,
-) -> list[Conversation] | None:
+) -> tuple[list[Conversation] | None, str | None]:
     """Refuse a move or nest that would take a role session out of its project, before writes.
 
     A role's session belongs to its Factory project. Filing a family moves every member,
     and joining a nest copies the source's project. Runs no query unless the deployment
     may enable Factory, and checks the caller owns each member before saying why.
 
-    :returns: The family it read for a project move, so the move doesn't read it again.
+    :returns: The family it read for a project move, so the move doesn't read it again,
+        and for a role session joining a nest, the source project it checked.
     :raises OmnigentError: ``CONFLICT`` when a role session would leave its project.
     """
     factory = getattr(request.app.state, "factory", None)
     if factory is None or not factory.may_be_enabled():
-        return None
+        return None, None
     if "nest_source_id" in body.model_fields_set:
         source_id = body.nest_source_id
         # The nest path itself refuses a move without an owner or permissions.
@@ -520,7 +522,7 @@ async def _refuse_role_project_move(
             or user_id is None
             or permission_store is None
         ):
-            return None
+            return None, None
         from omnigent.server.session_orchestration import require_owned_session
 
         await asyncio.to_thread(
@@ -528,18 +530,20 @@ async def _refuse_role_project_move(
         )
         source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
         moving = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if source is not None and moving is not None:
-            await _require_role_sessions_stay(factory, project_store, [moving], source.project_id)
-        return None
+        if source is None or moving is None:
+            return None, None
+        await _require_role_sessions_stay(factory, project_store, [moving], source.project_id)
+        role_joining = PROJECT_IDENTITY_LABEL_KEY in (moving.labels or {})
+        return None, source.project_id if role_joining else None
     if body.project_id is None:
-        return None
+        return None, None
     members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
     for member in members:
         await _require_access(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
     await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
-    return members
+    return members, None
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -4664,7 +4668,7 @@ def register_core_routes(
             conversation_store,
             permission_store,
         )
-        role_checked_family = (
+        role_checked_family, checked_nest_project = (
             await _refuse_role_project_move(
                 request,
                 session_id,
@@ -4675,7 +4679,7 @@ def register_core_routes(
                 project_store=project_store,
             )
             if set_project or set_nest
-            else None
+            else (None, None)
         )
         if body.archived is True:
             await asyncio.to_thread(
@@ -5417,11 +5421,20 @@ def register_core_routes(
                     conversation_store,
                     permission_store,
                 )
+            # A joining role session needs the source still in the project it checked.
+            nest_options = (
+                {"expected_source_project_id": checked_nest_project}
+                if checked_nest_project is not None
+                else {}
+            )
             await asyncio.to_thread(
-                conversation_store.set_session_nest,
-                session_id,
-                body.nest_source_id,
-                user_id=user_id,
+                partial(
+                    conversation_store.set_session_nest,
+                    session_id,
+                    body.nest_source_id,
+                    user_id=user_id,
+                    **nest_options,
+                )
             )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,

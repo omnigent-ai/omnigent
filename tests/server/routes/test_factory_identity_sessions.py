@@ -4508,6 +4508,27 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
         f"/v1/sessions/{solo_role}", json={"nest_source_id": outside}, headers=HEADERS
     )
     assert nested.status_code == 409, nested.text
+    # The source's project is rechecked under the nest's locks: a source moved after the
+    # route's check, as by a concurrent request, refuses a role session's join.
+    source = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    assert conversations.set_conversation_project(source, other_id)
+    with pytest.raises(OmnigentError) as moved_source:
+        conversations.set_session_nest(
+            solo_role, source, user_id=ALICE, expected_source_project_id=project_id
+        )
+    assert moved_source.value.code == ErrorCode.CONFLICT
+    unmoved = conversations.get_conversation(solo_role)
+    assert unmoved is not None and unmoved.project_id == project_id and unmoved.family_id is None
+    # A role session can still join a nest inside its own project.
+    third = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=ALICE, name="Designer", agent_id=IDENTITY_AGENT_ID
+    )
+    joining_role = await _filed_session(on, project_id, project_identity_id=third.id)
+    host = await _filed_session(on, project_id, agent_id=PROJECT_AGENT_ID)
+    joined = await on.patch(
+        f"/v1/sessions/{joining_role}", json={"nest_source_id": host}, headers=HEADERS
+    )
+    assert joined.status_code == 200, joined.text
     # A refused move writes nothing, not even the runner detach it carries.
     assert conversations.set_runner_id(solo_role, "f" * 32)
     before = conversations.get_conversation(solo_role)

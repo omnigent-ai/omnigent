@@ -2500,7 +2500,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         return families
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        expected_source_project_id: str | None = None,
     ) -> None:
         source = self.get_conversation(source_id)
         if source is None:
@@ -2591,6 +2597,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if source_meta is None or target_meta is None:
                 raise ConversationNotFoundError(source_id if source_meta is None else session_id)
+            if (
+                expected_source_project_id is not None
+                and source_meta.project_id != expected_source_project_id
+            ):
+                raise OmnigentError(
+                    "Session family changed; retry the move", code=ErrorCode.CONFLICT
+                )
             with self._profile_label_session(session) as labels_session:
                 source_row = labels_session.get(
                     SqlConversation, (current_workspace_id(), source_id), with_for_update=True
@@ -2694,12 +2707,23 @@ class SqlAlchemyConversationStore(ConversationStore):
             run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        expected_source_project_id: str | None = None,
     ) -> None:
         if source_id == session_id:
             return
         if source_id is not None:
-            self.add_new_sibling(source_id, session_id, user_id=user_id, move_existing=True)
+            self.add_new_sibling(
+                source_id,
+                session_id,
+                user_id=user_id,
+                move_existing=True,
+                expected_source_project_id=expected_source_project_id,
+            )
             return
         source = self.get_conversation(session_id)
         if source is None:

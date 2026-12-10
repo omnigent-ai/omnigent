@@ -1849,15 +1849,33 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        expected_source_project_id: str | None = None,
     ) -> None:
-        """Join the source's family, detaching its oldest archived workers if full."""
+        """Join the source's family, detaching its oldest archived workers if full.
+
+        With *expected_source_project_id*, refuse with ``CONFLICT`` before any write if
+        the source's project differs once the family locks are held.
+        """
         raise NotImplementedError
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        expected_source_project_id: str | None = None,
     ) -> None:
-        """Move one independent session into a nest, or detach it with ``None``."""
+        """Move one independent session into a nest, or detach it with ``None``.
+
+        *expected_source_project_id* is passed to :meth:`add_new_sibling` when joining.
+        """
         raise NotImplementedError
 
     def get_session_family(self, session_id: str) -> list[Conversation]:
