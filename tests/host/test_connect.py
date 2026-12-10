@@ -4806,12 +4806,15 @@ async def test_incomplete_startup_discovery_is_reused_across_reconnects(
     assert isinstance(first_hello, HostHelloFrame)
     assert first_hello.configured_harnesses == {"codex-native": True}
     assert first_hello.gateway_inference is None
+    # Only a process's first hello says how long it took to come up.
+    assert first_hello.process_age_ms is not None and first_hello.process_age_ms >= 0
 
     second = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(second)  # type: ignore[arg-type]
     hello = decode_host_frame(second.sent[0])
     assert isinstance(hello, HostHelloFrame)
+    assert hello.process_age_ms is None
     assert hello.configured_harnesses == {"codex-native": True}
     assert hello.gateway_inference is None
     assert gateway_calls == 1

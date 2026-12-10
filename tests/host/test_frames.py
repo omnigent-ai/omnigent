@@ -906,6 +906,29 @@ def test_hello_frame_without_interactive_shells_is_backward_compatible() -> None
     assert decoded.connection_id is None
     assert decoded.workspace_socket is None
     assert decoded.workspace_token_key is None
+    assert decoded.process_age_ms is None
+
+
+def test_hello_frame_process_age_tolerates_older_and_newer_peers() -> None:
+    """The first-hello process age round-trips and never refuses a hello."""
+    hello = HostHelloFrame(
+        version="0.1.0", frame_protocol_version=1, name="sandbox", process_age_ms=850
+    )
+    encoded = json.loads(encode_host_frame(hello))
+    assert encoded["process_age_ms"] == 850
+    decoded = decode_host_frame(json.dumps(encoded))
+    assert isinstance(decoded, HostHelloFrame)
+    assert decoded.process_age_ms == 850
+    # A reconnect's hello omits the key, the same wire shape an older host sends.
+    reconnect = HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox")
+    assert "process_age_ms" not in json.loads(encode_host_frame(reconnect))
+    # An older server reads a newer hello this way: keys it does not know are ignored.
+    assert decode_host_frame(json.dumps({**encoded, "not_a_known_field": 1})) == decoded
+    # Diagnostic only, so a malformed age is dropped rather than refusing the host.
+    for malformed in ("850", 8.5, True):
+        tolerated = decode_host_frame(json.dumps({**encoded, "process_age_ms": malformed}))
+        assert isinstance(tolerated, HostHelloFrame)
+        assert tolerated.process_age_ms is None
 
 
 def test_hello_frame_capabilities_round_trip() -> None:
