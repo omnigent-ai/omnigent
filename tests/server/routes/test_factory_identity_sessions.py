@@ -4538,3 +4538,33 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
+
+
+class _TwoArgumentMoveStore(SqlAlchemyConversationStore):
+    """A store override written before the move took keyword options."""
+
+    def set_conversation_project(  # type: ignore[override]
+        self, conversation_id: str, project_id: str | None
+    ) -> bool:
+        return super().set_conversation_project(conversation_id, project_id)
+
+
+# Store overrides with the original two-argument move keep working for every move that
+# doesn't involve a Factory role session, with Factory off or on.
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_ordinary_moves_keep_the_two_argument_store_call(
+    client_for: Any, db_uri: str, features: str
+) -> None:
+    store = _TwoArgumentMoveStore(db_uri)
+    client = client_for(f"{features},{Feature.SIBLING_SESSIONS.value}", conversations=store)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    elsewhere = await client.post("/v1/projects", json={"name": "Elsewhere"}, headers=HEADERS)
+    assert elsewhere.status_code == 200, elsewhere.text
+    first = await _filed_session(client, project_id, agent_id=PROJECT_AGENT_ID)
+    second = await _filed_session(client, project_id, agent_id=PROJECT_AGENT_ID)
+    store.add_new_sibling(first, second, user_id=ALICE, move_existing=True)
+    moved = await client.patch(
+        f"/v1/sessions/{first}", json={"project_id": elsewhere.json()["id"]}, headers=HEADERS
+    )
+    assert moved.status_code == 200, moved.text
+    assert {m.project_id for m in store.get_session_family(first)} == {elsewhere.json()["id"]}

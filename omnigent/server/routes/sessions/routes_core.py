@@ -5715,15 +5715,22 @@ def register_core_routes(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
             )
         if set_project:
-            # Refuse under the family lock if a role session joined since the check.
-            expected_members = (
-                None if role_checked_family is None else [m.id for m in role_checked_family]
+            # A family with a role session moves only if it's unchanged under the family
+            # lock. Other moves keep the two-argument call that store overrides accept.
+            guarded = role_checked_family is not None and any(
+                PROJECT_IDENTITY_LABEL_KEY in (member.labels or {})
+                for member in role_checked_family
+            )
+            move_options = (
+                {"expected_member_ids": [m.id for m in role_checked_family or []]}
+                if guarded
+                else {}
             )
             filed = await asyncio.to_thread(
                 conversation_store.set_conversation_project,
                 session_id,
                 body.project_id or None,
-                expected_member_ids=expected_members,
+                **move_options,
             )
             if not filed:
                 raise _session_not_found()
