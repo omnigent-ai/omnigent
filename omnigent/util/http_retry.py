@@ -122,11 +122,12 @@ async def wait_out_rate_limits(
     base_s: float = 1.0,
     max_s: float = 60.0,
 ) -> httpx.Response:
-    """Send a request, sending it again after each 429 while *budget_s* lasts.
+    """Send a request, sending it again after each 429 until *budget_s* runs out.
 
     Each wait comes from :func:`retry_wait_seconds`: ``Retry-After`` is a floor and the
     jittered backoff doubles from *base_s* to *max_s*, so a repeated short hint still
-    spaces the sends out. A wait that would end past the budget isn't taken.
+    spaces the sends out. A backoff that would end past the budget is cut short, so a
+    last send goes out as the budget ends; a ``Retry-After`` past it stops at once.
 
     :param send: Builds and sends one attempt, e.g. ``lambda: client.get(path)``.
     :param budget_s: Seconds to keep trying, counted from the first send, e.g. ``60.0``.
@@ -136,10 +137,14 @@ async def wait_out_rate_limits(
     """
     deadline = _clock() + budget_s
     backoff = base_s
-    while (response := await send()).status_code == 429:
-        wait = retry_wait_seconds(response, backoff=backoff)
-        if _clock() + wait > deadline:
+    last_send = False
+    while (response := await send()).status_code == 429 and not last_send:
+        remaining = deadline - _clock()
+        if (_retry_after_seconds(response) or 0.0) > remaining:
             break
+        wait = retry_wait_seconds(response, backoff=backoff)
+        if wait >= remaining:
+            wait, last_send = remaining, True
         backoff = min(backoff * 2, max_s)
         await response.aclose()
         await _sleep(wait)

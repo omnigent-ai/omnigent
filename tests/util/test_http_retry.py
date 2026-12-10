@@ -150,7 +150,12 @@ def test_retry_wait_seconds_without_a_response_uses_the_backoff(
     ("statuses", "retry_after", "expected_sleeps", "expected_status"),
     [
         pytest.param([429, 429, 429, 200], "1", [1.0, 1.0, 2.0], 200, id="short-hint"),
-        pytest.param([429] * 9, "1", [1.0, 1.0, 2.0, 4.0, 8.0, 16.0], 429, id="budget-spent"),
+        pytest.param(
+            [429] * 9, "1", [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 28.0], 429, id="budget-spent"
+        ),
+        pytest.param(
+            [429] * 7 + [200], "1", [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 28.0], 200, id="lifts-at-end"
+        ),
         pytest.param([429, 200], "90", [], 429, id="hint-past-budget"),
     ],
 )
@@ -161,7 +166,7 @@ async def test_wait_out_rate_limits(
     expected_sleeps: list[float],
     expected_status: int,
 ) -> None:
-    """A 429 is sent again after at least its hint, as the backoff grows, within the budget."""
+    """Resends wait at least the hint as the backoff grows; the last goes as the budget ends."""
     monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
     now = [0.0]
     sleeps: list[float] = []

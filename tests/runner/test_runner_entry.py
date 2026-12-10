@@ -4398,10 +4398,10 @@ async def test_resolve_agent_spec_from_server_raises_when_throttling_persists(
                 client, _AgentSpecCache(tmp_path), "ag_throttled", session_id="conv_test"
             )
 
-    # The backoff grows past the 1 s hint. The next wait, 30 s from 32 s in, would end
-    # past the minute, so the fetch stops there.
-    assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0, 16.0]
-    assert attempts == 7
+    # The backoff grows past the 1 s hint. The next 30 s step, from 32 s in, would end
+    # past the minute, so it is cut to 28 s for a last fetch as the minute ends.
+    assert sleeps == [1.0, 1.0, 2.0, 4.0, 8.0, 16.0, 28.0]
+    assert attempts == 8
 
 
 @pytest.mark.asyncio
