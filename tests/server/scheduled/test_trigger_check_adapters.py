@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -40,13 +41,41 @@ def empty_registry(monkeypatch: pytest.MonkeyPatch) -> dict:
     return adapters
 
 
-def _tool(name: str, properties: list[str], required: list[str] | None = None) -> dict[str, Any]:
+# Argument types as the real tool schemas declare them: GitHub perPage is a number, Jira
+# maxResults and Slack limit are integers, Slack's include flags are booleans, and Linear's
+# fields is an array of strings. Any other argument is a string.
+_ARGUMENT_TYPES: dict[str, str] = {
+    "perPage": "number",
+    "per_page": "number",
+    "maxResults": "integer",
+    "limit": "integer",
+    "include_context": "boolean",
+    "include_bots": "boolean",
+    "fields": "array",
+}
+
+
+def _argument_schema(kind: str) -> dict[str, Any]:
+    if kind == "array":
+        return {"type": "array", "items": {"type": "string"}}
+    return {"type": kind}
+
+
+def _tool(
+    name: str,
+    properties: list[str],
+    required: list[str] | None = None,
+    types: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """A tool schema as the runner lists it: the input schema under ``parameters``."""
+    declared = {**_ARGUMENT_TYPES, **(types or {})}
     return {
         "name": name,
         "parameters": {
             "type": "object",
-            "properties": {prop: {"type": "string"} for prop in properties},
+            "properties": {
+                prop: _argument_schema(declared.get(prop, "string")) for prop in properties
+            },
             "required": required or [],
         },
     }
@@ -283,6 +312,41 @@ ISSUE_SEARCH_RESULT = json.dumps(
             None,
             id="item-without-a-key",
         ),
+        # Reproduced: a present flag or count of the wrong type was read as complete.
+        pytest.param(
+            '{"total_count": 0, "items": [], "incomplete_results": "true"}',
+            PAGE,
+            None,
+            id="reproduced-string-incomplete-flag",
+        ),
+        pytest.param(
+            '{"total_count": 1.0, "items": [{"html_url": "https://example.test/r/1"}]}',
+            PAGE,
+            None,
+            id="count-as-a-float",
+        ),
+        pytest.param(
+            '{"total_count": 0, "items": [], "incomplete_results": 1}',
+            PAGE,
+            None,
+            id="flag-as-a-number",
+        ),
+        pytest.param('{"total_count": 0, "items": {}}', PAGE, None, id="items-not-a-list"),
+        pytest.param(
+            '{"total_count": 1, "items": ["https://example.test/r/1"]}',
+            PAGE,
+            None,
+            id="item-not-an-object",
+        ),
+        pytest.param(
+            '{"total_count": 1, "items": [{"html_url": 5}]}',
+            PAGE,
+            None,
+            id="numeric-key-is-not-accepted",
+        ),
+        pytest.param(
+            '{"total_count": 1, "items": [{"html_url": ""}]}', PAGE, None, id="empty-key"
+        ),
         pytest.param("No results found.", PAGE, None, id="not-json"),
         pytest.param('{"other": 1}', PAGE, None, id="no-items"),
         pytest.param('{"total_count": "0", "items": []}', PAGE, None, id="string-count"),
@@ -510,6 +574,43 @@ def _ticket(key: str) -> dict[str, Any]:
         ),
         pytest.param(json.dumps({"total": 3}), PAGE, None, id="no-issues-list"),
         pytest.param("Found 1 issue.", PAGE, None, id="not-json"),
+        # Reproduced: a present flag or pagination field of the wrong type was read as complete.
+        pytest.param(
+            json.dumps({"issues": [], "isLast": "false"}),
+            PAGE,
+            None,
+            id="reproduced-string-last-flag",
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "nextPage": 2}),
+            PAGE,
+            CheckResult((), False),
+            id="reproduced-number-next-page-means-more",
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "nextPageToken": None, "total": 0}),
+            PAGE,
+            CheckResult((), True),
+            id="null-token-means-no-more-pages",
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "isLast": 0}), PAGE, None, id="last-flag-as-number"
+        ),
+        pytest.param(json.dumps({"issues": [], "total": True}), PAGE, None, id="total-as-boolean"),
+        pytest.param(
+            json.dumps({"issues": [], "nextPageToken": 5}), PAGE, None, id="token-as-number"
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "nextPage": True}), PAGE, None, id="next-page-as-boolean"
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "nextPage": {"n": 2}}), PAGE, None, id="next-page-as-object"
+        ),
+        pytest.param(json.dumps({"issues": {}}), PAGE, None, id="issues-not-a-list"),
+        pytest.param(json.dumps({"issues": [5]}), PAGE, None, id="issue-not-an-object"),
+        pytest.param(
+            json.dumps({"issues": [{"key": 10001}]}), PAGE, None, id="numeric-key-is-not-accepted"
+        ),
         pytest.param("[]", PAGE, None, id="top-level-list"),
         pytest.param('{"issues": [], "total": "0"}', PAGE, None, id="string-total"),
     ],
@@ -960,7 +1061,8 @@ def _linear_tools(
     properties=("team", "createdAt", "orderBy", "limit", "fields", "state"),
     required=(),
 ):
-    return [_tool(LINEAR_TOOL, list(properties), list(required))]
+    # Linear declares its limit as a number, unlike the integer limits of Slack and Jira.
+    return [_tool(LINEAR_TOOL, list(properties), list(required), {"limit": "number"})]
 
 
 def _linear_config(scope: str = LINEAR_TEAM, event: str = "created", **extra):
@@ -1097,6 +1199,19 @@ def test_linear_reduced_fields_are_read_by_identifier() -> None:
         pytest.param(json.dumps({"issues": [], "hasNextPage": "no"}), id="flag-not-a-boolean"),
         pytest.param(
             json.dumps({"issues": "ENG-101", "hasNextPage": False}), id="issues-not-a-list"
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "hasNextPage": True, "cursor": 5}),
+            id="cursor-as-a-number",
+        ),
+        pytest.param(
+            json.dumps({"issues": [], "hasNextPage": False, "cursor": 5}),
+            id="cursor-as-a-number-without-a-next-page",
+        ),
+        pytest.param(json.dumps({"issues": [5], "hasNextPage": False}), id="issue-not-an-object"),
+        pytest.param(
+            json.dumps({"issues": [{"id": 101}], "hasNextPage": False}),
+            id="numeric-id-is-not-accepted",
         ),
         pytest.param("not json at all", id="not-json"),
         pytest.param(

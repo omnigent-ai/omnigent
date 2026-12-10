@@ -462,8 +462,9 @@ overlap, the same overlap the manager's own search uses, so an item indexed a fe
 still inside the next window. A seen time is valid only when a poll was recorded after it, so a deferred or busy-skipped
 poll never hides an item. `last_run_at` is not a window anchor, since a run stamps it when it ends.
 Without a valid time the window starts an hour back. A poll is sent once the safety-net window
-(one hour by default) has passed since `last_run_at`, whatever the check says. A failed send still stamps `last_run_at`, so the items it
-reported count as handled until that hourly safety net sends a poll. This gap is accepted.
+(one hour by default, configurable up to 24 hours) has passed since `last_run_at`, whatever the
+check says. A failed send still stamps `last_run_at`, so the items it reported count as handled
+until that safety net sends a poll: up to the configured window. This gap is accepted.
 An incomplete result writes neither label: the poll is sent and the window does not move, so older
 items the search did not return stay inside the next window. The manager handles at most 10
 sessions per run, so a complete check with more than 10 unseen items sends its poll and records

@@ -868,12 +868,11 @@ class TriggerCheckRunner:
         try:
             done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
         except asyncio.CancelledError:
-            lifecycle.cancel()
+            # The caller is going away; the child is kept until it finishes, as on a timeout.
+            self._abandon(lifecycle)
             raise
         if lifecycle not in done:
-            lifecycle.cancel()
-            self._abandoned.add(lifecycle)
-            lifecycle.add_done_callback(self._abandoned.discard)
+            self._abandon(lifecycle)
             return _inconclusive(task, "timeout")
         if lifecycle.cancelled():
             # Cancelled by something other than this call, so the check did not answer.
@@ -893,6 +892,12 @@ class TriggerCheckRunner:
                 except FireIdentityRevoked:
                     return _inconclusive(task, "not_authorized")
                 return await _run_trigger_check(self._deps, task, now, self._settings)
+
+    def _abandon(self, lifecycle: asyncio.Task[bool]) -> None:
+        """Cancel a lifecycle task that has not answered, and keep it until it finishes."""
+        lifecycle.cancel()
+        self._abandoned.add(lifecycle)
+        lifecycle.add_done_callback(self._abandoned.discard)
 
     def cancel_abandoned(self) -> None:
         """Cancel the lifecycle tasks that timed out and have not finished yet."""
@@ -2053,24 +2058,9 @@ class ContinuedAdmissionProblem:
 async def continued_fire_admission_problem(
     deps: FireDeps, task: ScheduledTask, conv: Conversation | None
 ) -> ContinuedAdmissionProblem | None:
-    """Every read-only decision a continued fire makes before it sends a prompt.
+    """Return why this session cannot be continued, or None.
 
-    The continued fire and the trigger check both call this, so they admit the same sessions.
-    In order: the session (owner, archived, sub-agent, agent, approval-skipping mode, placement,
-    full context window), then the task's agent spec (one primary-key read) and an inherited
-    agent default that skips approval, for a task that selects no mode (agent cache only).
-
-    Steps the fire takes outside this function, and what the check does about each:
-    - owner registration: the check declines when it is deleted; the fire disables the task;
-    - factory-managed and proactive tasks, and execution targets other than ``managed_sandbox``
-      or ``connected_host``: the check declines;
-    - a connected host's reconnect wait: the check needs a live runner instead;
-    - releasing a deleted or never-started session: the check declines when the session is
-      missing or has no sandbox host;
-    - the cost cap (``_attach_cost_budget``): it writes, and its conflict refusal needs a read of
-      the session's policies that the fire never makes, so the check declines any task with a
-      cap while a policy store is configured;
-    - session sharing (``sync_continued_session``): it changes sharing and never refuses.
+    Reads only; nothing is written. The continued fire and the trigger check both call it.
     """
     problem = await continued_session_problem(
         task, conv, host_store=deps.host_store, permission_store=deps.permission_store

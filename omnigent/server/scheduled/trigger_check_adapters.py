@@ -18,7 +18,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_CALLS,
@@ -109,9 +109,61 @@ def _parse_output(output: Any) -> Any | None:
         return None
 
 
-def _is_count_or_absent(value: Any) -> bool:
-    """Whether a count field is missing or an integer, so it can be trusted."""
-    return value is None or (isinstance(value, int) and not isinstance(value, bool))
+def _is_type(value: Any, expected: type | tuple[type, ...]) -> bool:
+    """Whether a JSON value has one of the expected types. A boolean is never a number."""
+    kinds = expected if isinstance(expected, tuple) else (expected,)
+    if isinstance(value, bool):
+        return bool in kinds
+    return isinstance(value, kinds)
+
+
+def _well_typed(parsed: Mapping[str, Any], fields: Mapping[str, tuple[Any, bool]]) -> bool:
+    """Whether every metadata field an adapter consults, when present, has its expected type.
+
+    Each field maps to ``(expected types, nullable)``. An absent field is fine, and a present
+    JSON null is fine only when the field is nullable. Any other present value of the wrong
+    type makes the reply unrecognized, so the check is unknown rather than read as complete.
+    Every adapter validates its completeness fields through this one rule.
+    """
+    for name, (expected, nullable) in fields.items():
+        if name not in parsed:
+            continue
+        value = parsed[name]
+        if value is None and nullable:
+            continue
+        if not _is_type(value, expected):
+            return False
+    return True
+
+
+def _records(values: Any) -> TypeGuard[list[Mapping[str, Any]]]:
+    """Whether a list holds only JSON objects; any other item is unrecognized."""
+    return isinstance(values, list) and all(isinstance(value, Mapping) for value in values)
+
+
+def _has_token(value: Any) -> bool:
+    """Whether a pagination token or number is present, so more results may exist."""
+    return value is not None and value != ""
+
+
+# The completeness metadata each reply is read for, with the type each field must have.
+_GITHUB_REPLY_FIELDS: dict[str, tuple[Any, bool]] = {
+    "items": (list, False),
+    "total_count": (int, False),
+    "incomplete_results": (bool, False),
+}
+_JIRA_REPLY_FIELDS: dict[str, tuple[Any, bool]] = {
+    "issues": (list, False),
+    "total": (int, False),
+    "isLast": (bool, False),
+    "nextPageToken": (str, True),
+    "nextPage": ((int, str), True),
+}
+_LINEAR_REPLY_FIELDS: dict[str, tuple[Any, bool]] = {
+    "issues": (list, False),
+    "hasNextPage": (bool, False),
+    "cursor": (str, True),
+}
 
 
 def _github_string(value: datetime) -> str:
@@ -205,13 +257,14 @@ class GithubSearchAdapter:
     def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
         parsed = _parse_output(output)
         if isinstance(parsed, list):
-            raw, total = parsed, None
-        elif isinstance(parsed, dict):
+            raw, total, incomplete = parsed, None, False
+        elif isinstance(parsed, dict) and _well_typed(parsed, _GITHUB_REPLY_FIELDS):
             raw = parsed.get("items")
             total = parsed.get("total_count")
-            if not isinstance(raw, list) or not _is_count_or_absent(total):
-                return None
+            incomplete = parsed.get("incomplete_results") is True
         else:
+            return None
+        if not _records(raw):
             return None
         keys = [_github_key(item, call.versioned) for item in raw]
         if any(key is None for key in keys):
@@ -223,7 +276,7 @@ class GithubSearchAdapter:
             complete = total == len(raw)
         else:
             complete = call.page_size is not None and len(raw) < call.page_size
-        if isinstance(parsed, dict) and parsed.get("incomplete_results") is True:
+        if incomplete:
             complete = False
         return CheckResult(tuple(key for key in keys if key is not None), complete)
 
@@ -267,10 +320,12 @@ class JiraSearchAdapter:
         parsed = _parse_output(output)
         if not isinstance(parsed, dict):
             return None
+        if not _well_typed(parsed, _JIRA_REPLY_FIELDS):
+            return None
         issues = parsed.get("issues")
         total = parsed.get("total")
         is_last = parsed.get("isLast")
-        if not isinstance(issues, list) or not _is_count_or_absent(total):
+        if not _records(issues):
             return None
         # Counts and flags that contradict the returned page leave nothing to decide on.
         if total is not None and total < len(issues):
@@ -287,7 +342,7 @@ class JiraSearchAdapter:
         else:
             complete = call.page_size is not None and len(issues) < call.page_size
         # An explicit "more pages" marker is never complete, whatever the page length.
-        has_next_page = any(_text(parsed.get(field)) for field in _JIRA_NEXT_PAGE_FIELDS)
+        has_next_page = any(_has_token(parsed.get(field)) for field in _JIRA_NEXT_PAGE_FIELDS)
         if is_last is False or has_next_page:
             complete = False
         return CheckResult(tuple(key for key in keys if key is not None), complete)
@@ -471,9 +526,11 @@ class LinearIssueAdapter:
         parsed = _parse_output(output)
         if not isinstance(parsed, dict):
             return None
+        if not _well_typed(parsed, _LINEAR_REPLY_FIELDS):
+            return None
         issues, has_next = parsed.get("issues"), parsed.get("hasNextPage")
         team = call.arguments.get("team")
-        if not (isinstance(issues, list) and isinstance(has_next, bool) and isinstance(team, str)):
+        if not (_records(issues) and isinstance(has_next, bool) and isinstance(team, str)):
             return None
         if len(issues) > TRIGGER_CHECK_PAGE_SIZE:
             return None
@@ -482,7 +539,7 @@ class LinearIssueAdapter:
             return None
         keys = []
         for issue in issues:
-            identifier = issue.get("id") if isinstance(issue, Mapping) else None
+            identifier = issue.get("id")
             if not isinstance(identifier, str) or not identifier:
                 return None
             keys.append(f"{team}:{identifier}")

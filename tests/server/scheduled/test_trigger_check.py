@@ -82,6 +82,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 
 NOW = 1_800_000_000
@@ -650,6 +651,11 @@ async def test_no_registered_source_polls_at_once_without_a_check(store) -> None
 
     check.assert_not_awaited()
     fire.assert_awaited_once()
+    # The poll was claimed for its occurrence, which has a run, and the schedule moved on.
+    runs, _ = store.list_runs(task.id)
+    [run] = runs
+    assert run.scheduled_at == task.next_run_at
+    assert store.get(task.id).next_run_at > task.next_run_at
 
 
 async def test_a_busy_session_wins_over_the_check(store) -> None:
@@ -995,9 +1001,12 @@ async def test_a_poll_is_sent_when_its_check_does_not_say_nothing_new(store, che
 async def test_cancelling_the_caller_of_a_check_cancels_the_check(
     store, monkeypatch, github_builtin
 ) -> None:
-    # Only the outer cancellation propagates; a cancelled child is an inconclusive check.
-    _connect(monkeypatch, _Runner(delay=5))
-    check = build_trigger_check(_deps(_Conversations()))
+    # The check answers, then its identity exit ignores cancellation, so the lifecycle child is
+    # still running when the caller is cancelled. The child is then tracked, and it finishes
+    # once the exit is released.
+    identity = _HeldIdentity("identity-exit")
+    _connect(monkeypatch, _Runner())
+    check = build_trigger_check(_deps(_Conversations()), _resolver(True), identity)
     caller = asyncio.create_task(check(_task(store, prompt=GITHUB_PROMPT), NOW))
     await asyncio.sleep(0.05)
 
@@ -1005,6 +1014,14 @@ async def test_cancelling_the_caller_of_a_check_cancels_the_check(
 
     with pytest.raises(asyncio.CancelledError):
         await caller
+    [child] = check._abandoned
+    assert not child.done()
+
+    identity.release.set()
+    await poll_until_async(lambda: child.done() and not check._abandoned, timeout_s=5)
+
+    assert child.done()
+    assert not check._abandoned
 
 
 async def test_an_empty_github_search_skips_the_poll_with_the_builtin_adapter(
@@ -1173,7 +1190,8 @@ async def test_the_hook_sets_the_poll_interval_after_a_skipped_check(store) -> N
         trigger_check=AsyncMock(return_value=True),
         hook=lambda _task: TriggerPollSettings(poll_seconds=300),
     )
-    scheduler._on_fire = AsyncMock()
+    fire = AsyncMock()
+    scheduler._on_fire = fire
     clock["now"] = task.next_run_at
 
     await scheduler.poll_once()
@@ -1182,6 +1200,10 @@ async def test_the_hook_sets_the_poll_interval_after_a_skipped_check(store) -> N
     await scheduler.poll_once()
     await _drain(scheduler)
 
+    # The skipped occurrence delivers nothing and records no run; only the schedule moves.
+    fire.assert_not_awaited()
+    runs, _ = store.list_runs(task.id)
+    assert runs == []
     assert store.get(task.id).next_run_at == task.next_run_at + 300
 
 
@@ -1773,6 +1795,20 @@ def test_a_raising_or_invalid_hook_uses_the_defaults_and_logs_once_per_pass(
 # as a timeout, and the poll is sent on the following pass.
 
 
+class _HeldCallRunner(_Runner):
+    """A runner that lists tools normally and holds its first tools/call until cancelled."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+
+    async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
+        if json["method"] == "tools/call":
+            self.entered.set()
+            await asyncio.sleep(5)
+        return await super().post(path, json=json, timeout=timeout)
+
+
 class _HeldIdentity:
     """A fire identity whose entry or exit stalls until ``release`` is set."""
 
@@ -1813,7 +1849,8 @@ async def test_a_slow_check_times_out_and_sends_the_poll(
 ) -> None:
     monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_TIMEOUT_SECONDS", 0.05)
     caplog.set_level(logging.INFO)
-    _connect(monkeypatch, _Runner(delay=5 if stall == "slow-call" else 0))
+    runner = _HeldCallRunner() if stall == "slow-call" else _Runner()
+    _connect(monkeypatch, runner)
     register_trigger_check_adapter("fake", _FakeAdapter(False))
     identity = None if stall == "slow-call" else _HeldIdentity(stall)
     if identity is not None:
@@ -1824,6 +1861,9 @@ async def test_a_slow_check_times_out_and_sends_the_poll(
     assert await check(_task(store), NOW) is False
 
     assert _inconclusive_reasons(caplog) == ["timeout"]
+    if stall == "slow-call":
+        # The timeout fell on the tools/call, after tools/list had succeeded.
+        assert runner.entered.is_set()
     if stall != "identity-exit":
         # Nothing was written before the stall: the check never reached a label.
         assert conversations.writes == []
