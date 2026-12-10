@@ -213,7 +213,7 @@ def _codex_permission_settings(launch_args: Sequence[str]) -> dict[str, Any] | N
         return None
     profile = settings.pop("permissions", None)
     if profile is not None:
-        if profile not in _CODEX_PROFILE_SANDBOXES:
+        if not isinstance(profile, str) or profile not in _CODEX_PROFILE_SANDBOXES:
             return None
         settings.setdefault("sandbox", _CODEX_PROFILE_SANDBOXES[profile])
     if settings.get("approvalPolicy") == "never":

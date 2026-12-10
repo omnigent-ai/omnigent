@@ -862,7 +862,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
         kinds: Collection[str] | None = None,
-    ) -> list[ScheduledTask]:
+    ) -> builtins.list[ScheduledTask]:
         """List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 
         When *owner_user_id* is given, only tasks owned by that user are returned.

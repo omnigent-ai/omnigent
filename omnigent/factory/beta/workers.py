@@ -377,7 +377,8 @@ def _sweep_claims(
                 run.pause()
             if run.stopped:
                 return
-            key = state["claims_after"][2]
+            raw_key = state["claims_after"][2]
+            key = raw_key if isinstance(raw_key, str) else None
         if run.stopped:
             return
     state["claims_complete"] = True

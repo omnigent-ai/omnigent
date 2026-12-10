@@ -1302,7 +1302,7 @@ class GooseExecutor(Executor):
             self._os_environment = None
         if self._proc:
             with contextlib.suppress(Exception):
-                self._proc.stdin.close()  # type: ignore[union-attr]
+                self._proc.stdin.close()  # ty: ignore[missing-union-attribute]
             try:
                 # Tree-aware: the handle is the sandbox launcher, not the
                 # agent it forked. A bare terminate() orphans the agent.

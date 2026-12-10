@@ -379,7 +379,7 @@ def apply_enabled_status(servers: list[McpServerSummary]) -> list[McpServerSumma
     }
     for server in servers:
         harness = server["harness"]
-        if harness not in HARNESS_EXECUTORS:
+        if harness not in HARNESS_EXECUTORS or harness not in ("claude", "codex"):
             continue
         locked = (harness, server["name"]) in managed_names
         server["locked"] = str(locked).lower()

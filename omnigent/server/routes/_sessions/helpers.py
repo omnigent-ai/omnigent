@@ -5785,7 +5785,7 @@ def _publish_status(
     event = SessionStatusEvent(
         type="session.status",
         conversation_id=session_id,
-        status=status,  # type: ignore[arg-type]
+        status=status,  # ty: ignore[invalid-argument-type]
         response_id=response_id,
         error=error,
         background_task_count=background_task_count,

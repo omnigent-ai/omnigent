@@ -454,9 +454,10 @@ def _decode_known_frame(kind: FrameKind, msg: _JsonObject) -> Frame:
         case FrameKind.RESPONSE_BODY:
             return _decode_response_body(msg)
         case FrameKind.RESPONSE_END:
+            raw_error = msg.get("error")
             return ResponseEndFrame(
                 id=_required_str(msg, "id"),
-                error=msg.get("error") if isinstance(msg.get("error"), str) else None,
+                error=raw_error if isinstance(raw_error, str) else None,
             )
         case FrameKind.REQUEST_CANCEL:
             return _decode_request_cancel(msg)

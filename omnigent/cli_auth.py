@@ -610,7 +610,7 @@ def _coerce_expires_in(raw: object) -> float:
     """
     default = 3600.0
     try:
-        value = float(raw)  # type: ignore[arg-type]
+        value = float(raw)  # ty: ignore[invalid-argument-type]
     except (TypeError, ValueError):
         return default
     if not math.isfinite(value) or value <= 0:

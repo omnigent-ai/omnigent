@@ -18,6 +18,7 @@ import json
 import pathlib
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol, TextIO, runtime_checkable
 
@@ -300,7 +301,7 @@ class EventTape:
             entry.stage_reached = Stage.TRANSLATED
             self._counters.translated += 1
 
-    def update_format(self, entry: TapeEntry, items: list[object]) -> None:
+    def update_format(self, entry: TapeEntry, items: Sequence[object]) -> None:
         """Record the formatter's output for this event.
 
         :param entry: The :class:`TapeEntry` returned by

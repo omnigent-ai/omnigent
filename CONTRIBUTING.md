@@ -163,12 +163,12 @@ maintainer can still comment `/regen` on any same-repo PR to force it.
 
 Common checks:
 
-Pyrefly is the canonical Python type checker for the repository.
+ty is the canonical Python type checker for the repository.
 
 ```bash
 uv run --no-sync pytest                      # Python tests (e2e/live skipped by default)
 uv run --no-sync ruff check . && uv run --no-sync ruff format --check .
-uv run --no-sync pyrefly check               # Python type checking (core and client SDK)
+uv run --no-sync ty check                    # Python type checking (core and client SDK)
 uv run --no-sync pre-commit run --all-files
 ```
 

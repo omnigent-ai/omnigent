@@ -284,8 +284,8 @@ def build_sandbox_manifest(
         a sandbox's lifetime: turning it on later applies only to new sandboxes.
     :returns: The ``Sandbox`` manifest to hand to ``CustomObjectsApi``.
     """
-    metadata = dict(job_manifest["metadata"])  # type: ignore[arg-type]
-    template = job_manifest["spec"]["template"]  # type: ignore[index]
+    metadata = dict(job_manifest["metadata"])  # ty: ignore[no-matching-overload]
+    template = job_manifest["spec"]["template"]  # ty: ignore[not-subscriptable]
     spec: dict[str, object] = {
         "podTemplate": template,
         "operatingMode": "Running",
@@ -394,15 +394,15 @@ class AgentSandboxLauncher(KubernetesSandboxLauncher):
         except ApiException as exc:
             if getattr(exc, "status", None) != 409:
                 raise
-        spec = dict(body["spec"])  # type: ignore[arg-type]
+        spec = dict(body["spec"])  # ty: ignore[no-matching-overload]
         spec.pop("volumeClaimTemplates", None)
-        click.echo(f"  → waking suspended agent-sandbox '{body['metadata']['name']}'")  # type: ignore[index]
+        click.echo(f"  → waking suspended agent-sandbox '{body['metadata']['name']}'")  # ty: ignore[not-subscriptable]
         custom.patch_namespaced_custom_object(
             API_GROUP,
             API_VERSION,
             namespace,
             SANDBOX_PLURAL,
-            body["metadata"]["name"],  # type: ignore[index]
+            body["metadata"]["name"],  # ty: ignore[not-subscriptable]
             {"spec": spec},
             _request_timeout=_POD_READY_REQUEST_TIMEOUT_S,
         )
@@ -410,7 +410,7 @@ class AgentSandboxLauncher(KubernetesSandboxLauncher):
         # log. Logged after the patch lands so a failed wake never reads as success.
         _logger.debug(
             "patched agent-sandbox '%s' back to Running (idle wake)",
-            body["metadata"]["name"],  # type: ignore[index]
+            body["metadata"]["name"],  # ty: ignore[not-subscriptable]
         )
 
     def _find_job_pod(self, namespace: str, job_name: str) -> str | None:

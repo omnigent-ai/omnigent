@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import mimetypes
 import pathlib
 
@@ -49,7 +50,7 @@ class FilesNamespace:
             "/v1/files was removed; use client.files.for_session(session_id).upload(path)"
         )
 
-    async def list(self, *args: object, **kwargs: object) -> list[File]:
+    async def list(self, *args: object, **kwargs: object) -> builtins.list[File]:
         """Legacy global list removed; use ``for_session(id).list``."""
         raise RuntimeError(
             "/v1/files was removed; use client.files.for_session(session_id).list()"
@@ -177,7 +178,7 @@ class SessionFilesNamespace:
         limit: int = 20,
         after: str | None = None,
         order: str = "desc",
-    ) -> list[File]:
+    ) -> builtins.list[File]:
         """
         List files owned by this session.
 

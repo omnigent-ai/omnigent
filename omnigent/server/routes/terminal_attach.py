@@ -489,9 +489,9 @@ async def _shuttle_ws_frames(
                 text = msg.get("text")
                 data = msg.get("bytes")
                 if text is not None:
-                    await runner_ws.send(text)  # type: ignore[attr-defined]
+                    await runner_ws.send(text)  # ty: ignore[missing-attribute]
                 elif data is not None:
-                    await runner_ws.send(data)  # type: ignore[attr-defined]
+                    await runner_ws.send(data)  # ty: ignore[missing-attribute]
         except WebSocketDisconnect:
             return
         except ConnectionClosed:
@@ -501,7 +501,7 @@ async def _shuttle_ws_frames(
         first_output_callback = on_first_output
         try:
             while True:
-                msg = await runner_ws.recv()  # type: ignore[attr-defined]
+                msg = await runner_ws.recv()  # ty: ignore[missing-attribute]
                 if isinstance(msg, bytes | bytearray | memoryview):
                     data = bytes(msg)
                     await browser_ws.send_bytes(data)

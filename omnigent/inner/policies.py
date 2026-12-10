@@ -319,8 +319,9 @@ class FunctionPolicy(Policy):
             )
 
     def reset_turn(self) -> None:
-        if self.callable is not None and hasattr(self.callable, "reset_turn"):
-            self.callable.reset_turn()
+        reset = getattr(self.callable, "reset_turn", None)
+        if callable(reset):
+            reset()
 
     def __copy__(self) -> FunctionPolicy:
         return FunctionPolicy(

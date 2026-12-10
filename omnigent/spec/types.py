@@ -831,7 +831,7 @@ class SandboxConfig:
 
     def __post_init__(self) -> None:
         if self.container_runtime is None:
-            self.container_runtime = os.environ.get(self._ENV_VAR, self._DEFAULT_RUNTIME)  # type: ignore[assignment]
+            self.container_runtime = os.environ.get(self._ENV_VAR, self._DEFAULT_RUNTIME)  # ty: ignore[invalid-assignment]
         if self.container_runtime not in self.ALLOWED_RUNTIMES:
             raise ValueError(
                 f"container_runtime must be one of {sorted(self.ALLOWED_RUNTIMES)}, "

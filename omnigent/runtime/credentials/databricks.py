@@ -250,7 +250,7 @@ def _read_section(config: configparser.ConfigParser, section: str) -> WorkspaceC
         # private ``_sections`` mapping holds the per-section
         # parsed dict; the public API has no equivalent that
         # excludes DEFAULT inheritance.
-        own = config._sections.get(section, {})  # type: ignore[attr-defined]
+        own = config._sections.get(section, {})  # ty: ignore[missing-attribute]
         values = {str(k): str(v) for k, v in own.items()}
 
     host = values.get("host")

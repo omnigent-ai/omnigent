@@ -3909,7 +3909,12 @@ async def _execute_session_create(
             }
         )
     placement = args.get("placement", "child")
-    if placement not in ("child", "same_host", "host", "managed"):
+    if not isinstance(placement, str) or placement not in (
+        "child",
+        "same_host",
+        "host",
+        "managed",
+    ):
         return json.dumps({"error": "placement must be child, same_host, host or managed"})
     if placement != "child" and has_config_path:
         return json.dumps({"error": "Independent sessions require agent_id"})
@@ -6540,7 +6545,7 @@ async def _execute_session_query_tool(
         agent_name = args.get("agent_name")
         include_archived = args.get("include_archived") is True
         visibility = args.get("visibility", _SESSION_LIST_DEFAULT_VISIBILITY)
-        if visibility not in _SESSION_LIST_VISIBILITIES:
+        if not isinstance(visibility, str) or visibility not in _SESSION_LIST_VISIBILITIES:
             return json.dumps(
                 {
                     "error": (
@@ -6950,7 +6955,7 @@ async def _session_share_via_rest(
     # (GrantPermissionRequest accepts 1=read, 2=edit, 3=manage).
     level_by_name = {"read": 1, "edit": 2, "manage": 3}
     level_name = args.get("level", "read")
-    if level_name not in level_by_name:
+    if not isinstance(level_name, str) or level_name not in level_by_name:
         return json.dumps(
             {"error": f"sys_session_share: level must be one of {sorted(level_by_name)}"}
         )

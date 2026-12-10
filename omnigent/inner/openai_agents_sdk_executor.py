@@ -1255,7 +1255,7 @@ def _skip_history_transform(resource: object, field: str) -> None:
     def _create(*args: Any, **kwargs: Any) -> Any:  # type: ignore[explicit-any]
         return create(*args, **_history_via_extra_body(kwargs, field))
 
-    _create._skips_history_transform = True  # type: ignore[attr-defined]
+    _create._skips_history_transform = True  # ty: ignore[missing-attribute]
     object.__setattr__(resource, "create", _create)
 
 
@@ -1498,7 +1498,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                     _SDKSession,
                     _SafeCompactionSession(
                         session_id=session_key,
-                        underlying_session=underlying,  # type: ignore[arg-type]
+                        underlying_session=underlying,  # ty: ignore[invalid-argument-type]
                         client=self._client,
                     ),
                 )

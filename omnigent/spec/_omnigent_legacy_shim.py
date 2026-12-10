@@ -257,7 +257,7 @@ def _wrap_legacy(
             return _coerce_legacy_return(result)
 
         if callable(reset_turn_fn):
-            _async_shim.reset_turn = reset_turn_fn  # type: ignore[attr-defined]
+            _async_shim.reset_turn = reset_turn_fn  # ty: ignore[missing-attribute]
         return cast(_PolicyCallable, _async_shim)
 
     def _sync_shim(
@@ -275,7 +275,7 @@ def _wrap_legacy(
         return _coerce_legacy_return(result)
 
     if callable(reset_turn_fn):
-        _sync_shim.reset_turn = reset_turn_fn  # type: ignore[attr-defined]
+        _sync_shim.reset_turn = reset_turn_fn  # ty: ignore[missing-attribute]
     return cast(_PolicyCallable, _sync_shim)
 
 

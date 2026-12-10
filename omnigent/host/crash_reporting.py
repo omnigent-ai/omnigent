@@ -309,7 +309,7 @@ def install_host_signal_handlers() -> Callable[[], None]:
                 return
             for signum, handler in previous.items():
                 with contextlib.suppress(OSError, ValueError, TypeError):
-                    signal.signal(signum, handler)  # type: ignore[arg-type]
+                    signal.signal(signum, handler)  # ty: ignore[invalid-argument-type]
             # A signal that landed mid-loop took ownership; re-arm its default
             # action. Later signals reach the restored handlers: CPython calls
             # the handler installed when it runs, not when the signal arrived.

@@ -329,7 +329,7 @@ _TOOL_FNS: list[Callable[..., str]] = [
     get_current_time,
 ]
 
-_FN_BY_NAME: dict[str, Callable[..., str]] = {fn.__name__: fn for fn in _TOOL_FNS}
+_FN_BY_NAME: dict[str, Callable[..., str]] = {getattr(fn, "__name__", ""): fn for fn in _TOOL_FNS}
 
 # ``build_tool_handler`` reads the metadata attached to each
 # ``@tool``-decorated function and emits OpenAI function-call

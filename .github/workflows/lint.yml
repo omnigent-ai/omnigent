@@ -1,6 +1,6 @@
 name: Lint
 
-# Runs the project's pre-commit hooks (ruff, Pyrefly, TypeScript lint/type-check, custom
+# Runs the project's pre-commit hooks (ruff, ty, TypeScript lint/type-check, custom
 # anti-pattern grep hooks, etc.) on every non-draft PR and on push to main.
 # Surfaces as the `Pre-commit checks` check, a REQUIRED gate entry in
 # merge-ready.yml. Draft PRs are skipped; `ready_for_review` refires so the
@@ -92,7 +92,7 @@ jobs:
         # `--locked` is the hard gate: fails if uv.lock is out of sync with
         # pyproject.toml (a bare `uv run pre-commit` would re-lock first and mask
         # a stale lockfile). Fix locally with `uv lock`.
-        # Pyrefly checks optional integrations against their real packages.
+        # ty checks optional integrations against their real packages.
         # Compose capability extras with lint tooling instead of duplicating
         # runtime dependencies in the repository-only lint group.
         run: |

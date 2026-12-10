@@ -175,7 +175,7 @@ def _wait_for_sandbox_api(handle: object) -> None:
     delay = _READINESS_INITIAL_BACKOFF_S
     while True:
         try:
-            handle.fs.ls("/")  # type: ignore[attr-defined]
+            handle.fs.ls("/")  # ty: ignore[missing-attribute]
             return
         except Exception as exc:
             remaining = deadline - time.monotonic()

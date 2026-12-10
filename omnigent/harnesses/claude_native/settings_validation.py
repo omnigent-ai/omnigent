@@ -450,10 +450,10 @@ async def validate_caller_settings(
                         launch_command = command
                         host_cwd = cwd
                         launcher_policy = policy
-                        launcher_options = {"cwd": str(cwd)}
+                        target_environment_path: str | None = None
                         if wrapper is not None:
                             target_environment = controls / f"target-environment-{index}.json"
-                            launcher_options["target_environment_path"] = str(target_environment)
+                            target_environment_path = str(target_environment)
                             if launcher_policy is None:
                                 launcher_policy = SandboxPolicy(
                                     backend_type="none",
@@ -468,7 +468,8 @@ async def validate_caller_settings(
                                 create_exec_launcher(
                                     command,
                                     with_spawn_env_allowlist(launcher_policy, list(run_env)),
-                                    **launcher_options,
+                                    cwd=str(cwd),
+                                    target_environment_path=target_environment_path,
                                 )
                             )
                             launch_command = str(launcher)

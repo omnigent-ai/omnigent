@@ -10,7 +10,7 @@ DEVICE := env("OMNIGENT_IOS_SIMULATOR", "")
 
 _check-uv:
     uv run --no-sync ruff --version
-    uv run --no-sync pyrefly --version
+    uv run --no-sync ty --version
     uv run --no-sync pre-commit --version
 
 _ensure-uv:
@@ -316,7 +316,7 @@ hooks: _ensure-hooks
 
 [group('lint')]
 typecheck-python: _ensure-uv
-    uv run --no-sync pyrefly check
+    uv run --no-sync ty check
 
 [group('lint')]
 lint-ts:

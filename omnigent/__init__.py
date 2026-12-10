@@ -15,12 +15,12 @@ import hashlib as _fips_safe_hashlib
 _fips_safe_orig_md5 = _fips_safe_hashlib.md5
 
 
-def _fips_safe_md5(*args, **kwargs):  # type: ignore[no-untyped-def]
+def _fips_safe_md5(*args: object, **kwargs: object) -> object:
     kwargs.setdefault("usedforsecurity", False)
-    return _fips_safe_orig_md5(*args, **kwargs)
+    return _fips_safe_orig_md5(*args, **kwargs)  # ty: ignore[invalid-argument-type]
 
 
-_fips_safe_hashlib.md5 = _fips_safe_md5
+_fips_safe_hashlib.md5 = _fips_safe_md5  # ty: ignore[invalid-assignment]
 
 # Mirror legacy ``OMNIAGENTS_*`` env vars onto their new ``OMNIGENT_*`` names
 # before any submodule below reads the environment, so the dual-read

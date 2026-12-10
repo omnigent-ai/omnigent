@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import os
@@ -112,7 +113,7 @@ class SessionPrRegistry:
             self._write(state)
         return state
 
-    def list(self) -> list[SessionPullRequest]:
+    def list(self) -> builtins.list[SessionPullRequest]:
         """Read a locked snapshot with explicit activity before inferred PRs.
 
         :raises ValueError: If the registry is corrupt or busy.

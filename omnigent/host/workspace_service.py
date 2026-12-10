@@ -28,7 +28,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ParamSpec, TypeVar
+from typing import Any, ParamSpec, TypeVar, cast
 
 import uvicorn
 from connectrpc.code import Code
@@ -275,7 +275,7 @@ class WorkspaceService(WorkspaceServiceMethods):
         call = self._served_pull_request_call(name, request)
         reader = await _read(self._reader_for, ctx)
         payload = await _read(run_pull_request_op, name, reader, call, request)
-        return WORKSPACE_METHODS[name].response_type(payload=payload_struct(payload))
+        return cast(Any, WORKSPACE_METHODS[name].response_type)(payload=payload_struct(payload))
 
     def _served_pull_request_call(self, name: str, request: Message) -> PullRequestCall:
         # Refused before any reader, registry or gh work when the server sent no session.

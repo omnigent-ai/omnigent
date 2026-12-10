@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from importlib import import_module, resources
 from pathlib import Path
 from typing import (
@@ -2004,7 +2004,7 @@ def _cli_style(text: str, **style: object) -> str:
     """
     if os.environ.get("NO_COLOR"):
         return text
-    return click.style(text, **style)  # type: ignore[arg-type]
+    return cast(Any, click.style)(text, **style)
 
 
 class _OmnigentCLI(click.Group):
@@ -3179,14 +3179,7 @@ def _update_daemon_resolved_server_url(target: str, server_url: str) -> None:
     record = _find_daemon_record(target)
     if record is None:
         return
-    _write_daemon_record(
-        _HostDaemonRecord(
-            **{
-                **asdict(record),
-                "resolved_server_url": server_url.rstrip("/"),
-            }
-        )
-    )
+    _write_daemon_record(replace(record, resolved_server_url=server_url.rstrip("/")))
 
 
 def _load_existing_host_id() -> str | None:
@@ -3916,7 +3909,7 @@ def _claim_foreground_workspace(
         # A daemon starting on another URL may yield to this host's record.
         time.sleep(0.2)
     try:
-        _write_daemon_record(_HostDaemonRecord(**{**asdict(record), "workspace_id": workspace_id}))
+        _write_daemon_record(replace(record, workspace_id=workspace_id))
     except BaseException:
         lock.release()
         raise
@@ -10704,9 +10697,7 @@ def host(
 
             if is_workspace_hosted_url(server):
                 pin_databricks_org_id(server, _selected_org_id(server))
-                record = _HostDaemonRecord(
-                    **{**asdict(record), "org_pin": _host_databricks_org_pin(server)}
-                )
+                record = replace(record, org_pin=_host_databricks_org_pin(server))
                 _write_daemon_record(record)
             # A first sign-in is what records the workspace id, so check again.
             workspace_id = resolve_daemon_workspace_id(server)
@@ -15200,7 +15191,7 @@ def _proxy_interference_hint(base_url: str) -> str:
         return ""
     # Runtime-only stdlib helper (present in CPython, absent from typeshed);
     # it implements the NO_PROXY list matching we need here.
-    from urllib.request import proxy_bypass_environment  # type: ignore[missing-module-attribute]
+    from urllib.request import proxy_bypass_environment  # ty: ignore[missing-module-member]
 
     # NO_PROXY may already exclude this host (as a bare hostname or a
     # port-qualified host:port entry, both of which httpx honors), in which

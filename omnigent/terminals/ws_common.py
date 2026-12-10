@@ -159,7 +159,7 @@ async def _forward_terminal_to_ws(
 
 def _current_coalesce_limit(max_coalesce_bytes: int | Callable[[], int]) -> int:
     """Resolve and validate the active terminal-output frame cap."""
-    raw = max_coalesce_bytes() if callable(max_coalesce_bytes) else max_coalesce_bytes
+    raw = max_coalesce_bytes if isinstance(max_coalesce_bytes, int) else max_coalesce_bytes()
     if raw <= 0:
         raise ValueError("max_coalesce_bytes must be positive")
     return raw

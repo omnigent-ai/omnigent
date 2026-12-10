@@ -529,7 +529,7 @@ class _Checkout:
                 phase,
                 joined=subscription.joined,
                 started_at=self.run_started_at,
-                **details,  # type: ignore[arg-type]
+                **details,  # ty: ignore[invalid-argument-type]
             )
         )
 
@@ -902,7 +902,7 @@ class WorkingCopySnapshots:
 
 def _answer(phase: CapturePhase, **details: object) -> CaptureHandle:
     """A handle answered at once, without following a capture."""
-    return CaptureHandle(None, immediate=CaptureUpdate("", phase, **details))  # type: ignore[arg-type]
+    return CaptureHandle(None, immediate=CaptureUpdate("", phase, **details))  # ty: ignore[invalid-argument-type]
 
 
 def _problem(error: Exception) -> CaptureProblem:

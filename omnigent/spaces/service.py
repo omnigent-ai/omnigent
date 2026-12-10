@@ -1786,7 +1786,8 @@ class SpaceService:
         """
         found_id, settings, revision = self._template(template_id)
         name = body.get("name")
-        default_name = settings.get("name") if isinstance(settings.get("name"), str) else "Space"
+        raw_default_name = settings.get("name")
+        default_name = raw_default_name if isinstance(raw_default_name, str) else "Space"
         name = _space_name(name) if name is not None else default_name[:MAX_SPACE_NAME_CHARS]
         sample_data = body.get("sample_data", True)
         if not isinstance(sample_data, bool):

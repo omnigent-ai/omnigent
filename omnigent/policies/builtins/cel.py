@@ -291,6 +291,7 @@ def cel_policy(
     _state_updates_key = celpy.celtypes.StringType("state_updates")
 
     def evaluate(event: PolicyEvent) -> PolicyResponse | None:
+        assert celpy is not None
         cel_event = _cel_event(event)
         try:
             result = prog.evaluate({"event": json_to_cel(cel_event)})

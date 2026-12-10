@@ -52,18 +52,20 @@ def build_tool_handler(functions: list[Callable[..., Any]]) -> ToolHandler:
     funcs_by_name: dict[str, Callable[..., Any]] = {}
 
     for fn in functions:
+        fn_qualname = getattr(fn, "__qualname__", repr(fn))
         meta: ToolMetadata | None = getattr(fn, TOOL_MARKER_ATTR, None)
         if meta is None:
             raise TypeError(
-                f"{fn.__module__}.{fn.__qualname__} is not decorated with "
+                f"{fn.__module__}.{fn_qualname} is not decorated with "
                 f"@tool. Decorate it with `from omnigent_client import tool` "
                 f"and apply @tool above the function definition."
             )
         if meta.name in funcs_by_name:
+            existing_qualname = getattr(funcs_by_name[meta.name], "__qualname__", repr(fn))
             raise ValueError(
                 f"Duplicate tool name {meta.name!r}: "
-                f"{funcs_by_name[meta.name].__qualname__} and "
-                f"{fn.__qualname__} both export the same name."
+                f"{existing_qualname} and "
+                f"{fn_qualname} both export the same name."
             )
         funcs_by_name[meta.name] = fn
         schema: dict[str, object] = {

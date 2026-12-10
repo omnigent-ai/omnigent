@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import nullcontext
+from typing import Any, cast
 
 import sqlalchemy as sa
 import zstandard
@@ -118,7 +119,7 @@ def _convert_description(*, to_binary: bool) -> None:
         raise RuntimeError("Workflow description envelopes require an online migration")
     connection = op.get_bind()
     temporary = "_description_bytes" if to_binary else "_description_text"
-    target_type = _BINARY if to_binary else sa.String(2000)
+    target_type = cast(sa.types.TypeEngine[Any], _BINARY if to_binary else sa.String(2000))
     columns = {
         column["name"]: column["type"]
         for column in sa.inspect(connection).get_columns("workflows")

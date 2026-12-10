@@ -373,7 +373,7 @@ async def _readable(descriptor: int) -> None:
 
 
 async def _pidfd_exit(pid: int) -> None:
-    # pyrefly: ignore[missing-attribute]  # Linux only; offered when present
+    # Linux only; offered when present
     descriptor = os.pidfd_open(pid)
     try:
         await _readable(descriptor)
@@ -382,11 +382,15 @@ async def _pidfd_exit(pid: int) -> None:
 
 
 async def _kqueue_exit(pid: int) -> None:
-    # pyrefly: ignore[missing-attribute]  # macOS and BSD only; offered when present
-    queue = select.kqueue()
+    # macOS and BSD only; offered when present
+    queue = select.kqueue()  # ty: ignore[missing-attribute]
     try:
-        # pyrefly: ignore[missing-attribute]
-        event = select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+        event = select.kevent(  # ty: ignore[missing-attribute]
+            pid,
+            select.KQ_FILTER_PROC,  # ty: ignore[missing-attribute]
+            select.KQ_EV_ADD,  # ty: ignore[missing-attribute]
+            select.KQ_NOTE_EXIT,  # ty: ignore[missing-attribute]
+        )
         queue.control([event], 0)
         await _readable(queue.fileno())
     finally:
@@ -394,7 +398,7 @@ async def _kqueue_exit(pid: int) -> None:
 
 
 async def _polled_exit(pid: int) -> None:
-    # pyrefly: ignore[missing-attribute]  # not on macOS; offered when present
+    # not on macOS; offered when present
     while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
         await asyncio.sleep(_EXIT_POLL_S)
 

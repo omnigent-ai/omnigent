@@ -559,7 +559,7 @@ def _databricks_authenticate(config: object) -> str:
         scheme.
     """
     try:
-        headers = config.authenticate()  # type: ignore[attr-defined]
+        headers = config.authenticate()  # ty: ignore[missing-attribute]
     except Exception as exc:
         raise OmnigentError(
             f"Databricks authentication failed: {exc}",

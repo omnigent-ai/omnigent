@@ -8480,7 +8480,7 @@ def _cursor_fork_history_preamble(items: list[_JsonObject]) -> str:
         if item.get("type") != "message":
             continue
         role = item.get("role")
-        if role not in _CURSOR_FORK_ROLE_LABELS:
+        if not isinstance(role, str) or role not in _CURSOR_FORK_ROLE_LABELS:
             continue
         text = _cursor_message_item_text(item.get("content"))
         if text:

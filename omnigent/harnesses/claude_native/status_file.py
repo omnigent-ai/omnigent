@@ -255,11 +255,17 @@ def read_session_status(path: Path) -> SessionStatus | None:
     # Only meaningful alongside ``waiting`` — the writer merges updates into
     # the existing record, so ignore any reason left over from an earlier one.
     reason = record.get("waitingFor") if raw_status == "waiting" else None
+    raw_updated_at = record.get("updatedAt")
+    updated_at = (
+        raw_updated_at
+        if isinstance(raw_updated_at, int) and not isinstance(raw_updated_at, bool)
+        else None
+    )
     return SessionStatus(
         runner_status=runner_status,
         raw_status=raw_status,
         status_updated_at=status_updated_at,
-        updated_at=record["updatedAt"] if type(record.get("updatedAt")) is int else None,
+        updated_at=updated_at,
         blocked_on=reason if isinstance(reason, str) and reason else None,
     )
 

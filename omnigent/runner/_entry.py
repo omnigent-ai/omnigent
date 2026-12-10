@@ -2782,7 +2782,7 @@ def _install_crash_logging() -> None:
             )
         previous_hook(exc_type, exc, traceback)
 
-    _log_uncaught._omnigent_runner_crash_hook = True  # type: ignore[attr-defined]
+    _log_uncaught._omnigent_runner_crash_hook = True  # ty: ignore[missing-attribute]
     sys.excepthook = _log_uncaught
 
 

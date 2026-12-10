@@ -893,7 +893,7 @@ def _sdk_config(**kwargs: str) -> Any:  # type: ignore[explicit-any]  # SDK Conf
     # The SDK types ``Config.__init__`` as taking a CredentialsStrategy
     # positionally; keyword config attributes are dynamically declared,
     # so the kwargs expansion is untypeable here.
-    return Config(**kwargs)  # type: ignore[arg-type]
+    return Config(**kwargs)  # ty: ignore[invalid-argument-type]
 
 
 def _resolve_databricks_auth_for_host(

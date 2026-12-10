@@ -982,7 +982,7 @@ def parse_item_data(item_type: str, raw: dict[str, Any]) -> ItemData:
     cls = ITEM_TYPE_TO_DATA_CLS.get(item_type)
     if cls is None:
         raise ValueError(f"unknown item type: {item_type!r}")
-    return cls(**raw)  # type: ignore[return-value]
+    return cls(**raw)  # ty: ignore[invalid-explicit-return]
 
 
 def _validate_type_matches_data(item_type: str, data: ItemData) -> None:

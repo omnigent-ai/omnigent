@@ -53,7 +53,6 @@ import platform
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import ClassVar
 
 # libseccomp action codes. ``SCMP_ACT_ALLOW`` is the default action our
 # callers use for the filter context; ``SCMP_ACT_ERRNO(N)`` returns errno
@@ -155,7 +154,7 @@ class _ScmpArgCmp(ctypes.Structure):
     with libseccomp on both x86_64 and aarch64.
     """
 
-    _fields_: ClassVar[list[tuple[str, type]]] = [
+    _fields_ = [
         ("arg", ctypes.c_uint),
         ("op", ctypes.c_int),
         ("datum_a", ctypes.c_uint64),

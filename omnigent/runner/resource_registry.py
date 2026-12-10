@@ -2039,9 +2039,11 @@ class SessionResourceRegistry:
             observation = _status_observation(True)
             epoch = self.session_activity_epoch(session_id)
 
-            def publish() -> None:
+            def publish(
+                poller: SessionStatusPoller | ClaudeProgramStatusPoller = status_poller,
+            ) -> None:
                 # Compare and publish on the loop, without yielding to a newer turn.
-                if status_poller.observation_version != observation_version:
+                if poller.observation_version != observation_version:
                     return
                 _publish_status(
                     status,

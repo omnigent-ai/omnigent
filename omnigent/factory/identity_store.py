@@ -840,10 +840,11 @@ class SqlAlchemyProjectIdentityStore:
         key = self._key(project_id, identity_id)
         if key is None:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        _, resolved_project_id, resolved_identity_id = key
 
         def write(session: Session) -> tuple[ProjectIdentity, bool]:
             require_active_account(session, actor_user_id)
-            project_row = _locked_project(session, key[1])
+            project_row = _locked_project(session, resolved_project_id)
             project = project_entity(project_row)
             authorize(project, session)
             rows = select_envelope_rows(
@@ -856,14 +857,14 @@ class SqlAlchemyProjectIdentityStore:
                 )
                 .where(
                     SqlProjectIdentity.workspace_id == current_workspace_id(),
-                    SqlProjectIdentity.project_id == key[1],
+                    SqlProjectIdentity.project_id == resolved_project_id,
                 )
                 .order_by(SqlProjectIdentity.created_at, SqlProjectIdentity.id)
                 .limit(IDENTITY_MAX_COUNT + 1)
                 .with_for_update(),
                 SqlProjectIdentity,
             )
-            row = next((row for row in rows if row.id == key[2]), None)
+            row = next((row for row in rows if row.id == resolved_identity_id), None)
             if row is None:
                 raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
             identity = _identity(row, self._session_ids)

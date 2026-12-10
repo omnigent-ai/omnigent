@@ -837,7 +837,7 @@ def ensure_manager(
             and payload.get("manager_creation_pending") is True
             and not has_scheduled_task_grants(factory.slack_manager_permissions, previous_id)
         )
-        if callable(agent_id):
+        if not isinstance(agent_id, str):
             agent_id, _services = agent_id(None)
         task_id = (
             previous_id

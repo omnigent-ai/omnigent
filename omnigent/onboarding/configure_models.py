@@ -451,7 +451,7 @@ def add_menu_options() -> list[AddOption]:
             label=f"{kind_glyph(kind)} {text}",
             description=description,
             kind=kind,
-            **kw,  # type: ignore[arg-type]  # provider/cli/other forwarded to AddOption
+            **kw,  # ty: ignore[invalid-argument-type]  # provider/cli/other forwarded to AddOption
         )
 
     return [

@@ -2192,9 +2192,12 @@ _MAX_PR_COMMITS = 250
 
 def _commit_payload(entry: dict[str, Any]) -> dict[str, Any]:
     """Shape one REST commit as ``session.github.commit``: title is the message's first line."""
-    commit = entry.get("commit") if isinstance(entry.get("commit"), dict) else {}
-    author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
-    message = commit.get("message") if isinstance(commit.get("message"), str) else ""
+    raw_commit = entry.get("commit")
+    commit = raw_commit if isinstance(raw_commit, dict) else {}
+    raw_author = commit.get("author")
+    author = raw_author if isinstance(raw_author, dict) else {}
+    raw_message = commit.get("message")
+    message = raw_message if isinstance(raw_message, str) else ""
     return {
         "object": COMMIT_OBJECT,
         "sha": entry["sha"],
@@ -2276,7 +2279,8 @@ def _other_pr_heads(
     recently updated PRs in the repository; a per-commit lookup is too slow on large
     repositories. Any failure leaves the commits unmarked.
     """
-    user = pr.get("user") if isinstance(pr.get("user"), dict) else {}
+    raw_user = pr.get("user")
+    user = raw_user if isinstance(raw_user, dict) else {}
     author = user.get("login")
     if not isinstance(author, str) or not author or not shas:
         return {}

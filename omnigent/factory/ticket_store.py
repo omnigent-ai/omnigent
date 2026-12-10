@@ -2985,12 +2985,13 @@ class SqlAlchemyProjectTicketStore:
         for model, order in _CHILDREN:
             self._delete_children(model, order, key)
 
-        def write(session: Session) -> bool | None:
-            row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
+        def write(session: Session, ticket_key: tuple[int, str, str] = key) -> bool | None:
+            row = get_envelope_row(session, SqlProjectTicket, ticket_key, with_for_update=True)
             if row is None:
                 return False
             removed = [
-                _delete_child_batch(session, model, order, key) for model, order in _CHILDREN
+                _delete_child_batch(session, model, order, ticket_key)
+                for model, order in _CHILDREN
             ]
             if max(removed) >= DELETE_BATCH:
                 # A full batch may have left rows behind; keep the ticket until they're gone.

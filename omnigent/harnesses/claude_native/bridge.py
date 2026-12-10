@@ -2128,12 +2128,14 @@ def ensure_claude_workspace_trusted(
             raise ValueError(
                 f"{config_path} is a broken or looping symlink; refusing to overwrite."
             ) from exc
+    data: _JsonObject
     if config_path.exists():
         if not config_path.is_file():
             raise ValueError(f"{config_path} is not a regular file; refusing to overwrite.")
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
+        loaded = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
             raise ValueError(f"{config_path} is not a JSON object; refusing to overwrite.")
+        data = loaded
     else:
         data = {}
 

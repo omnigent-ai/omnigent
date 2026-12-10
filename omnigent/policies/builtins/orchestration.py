@@ -639,7 +639,7 @@ def spawn_bounds(
         state["count"] = 0
 
     # FunctionPolicy looks for this attribute to reset per-turn state.
-    _evaluate.reset_turn = reset_turn  # type: ignore[attr-defined]
+    _evaluate.reset_turn = reset_turn  # ty: ignore[missing-attribute]
     return _evaluate
 
 

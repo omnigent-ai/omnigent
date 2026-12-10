@@ -85,6 +85,7 @@ def build_function_schema(
     :returns: A :class:`FunctionSchemaResult` with description,
         JSON schema, and return-type annotation.
     """
+    fn_name = getattr(fn, "__name__", repr(fn))
     sig = inspect.signature(fn)
     type_hints = typing.get_type_hints(fn, include_extras=True)
     parsed_doc = parse_google_docstring(fn.__doc__ or "")
@@ -104,7 +105,7 @@ def build_function_schema(
         if name == STATE_PARAM_NAME:
             if ann is not ToolState and ann is not Any:
                 raise TypeError(
-                    f"@tool function {fn.__name__!r} declares parameter "
+                    f"@tool function {fn_name!r} declares parameter "
                     f"'{STATE_PARAM_NAME}' with unexpected type "
                     f"{ann!r}. It must be typed as ToolState "
                     f"(or left unannotated); any other type is a bug."
@@ -113,13 +114,13 @@ def build_function_schema(
             continue
         if ann is ToolState:
             raise TypeError(
-                f"@tool function {fn.__name__!r} types parameter "
+                f"@tool function {fn_name!r} types parameter "
                 f"{name!r} as ToolState but the parameter must be named "
                 f"{STATE_PARAM_NAME!r}. Rename it and the framework "
                 f"will inject a live ToolState at call time."
             )
 
-        _warn_if_permissive(fn.__name__, name, ann)
+        _warn_if_permissive(fn_name, name, ann)
 
         doc_desc = parsed_doc.param_descriptions.get(name)
         default = param.default if param.default is not inspect.Parameter.empty else ...
@@ -129,11 +130,11 @@ def build_function_schema(
     if fields:
         # Pydantic uses the model name when generating $defs refs;
         # capitalize so it looks reasonable in the schema output.
-        model_name = f"{_pascal_case(fn.__name__)}Args"
-        # mypy can't statically narrow create_model's overload for our
+        model_name = f"{_pascal_case(fn_name)}Args"
+        # ty/mypy can't statically narrow create_model's overload for our
         # dynamic field dict, but pydantic accepts (Type, FieldInfo)
         # tuples here — they're the documented field-definition shape.
-        Model = create_model(model_name, **fields)  # type: ignore[call-overload]
+        Model = typing.cast(Any, create_model)(model_name, **fields)
         params_schema: dict[str, Any] = Model.model_json_schema()
     else:
         # Zero-arg tool: the schema is an empty object.

@@ -16,7 +16,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError, ErrorDetail
@@ -307,7 +307,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         # Trimmed last, so nothing the server swaps in carries the account's rights.
         if shape is not None and not owner:
             payload = shape(payload, route.viewer)
-        return method.response_type(payload=payload_struct(payload))
+        return cast(Any, method.response_type)(payload=payload_struct(payload))
 
     def _check_served(self, method: WorkspaceMethod) -> None:
         if method.name == _CONTENT_SEARCH_METHOD and not self._content_search:
@@ -535,8 +535,10 @@ def failure_details(reason: str | None) -> list[ErrorDetail]:
         return []
     # connectrpc packs details with its own protobuf library, so pack this one by hand.
     failure = PullRequestFailure(reason=reason)
+    descriptor = failure.DESCRIPTOR
+    assert descriptor is not None
     packed = PackedDetail(
-        type_url=f"type.googleapis.com/{failure.DESCRIPTOR.full_name}",
+        type_url=f"type.googleapis.com/{descriptor.full_name}",
         value=failure.SerializeToString(),
     )
     return [ErrorDetail(packed)]

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import nullcontext
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
@@ -396,7 +396,7 @@ class RunnerSessionInitializer:
     ) -> httpx.Response:
         with runner_log_scope(session_id, runner_id):
             started_at = time.monotonic()
-            diagnostics = {
+            diagnostics: dict[str, Any] = {
                 **self._diagnostic_context,
                 "runner_generation": generation,
                 "init_trigger": trigger,

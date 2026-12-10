@@ -150,7 +150,7 @@ def tool(
         _validate_decorator_target(target)
         schema_result = build_function_schema(target, strict=strict)
         metadata = ToolMetadata(
-            name=target.__name__,
+            name=getattr(target, "__name__", repr(target)),
             description=schema_result.description,
             json_schema=schema_result.parameters_json_schema,
             strict=strict,

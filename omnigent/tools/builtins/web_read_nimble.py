@@ -217,7 +217,8 @@ def _format_read(
     :returns: ``(content, diagnostic)`` — exactly one is non-None. Central
         truncation is applied by the dispatcher, not here.
     """
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    raw_data = payload.get("data")
+    data = raw_data if isinstance(raw_data, dict) else {}
     # Prefer the format we asked for; fall back to the other when the requested
     # field is missing or empty. "First non-empty" (not "first present") so an
     # empty ``markdown`` field doesn't mask real content in ``html``.

@@ -187,7 +187,7 @@ async def _open_upstream(
     proxies = urllib.request.getproxies_environment()
     proxy = proxies.get("https" if ssl_ctx else "http") or proxies.get("all")
     # Missing from typeshed stubs; present at runtime.
-    bypass = urllib.request.proxy_bypass_environment  # type: ignore[missing-attribute]
+    bypass = urllib.request.proxy_bypass_environment  # ty: ignore[missing-attribute]
     if proxy and bypass(f"{host}:{port}", proxies):
         proxy = None
     try:
