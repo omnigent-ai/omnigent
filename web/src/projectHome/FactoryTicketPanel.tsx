@@ -536,7 +536,7 @@ export function FactoryTicketPanel({
       }
       heading={
         <div className="flex w-full min-w-0 flex-col gap-2">
-          <FactoryTicketNumberCopy number={ticket.number} />
+          <FactoryTicketNumberCopy number={ticket.number} ticketId={ticketId} />
           <FactoryTicketTitle
             title={ticket.title}
             value={title}

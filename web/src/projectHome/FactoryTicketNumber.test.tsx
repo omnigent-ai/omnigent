@@ -1,7 +1,9 @@
+// Ticket numbers copy the canonical ticket link with plain-text fallback and unchanged notices.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { toast } from "sonner";
-import { copyText } from "@/lib/clipboard";
+import { Toaster, toast } from "sonner";
+import { CopyTicketLinkButton } from "./FactoryRelatedTickets";
 import {
   FactoryTicketNumberCopy,
   FactoryTicketNumberLabel,
@@ -9,15 +11,10 @@ import {
   factoryTicketNumberWithFallback,
 } from "./FactoryTicketNumber";
 
-vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => {}) }));
-vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
-
 afterEach(() => {
   cleanup();
-  vi.mocked(copyText).mockReset();
-  vi.mocked(copyText).mockResolvedValue(undefined);
-  vi.mocked(toast.success).mockReset();
-  vi.mocked(toast.error).mockReset();
+  toast.dismiss();
+  vi.unstubAllGlobals();
 });
 
 describe("FactoryTicketNumber", () => {
@@ -35,17 +32,84 @@ describe("FactoryTicketNumber", () => {
     expect(view.container).toBeEmptyDOMElement();
   });
 
-  it("copies the project-scoped number as text", async () => {
-    render(<FactoryTicketNumberCopy number={412} />);
+  it.each([null, undefined])("renders no copy button for a legacy number of %s", (number) => {
+    render(
+      <MemoryRouter>
+        <FactoryTicketNumberCopy number={number} ticketId="ticket-1" />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it.each(["", "/proxy/app"])(
+    "copies the same link as the link button under deployment base %s",
+    async (basePath) => {
+      window.__OMNIGENT_BASE_PATH__ = basePath;
+      class FakeClipboardItem {
+        items: Record<string, Blob>;
+        constructor(items: Record<string, Blob>) {
+          this.items = items;
+        }
+      }
+      const write = vi.fn().mockResolvedValue(undefined);
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+      vi.stubGlobal("navigator", { clipboard: { write, writeText } });
+      try {
+        render(
+          <MemoryRouter
+            initialEntries={["/projects/Example?projectId=project-1&ticket=old&chat=old"]}
+          >
+            <FactoryTicketNumberCopy number={412} ticketId="ticket-1" />
+            <CopyTicketLinkButton ticketId="ticket-1" />
+            <Toaster />
+          </MemoryRouter>,
+        );
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy T-412" })));
+        expect(await screen.findByText("T-412 copied")).toBeInTheDocument();
+        await act(async () =>
+          fireEvent.click(screen.getByRole("button", { name: "Copy link to ticket" })),
+        );
+        const url = `${window.location.origin}${basePath}/projects/Example?ticket=ticket-1&projectId=project-1`;
+        expect(writeText).toHaveBeenCalledExactlyOnceWith(url);
+        expect(write).toHaveBeenCalledTimes(1);
+        const [item] = write.mock.calls[0]![0] as FakeClipboardItem[];
+        expect(await item!.items["text/plain"]!.text()).toBe("T-412");
+        expect(await item!.items["text/html"]!.text()).toBe(
+          `<a href="${window.location.origin}${basePath}/projects/Example?ticket=ticket-1&amp;projectId=project-1">T-412</a>`,
+        );
+      } finally {
+        delete window.__OMNIGENT_BASE_PATH__;
+      }
+    },
+  );
+
+  it("copies the project-scoped number as text when rich copying is unavailable", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("ClipboardItem", undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    render(
+      <MemoryRouter>
+        <FactoryTicketNumberCopy number={412} ticketId="ticket-1" />
+        <Toaster />
+      </MemoryRouter>,
+    );
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy T-412" })));
-    expect(copyText).toHaveBeenCalledExactlyOnceWith("T-412");
-    expect(toast.success).toHaveBeenCalledExactlyOnceWith("T-412 copied");
+    expect(writeText).toHaveBeenCalledExactlyOnceWith("T-412");
+    expect(await screen.findByText("T-412 copied")).toBeInTheDocument();
   });
 
   it("reports a blocked clipboard without inventing a short link", async () => {
-    vi.mocked(copyText).mockRejectedValueOnce(new Error("Clipboard API not available"));
-    render(<FactoryTicketNumberCopy number={412} />);
+    const writeText = vi.fn().mockRejectedValue(new Error("Clipboard API not available"));
+    vi.stubGlobal("ClipboardItem", undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    render(
+      <MemoryRouter>
+        <FactoryTicketNumberCopy number={412} ticketId="ticket-1" />
+        <Toaster />
+      </MemoryRouter>,
+    );
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy T-412" })));
-    expect(toast.error).toHaveBeenCalledExactlyOnceWith("Couldn’t copy T-412");
+    expect(await screen.findByText("Couldn’t copy T-412")).toBeInTheDocument();
   });
 });
