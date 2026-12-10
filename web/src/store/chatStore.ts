@@ -1725,6 +1725,11 @@ class RateLimitBudgetSpentError extends Error {}
 /** Each session's Interrupt still waiting for the server to take it. */
 const pendingInterrupts = new Map<string, AbortController>();
 
+/** Whether a status ends the turn; a turn parked on `waiting` can still resume. */
+function endsTurn(status: SessionStatus): boolean {
+  return status === "idle" || status === "failed";
+}
+
 /** Drop a session's waiting Interrupt, including a rate-limit resend not yet sent. */
 function cancelPendingInterrupt(conversationId: string): void {
   const request = pendingInterrupts.get(conversationId);
@@ -6981,7 +6986,7 @@ function reconnectStatusPatch(
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
   // A turn settled while the stream was away leaves no stop to wait for.
-  if (session.status !== "running") {
+  if (endsTurn(session.status)) {
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
   }
@@ -10555,7 +10560,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         };
         if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
         // A turn that ended on its own leaves no stop to wait for.
-        else patch.stopRequested = false;
+        if (endsTurn(event.status)) patch.stopRequested = false;
         // The background-shell tally is STICKY. Only the Stop-hook-derived
         // status carries an authoritative count (the forwarder relabels its
         // `idle` to `waiting` and attaches `background_task_count`); the
@@ -10754,7 +10759,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return patch;
       });
       // The turn ended: a stop still waiting for it would only reach the next one.
-      if (event.status !== "running" && event.conversationId === sourceConversationId) {
+      if (endsTurn(event.status) && event.conversationId === sourceConversationId) {
         cancelPendingInterrupt(event.conversationId);
       }
       // Refetch the snapshot at turn START too: the runner persists
