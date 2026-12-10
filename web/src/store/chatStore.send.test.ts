@@ -2516,6 +2516,66 @@ describe("chatStore — stop", () => {
       await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
     });
 
+    it("doesn't resend a refused interrupt once its turn has ended", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const warned = vi.spyOn(toast, "warning");
+      onTestFinished(() => warned.mockRestore());
+      runningTurn();
+      const seen = answerInterrupts(
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      // A resend now could only stop the next turn.
+      expect(seen.posts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(warned).not.toHaveBeenCalled();
+    });
+
+    it("leaves a newer stop alone when an older interrupt fails late", async () => {
+      const failed = vi.spyOn(toast, "error");
+      onTestFinished(() => failed.mockRestore());
+      runningTurn();
+      const answers: ((response: Response) => void)[] = [];
+      const seen = answerInterrupts(
+        () =>
+          new Promise<Response>((resolve) => {
+            answers.push(resolve);
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      // The next turn starts, and the user stops it too.
+      useChatStore.setState({
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { responseId: "resp_2", state: "streaming", error: null },
+      });
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(2));
+      answers[0]!(mockResponse({}, { ok: false, status: 500 }));
+      await tick();
+      await tick();
+
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(failed).not.toHaveBeenCalled();
+      answers[1]!(mockResponse({ queued: false }));
+      await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+    });
+
     it("leaves a turn that ended on its own, and its next one, alone", async () => {
       runningTurn();
       let accept = () => {};

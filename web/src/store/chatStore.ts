@@ -1722,6 +1722,17 @@ class QueueHeldError extends Error {}
 /** Thrown inside `send` when an automatic resend's rate-limit time budget ran out first. */
 class RateLimitBudgetSpentError extends Error {}
 
+/** Each session's Interrupt still waiting for the server to take it. */
+const pendingInterrupts = new Map<string, AbortController>();
+
+/** Drop a session's waiting Interrupt, including a rate-limit resend not yet sent. */
+function cancelPendingInterrupt(conversationId: string): void {
+  const request = pendingInterrupts.get(conversationId);
+  if (request === undefined) return;
+  pendingInterrupts.delete(conversationId);
+  request.abort();
+}
+
 /**
  * Whether an automatic resend of a refused message is past its time budget: a wait
  * stretched by a sleeping laptop or a long turn ahead of it. A manual Retry (a fresh
@@ -4212,9 +4223,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // this session whether or not it's still on screen.
     const settle: Setter = (patch) =>
       get().conversationId === sessionId ? setActive(patch) : setterFor(sessionId)(patch);
+    // The interrupt isn't tied to a turn: a resend after this one ends could stop the next.
+    const request = new AbortController();
+    pendingInterrupts.set(sessionId, request);
+    const owns = () => pendingInterrupts.get(sessionId) === request;
     settle({ stopRequested: true });
-    interruptSession(sessionId).then(
+    interruptSession(sessionId, undefined, { signal: request.signal }).then(
       () => {
+        if (!owns()) return;
+        pendingInterrupts.delete(sessionId);
         let stopped = false;
         settle((s) => {
           // The turn ended on its own while the interrupt waited.
@@ -4249,6 +4266,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         }
       },
       (err: unknown) => {
+        // Cancelled when its turn ended, or a later stop owns the turn now.
+        if (!owns()) return;
+        pendingInterrupts.delete(sessionId);
         // The agent is still working: give the turn back, with Interrupt.
         settle({ stopRequested: false });
         if (err instanceof ApiError && err.status === 429) {
@@ -10728,6 +10748,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         }
         return patch;
       });
+      // The turn ended: a stop still waiting for it would only reach the next one.
+      if (event.status !== "running" && event.conversationId === sourceConversationId) {
+        cancelPendingInterrupt(event.conversationId);
+      }
       // Refetch the snapshot at turn START too: the runner persists
       // turn-scoped labels (e.g. the cost advisor's `cost_control.plan`
       // verdict) before the harness runs, so the verdict can render
