@@ -1917,11 +1917,13 @@ async def test_patch_rejects_forged_server_owned_labels(
     assert label_key not in conv.labels
 
 
-@pytest.mark.parametrize("reject_effort", [False, True])
-async def test_patch_acp_model_change_rolls_back_on_runner_400_rejection(
-    client: httpx.AsyncClient, db_uri: str, reject_effort: bool
+@pytest.mark.parametrize(
+    "reject_effort,runner_status", [(False, 400), (True, 400), (False, 502), (False, 504)]
+)
+async def test_patch_acp_model_change_rolls_back_on_runner_rejection(
+    client: httpx.AsyncClient, db_uri: str, reject_effort: bool, runner_status: int
 ) -> None:
-    """When a live ACP runner rejects a model switch with 400, rollback model_override."""
+    """A rejected live ACP change restores the unapplied preference without a success note."""
     import json
 
     from omnigent.server.routes._sessions import helpers, orchestration
@@ -1946,11 +1948,14 @@ async def test_patch_acp_model_change_rolls_back_on_runner_400_rejection(
         executor=ExecutorSpec(type="omnigent", config={"harness": "acp"}),
     )
     rejected = helpers._RunnerForwardResult(
-        status_code=400,
-        body=json.dumps({"error": "session_settings_rejected", "detail": "model rejected by ACP"}),
+        status_code=runner_status,
+        body=json.dumps({"error": "session_settings_rejected", "detail": "model rejected by ACP"})
+        if runner_status == 400
+        else "",
     )
     with (
         patch.object(orchestration, "_load_agent_spec_for_session", return_value=acp_spec),
+        patch.object(routes_core, "_persist_model_change_note") as persist_note,
         patch.object(
             routes_core,
             "_forward_session_change_to_runner",
@@ -1965,11 +1970,17 @@ async def test_patch_acp_model_change_rolls_back_on_runner_400_rejection(
     ):
         response = await client.patch(
             f"/v1/sessions/{conv.id}",
-            json={"model_override": "new-model", "reasoning_effort": "high"},
+            json={
+                "model_override": "new-model",
+                **({"reasoning_effort": "high"} if runner_status == 400 else {}),
+            },
         )
 
-    assert response.status_code == 400, response.text
-    assert "model rejected by ACP" in response.text
+    assert response.status_code == (400 if runner_status == 400 else 503), response.text
+    assert (
+        "model rejected by ACP" if runner_status == 400 else "did not confirm"
+    ) in response.text
+    persist_note.assert_not_called()
     after = conv_store.get_conversation(conv.id)
     assert after is not None
     assert [call.args[2]["type"] for call in forward.await_args_list] == (

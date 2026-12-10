@@ -5619,7 +5619,12 @@ def register_core_routes(
                     if _model_forward is not None and _model_forward.status_code == 400
                     else None
                 )
-                if unsupported is not None:
+                acp_unavailable = (
+                    _model_forward is not None
+                    and _model_forward.status_code >= 500
+                    and await asyncio.to_thread(_resolve_harness_impl_is_acp, updated, agent_store)
+                )
+                if unsupported is not None or acp_unavailable:
                     if conv is not None:
                         await _restore_refused_settings(
                             conversation_store,
@@ -5632,7 +5637,12 @@ def register_core_routes(
                             began=began,
                             saved=saved,
                         )
-                    raise OmnigentError(unsupported, code=ErrorCode.INVALID_INPUT)
+                    raise OmnigentError(
+                        unsupported or "The runner did not confirm the model change.",
+                        code=ErrorCode.RUNNER_UNAVAILABLE
+                        if acp_unavailable
+                        else ErrorCode.INVALID_INPUT,
+                    )
                 await _persist_model_change_note(
                     session_id,
                     updated.model_override,
