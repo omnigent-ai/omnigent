@@ -184,23 +184,24 @@ export async function fetchBranchPointText(
   const cached = queryClient.getQueryData<FileDiffResponse>(queryKey);
   if (cached) return { before: cached.before, after: cached.after };
   // The host's patch between the listing's two commits, when it serves one; else both texts.
-  const patch = comparisonPatchDiffsEnabled()
-    ? await fetchComparisonFilePatch(
-        conversationId,
-        base.comparisonId,
-        path,
-        ignoreWhitespace,
-        signal,
-      )
-    : null;
+  // With whitespace hidden, a patch's context lines can't match both whole texts, so
+  // expanding it would fail: both texts are diffed instead.
+  const patch =
+    comparisonPatchDiffsEnabled() && !ignoreWhitespace
+      ? await fetchComparisonFilePatch(
+          conversationId,
+          base.comparisonId,
+          path,
+          ignoreWhitespace,
+          signal,
+        )
+      : null;
   const fileDiff =
     patch === null ? null : filePatchDiff(path, patch, `${base.comparisonId}:${path}`);
   if (patch !== null && fileDiff !== null) {
-    if (
-      !owner.isCurrent(conversationId, base.generation, base.comparisonId, path, base.fingerprint)
-    ) {
-      throw new StaleComparisonReadError();
-    }
+    const version = { owner, conversationId, path, base };
+    if (!isCurrentVersion(version)) throw new StaleComparisonReadError();
+    patchDiffVersions.set(fileDiff, version);
     return { patch, fileDiff, ignoreWhitespace };
   }
   let response: FileDiffResponse;
@@ -226,13 +227,40 @@ export async function fetchBranchPointText(
   return { before: response.before, after: response.after };
 }
 
-/** Both whole texts of a listed comparison's file, for a diff parsed from its patch. */
-async function fullTextOfComparisonFile(
+interface PatchDiffVersion {
+  owner: WorkingCopyComparisonOwner;
+  conversationId: string;
+  path: string;
+  base: ComparisonFileDiffBase;
+}
+
+/** The listing each diff from a patch was read under, so expanding it reads that version. */
+const patchDiffVersions = new WeakMap<FileDiffMetadata, PatchDiffVersion>();
+
+function isCurrentVersion({ owner, conversationId, path, base }: PatchDiffVersion): boolean {
+  return owner.isCurrent(
+    conversationId,
+    base.generation,
+    base.comparisonId,
+    path,
+    base.fingerprint,
+  );
+}
+
+/**
+ * Both whole texts of a listed comparison's file, for a diff parsed from its patch. A diff
+ * read for a version the listing moved past, as when HEAD moves under the same comparison,
+ * isn't expanded with the new version's text.
+ */
+export async function fullTextOfComparisonFile(
   conversationId: string,
   comparisonId: string,
   fileDiff: FileDiffMetadata,
 ): Promise<FileDiffLoadedFiles> {
+  const version = patchDiffVersions.get(fileDiff);
+  if (version && !isCurrentVersion(version)) throw new StaleComparisonReadError();
   const text = await fetchComparisonFileText(conversationId, comparisonId, fileDiff.name);
+  if (version && !isCurrentVersion(version)) throw new StaleComparisonReadError();
   return {
     oldFile: { name: fileDiff.prevName ?? fileDiff.name, contents: text.before ?? "" },
     newFile: { name: fileDiff.name, contents: text.after ?? "" },

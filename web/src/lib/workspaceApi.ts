@@ -443,6 +443,11 @@ interface CallOptions {
   answerCodes?: ReadonlySet<Code>;
   /** Throw an answer to the caller, for methods REST can't answer instead. */
   throwAnswers?: boolean;
+  /**
+   * A failure sets only this method aside on the route, for an optional method whose caller
+   * reads another way, so a slow or failed answer doesn't stop the route's other reads.
+   */
+  setsAsideOnly?: boolean;
 }
 
 /**
@@ -468,6 +473,7 @@ async function viaWorkspaceApi<T>(
     usesFeatures = [],
     answerCodes = ANSWER_CODES,
     throwAnswers = false,
+    setsAsideOnly = false,
   }: CallOptions = {},
 ): Promise<T | null> {
   const checked = !BASELINE_METHODS.has(method) || features.length > 0;
@@ -513,7 +519,7 @@ async function viaWorkspaceApi<T>(
         continue;
       }
       // The host listed a method it doesn't serve, e.g. one the server turned off.
-      if (checked && code === Code.Unimplemented) {
+      if ((checked && code === Code.Unimplemented) || setsAsideOnly) {
         unsupportedUntil.set(unsupportedKey, Date.now() + ROUTE_RETRY_MS);
         continue;
       }
@@ -985,6 +991,8 @@ export function readComparisonPatchViaWorkspaceApi(
         { ...request, repository },
         { signal },
       )) {
+        // Parts after the page's end, or a second end, make the page unusable.
+        if (nextStartAfter !== null) throw new UnusableAnswerError("The patch page went on");
         if (message.part.case === "file") {
           const { path, patch, tooLarge } = message.part.value;
           let text: string | null = null;
@@ -1002,9 +1010,19 @@ export function readComparisonPatchViaWorkspaceApi(
       }
       // Skips this method on the route only; its other reads keep it.
       if (nextStartAfter === null) throw new UnusableAnswerError("The patch page ended early");
+      // The next page starts after this one's last file, or the caller could ask without end.
+      if (nextStartAfter && nextStartAfter !== files.at(-1)?.path) {
+        throw new UnusableAnswerError("The patch page's cursor isn't its last file");
+      }
       return { files, nextStartAfter };
     },
-    { signal, answerCodes: FILE_STATE_ANSWER_CODES, features: repositoryFeatures(repository) },
+    {
+      signal,
+      answerCodes: FILE_STATE_ANSWER_CODES,
+      features: repositoryFeatures(repository),
+      // A patch past the host's deadline leaves the route to read the files whole.
+      setsAsideOnly: true,
+    },
   );
 }
 

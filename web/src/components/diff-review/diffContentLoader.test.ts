@@ -440,13 +440,31 @@ describe("DiffContentLoader", () => {
       expect(ignoring?.status === "ready" && ignoring.fileDiff.additionLines).toEqual(["c\n"]);
       expect(ignoring).not.toBe(shown);
 
-      // A refresh of the same version that returns the same patch keeps what's shown.
+      // A new version whose patch is unchanged keeps what's shown.
       loader.setFiles([{ path: "a.ts", fingerprint: "2" }]);
       await settle();
       expect(requests[2]).toMatchObject({ ignoreWhitespace: true, fresh: true });
       requests[2]!.resolve(patch(true, "c"));
       await settle();
       expect(loader.contents.get("a.ts")).toBe(ignoring);
+    });
+
+    it("shows the setting's patch when whitespace is toggled during the first load", async () => {
+      const { loader, requests, settle } = harness();
+      loader.setFiles(files("a.ts"));
+      await settle();
+      loader.setIgnoreWhitespace(true);
+      await settle();
+      // The patch for the setting just left never shows; the other setting's is asked next.
+      requests[0]!.resolve(patch(false));
+      await settle();
+      expect(loader.contents.get("a.ts")?.status).not.toBe("ready");
+      expect(requests).toHaveLength(2);
+      expect(requests[1]).toMatchObject({ ignoreWhitespace: true });
+      requests[1]!.resolve(patch(true, "c"));
+      await settle();
+      const shown = loader.contents.get("a.ts");
+      expect(shown?.status === "ready" && shown.fileDiff.additionLines).toEqual(["c\n"]);
     });
 
     it("gives way to text the source sends instead, diffed with the setting", async () => {

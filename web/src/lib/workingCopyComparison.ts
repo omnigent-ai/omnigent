@@ -566,11 +566,8 @@ export async function fetchComparisonFileText(
   if (!listed) throw new ComparisonFileError("comparison_expired");
   const file = listed.files.get(path);
   if (!file) throw new ComparisonFileError("not_in_comparison");
-  if (file.problem) throw new ComparisonFileError(file.problem);
-  if (file.baseKind === "submodule" || file.workingKind === "submodule") {
-    throw new ComparisonFileError("submodule");
-  }
-  if (file.binary) throw new ComparisonFileError("binary");
+  const textless = textlessReason(file);
+  if (textless) throw new ComparisonFileError(textless);
   try {
     const { repository } = listed;
     const before = await blobText(
@@ -606,6 +603,13 @@ export async function fetchComparisonFileText(
   } catch (error) {
     throw fileReadError(error);
   }
+}
+
+/** Why a listed file has no text to diff, as a submodule or binary file; null when it has. */
+function textlessReason(file: ComparedFile): string | null {
+  if (file.problem) return file.problem;
+  if (file.baseKind === "submodule" || file.workingKind === "submodule") return "submodule";
+  return file.binary ? "binary" : null;
 }
 
 // ── A listed comparison's patch ─────────────────────────────────────────────
@@ -659,6 +663,7 @@ class ComparisonPatch {
 
   private async readAll(): Promise<void> {
     let startAfter = "";
+    const asked = new Set([startAfter]);
     try {
       // Each page starts after the last file of the one before.
       /* oxlint-disable no-await-in-loop */
@@ -667,6 +672,9 @@ class ComparisonPatch {
         if (page === null || page.files.length === 0) break;
         for (const file of page.files) this.settle(file.path, file.patch);
         startAfter = page.nextStartAfter;
+        // A cursor asked before would read the same pages again, without end.
+        if (asked.has(startAfter)) break;
+        asked.add(startAfter);
       } while (startAfter);
       /* oxlint-enable no-await-in-loop */
     } catch {
@@ -703,7 +711,11 @@ export async function fetchComparisonFilePatch(
 ): Promise<string | null> {
   const listed = listedComparisons.get(listingKey(sessionId, comparisonId));
   const source = workspaceSidebarSource();
-  if (!listed?.patchable || !listed.files.has(path) || !source.readComparisonPatch) return null;
+  const file = listed?.files.get(path);
+  // A file with no text keeps its message, as a submodule's patch would parse as text.
+  if (!listed?.patchable || !file || textlessReason(file) || !source.readComparisonPatch) {
+    return null;
+  }
   const { baseOid, headOid, repository } = listed;
   const key = JSON.stringify([sessionId, baseOid, headOid, repository, ignoreWhitespace]);
   let patch = comparisonPatches.get(key);

@@ -173,7 +173,8 @@ export class DiffContentLoader {
     if (ignoreWhitespace === this.ignoreWhitespace) return;
     this.ignoreWhitespace = ignoreWhitespace;
     for (const [path, entry] of this.entries) {
-      if (entry.text) this.enqueue(path);
+      // A first load under way is queued too: it may bring a patch for the old setting.
+      if (entry.text || this.loadingPaths.has(path)) this.enqueue(path);
     }
     this.pump();
   }
@@ -342,6 +343,8 @@ export class DiffContentLoader {
       return;
     }
     if ("patch" in text) {
+      // Fetched for a setting toggled meanwhile: the queued reload asks for this one's.
+      if (text.ignoreWhitespace !== ignoreWhitespace) return;
       // Already diffed by the host, for the whitespace setting it was asked with.
       this.show(entry, text, text.ignoreWhitespace, { status: "ready", fileDiff: text.fileDiff });
       return;

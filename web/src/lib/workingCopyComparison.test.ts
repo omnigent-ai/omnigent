@@ -1197,6 +1197,38 @@ describe("fetchComparisonFilePatch", () => {
     await expect(fetchComparisonFilePatch(SESSION, id, "other.ts", false)).resolves.toBeNull();
   });
 
+  it.each([
+    ["a filtered file", { problem: ChangedFileProblem.FILTERED }],
+    ["a submodule", { workingKind: GitEntryKind.SUBMODULE }],
+    ["a binary file", { binary: true }],
+  ])("never takes a patch for %s, which keeps its message", async (_case, extra) => {
+    const pages = vi.fn(async () => ({
+      files: [{ path: "a.ts", patch: "diff a\n" }],
+      nextStartAfter: "",
+    }));
+    serving(pages);
+    const id = listed([changedFile("a.ts", { committed: { object: "head-a.ts" }, ...extra })]);
+
+    await expect(fetchComparisonFilePatch(SESSION, id, "a.ts", false)).resolves.toBeNull();
+    expect(pages).not.toHaveBeenCalled();
+  });
+
+  it("stops reading when a page's cursor comes back to one already asked", async () => {
+    const pages = vi.fn(async (_session: string, request: { startAfter: string }) =>
+      pages.mock.calls.length > 5
+        ? Promise.reject(new Error("asked without end"))
+        : request.startAfter === ""
+          ? { files: [{ path: "a.ts", patch: "diff a\n" }], nextStartAfter: "a.ts" }
+          : { files: [{ path: "b.ts", patch: "diff b\n" }], nextStartAfter: "a.ts" },
+    );
+    serving(pages);
+    const id = listed([committed("a.ts"), committed("b.ts"), committed("c.ts")]);
+
+    await expect(fetchComparisonFilePatch(SESSION, id, "c.ts", false)).resolves.toBeNull();
+    expect(pages).toHaveBeenCalledTimes(2);
+    await expect(fetchComparisonFilePatch(SESSION, id, "b.ts", false)).resolves.toBe("diff b\n");
+  });
+
   it("stops a file's wait when its reader goes away, and the read goes on for the rest", async () => {
     let answer: (page: unknown) => void = () => {};
     serving(

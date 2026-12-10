@@ -2002,12 +2002,44 @@ describe("readComparisonPatchViaWorkspaceApi", () => {
     ).resolves.toBeNull();
   });
 
-  it("refuses a stream that ends without its page, and keeps the route for other reads", async () => {
+  const filePart = (path: string) => ({
+    part: { case: "file" as const, value: { path, patch: new TextEncoder().encode("diff\n") } },
+  });
+  const pagePart = (nextStartAfter: string) => ({
+    part: { case: "page" as const, value: { nextStartAfter } },
+  });
+  it.each([
+    ["a cursor that isn't the page's last file", [filePart("b.ts"), pagePart("a.ts")]],
+    ["a cursor with no file on its page", [pagePart("a.ts")]],
+    ["a file after the page's end", [filePart("a.ts"), pagePart(""), filePart("b.ts")]],
+    ["two page ends", [filePart("a.ts"), pagePart("a.ts"), pagePart("")]],
+  ])("refuses a page with %s, which could be read without end", async (name, parts) => {
+    enable("workspace_api_server_access");
+    serveMethods({
+      GetCapabilities: capabilities("ReadComparisonPatch"),
+      ReadComparisonPatch: () => patchStream(parts),
+    });
+
+    await expect(
+      readComparisonPatchViaWorkspaceApi(`s-patch-${name}`, request),
+    ).resolves.toBeNull();
+  });
+
+  it.each([
+    ["a stream that ends without its page", () => patchStream([filePart("a.ts")])],
+    [
+      "a patch past the host's deadline",
+      () => patchStream([], { error: { code: "deadline_exceeded", message: "Git took too long" } }),
+    ],
+    [
+      "a patch the host failed",
+      () => patchStream([], { error: { code: "internal", message: "Git failed" } }),
+    ],
+  ])("gives up %s, and keeps the route for other reads", async (name, readPatch) => {
     enable("workspace_api_server_access");
     serveMethods({
       GetCapabilities: capabilities("ReadComparisonPatch", "ReadBaseFile"),
-      ReadComparisonPatch: () =>
-        patchStream([{ part: { case: "file", value: { path: "a.ts", patch: new Uint8Array() } } }]),
+      ReadComparisonPatch: readPatch,
       ReadBaseFile: () =>
         new Response(
           frames([
@@ -2023,9 +2055,11 @@ describe("readComparisonPatchViaWorkspaceApi", () => {
         ),
     });
 
-    await expect(readComparisonPatchViaWorkspaceApi("s-patch-cut", request)).resolves.toBeNull();
+    await expect(
+      readComparisonPatchViaWorkspaceApi(`s-patch-${name}`, request),
+    ).resolves.toBeNull();
     // Only this method is set aside on the route; the session's other reads still use it.
-    const base = await readBaseFileViaWorkspaceApi("s-patch-cut", {
+    const base = await readBaseFileViaWorkspaceApi(`s-patch-${name}`, {
       commit: "b".repeat(40),
       path: "a.ts",
       object: "c".repeat(40),

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileDiffMetadata } from "@pierre/diffs";
 import type { DiffReviewProps } from "@/components/diff-review/DiffReview";
 import { DiffContentLoader } from "@/components/diff-review/diffContentLoader";
+import { fullTextMatchesPatch } from "@/components/diff-review/fullTextMatchesPatch";
 import { createFileDiffComputer } from "@/components/diff-review/fileDiffComputation";
 import type * as FileDiffModule from "@/hooks/useFileDiff";
 import type * as WorkingCopyComparisonModule from "@/lib/workingCopyComparison";
@@ -24,6 +25,7 @@ import {
   fetchBranchPointText,
   WorkingCopyDiffReview,
   fetchWorkingCopyText,
+  fullTextOfComparisonFile,
   ORIGINAL_CONTENT_UNAVAILABLE,
   workingCopyReviewFile,
 } from "./WorkingCopyDiffReview";
@@ -479,6 +481,7 @@ describe("the working-copy review under the branch point", () => {
   afterEach(() => {
     setWorkingCopyComparisonsForTests(null);
     fetchComparisonFileText.mockReset();
+    fetchComparisonFilePatch.mockReset();
   });
 
   function comparisonText(after: string) {
@@ -572,20 +575,34 @@ describe("the working-copy review under the branch point", () => {
       "src/committed.ts",
       base,
       signal,
-      true,
     );
 
-    expect(patched).toMatchObject({ ignoreWhitespace: true });
+    expect(patched).toMatchObject({ ignoreWhitespace: false });
     expect("fileDiff" in patched && patched.fileDiff.additionLines).toEqual(["patched\n"]);
     expect("fileDiff" in patched && patched.fileDiff.isPartial).toBe(true);
     expect(fetchComparisonFilePatch).toHaveBeenCalledWith(
       "conv",
       base.comparisonId,
       "src/committed.ts",
-      true,
+      false,
       signal,
     );
     expect(fetchComparisonFileText).not.toHaveBeenCalled();
+
+    // With whitespace hidden, both texts: a patch's context can't match both whole texts then.
+    comparisonText("whole\n");
+    await expect(
+      fetchBranchPointText(
+        new QueryClient(),
+        fake.owner,
+        "conv",
+        "src/committed.ts",
+        base,
+        signal,
+        true,
+      ),
+    ).resolves.toEqual({ before: "base\n", after: "whole\n" });
+    expect(fetchComparisonFilePatch).toHaveBeenCalledTimes(1);
 
     // A host without the patch, or one that refused it: both texts, as before.
     fetchComparisonFilePatch.mockResolvedValue(null);
@@ -593,7 +610,6 @@ describe("the working-copy review under the branch point", () => {
     await expect(
       fetchBranchPointText(queryClient, fake.owner, "conv", "src/committed.ts", base, signal),
     ).resolves.toEqual({ before: "base\n", after: "whole\n" });
-    fetchComparisonFilePatch.mockReset();
   });
 
   it("reads both texts without asking for the patch while comparison_patch_diffs is off", async () => {
@@ -622,7 +638,48 @@ describe("the working-copy review under the branch point", () => {
       signal,
     );
     expect("fileDiff" in patched && patched.fileDiff.additionLines).toEqual(["patched\n"]);
-    fetchComparisonFilePatch.mockReset();
+  });
+
+  it("expands a patch's diff only while its file is the version the patch was read for", async () => {
+    const { base } = await established();
+    fetchComparisonFilePatch.mockResolvedValue(patchOf("src/committed.ts", "patched"));
+    const patched = await fetchBranchPointText(
+      new QueryClient(),
+      fake.owner,
+      "conv",
+      "src/committed.ts",
+      base,
+      new AbortController().signal,
+    );
+    if (!("fileDiff" in patched)) throw new Error("no patch diff");
+    comparisonText("patched\n");
+    const loaded = await fullTextOfComparisonFile("conv", base.comparisonId, patched.fileDiff);
+    // The whole texts pass the check expanding a patch makes before hydrating it.
+    expect(loaded.newFile.contents).toBe("patched\n");
+    expect(fullTextMatchesPatch(patched.fileDiff, loaded)).toBe(true);
+    // Relisted under the same id with the file's blobs moved, as when HEAD moves under it,
+    // while the whole texts are being read: they're dropped.
+    let finishRead: () => void = () => {};
+    fetchComparisonFileText.mockImplementationOnce(
+      (_id, comparisonId, path) =>
+        new Promise((resolve) => {
+          finishRead = () => resolve({ comparisonId, path, before: "base\n", after: "new\n" });
+        }),
+    );
+    const during = fullTextOfComparisonFile("conv", base.comparisonId, patched.fileDiff);
+    await waitFor(() => expect(fetchComparisonFileText).toHaveBeenCalledTimes(2));
+    fake.owner.invalidate("conv");
+    await waitFor(() => expect(fake.listings).toHaveLength(2));
+    await fake.answer([comparisonEntry("src/committed.ts", { fingerprint: "fp-moved" })]);
+    expect(fake.owner.snapshot("conv").established?.id).toBe(base.comparisonId);
+    finishRead();
+    await expect(during).rejects.toBeInstanceOf(StaleComparisonReadError);
+
+    // Expanded after the move, it isn't read at all.
+    await expect(
+      fullTextOfComparisonFile("conv", base.comparisonId, patched.fileDiff),
+    ).rejects.toBeInstanceOf(StaleComparisonReadError);
+    expect(fetchComparisonFileText).toHaveBeenCalledTimes(2);
   });
 
   it("reads both texts for a patch that isn't exactly the file's, as a type change's", async () => {
@@ -643,7 +700,6 @@ describe("the working-copy review under the branch point", () => {
         new AbortController().signal,
       ),
     ).resolves.toEqual({ before: "base\n", after: "whole\n" });
-    fetchComparisonFilePatch.mockReset();
   });
 
   it("reads both texts for a patch whose one block names another file", async () => {
@@ -662,7 +718,6 @@ describe("the working-copy review under the branch point", () => {
         new AbortController().signal,
       ),
     ).resolves.toEqual({ before: "base\n", after: "whole\n" });
-    fetchComparisonFilePatch.mockReset();
   });
 
   it("never shows a patch read for a version the session moved past", async () => {
@@ -679,14 +734,14 @@ describe("the working-copy review under the branch point", () => {
         new AbortController().signal,
       ),
     ).rejects.toBeInstanceOf(StaleComparisonReadError);
-    fetchComparisonFilePatch.mockReset();
   });
 
-  it("shows the host's patch in a mounted review, asked with its whitespace setting", async () => {
+  it("reads both texts in a mounted review that hides whitespace, never the patch", async () => {
     await established();
-    fetchComparisonFilePatch.mockImplementation(async (_session, _id, path, ignoreWhitespace) =>
-      ignoreWhitespace ? patchOf(path, "ignoring") : null,
+    fetchComparisonFilePatch.mockImplementation(async (_session, _id, path) =>
+      patchOf(path, "patched"),
     );
+    comparisonText("whole\n");
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     listing.files = [];
     render(
@@ -712,9 +767,8 @@ describe("the working-copy review under the branch point", () => {
       expect(reviewProps.latest?.contents.get("src/committed.ts")?.status).toBe("ready"),
     );
     const content = reviewProps.latest?.contents.get("src/committed.ts");
-    expect(content?.status === "ready" && content.fileDiff.additionLines).toEqual(["ignoring\n"]);
-    expect(fetchComparisonFileText).not.toHaveBeenCalled();
-    fetchComparisonFilePatch.mockReset();
+    expect(content?.status === "ready" && content.fileDiff.additionLines).toEqual(["whole\n"]);
+    expect(fetchComparisonFilePatch).not.toHaveBeenCalled();
   });
 
   it("shows a refusal that's the file's answer as text, and leaves the cache empty", async () => {
@@ -834,6 +888,7 @@ describe("a mounted working-copy review under the branch point", () => {
     setSessionHost("conv", null);
     sessionAccess.session = LOADED_SESSION;
     fetchComparisonFileText.mockReset();
+    fetchComparisonFilePatch.mockReset();
   });
 
   function review(queryClient: QueryClient, active = true) {
