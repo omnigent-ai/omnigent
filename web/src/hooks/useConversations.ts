@@ -1790,7 +1790,8 @@ export async function undoArchiveConversations(
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
       if (result.status === "fulfilled") markConversationSeen(ids[i], result.value.updated_at);
-      else failed.push(ids[i]);
+      // A newer archive replaced this Undo while it waited out a 429; that archive owns the row.
+      else if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
     }
     if (failed.length > 0) {
       // The ids that stayed archived: drop them from the keep-alive so they stop

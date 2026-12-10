@@ -2881,6 +2881,68 @@ describe("useBulkArchiveConversations", () => {
     ).toBe(false);
   });
 
+  it("doesn't report an Undo a newer archive superseded while it waited out a 429 as failed", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH")
+        return Promise.resolve(mockResponse({ object: "list", data: [] }));
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      return Promise.resolve(
+        writes.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 20,
+              labels: {},
+              archived,
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const row = {
+      id: "conv_a",
+      object: "conversation",
+      title: "A",
+      created_at: 0,
+      updated_at: 10,
+      labels: {},
+      archived: true,
+    } as unknown as Conversation;
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const single = renderHook(() => useArchiveConversation(), { wrapper });
+
+    // The toast's Undo is refused and waits to retry.
+    const undo = undoArchiveConversations(queryClient, [row]);
+    await waitFor(() => expect(writes).toEqual([false]));
+    // The user archives the restored row again meanwhile.
+    single.result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(single.result.current.isSuccess).toBe(true));
+    await act(() => undo);
+
+    expect(writes).toEqual([false, true]);
+    expect(toasts).toEqual([]);
+  });
+
   function renderBulkArchiveHook() {
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
