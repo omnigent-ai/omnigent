@@ -349,12 +349,22 @@ def test_begin_host_github_setup_configures_git_and_gh_from_one_fetch(
     monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
     monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
     git_calls: list[list[str]] = []
-    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: git_calls.append(args) or None)
+    apply_threads: set[threading.Thread] = set()
+
+    def record_git(args: list[str], **_kwargs: object) -> None:
+        git_calls.append(args)
+        apply_threads.add(threading.current_thread())
+
+    monkeypatch.setattr(h.subprocess, "run", record_git)
     fetches: list[tuple[object, ...]] = []
     released = threading.Event()
+    fetch_threads: list[threading.Thread] = []
+    fetching = threading.Event()
 
     def fetch(*args: object) -> dict[str, object]:
         fetches.append(args)
+        fetch_threads.append(threading.current_thread())
+        fetching.set()
         assert released.wait(timeout=10)
         return {"connected": True, "token": "gho_user", "login": "octo", "owner": "a@example.com"}
 
@@ -363,10 +373,16 @@ def test_begin_host_github_setup_configures_git_and_gh_from_one_fetch(
     finish = h.begin_host_github_setup("http://srv", "host1")
     # The caller gets control back while the broker has not answered yet.
     assert git_calls == []
+    assert fetching.wait(timeout=10)
     released.set()
+    fetch_threads[0].join(timeout=10)
+    # A finished fetch still writes nothing: only finish() applies it, on its caller's thread.
+    assert git_calls == []
+    assert not (tmp_path / "gh" / "hosts.yml").exists()
     finish()
 
     assert fetches == [("http://srv", "host1", "launch-tok")]
+    assert apply_threads == {threading.current_thread()}
     assert any("user.name octo" in " ".join(call) for call in git_calls)
     written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
     assert written["github.com"]["oauth_token"] == "gho_user"
