@@ -110,7 +110,7 @@ it("clears once a request gets through and refreshes only what failed", async ()
   expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
 });
 
-it("reads again only one failed read when a stray success lands while the server still refuses", async () => {
+it("re-reads one failed read per paced try while a stray success lands and the server still refuses", async () => {
   const client = new QueryClient();
   serverRefuses = true;
   render(
@@ -135,19 +135,30 @@ it("reads again only one failed read when a stray success lands while the server
   expect(reads).toBe(3);
   expect(retryRateLimitedConversationLoads).not.toHaveBeenCalled();
 
-  // It tries once more after the wait, and only once.
+  // While the server keeps refusing, it tries again after the page's wait...
   await act(async () => {
     await vi.advanceTimersByTimeAsync(7_000);
   });
   expect(reads).toBe(4);
+  // ...and not sooner: each refusal holds the next try back at least its 5 s.
+  serverRefuses = false;
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(RATE_LIMIT_MAX_MS * 2);
+    await vi.advanceTimersByTimeAsync(2_500);
   });
   expect(reads).toBe(4);
   expect(retryRateLimitedConversationLoads).not.toHaveBeenCalled();
+
+  // Once the server answers, the next try recovers both reads and the conversations.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(RATE_LIMIT_MAX_MS * 2);
+  });
+  expect(reads).toBe(6);
+  expect(client.getQueryState(["first"])?.status).toBe("success");
+  expect(client.getQueryState(["second"])?.status).toBe("success");
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
 });
 
-it("recovers on that one more try when the limit has lifted by then", async () => {
+it("recovers on the next try when the limit has lifted by then", async () => {
   const client = new QueryClient();
   serverRefuses = true;
   render(

@@ -60,16 +60,21 @@ export function RateLimitBanner() {
   useEffect(() => {
     let disposed = false;
     let againTimer: ReturnType<typeof setTimeout> | undefined;
+    // A refresh stopped by a new 429 tries again after the page's growing wait: fewer
+    // than three 429s in a row don't mark the page limited again, so no later lift may
+    // come to refresh what is still failed. It stops once a refresh isn't refused, or
+    // once the page is limited again and the next lift takes over.
+    const refresh = (): void => {
+      void refreshWhatFailed(queryClient).then((refusedAgain) => {
+        if (!refusedAgain || disposed || isPageRateLimited()) return;
+        clearTimeout(againTimer);
+        againTimer = setTimeout(refresh, rateLimitWaitMs());
+      });
+    };
     const unsubscribe = subscribePageRateLimit((limited) => {
       setRateLimited(limited);
       clearTimeout(againTimer);
-      if (limited) return;
-      void refreshWhatFailed(queryClient).then((refusedAgain) => {
-        // One 429 doesn't mark the page limited again, so no later lift may come to
-        // refresh what is still failed: try once more after the wait.
-        if (!refusedAgain || disposed || isPageRateLimited()) return;
-        againTimer = setTimeout(() => void refreshWhatFailed(queryClient), rateLimitWaitMs());
-      });
+      if (!limited) refresh();
     });
     return () => {
       disposed = true;
