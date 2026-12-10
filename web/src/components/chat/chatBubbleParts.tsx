@@ -76,7 +76,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { BrandLogo } from "@/components/BrandLogo";
 import { RunningDot } from "@/components/RunningDot";
-import { formatMessageTimestamp } from "@/lib/relativeTime";
+import { formatDuration, formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import {
   splitKnownSlashCommand,
@@ -99,14 +99,25 @@ import {
   PENDING_FILE_PREFIX,
   slashCommandEchoItemId,
 } from "@/lib/blocks";
-import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
+import {
+  type Bubble,
+  type RateLimitedSend,
+  type RenderItem,
+  bubblesEqual,
+} from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
 import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
 import { ApiError, continueFailedTurn, retrySession } from "@/lib/sessionsApi";
-import { useChatStore, withoutFailedInputs, type PendingUserMessage } from "@/store/chatStore";
+import {
+  pendingMessageContent,
+  useChatStore,
+  withoutFailedInputs,
+  type PendingUserMessage,
+  type QueuedMessage,
+} from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { supersedePlanStop } from "@/store/planStops";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
@@ -322,6 +333,99 @@ export function buildPendingBubbles(
       ...(p.uploadFailure !== undefined ? { uploadFailure: p.uploadFailure } : {}),
     };
   });
+}
+
+/**
+ * Bubbles for sends a rate limit refused, queued to go again: they stay in the transcript
+ * as pending messages, where they were sent, rather than in the composer's queue.
+ *
+ * @param queued - the conversation's queued messages, in queue order.
+ * @param selfAuthor - the viewer's attribution id, or null.
+ * @param actions - what Retry and Remove do to a queued message.
+ */
+export function buildRateLimitedBubbles(
+  queued: QueuedMessage[],
+  selfAuthor: string | null,
+  actions: { retry: (queueId: string) => void; remove: (queueId: string) => void },
+): Bubble[] {
+  return queued.flatMap((message): Bubble[] => {
+    const rateLimit = message.rateLimit;
+    if (rateLimit === undefined) return [];
+    return [
+      {
+        kind: "user",
+        itemId: `rate-limited:${message.queueId}`,
+        pending: true,
+        content: pendingMessageContent(message.text, message.files),
+        ...(selfAuthor !== null ? { createdBy: selfAuthor } : {}),
+        rateLimited: {
+          resendAt: rateLimit.resendAt,
+          refused: rateLimit.retries > 0 || message.requiresRetry === true,
+          waitsForRetry: message.requiresRetry === true,
+          failed: rateLimit.failed === true,
+          retry: () => actions.retry(message.queueId),
+          remove: () => actions.remove(message.queueId),
+        },
+      },
+    ];
+  });
+}
+
+/** Under a rate-limited send: when it goes again, or that it waits for the user's Retry. */
+function RateLimitedSendNotice({ send }: { send: RateLimitedSend }) {
+  const [now, setNow] = useState(() => Date.now());
+  const counting = send.resendAt !== null && !send.waitsForRetry;
+  useEffect(() => {
+    if (!counting) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [counting]);
+  if (send.waitsForRetry) {
+    const action = "h-auto px-1 text-[11px] underline underline-offset-2";
+    return (
+      <div
+        data-testid="message-rate-limited"
+        className={cn(
+          "flex items-center gap-1 pt-1 text-[11px] leading-4",
+          send.failed ? "text-destructive" : "text-muted-foreground",
+        )}
+      >
+        {send.failed ? "Not sent." : "Rate limited: not sent."}
+        <Button
+          variant="link"
+          size="xs"
+          className={action}
+          aria-label="Retry sending this message"
+          onClick={send.retry}
+        >
+          Retry
+        </Button>
+        <Button
+          variant="link"
+          size="xs"
+          className={action}
+          aria-label="Remove this unsent message"
+          onClick={send.remove}
+        >
+          Remove
+        </Button>
+      </div>
+    );
+  }
+  const seconds = send.resendAt === null ? 0 : Math.ceil((send.resendAt - now) / 1_000);
+  return (
+    <div
+      data-testid="message-rate-limited"
+      className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"
+    >
+      <Loader2Icon size={12} className="animate-spin" aria-hidden />
+      {!send.refused
+        ? "Sending…"
+        : seconds > 0
+          ? `Rate limited, retrying in ${formatDuration(seconds)}`
+          : "Rate limited, sending…"}
+    </div>
+  );
 }
 
 /**
@@ -1546,6 +1650,7 @@ function UserBubble({
         {bubble.undelivered && (
           <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
         )}
+        {bubble.rateLimited !== undefined && <RateLimitedSendNotice send={bubble.rateLimited} />}
         {bubble.pending && bubble.stillSending && (
           <div
             className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"

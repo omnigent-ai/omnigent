@@ -2,13 +2,13 @@
 
 A rate limiter answers ``POST /v1/sessions/{id}/events`` with 429 before the
 message reaches the session, so nothing was sent and a resend can't duplicate
-it. The chat should hold the message as a pending queued message counting down
-to its resend ("Rate limited, sending in …"), send it again on its own, and get
-the agent's reply with no click, leaving no error card or sidebar error badge.
-When the limit outlasts its resends, the chat gives up calmly: a "Rate limited:
-not sent" notice that promises no wait when the limiter named none, the message
-kept in the queue marked "Rate limited" for the user's Retry, and still no error
-badge.
+it. The chat should keep the message in the transcript as a pending message, with
+"Rate limited, retrying in …" under it, not move it to the composer's queue; send
+it again on its own; and get the agent's reply with no click, leaving no error
+card or sidebar error badge. When the limit outlasts its resends, the chat gives
+up calmly: a "Rate limited: not sent" notice that promises no wait when the
+limiter named none, the message kept in the transcript with a Retry, and still no
+error badge.
 
 The test answers the send itself, standing in for the limiter: the server's
 own shape (``Retry-After`` plus a ``rate_limited`` envelope) for the resend, and
@@ -116,6 +116,21 @@ def _assert_not_truncated(element: Locator) -> None:
     assert not overflows, f"truncated: {element.text_content()!r}"
 
 
+def _rate_limit_note(page: Page, prompt: str) -> Locator:
+    """The rate-limit note under the user's bubble carrying ``prompt``."""
+    bubble = page.locator(_USER_BUBBLE).filter(has_text=prompt)
+    return bubble.get_by_test_id("message-rate-limited")
+
+
+def _retry_button(page: Page, prompt: str) -> Locator:
+    """Retry on the user's bubble carrying ``prompt``."""
+    return (
+        page.locator(_USER_BUBBLE)
+        .filter(has_text=prompt)
+        .get_by_role("button", name="Retry sending this message")
+    )
+
+
 def _soft(failures: list[str], label: str, check: Callable[[], None]) -> None:
     """Run one check and record its failure, so each symptom is reported on its own."""
     try:
@@ -153,10 +168,15 @@ def test_throttled_send_waits_and_resends_on_its_own(
     failures: list[str] = []
     _soft(
         failures,
-        "the message waits as a pending message counting down to its resend",
-        lambda: expect(page.get_by_test_id("queued-message-rate-limited")).to_contain_text(
-            "Rate limited, sending", timeout=10_000
+        "the message waits in the transcript, rate limited, to go again",
+        lambda: expect(_rate_limit_note(page, prompt)).to_contain_text(
+            "Rate limited", timeout=10_000
         ),
+    )
+    _soft(
+        failures,
+        "the message isn't moved to the composer's queue",
+        lambda: expect(page.get_by_test_id("composer-queued-strip")).to_have_count(0),
     )
     _soft(
         failures,
@@ -242,15 +262,20 @@ def test_throttled_send_gives_up_calmly_when_the_limit_outlasts_its_resends(
     )
     _soft(
         failures,
-        "the message stays queued, marked rate limited",
-        lambda: expect(page.get_by_test_id("queued-message-rate-limited")).to_have_text(
-            "Rate limited", timeout=10_000
+        "the message stays in the transcript, marked not sent",
+        lambda: expect(_rate_limit_note(page, prompt)).to_contain_text(
+            "Rate limited: not sent", timeout=10_000
         ),
     )
     _soft(
         failures,
-        "the queued message offers Retry",
-        lambda: expect(page.get_by_role("button", name="Retry queued message")).to_be_visible(),
+        "the message offers Retry",
+        lambda: expect(_retry_button(page, prompt)).to_be_visible(),
+    )
+    _soft(
+        failures,
+        "the message isn't in the composer's queue",
+        lambda: expect(page.get_by_test_id("composer-queued-strip")).to_have_count(0),
     )
     _soft(
         failures,
@@ -261,7 +286,7 @@ def test_throttled_send_gives_up_calmly_when_the_limit_outlasts_its_resends(
 
     # The limit lifts: the user's Retry sends the kept message and the agent answers.
     page.unroute(f"**/v1/sessions/{session_id}/events")
-    page.get_by_role("button", name="Retry queued message").click()
+    _retry_button(page, prompt).click()
     expect(page.locator(_USER_BUBBLE).filter(has_text=prompt)).to_be_visible(timeout=_TIMEOUT_MS)
     expect(page.locator(_ASSISTANT_BUBBLE).filter(has_text=reply)).to_be_visible(
         timeout=_TIMEOUT_MS

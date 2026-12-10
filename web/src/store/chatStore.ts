@@ -2140,6 +2140,23 @@ function pendingFileIdOf(file: File): string {
   return `${PENDING_FILE_PREFIX}${attachmentKey(file)}`;
 }
 
+/** A message's content before the server has it: its text, and placeholder attachment chips. */
+export function pendingMessageContent(text: string, files?: File[]): MessageContentBlock[] {
+  const pendingFileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
+    const filename = file.name || "image.png";
+    // Key the placeholder id on the File's stable identity, not its name:
+    // pasted screenshots all arrive named "image.png", so a name-derived
+    // id would collide across attachments and strand a ghost chip (React
+    // dedupes on the shared key) until a refresh replaces it with the
+    // server's unique file_id.
+    const fileId = pendingFileIdOf(file);
+    return file.type.startsWith("image/")
+      ? { type: "input_image" as const, file_id: fileId, filename }
+      : { type: "input_file" as const, file_id: fileId, filename };
+  });
+  return [...pendingFileBlocks, ...(text.trim() ? [{ type: "input_text" as const, text }] : [])];
+}
+
 /** How a batch upload is observed and stopped: see `uploadFileBlocks`. */
 export interface UploadBatchGuard {
   signal?: AbortSignal;
@@ -3283,22 +3300,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       pendingSeq += 1;
       tempId = `pend_${pendingSeq}`;
     }
-    const pendingFileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
-      const filename = file.name || "image.png";
-      // Key the placeholder id on the File's stable identity, not its name:
-      // pasted screenshots all arrive named "image.png", so a name-derived
-      // id would collide across attachments and strand a ghost chip (React
-      // dedupes on the shared key) until a refresh replaces it with the
-      // server's unique file_id.
-      const fileId = pendingFileIdOf(file);
-      return file.type.startsWith("image/")
-        ? { type: "input_image" as const, file_id: fileId, filename }
-        : { type: "input_file" as const, file_id: fileId, filename };
-    });
-    const content: MessageContentBlock[] = [
-      ...pendingFileBlocks,
-      ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
-    ];
+    const content = pendingMessageContent(text, files);
     const selfAuthor = getCurrentAuthorId();
     if (reuseTempId === null) {
       pinnedSetter((s) => ({

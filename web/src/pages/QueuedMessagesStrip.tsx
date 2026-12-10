@@ -22,7 +22,6 @@ import {
   PencilIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
 
 import { ARROW_UP_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
 import { Badge } from "@/components/ui/badge";
@@ -30,7 +29,6 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { QueuedMessage } from "@/store/chatStore";
 import { attachmentFilename } from "@/lib/attachments";
-import { formatDuration } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 
 /** Keep touch targets large without enlarging the visible glyphs. */
@@ -113,26 +111,6 @@ function refusedEarlier(messages: QueuedMessage[], message: QueuedMessage): bool
   );
 }
 
-/** "Rate limited, sending in 8s", counting down to a held message's automatic resend. */
-function RateLimitCountdown({ resendAt }: { resendAt: number }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const seconds = Math.ceil((resendAt - now) / 1_000);
-  return (
-    <span
-      data-testid="queued-message-rate-limited"
-      className="shrink-0 text-xs text-muted-foreground"
-    >
-      {seconds > 0
-        ? `Rate limited, sending in ${formatDuration(seconds)}`
-        : "Rate limited, sending…"}
-    </span>
-  );
-}
-
 /** A single queued-message row, draggable by its grip when reordering is on. */
 function QueuedRow({
   message,
@@ -175,7 +153,6 @@ function QueuedRow({
     setDropRef(node);
   };
   const hasText = message.text.trim().length > 0;
-  const resendAt = rateLimitResendAt(message);
   const files = message.files ?? [];
   const attachmentNames = files.map(attachmentFilename);
   const AttachmentIcon = files.every((file) => file.type.startsWith("image/"))
@@ -251,22 +228,12 @@ function QueuedRow({
           </Badge>
         )}
       </div>
-      {message.requiresRetry &&
-        (message.rateLimit === undefined || message.rateLimit.failed ? (
-          <span className="shrink-0 text-xs text-destructive">Send failed</span>
-        ) : (
-          // Ran out of automatic retries under a rate limit: nothing failed, it waits for Retry.
-          <span
-            data-testid="queued-message-rate-limited"
-            className="shrink-0 text-xs text-muted-foreground"
-          >
-            Rate limited
-          </span>
-        ))}
+      {message.requiresRetry && (
+        <span className="shrink-0 text-xs text-destructive">Send failed</span>
+      )}
       {message.waitingForHost && !message.requiresRetry && (
         <span className="shrink-0 text-xs text-muted-foreground">Waiting for host</span>
       )}
-      {resendAt !== null && <RateLimitCountdown resendAt={resendAt} />}
       {/* Always visible (not hover-gated) so the actions are discoverable;
           they brighten on hover/focus. */}
       <span className="flex shrink-0 items-center gap-0">
@@ -350,23 +317,25 @@ export function QueuedMessagesStrip({
     useSensor(KeyboardSensor),
   );
 
-  if (messages.length === 0) return null;
+  // A send a rate limit refused stays in the transcript, as a pending message, until it goes.
+  const shown = messages.filter((m) => m.rateLimit === undefined);
+  if (shown.length === 0) return null;
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (onReorder === undefined || over === null || active.id === over.id) return;
-    const from = messages.findIndex((m) => m.queueId === active.id);
-    const to = messages.findIndex((m) => m.queueId === over.id);
+    const from = shown.findIndex((m) => m.queueId === active.id);
+    const to = shown.findIndex((m) => m.queueId === over.id);
     if (from === -1 || to === -1) return;
     // Dragging down past the target lands after it (before the next row, or the
     // end); dragging up lands before it. Mirrors dnd-kit sortable's semantics
     // and lets a drag reach the very end of the list.
-    const beforeQueueId = from < to ? (messages[to + 1]?.queueId ?? null) : messages[to]!.queueId;
+    const beforeQueueId = from < to ? (shown[to + 1]?.queueId ?? null) : shown[to]!.queueId;
     onReorder(String(active.id), beforeQueueId);
   };
 
   const steerBlocked = messages.some((m) => m.waitingForHost || rateLimitResendAt(m) !== null);
-  const rows = messages.map((message) => (
+  const rows = shown.map((message) => (
     <QueuedRow
       key={message.queueId}
       message={message}
