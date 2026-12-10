@@ -9000,7 +9000,10 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
@@ -9030,6 +9033,8 @@ async def _forward_event_to_runner(
         # — no worse than the pre-hint behavior.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        # So a runner hears host Chrome turned on without asking the server.
+        **host_chrome_turn_flag(),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision

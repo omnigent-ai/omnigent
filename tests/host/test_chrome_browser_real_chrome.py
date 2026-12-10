@@ -11,10 +11,15 @@ folder, never an everyday Chrome profile::
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
+import json
 import os
+import re
+import struct
 import threading
-from collections.abc import AsyncIterator, Iterator
+import urllib.request
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -22,22 +27,54 @@ import pytest
 from PIL import Image
 
 from omnigent.host.chrome_browser_host import ChromeBrowserHost
-from omnigent.runner.chrome_browser import bridge_chrome_browser_to_websocket
+from omnigent.runner.chrome_browser import (
+    attach_to_tab,
+    bridge_chrome_browser_to_websocket,
+    connect_cdp,
+    resolve_browser_websocket_url,
+)
+from omnigent.runner.chrome_browser_agent import run_host_chrome_browser_action
 from omnigent.runner.chrome_browser_state import read_state
 from tests._helpers.chrome_browser import FakeChromeBrowserViewer, decode_viewer_frame
 from tests._helpers.polling import poll_until_async
 
 _BINARY_ENV = "OMNIGENT_TEST_CHROME_BINARY"
 _PAGE_TITLE = "Chrome browser smoke page"
+# A name field and a button that greets it in the title, for the agent's tools.
+_FORM_PAGE = (
+    "<html><head><title>Form</title></head><body>"
+    '<input aria-label="Name"><button onclick="document.title = '
+    "'Hello ' + document.querySelector('input').value\">Greet</button></body></html>"
+)
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get(_BINARY_ENV), reason=f"set {_BINARY_ENV} to a real Chrome binary"
 )
 
 
+# Controls whose guards the agent's tools must keep, as the desktop app's do.
+_CONTROLS_PAGE = (
+    "<html><head><title>Controls</title></head><body>"
+    "<form onsubmit=\"event.preventDefault(); document.title = 'Sent ' + "
+    "document.querySelector('#q').value\"><input id=q aria-label=Query></form>"
+    "<input id=day type=date aria-label=Day>"
+    "<select id=size aria-label=Size><option>Small</option><option>Large</option></select>"
+    "<label><input id=agree type=checkbox> Agree</label>"
+    "<input id=upload type=file aria-label=Upload>"
+    "<button id=feed onclick=\"new WebSocket('ws://192.0.2.1/feed')\">Feed</button>"
+    # A cross-site frame is a target of its own, which the agent must let load.
+    '<iframe src="http://localhost:{port}/form"></iframe>'
+    '<div style="height: 3000px">tall</div></body></html>'
+)
+
+
 class _PageHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         body = f"<html><head><title>{_PAGE_TITLE}</title></head><body>ok</body></html>"
+        if self.path == "/form":
+            body = _FORM_PAGE
+        elif self.path == "/controls":
+            body = _CONTROLS_PAGE.replace("{port}", str(self.server.server_address[1]))
         encoded = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -159,3 +196,157 @@ async def test_real_chrome_streams_frames_at_the_viewers_pixel_density(
     for viewer in (driver, watcher):
         viewer.disconnect()
     await asyncio.wait_for(asyncio.gather(driver_bridge, watcher_bridge), timeout=10)
+
+
+async def test_real_chrome_runs_the_agents_tools_in_the_tab_the_viewer_watches(
+    real_chrome: ChromeBrowserHost, page_url: str
+) -> None:
+    viewer, bridge = await _attach(real_chrome, "session-a")
+
+    async def act(tool_name: str, **args: object) -> dict[str, object]:
+        output = await run_host_chrome_browser_action(
+            tool_name,
+            args,
+            session_id="session-a",
+            cdp_url=real_chrome.cdp_url,
+            state_file=real_chrome.state_file,
+            mode="on",
+        )
+        result = json.loads(output)
+        assert result["ok"] is True, result
+        return result
+
+    # The user opens the page before the agent's first action: the agent hasn't
+    # seen where it came from, so it may read it only once it reloads it.
+    viewer.say(type="navigate", url=f"{page_url}form")
+    await poll_until_async(
+        lambda: any(state["title"] == "Form" for state in viewer.of_type("state")),
+        timeout_s=30,
+    )
+    unseen = json.loads(
+        await run_host_chrome_browser_action(
+            "browser_snapshot",
+            {},
+            session_id="session-a",
+            cdp_url=real_chrome.cdp_url,
+            state_file=real_chrome.state_file,
+            mode="on",
+        )
+    )
+    assert unseen["ok"] is False
+    assert "hasn't seen where this page was loaded from" in unseen["error"]
+    assert (await act("browser_reload"))["data"]["title"] == "Form"
+    navigated = await act("browser_navigate", url=f"{page_url}form")
+    assert navigated["data"]["title"] == "Form"
+    snapshot = (await act("browser_snapshot"))["data"]
+    assert isinstance(snapshot, dict)
+    tree = str(snapshot["tree"])
+    name_ref = int(re.search(r'textbox "Name" \[ref=(\d+)\]', tree).group(1))
+    greet_ref = int(re.search(r'button "Greet" \[ref=(\d+)\]', tree).group(1))
+    snapshot_id = snapshot["snapshot_id"]
+    await act("browser_type", ref=name_ref, snapshot_id=snapshot_id, text="Ada")
+    await act("browser_click", ref=greet_ref, snapshot_id=snapshot_id)
+
+    # The viewer shows the agent's work: it acted in the session's tab on screen.
+    await poll_until_async(
+        lambda: any(state["title"] == "Hello Ada" for state in viewer.of_type("state")),
+        timeout_s=30,
+    )
+    assert read_state(real_chrome.state_file).tabs["session-a"] == [
+        viewer.of_type("state")[-1]["tab_id"]
+    ]
+    shot = await act("browser_screenshot")
+    assert str(shot["data_url"]).startswith("data:image/png;base64,")
+
+    viewer.disconnect()
+    await asyncio.wait_for(bridge, timeout=10)
+
+
+async def test_real_chrome_keeps_the_desktop_apps_guards_on_the_agents_tools(
+    real_chrome: ChromeBrowserHost, page_url: str
+) -> None:
+    async def act(tool_name: str, **args: object) -> dict[str, object]:
+        output = await run_host_chrome_browser_action(
+            tool_name,
+            args,
+            session_id="session-a",
+            cdp_url=real_chrome.cdp_url,
+            state_file=real_chrome.state_file,
+            mode="on",
+        )
+        return json.loads(output)
+
+    assert (await act("browser_navigate", url=f"{page_url}form"))["ok"] is True
+    controls = await act("browser_navigate", url=f"{page_url}controls")
+    assert controls["ok"] is True
+    # The load waits for the cross-site frame: it would still be loading had it stayed paused.
+    assert "loading" not in controls["data"]
+
+    assert (await act("browser_type", selector="#q", text="news"))["ok"] is True
+    assert (await act("browser_press_key", key="Enter"))["ok"] is True
+    page = await act("browser_snapshot")
+    assert page["data"]["title"] == "Sent news", page
+
+    refused = await act("browser_type", selector="#day", text="12/25/2026")
+    assert refused["ok"] is False
+    assert "takes a value like YYYY-MM-DD" in refused["error"]
+    assert (await act("browser_type", selector="#day", text="2026-12-25"))["ok"] is True
+    picker = await act("browser_click", selector="#day")
+    assert "picker — use browser_type" in picker["error"]
+
+    assert "native <select>" in (await act("browser_click", selector="#size"))["error"]
+    selected = await act("browser_select_option", selector="#size", values=["Large"])
+    assert selected == {"ok": True, "data": {"selected": ["Large"]}}
+    assert await act("browser_check", selector="#agree") == {"ok": True, "data": {"checked": True}}
+
+    upload = await act("browser_click", selector="#upload")
+    assert upload == {
+        "ok": False,
+        "error": "the click opened a file picker, which was cancelled: uploading files "
+        "isn't supported",
+    }
+    assert (await act("browser_hover", selector="#q"))["ok"] is True
+    scrolled = await act("browser_scroll", direction="down")
+    assert scrolled["ok"] is True
+    assert scrolled["data"]["scroll_y"] > 0
+
+    await _assert_screenshots_are_css_sized(real_chrome, act)
+    back = await act("browser_go_back")
+    assert back["ok"] is True, back
+    assert back["data"]["title"] == "Form"
+
+    # A WebSocket to a private address during an action cancels the page.
+    assert str((await act("browser_go_forward"))["data"]["url"]).endswith("/controls")
+    cancelled = await act("browser_click", selector="#feed")
+    assert cancelled["ok"] is False
+    assert "opened a WebSocket the agent may not" in cancelled["error"]
+    await poll_until_async(lambda: _tab_url(real_chrome) == "about:blank", timeout_s=10)
+
+
+async def _assert_screenshots_are_css_sized(
+    chrome_host: ChromeBrowserHost, act: Callable[..., Awaitable[dict[str, object]]]
+) -> None:
+    """A Chrome started at 2x still gives the agent a CSS-pixel-sized screenshot."""
+    cdp = await connect_cdp(await resolve_browser_websocket_url(chrome_host.cdp_url))
+    try:
+        tab_id = read_state(chrome_host.state_file).tabs["session-a"][0]
+        session_id = await attach_to_tab(cdp, tab_id)
+        # As a viewer does: keep the scale Chrome was started with (2x on the host).
+        metrics = {"width": 640, "height": 480, "deviceScaleFactor": 0, "mobile": False}
+        await cdp.command("Emulation.setDeviceMetricsOverride", metrics, session_id=session_id)
+        shot = await act("browser_screenshot")
+    finally:
+        await cdp.close()
+    png = base64.b64decode(str(shot["data_url"]).split(",", 1)[1])
+    width, height = struct.unpack(">II", png[16:24])
+    # The page's CSS size (less the scrollbar), not twice it.
+    assert height == 480
+    assert 600 <= width <= 640
+
+
+def _tab_url(chrome_host: ChromeBrowserHost) -> str:
+    """The URL of session-a's first tab, from Chrome's target list."""
+    with urllib.request.urlopen(f"{chrome_host.cdp_url}/json/list") as response:
+        targets = json.load(response)
+    tab_id = read_state(chrome_host.state_file).tabs["session-a"][0]
+    return next(str(t.get("url")) for t in targets if t.get("id") == tab_id)

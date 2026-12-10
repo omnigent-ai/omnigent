@@ -2209,6 +2209,11 @@ def create_app(
             await teardown_all_codex_native_app_servers()
         with contextlib.suppress(Exception):
             await teardown_all_opencode_native_servers()
+        # The agent's host-Chrome tab watches hold DevTools connections.
+        from omnigent.runner.chrome_browser_agent_watch import close_tab_watches
+
+        with contextlib.suppress(Exception):
+            await close_tab_watches()
         await pm.shutdown()
         await _terminal_registry.shutdown()
         if mcp_manager is not None:

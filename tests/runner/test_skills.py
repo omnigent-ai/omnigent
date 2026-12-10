@@ -12,7 +12,7 @@ import pytest
 
 from omnigent.runner import create_runner_app
 from omnigent.runner.app import ResolvedSpec
-from omnigent.runner.journal_tools import invalidate_server_workflow_flag
+from omnigent.runner.journal_tools import invalidate_server_features
 from omnigent.spec.types import AgentSpec, ExecutorSpec, SkillSpec, ToolGroupsConfig
 
 
@@ -169,7 +169,7 @@ async def test_workflow_slash_resolution_follows_the_server_flag(
     async for client in _client(app):
         for enabled in (False, True, False):
             server.workflows_enabled = enabled
-            invalidate_server_workflow_flag(server)
+            invalidate_server_features(server)
             for name in ("workflow", "save-workflow"):
                 response = await client.post(
                     "/v1/sessions/conv_workflow/skills/resolve", json={"name": name}

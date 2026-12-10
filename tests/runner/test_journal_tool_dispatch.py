@@ -21,7 +21,9 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
-    invalidate_server_workflow_flag,
+    invalidate_server_features,
+    record_server_features,
+    server_features_all_on,
     server_workflows_enabled,
 )
 from omnigent.runner.tool_dispatch import (
@@ -120,6 +122,52 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
     assert "sys_session_list" in names
 
 
+async def test_answers_keep_until_reconnect_or_a_stamp_and_failed_reads_are_spaced() -> None:
+    features = {"a": True, "b": True}
+    failing = False
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if failing:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"features": dict(features)})
+
+    async def both_on(retry_failed_after_s: float) -> bool:
+        return await server_features_all_on(
+            client,
+            ("a", "b"),
+            keep_last_on_failure=False,
+            retry_failed_after_s=retry_failed_after_s,
+        )
+
+    async with _client(respond) as client:
+        assert await both_on(0) is True
+        # Kept, on or off, until the runner reconnects or the server stamps a change.
+        features["b"] = False
+        assert await both_on(0) is True
+        assert len(requests) == 1
+        record_server_features(client, {"b": False})
+        assert await both_on(0) is False
+        features["b"] = True
+        record_server_features(client, {"b": True})
+        assert await both_on(0) is True
+        assert len(requests) == 1
+        # A read after a reconnect that fails answers off, and isn't retried within the spacing...
+        failing = True
+        invalidate_server_features(client)
+        assert await both_on(3600) is False
+        assert await both_on(3600) is False
+        assert len(requests) == 2
+        # ...but is once past it.
+        failing = False
+        assert await both_on(0) is True
+        assert len(requests) == 3
+        # Workflows, read without a spacing, keep their answer as before.
+        assert await server_workflows_enabled(client) is False
+        assert len(requests) == 3
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "invalid_json", "offline", "read_timeout"])
 async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failure: str) -> None:
     unavailable, enabled = True, True
@@ -140,7 +188,7 @@ async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failu
 
     async with _client(respond) as client:
         client.timeout = httpx.Timeout(5.0, read=None)
-        invalidate_server_workflow_flag(client)
+        invalidate_server_features(client)
         assert not requests
         assert await server_workflows_enabled(client) is False
         unavailable = False
@@ -149,7 +197,7 @@ async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failu
         unavailable = True
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 2
-        invalidate_server_workflow_flag(client)
+        invalidate_server_features(client)
         assert len(requests) == 2
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 3
@@ -158,7 +206,7 @@ async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failu
         assert await server_workflows_enabled(client) is False
         assert len(requests) == 4
         enabled = True
-        invalidate_server_workflow_flag(client)
+        invalidate_server_features(client)
         assert len(requests) == 4
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 5

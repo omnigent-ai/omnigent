@@ -81,6 +81,44 @@ async def test_switch_header_labels_the_session_and_flags_each_turn(
     assert all(turn["browser_trusted_input"] is trusted for turn in turns)
 
 
+async def test_each_turn_carries_the_servers_live_host_chrome_answer(
+    app: Any, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner hears host Chrome turned on or off from the turns, without asking."""
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    both = frozenset({Feature.CHROME_BROWSER, Feature.CHROME_BROWSER_AGENT_TOOLS})
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://runner"
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(client, name="host-chrome-agent")
+        created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        for enabled in (frozenset(), both, frozenset({Feature.CHROME_BROWSER})):
+            # A live provider changing its answer between turns.
+            app.state.feature_flags = FeatureFlags(enabled_features=enabled)
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                },
+            )
+            assert resp.status_code == 202, resp.text
+
+    turns = [body for body in forwarded if body.get("type") == "message"]
+    assert [turn["chrome_browser_agent_tools"] for turn in turns] == [False, True, False]
+
+
 @pytest.mark.parametrize("side_chat", [False, True], ids=["clone", "side-chat"])
 @pytest.mark.parametrize(
     ("source", "forking", "label"),
