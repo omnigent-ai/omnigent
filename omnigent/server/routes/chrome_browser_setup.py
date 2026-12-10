@@ -50,6 +50,7 @@ from omnigent.runner.chrome_browser_profile import (
     profile_setup_error,
 )
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
+from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
@@ -490,6 +491,10 @@ def create_chrome_browser_setup_router(
     async def request_host_chrome(
         request: Request, host_id: str, *, save: bool = False, enabled: bool = False
     ) -> JSONResponse:
+        # Read per request: a live flag provider can turn the feature off after startup,
+        # and the Chrome browser tab asks this route on its own.
+        if not request.app.state.feature_flags.enabled(Feature.CHROME_BROWSER):
+            raise OmnigentError("The Chrome browser is turned off", code=ErrorCode.NOT_FOUND)
         conn = await owned_host_by_id(
             request,
             host_id,

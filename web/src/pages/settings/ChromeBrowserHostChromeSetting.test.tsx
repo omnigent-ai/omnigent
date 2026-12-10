@@ -278,7 +278,7 @@ describe("Run a Chrome browser on this host", () => {
   });
 
   it("picks the host a Chrome browser tab's link names, a sandbox host too", async () => {
-    renderGroup(
+    const { table } = renderGroup(
       [
         hostsRoute([
           host("h1", "laptop"),
@@ -297,5 +297,22 @@ describe("Run a Chrome browser on this host", () => {
     expect(toggle).toBeEnabled();
     expect(screen.getByRole("combobox", { name: "Machine" })).toHaveTextContent("sandbox-box");
     expect(screen.queryByText(/This host went offline/)).not.toBeInTheDocument();
+
+    // Changes go to the picked host, and follow a new pick under Machine.
+    const user = userEvent.setup();
+    table.set(hostChromeRoute("h3", {}, { method: "PUT" }));
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+    await user.click(screen.getByRole("combobox", { name: "Machine" }));
+    await user.click(await screen.findByRole("option", { name: "laptop" }));
+    const laptopToggle = await screen.findByRole("switch", SWITCH);
+    await waitFor(() => expect(laptopToggle).toBeEnabled());
+    table.set(hostChromeRoute("h1", { enabled: true, saved: true }, { method: "PUT" }));
+    await user.click(laptopToggle);
+    expect(laptopToggle).toBeChecked();
+    expect(table.answered().filter((request) => request.startsWith("PUT "))).toEqual([
+      "PUT /v1/hosts/h3/chrome_browser/host_chrome",
+      "PUT /v1/hosts/h1/chrome_browser/host_chrome",
+    ]);
   });
 });

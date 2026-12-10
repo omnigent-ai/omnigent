@@ -8,6 +8,7 @@ import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
+import type * as SetupApiModule from "./chromeBrowserSetupApi";
 import {
   cancelChromeBrowserSetup,
   chromeBrowserMenuOptions,
@@ -18,7 +19,10 @@ import {
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
 
-vi.mock("./chromeBrowserSetupApi", () => ({
+vi.mock("./chromeBrowserSetupApi", async (importOriginal) => ({
+  // The hint's host_chrome client words its errors with these.
+  errorText: (await importOriginal<typeof SetupApiModule>()).errorText,
+  UNREACHABLE: (await importOriginal<typeof SetupApiModule>()).UNREACHABLE,
   startChromeBrowserSetup: vi.fn(),
   getChromeBrowserSetup: vi.fn(),
   cancelChromeBrowserSetup: vi.fn(),
@@ -445,6 +449,52 @@ describe("ChromeBrowserPane", () => {
     // Retry dials the runner again, which sees the host's Chrome once it runs.
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(FakeWebSocket.instances).toHaveLength(3);
+  });
+
+  it.each([
+    [
+      "someone else's host",
+      { url: HINT_HOST_CHROME_URL, status: 403, body: { detail: "Forbidden" } },
+    ],
+    [
+      "a host too old for the switch",
+      {
+        url: HINT_HOST_CHROME_URL,
+        status: 409,
+        body: { status: "not_supported", error: "Update it." },
+      },
+    ],
+    [
+      "a server without the route",
+      { url: HINT_HOST_CHROME_URL, status: 404, body: { detail: "Not Found" } },
+    ],
+    [
+      "a host using the user's own Chrome",
+      {
+        url: HINT_HOST_CHROME_URL,
+        body: { status: "ok", enabled: false, saved: false, external: true },
+      },
+    ],
+  ])("offers no Settings hint for %s", async (_case, route) => {
+    setSessionHost("conv_hint", "host_hint");
+    network.set(route);
+    render(
+      <MemoryRouter>
+        <ChromeBrowserPane conversationId="conv_hint" />
+      </MemoryRouter>,
+    );
+
+    act(() => socket().drop(4404));
+
+    await waitFor(() => expect(network.answered()).toContain(`GET ${HINT_HOST_CHROME_URL}`));
+    // The answer has reached the hint once the client's read of it settles.
+    await act(async () => {});
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No Chrome browser is set up on this session's host.",
+    );
+    expect(screen.queryByRole("link", { name: "Open Settings" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Run a Chrome browser on this host/)).not.toBeInTheDocument();
   });
 
   it("tells a viewer who isn't the owner that the browser is owner-only", async () => {

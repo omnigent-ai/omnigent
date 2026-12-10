@@ -39,6 +39,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import _host_launch
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -78,6 +79,7 @@ def _app(
     permissions = SqlAlchemyPermissionStore(db_uri)
     hosts = HostStore(db_uri)
     app = FastAPI()
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.CHROME_BROWSER}))
     app.include_router(
         create_host_tunnel_router(registry, hosts, auth_provider=_HostOwnerAuth(host_owner)),
         prefix="/v1",
@@ -584,6 +586,17 @@ async def test_the_hosts_owner_turns_its_chrome_on_and_off(db_uri: str) -> None:
             answer = await change
             assert (answer.status_code, answer.json()["status"]) == (http_status, status)
             assert answer.json()["error"] == "Chrome didn't change."
+
+        # Turned off live on this same app: no host lookup, no frame to the host.
+        app.state.feature_flags = FeatureFlags()
+        for gated in (
+            await client.get(_HOST_CHROME_PATH, headers=_OWNER),
+            await client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=_OWNER),
+        ):
+            assert gated.status_code == 404
+        assert not conn.pending_chrome_browser_configs
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_next_frame(host, HostChromeBrowserConfigFrame), timeout=0.5)
 
     old_app, old_registry, _ = _app(db_uri)
     old_host = await _connect_host(old_app, old_registry, capabilities=_CONFIG_HOST)

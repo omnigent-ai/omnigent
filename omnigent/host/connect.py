@@ -4181,9 +4181,10 @@ class HostProcess:
                 error=error,
             )
 
+        # A read doesn't wait for a switch in progress, which may take a while to start Chrome.
+        if not frame.save:
+            return await asyncio.to_thread(result, "ok")
         async with self._chrome_browser_switch_lock:
-            if not frame.save:
-                return await asyncio.to_thread(result, "ok")
             if frame.enabled and self._chrome_browser is None:
                 error = await self._turn_chrome_browser_on()
                 if error is not None:

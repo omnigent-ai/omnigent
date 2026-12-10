@@ -1681,6 +1681,13 @@ async def test_settings_turns_host_owned_chrome_on_and_off_without_a_restart(
     try:
         assert await _switch(host, "r1") == ("ok", False, False)
         assert await launched_cdp_url() is None
+        # A read answers while a switch holds the lock, e.g. one slowly starting Chrome.
+        async with host._chrome_browser_switch_lock:
+            assert await asyncio.wait_for(_switch(host, "r1b"), timeout=budget(2)) == (
+                "ok",
+                False,
+                False,
+            )
 
         assert await _switch(host, "r2", save=True, enabled=True) == ("ok", True, True)
         chrome = host._chrome_browser
@@ -1788,17 +1795,14 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         assert chrome is not None and await chrome.wait_until_launched(timeout=budget(15))
 
         # Only the off marker can't be written: running sessions wouldn't learn Chrome is
-        # off, so Chrome stays on, attached as before, and the owner is told.
-        def off_marker_fails(state_file: Path, turned_off: bool) -> None:
-            if turned_off:
-                raise OSError("No space left on device")
-
-        with patch(
-            "omnigent.runner.chrome_browser_state.record_host_chrome_turned_off", off_marker_fails
-        ):
-            kept_on = await host._handle_chrome_browser_config(
-                HostChromeBrowserConfigFrame(request_id="r1d", save=True, enabled=False)
-            )
+        # off, so Chrome stays on, attached as before, and the owner is told. A marker path
+        # that leads nowhere fails the write itself, as root too.
+        marker = chrome.state_file.parent / "turned-off"
+        marker.symlink_to(tmp_path / "missing-dir" / "turned-off")
+        kept_on = await host._handle_chrome_browser_config(
+            HostChromeBrowserConfigFrame(request_id="r1d", save=True, enabled=False)
+        )
+        marker.unlink()
         assert (kept_on.status, kept_on.enabled, kept_on.saved) == ("failed", True, True)
         assert kept_on.error is not None and "left Chrome on" in kept_on.error
         assert host._chrome_browser is chrome and chrome.pid is not None
