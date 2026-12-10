@@ -3568,7 +3568,8 @@ describe("useBulkDeleteConversations", () => {
       const step = init?.method === "DELETE" ? "delete" : "stop";
       events.push(`${step}:${id}`);
       if (step === "stop" && firstEight.has(id)) throw new TypeError("Failed to fetch");
-      if (step === "delete" && (firstEight.has(id) || id === "conv_15")) {
+      // conv_7's stop is rejected but its delete succeeds; best-effort stop must not fail it.
+      if (step === "delete" && ((firstEight.has(id) && id !== "conv_7") || id === "conv_15")) {
         return mockResponse({}, { ok: false, status: 500 });
       }
       return mockResponse(step === "stop" ? { queued: false } : { deleted: true });
@@ -3585,8 +3586,11 @@ describe("useBulkDeleteConversations", () => {
       expect(events.indexOf(`delete:${id}`)).toBeGreaterThan(events.indexOf(`stop:${id}`));
     }
     const error = rendered.result.current.error as BulkConversationMutationError;
-    expect(error.failed).toEqual([...ids.slice(0, 8), "conv_15"]);
-    expect(error.succeeded).toEqual(ids.filter((id) => !firstEight.has(id) && id !== "conv_15"));
+    expect(error.failed).toEqual([...ids.slice(0, 7), "conv_15"]);
+    expect(error.succeeded).toEqual(
+      ids.filter((id) => (!firstEight.has(id) || id === "conv_7") && id !== "conv_15"),
+    );
+    expect(error.succeeded).toContain("conv_7");
   });
 
   it("works on at most 8 sessions at once, each stopped before it is deleted", async () => {
@@ -3717,11 +3721,14 @@ describe("useBulkStopSessions", () => {
 
     const { rendered } = renderBulkStopHook();
     rendered.result.current.mutate(ids);
-    await waitFor(() =>
-      expect(rendered.result.current.isSuccess || rendered.result.current.isError).toBe(true),
-    );
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
 
+    expect(fetchMock).toHaveBeenCalledTimes(ids.length);
     expect([...stopped].sort()).toEqual([...ids].sort());
+    const error = rendered.result.current.error as BulkConversationMutationError;
+    expect(error.failed).toEqual(ids.filter((id) => failing.has(id)));
+    expect(error.succeeded).toEqual(ids.filter((id) => !failing.has(id)));
+    expect(error.total).toBe(ids.length);
   });
 
   it("keeps at most 8 stops in flight", async () => {
