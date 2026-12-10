@@ -5,6 +5,7 @@ import { retryRateLimitedConversationLoads } from "@/store/chatStore";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import {
   isPageRateLimited,
+  RATE_LIMIT_BASE_MS,
   rateLimitRefusalCount,
   rateLimitRemainingMs,
   rateLimitWaitMs,
@@ -19,7 +20,8 @@ export const RATE_LIMIT_MESSAGE = "Too many requests right now.";
  * It stops when one is refused with 429 again: one request that got through doesn't
  * mean the limit has lifted, and this way it costs one more at most. Any other failure
  * is that read's own and doesn't hold back the rest. Reads still retrying keep their
- * own paced schedule. Resolves true when it stopped on a new 429.
+ * own paced schedule. Resolves true when a read or a conversation load was refused
+ * with 429 again.
  */
 async function refreshWhatFailed(queryClient: QueryClient): Promise<boolean> {
   const cache = queryClient.getQueryCache();
@@ -47,8 +49,7 @@ async function refreshWhatFailed(queryClient: QueryClient): Promise<boolean> {
       if (rateLimitRefusalCount() > refusalsBefore) return true;
     }
   }
-  retryRateLimitedConversationLoads();
-  return false;
+  return retryRateLimitedConversationLoads();
 }
 
 /** Say the server is rate limiting the page, then refresh what failed once a request gets through. */
@@ -68,7 +69,7 @@ export function RateLimitBanner() {
       void refreshWhatFailed(queryClient).then((refusedAgain) => {
         if (!refusedAgain || disposed || isPageRateLimited()) return;
         clearTimeout(againTimer);
-        againTimer = setTimeout(refresh, rateLimitWaitMs());
+        againTimer = setTimeout(refresh, Math.max(rateLimitWaitMs(), RATE_LIMIT_BASE_MS));
       });
     };
     const unsubscribe = subscribePageRateLimit((limited) => {

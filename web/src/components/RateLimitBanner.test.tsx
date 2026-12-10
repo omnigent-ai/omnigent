@@ -235,6 +235,36 @@ it("skips a queued read that recovered while an earlier one was read again", asy
   expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
 });
 
+it("tries again at the page's wait when a conversation load is refused again", async () => {
+  vi.mocked(retryRateLimitedConversationLoads).mockResolvedValueOnce(true).mockResolvedValue(false);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <RateLimitBanner />
+    </QueryClientProvider>,
+  );
+  refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
+  await act(async () => {
+    noteAnswered();
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
+
+  // Not before the page's wait is out.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(4_000);
+  });
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(RATE_LIMIT_MAX_MS * 2);
+  });
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(2);
+  // That one got through, so nothing more.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(RATE_LIMIT_MAX_MS * 2);
+  });
+  expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(2);
+});
+
 function AlwaysFailingRead({ name, error }: { name: string; error: Error }) {
   useQuery({
     queryKey: [name],
