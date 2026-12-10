@@ -1770,7 +1770,9 @@ class AcpExecutor(Executor):
         current = model_option.get("currentValue")
         if not isinstance(current, str) or not current:
             return None
-        self._active_model = current
+        # An agent that also lists a model catalog names its live model there.
+        if not self._session_model_ids:
+            self._active_model = current
         return current
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:

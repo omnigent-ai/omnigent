@@ -225,6 +225,16 @@ async def test_reset_returns_to_the_agents_starting_model_without_a_configured_o
     assert [row["id"] for row in ex._model_options() if row["isDefault"]] == ["a"]
 
 
+def test_an_agent_with_a_model_catalog_reports_its_catalog_id() -> None:
+    """A ``model`` config option echo must not replace the catalog id the agent runs."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_session_models(
+        {"currentModelId": "pro-low", "availableModels": [{"modelId": "pro-low"}]}
+    )
+    ex._note_config_options([{"id": "model", "currentValue": "pro", "options": []}])
+    assert ex._active_model == "pro-low"
+
+
 def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
     """An agent with only a ``model`` config option still fills the picker."""
     ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
