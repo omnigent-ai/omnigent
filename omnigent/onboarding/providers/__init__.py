@@ -568,10 +568,6 @@ def get_all_providers() -> list[str]:
 
 
 # Per provider: the catalog dicts its model list was last built from, and that list.
-# ``get_models`` reuses the list only while ``_fetch_provider_catalog`` still returns
-# those same dict objects. Every refresh, disk re-read, download or cache eviction hands
-# out a new dict, so a reused list is always built from the catalogs the caller just
-# fetched. Bounded by the static provider list.
 _built_models: dict[str, tuple[tuple[dict[str, Any], ...], tuple[ModelInfo, ...]]] = {}
 
 
@@ -583,6 +579,11 @@ def get_models(provider: str) -> list[ModelInfo]:
     variant files are included. Each call returns a new list, but the
     :class:`ModelInfo` objects in it are shared between calls built from the
     same catalog, so callers must treat them as read-only.
+
+    The catalogs are fetched on every call, and the list built from them is
+    reused only while every fetched catalog is the same dict object it was built
+    from. Every refresh, disk re-read, download or cache eviction hands out a new
+    dict, so a reused list is always built from the catalogs this call fetched.
 
     :param provider: Provider name, e.g. ``"anthropic"``.
     :returns: List of :class:`ModelInfo` for all models under that provider.

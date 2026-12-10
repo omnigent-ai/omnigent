@@ -3,8 +3,8 @@
 Catalog lookups run on server worker threads alongside each other and alongside
 catalog refreshes, so these tests pin what callers can rely on: results equal a fresh
 build of the catalog the call itself fetched, a refresh or replacement is seen by the
-next lookup, concurrent lookups never mix two catalogs, and nothing a caller does to
-what it gets back reaches a later caller.
+next lookup, concurrent lookups never mix two catalogs, changing a returned list
+doesn't reach a later caller, and no production reader changes the shared entries.
 """
 
 from __future__ import annotations
@@ -277,6 +277,8 @@ def test_concurrent_lookups_during_refreshes_return_the_catalog_each_call_fetche
     current[0] = copy.deepcopy(generations["a"])
     stop = threading.Event()
     mismatches: list[str] = []
+    errors: list[BaseException] = []
+    completed: list[int] = []
     seen: set[str] = set()
 
     def refresh() -> None:
@@ -286,14 +288,19 @@ def test_concurrent_lookups_during_refreshes_return_the_catalog_each_call_fetche
             current[0] = copy.deepcopy(generations["ab"[flip % 2]])
 
     def look_up() -> None:
-        for _ in range(300):
-            models = get_models("openrouter")
-            generation = fetched.generation
-            seen.add(generation)
-            if [model.name for model in models] != [row["name"] for row in expected[generation]]:
-                mismatches.append(f"{generation}: {[model.name for model in models][:3]}")
-            elif _fields(models) != expected[generation]:
-                mismatches.append(f"{generation}: fields differ")
+        try:
+            for _ in range(300):
+                models = get_models("openrouter")
+                generation = fetched.generation
+                seen.add(generation)
+                names = [model.name for model in models]
+                if names != [row["name"] for row in expected[generation]]:
+                    mismatches.append(f"{generation}: {names[:3]}")
+                elif _fields(models) != expected[generation]:
+                    mismatches.append(f"{generation}: fields differ")
+                completed.append(1)
+        except BaseException as exc:
+            errors.append(exc)
 
     interval = sys.getswitchinterval()
     sys.setswitchinterval(1e-6)
@@ -309,7 +316,9 @@ def test_concurrent_lookups_during_refreshes_return_the_catalog_each_call_fetche
         stop.set()
         refresher.join()
         sys.setswitchinterval(interval)
+    assert errors == []
     assert mismatches == []
+    assert len(completed) == 8 * 300
     assert seen == {"a", "b"}
 
 

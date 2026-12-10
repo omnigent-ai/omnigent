@@ -30,10 +30,11 @@ event-loop thread), latency, throughput and loadavg are printed alongside.
 
 Correctness always runs: every request returns 200 with the same body every time; the
 listed model's session reports the catalog's context window and the unlisted one the
-128K default; and the server neither rewrote its catalog cache nor downloaded another
-provider's catalog. The budget is a constant, identical on every branch, and runs only
-with ``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's
-threads; without it the test starts one server and sends fewer batches:
+128K default; and the server neither rewrote the seeded catalog nor cached another
+provider's catalog to disk, as any successful download would. The budget is a
+constant, identical on every branch, and runs only with ``OMNIGENT_CPU_BUDGETS=1``
+where ``perf_event_open`` may count the server's threads; without it the test starts
+one server and sends fewer batches:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest \
         tests/e2e/test_uncataloged_model_session_read_server_cpu_e2e.py -q -s
@@ -85,10 +86,8 @@ DEFAULT_CONTEXT_WINDOW = 128_000
 # The published OpenRouter catalog's size when this test was written.
 CATALOG_MODELS = 513
 
-# Median unlisted-model session read / bare /health instruction ratio over the batches
-# of every server start, calibrated across independent server starts. It sits between a
-# server that rebuilds the catalog's model list on every lookup (about 24.6) and one
-# that reuses it while the catalog is unchanged (about 19.1).
+# Median unlisted-model read / bare /health instruction ratio over every start's batches,
+# between rebuilding the catalog's model list per lookup (~24.6) and reusing it (~19.1).
 INSTRUCTION_RATIO_BUDGET = 21.69
 
 
@@ -384,8 +383,8 @@ def test_session_reads_return_the_catalog_window_every_time(measured: Measured) 
         assert listed["context_window"] == LISTED_CONTEXT_WINDOW
 
 
-def test_server_read_the_seeded_catalog_without_downloading(measured: Measured) -> None:
-    """The server used the seeded catalog as is and fetched no other provider's catalog."""
+def test_server_kept_the_seeded_catalog_and_stored_no_other(measured: Measured) -> None:
+    """The seeded catalog is unchanged and no other provider's catalog was cached to disk."""
     for start in range(1, SERVER_STARTS + 1):
         assert measured.catalog_files[start] == ["openrouter.json"], start
         assert measured.catalog_unchanged[start], start
