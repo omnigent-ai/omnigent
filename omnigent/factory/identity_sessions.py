@@ -21,6 +21,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from typing import Annotated, Any
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
@@ -48,9 +49,12 @@ from omnigent.planes.api import (
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
+from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    runner_seen_is_fresh,
 )
 from omnigent.telemetry.surface import resolve_session_surface
 from omnigent.tools.browser_agent_tools import (
@@ -63,6 +67,18 @@ _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
 _ROLE_START_WAIT = 40.0
+_identity_lifecycle_locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
+    WeakValueDictionary()
+)
+
+
+def _identity_lifecycle_lock(project_id: str, identity_id: str) -> asyncio.Lock:
+    key = (current_workspace_id(), project_id, identity_id)
+    lock = _identity_lifecycle_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _identity_lifecycle_locks[key] = lock
+    return lock
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -243,18 +259,171 @@ async def start_identity_session(
                 target_account_scope(starter_authority.user_id, starter_authority.generation)
             )
         stack.enter_context(scope)
-        return await _start_identity_session(
-            request,
-            factory,
-            replace(caller, user_id=caller.project.user_id)
-            if manager_start or router_start
-            else caller,
-            identity_id,
-            started_by=caller.user_id if manager_start or router_start else None,
-            starter_authority=starter_authority,
-            router_start=router_start,
-            router_check=(lambda: is_live_router(refresh_project=True)) if router_start else None,
+        lifecycle = (
+            _identity_lifecycle_lock(caller.project.id, identity_key(identity_id) or identity_id)
+            if getattr(request.app.state, "role_session_replace", None) is not None
+            else nullcontext()
         )
+        async with lifecycle:
+            return await _start_identity_session(
+                request,
+                factory,
+                replace(caller, user_id=caller.project.user_id)
+                if manager_start or router_start
+                else caller,
+                identity_id,
+                started_by=caller.user_id if manager_start or router_start else None,
+                starter_authority=starter_authority,
+                router_start=router_start,
+                router_check=(lambda: is_live_router(refresh_project=True))
+                if router_start
+                else None,
+            )
+
+
+async def replace_identity_session(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    expected_session_id: str,
+) -> dict[str, Any]:
+    """Replace a stuck teammate with a same-workspace continuation fork."""
+    replace_session = getattr(request.app.state, "role_session_replace", None)
+    if replace_session is None:
+        raise OmnigentError(
+            "Restart isn't available when the project and session planes run separately",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    source_session_id = caller.source_session_id
+    if source_session_id is None:
+        raise OmnigentError(
+            "Only the project's current Lead can restart a teammate",
+            code=ErrorCode.FORBIDDEN,
+        )
+    await asyncio.to_thread(
+        factory.require_coordination, source_session_id, "Restarting identity sessions"
+    )
+
+    def current_target() -> tuple[Any, ProjectIdentity, Conversation]:
+        project = factory.project(caller.project.id, refresh_gate=False)
+        if project is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        lead_id = router_identity(factory, project)
+        lead = (
+            factory.identities.get_identity(project.id, lead_id) if lead_id is not None else None
+        )
+        source = (
+            factory.live_identity_session(project, lead, read_only=True)
+            if lead is not None
+            else None
+        )
+        target = factory.identities.get_identity(project.id, identity_id)
+        if lead is None or source is None or source.id != source_session_id or target is None:
+            raise OmnigentError(
+                "Only the project's current Lead can restart a teammate",
+                code=ErrorCode.FORBIDDEN,
+            )
+        if target.id == lead.id:
+            raise OmnigentError("The Lead cannot restart itself", code=ErrorCode.FORBIDDEN)
+        factory.check_identity_start(
+            project, target, source_session_id=source_session_id, from_agent=True
+        )
+        live_session = factory.live_identity_session(project, target, read_only=True)
+        if live_session is None:
+            raise OmnigentError(
+                "This teammate has no live session to restart", code=ErrorCode.CONFLICT
+            )
+        sessions = factory.conversation_store
+        session = sessions.get_conversation(live_session.id) if sessions is not None else None
+        if (
+            session is None
+            or session.id != live_session.id
+            or session.archived
+            or is_session_closed(session.labels, session.title)
+            or session.project_id != project.id
+            or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != target.id
+            or PROJECT_IDENTITY_PENDING_LABEL_KEY in session.labels
+        ):
+            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+        if session.id != expected_session_id:
+            raise OmnigentError(
+                "The teammate session changed; use its current session ID",
+                code=ErrorCode.CONFLICT,
+            )
+        if runner_seen_is_fresh(session.runner_last_seen) and (
+            pending_elicitations.count_for(session.id) > 0
+            or (session.pending_elicitation_count or 0) > 0
+        ):
+            raise OmnigentError(
+                "The teammate is waiting for a person's response",
+                code=ErrorCode.CONFLICT,
+            )
+        if session.host_id is None or session.workspace is None:
+            raise OmnigentError(
+                "The teammate has no workspace to preserve", code=ErrorCode.CONFLICT
+            )
+        return project, target, session
+
+    project, target, session = await asyncio.to_thread(current_target)
+    authority = RoleSessionAuthority.capture()
+    scope = await asyncio.to_thread(request.app.state.factory_owner_scope, project.user_id)
+    with ExitStack() as stack:
+        if authority is not None:
+            stack.enter_context(target_account_scope(authority.user_id, authority.generation))
+        stack.enter_context(scope)
+        current_project, current_target_identity, current_session = await asyncio.to_thread(
+            current_target
+        )
+        if (
+            current_project.id != project.id
+            or current_project.user_id != project.user_id
+            or current_target_identity.id != target.id
+            or current_session.id != session.id
+            or current_session.host_id != session.host_id
+            or current_session.workspace != session.workspace
+        ):
+            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+        sessions = factory.conversation_store
+        if sessions is None:
+            raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+        lifecycle = _identity_lifecycle_lock(current_project.id, current_target_identity.id)
+
+        async def claim() -> bool:
+            await lifecycle.acquire()
+            return True
+
+        async def revalidate() -> Conversation:
+            next_project, next_target, next_session = await asyncio.to_thread(current_target)
+            if (
+                next_project.id != current_project.id
+                or next_project.user_id != current_project.user_id
+                or next_target.id != current_target_identity.id
+                or next_session.host_id != current_session.host_id
+                or next_session.workspace != current_session.workspace
+            ):
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            return next_session
+
+        async def release() -> None:
+            lifecycle.release()
+
+        replacement_id, old_archived = await replace_session(
+            request,
+            current_session,
+            current_project.user_id,
+            claim,
+            revalidate,
+            release,
+        )
+    return {
+        "object": "project.identity.session",
+        "identity_id": api_identity_id(target.id),
+        "session_id": replacement_id,
+        "restarted": True,
+        "replaced_session_id": session.id,
+        "old_session_archived": old_archived,
+    }
 
 
 async def _start_identity_session(

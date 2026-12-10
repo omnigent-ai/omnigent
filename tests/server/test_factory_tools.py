@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
 import uuid
 from typing import Any
 from unittest.mock import AsyncMock
@@ -13,6 +15,7 @@ import pytest
 
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING
 from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
     ROUTER_SETTING,
     SqlAlchemyProjectIdentityStore,
@@ -34,6 +37,7 @@ from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_PENDING_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -755,6 +759,462 @@ async def test_the_identity_start_tool_works_like_its_route(
         else:
             assert "result" not in response.json(), response.text
     assert session_id != started["session_id"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "stop-unconfirmed",
+        "stop-unknown",
+        "starting",
+        "waiting-for-person",
+        "live-index-prompt",
+        "stale-prompt-state",
+        "stale-index-prompt",
+        "provider-retry",
+        "archive",
+        "cancelled",
+    ],
+    ids=[
+        "success",
+        "unconfirmed-stop",
+        "unknown-stop",
+        "starting-input",
+        "waiting-for-person",
+        "live-index-prompt",
+        "stale-prompt-state",
+        "stale-index-prompt",
+        "provider-retry",
+        "archive-failure",
+        "cancelled-waiting-for-claim",
+    ],
+)
+async def test_the_lead_restart_tool_stops_forks_and_archives_last(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+) -> None:
+    from omnigent.entities import NewConversationItem
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.factory.identity_sessions import _identity_lifecycle_lock
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions.common import _session_status_cache
+    from omnigent.server.routes._sessions.orchestration import _mark_dispatch_in_flight
+    from omnigent.server.routes.sessions import routes_events
+    from tests.server.integration._session_continuation import (
+        _RUNNER_ID,
+        bind_to_host,
+        install_live_runner,
+        message_texts,
+    )
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    lead = _agent_in(db_uri, project_id)
+    lead_session_id, _token = _session_of(lead)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    identities = app.state.factory.identities
+    conversations.set_labels(lead_session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert identities.set_active_session(
+        project_id, LEAD_IDENTITY_UUID, lead_session_id, expected=None
+    )
+    refused, output = await _call(
+        client,
+        _agent_in(db_uri, project_id),
+        "identity_session",
+        identity_id=identity_id,
+        restart=True,
+        session_id="0" * 32,
+    )
+    assert refused and "current Lead" in output, output
+    refused, output = await _call(
+        client,
+        lead,
+        "identity_session",
+        identity_id="orchestrator",
+        restart=True,
+        session_id="0" * 32,
+    )
+    assert refused and "cannot restart itself" in output, output
+
+    failed, started = await _call(client, lead, "identity_session", identity_id=identity_id)
+    assert not failed and started["created"] is True, started
+    source_id = started["session_id"]
+    bind_to_host(conversations, source_id, "/work/reviewer", "feature/review")
+    conversations.replace_runner_id(source_id, _RUNNER_ID)
+    monkeypatch.setitem(_session_status_cache, source_id, "running")
+    conversations.set_labels(source_id, {"restart-test": "kept"})
+    conversations.append(
+        source_id,
+        [
+            NewConversationItem.model_validate(
+                {**_message("Continue this review."), "response_id": "resp_review"}
+            )
+        ],
+    )
+    before = {
+        session.id
+        for session in conversations.list_conversations(limit=100, include_archived=True).data
+    }
+
+    async with install_live_runner(app, monkeypatch) as runner:
+        runner.posts.clear()
+        owns_host_runner = AsyncMock(return_value=True)
+        stop_host_runner = AsyncMock(return_value=True)
+        monkeypatch.setattr(routes_events, "_owns_host_runner", owns_host_runner)
+        monkeypatch.setattr(routes_events, "_stop_host_runner_intentionally", stop_host_runner)
+        monkeypatch.setattr(routes_events, "_raise_if_runner_on_another_replica", AsyncMock())
+        if failure == "stop-unconfirmed":
+            monkeypatch.setattr(
+                app.state,
+                "role_session_stop",
+                AsyncMock(
+                    side_effect=OmnigentError(
+                        "The teammate stop was not confirmed; no replacement was created",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+                ),
+            )
+        elif failure == "stop-unknown":
+            monkeypatch.setattr(
+                app.state,
+                "role_session_stop",
+                AsyncMock(
+                    side_effect=OmnigentError(
+                        "The teammate stop outcome is unknown; no replacement was created",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
+                ),
+            )
+        elif failure == "archive":
+            update = SqlAlchemyConversationStore.update_conversation
+
+            def fail_source_archive(self: Any, session_id: str, **changes: Any) -> Any:
+                if session_id == source_id and changes.get("archived") is True:
+                    raise RuntimeError("archive unavailable")
+                return update(self, session_id, **changes)
+
+            monkeypatch.setattr(
+                SqlAlchemyConversationStore, "update_conversation", fail_source_archive
+            )
+
+        if failure == "cancelled":
+            lifecycle = _identity_lifecycle_lock(project_id, identity_id)
+            await lifecycle.acquire()
+            restart_task = asyncio.create_task(
+                _call(
+                    client,
+                    lead,
+                    "identity_session",
+                    identity_id=identity_id,
+                    restart=True,
+                    session_id=source_id,
+                )
+            )
+            await asyncio.sleep(0.1)
+            assert not restart_task.done()
+            restart_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await restart_task
+            lifecycle.release()
+
+            def replacement_settled() -> bool:
+                current = identities.get_identity(project_id, identity_id)
+                old = conversations.get_conversation(source_id)
+                return bool(
+                    current is not None
+                    and current.active_session_id not in {None, source_id}
+                    and old is not None
+                    and old.archived
+                )
+
+            await poll_until_async(replacement_settled, timeout_s=10, interval_s=0.01)
+            failed, result = False, None
+        elif failure is None:
+            stop = app.state.role_session_stop
+            stop_entered = asyncio.Event()
+            continue_stop = asyncio.Event()
+
+            async def blocking_stop(request: Any, session_id: str) -> None:
+                stop_entered.set()
+                await continue_stop.wait()
+                await stop(request, session_id)
+
+            monkeypatch.setattr(app.state, "role_session_stop", blocking_stop)
+            restart_task = asyncio.create_task(
+                _call(
+                    client,
+                    lead,
+                    "identity_session",
+                    identity_id=identity_id,
+                    restart=True,
+                    session_id=source_id,
+                )
+            )
+            await asyncio.wait_for(stop_entered.wait(), timeout=5)
+            start_task = asyncio.create_task(
+                _call(client, lead, "identity_session", identity_id=identity_id)
+            )
+            await asyncio.sleep(0.1)
+            assert not start_task.done()
+            continue_stop.set()
+            failed, result = await restart_task
+            stale_start_failed, stale_start = await start_task
+            assert not stale_start_failed, stale_start
+            assert stale_start == {
+                "object": "project.identity.session",
+                "identity_id": identity_id,
+                "session_id": result["session_id"],
+                "created": False,
+            }
+        else:
+            if failure in {
+                "waiting-for-person",
+                "live-index-prompt",
+                "stale-prompt-state",
+                "stale-index-prompt",
+            }:
+                runner_is_fresh = failure in {"waiting-for-person", "live-index-prompt"}
+                conversations.touch_runner_liveness(
+                    [_RUNNER_ID], int(time.time()) if runner_is_fresh else 1
+                )
+            if failure in {"waiting-for-person", "stale-prompt-state"}:
+                conversations.set_pending_elicitation_count(source_id, 1)
+            indexed_prompt_id = None
+            if failure in {"live-index-prompt", "stale-index-prompt"}:
+                monkeypatch.setattr(pending_elicitations, "_notify_count_hook", lambda *_: None)
+                indexed_prompt_id = f"restart-{source_id}"
+                pending_elicitations.record_publish(
+                    source_id,
+                    {
+                        "type": "response.elicitation_request",
+                        "elicitation_id": indexed_prompt_id,
+                        "params": {},
+                    },
+                )
+            elif failure == "provider-retry":
+                conversations.set_blocked_on(source_id, "Retrying (attempt 2): provider busy")
+            try:
+                if failure == "starting":
+                    with _mark_dispatch_in_flight(source_id):
+                        failed, result = await _call(
+                            client,
+                            lead,
+                            "identity_session",
+                            identity_id=identity_id,
+                            restart=True,
+                            session_id=source_id,
+                        )
+                else:
+                    failed, result = await _call(
+                        client,
+                        lead,
+                        "identity_session",
+                        identity_id=identity_id,
+                        restart=True,
+                        session_id=source_id,
+                    )
+            finally:
+                if indexed_prompt_id is not None:
+                    pending_elicitations.resolve(source_id, indexed_prompt_id)
+
+    active = identities.get_identity(project_id, identity_id)
+    assert active is not None
+    source = conversations.get_conversation(source_id)
+    assert source is not None
+    if failure in {
+        "stop-unconfirmed",
+        "stop-unknown",
+        "starting",
+        "waiting-for-person",
+        "live-index-prompt",
+    }:
+        assert failed, result
+        if failure == "starting":
+            assert "stop the current turn" in result.lower(), result
+        elif failure in {"waiting-for-person", "live-index-prompt"}:
+            assert "waiting for a person's response" in result.lower(), result
+        else:
+            assert "no replacement was created" in result.lower(), result
+        assert active.active_session_id == source_id
+        assert source.archived is False
+        assert {
+            session.id
+            for session in conversations.list_conversations(limit=100, include_archived=True).data
+        } == before
+        assert not [
+            body
+            for path, body in runner.posts
+            if path == f"/v1/sessions/{source_id}/events" and body["type"] == "stop_session"
+        ]
+        assert not [body for path, body in runner.posts if path == "/v1/sessions"]
+        assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in source.labels
+        return
+
+    if failure == "cancelled":
+        replacement_id = active.active_session_id
+        assert replacement_id is not None and replacement_id != source_id
+        assert source.archived
+        assert (
+            len(
+                {
+                    session.id
+                    for session in conversations.list_conversations(
+                        limit=100, include_archived=True
+                    ).data
+                }
+                - before
+            )
+            == 1
+        )
+        retried, retry_output = await _call(
+            client,
+            lead,
+            "identity_session",
+            identity_id=identity_id,
+            restart=True,
+            session_id=source_id,
+        )
+        assert retried and "current session ID" in retry_output, retry_output
+        return
+
+    assert not failed, result
+    replacement_id = result["session_id"]
+    assert result == {
+        "object": "project.identity.session",
+        "identity_id": identity_id,
+        "session_id": replacement_id,
+        "restarted": True,
+        "replaced_session_id": source_id,
+        "old_session_archived": failure != "archive",
+    }
+    replacement = conversations.get_conversation(replacement_id)
+    assert replacement is not None
+    assert active.active_session_id == replacement_id
+    assert (replacement.host_id, replacement.workspace, replacement.git_branch) == (
+        source.host_id,
+        source.workspace,
+        source.git_branch,
+    )
+    assert replacement.labels["restart-test"] == "kept"
+    assert message_texts(conversations, replacement_id) == ["Continue this review."]
+    assert message_texts(conversations, source_id)[0] == "Continue this review."
+    assert source.archived is (failure != "archive")
+    assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in source.labels
+    stop_index = next(
+        index
+        for index, (path, body) in enumerate(runner.posts)
+        if path == f"/v1/sessions/{source_id}/events" and body["type"] == "stop_session"
+    )
+    start_index = next(
+        index for index, (path, _body) in enumerate(runner.posts) if path == "/v1/sessions"
+    )
+    assert stop_index < start_index
+    stop_host_runner.assert_awaited_once()
+    sessions_after = {
+        session.id
+        for session in conversations.list_conversations(limit=100, include_archived=True).data
+    }
+    retried, retry_output = await _call(
+        client,
+        lead,
+        "identity_session",
+        identity_id=identity_id,
+        restart=True,
+        session_id=source_id,
+    )
+    assert retried and "current session ID" in retry_output, retry_output
+    assert {
+        session.id
+        for session in conversations.list_conversations(limit=100, include_archived=True).data
+    } == sessions_after
+
+
+async def test_the_restart_tool_explicitly_refuses_split_planes(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = client_for("factory")
+    project_id, identity_id = await _project_with_identity(owner, db_uri, factory_on=True)
+    project_plane = client_for("factory", plane="project")
+    assert not hasattr(project_plane._transport.app.state, "role_session_replace")
+    _with_tools(owner, db_uri)
+    monkeypatch.delattr(owner._transport.app.state, "role_session_replace")
+    lead = _agent_in(db_uri, project_id)
+
+    failed, output = await _call(
+        owner,
+        lead,
+        "identity_session",
+        identity_id=identity_id,
+        restart=True,
+        session_id="0" * 32,
+    )
+
+    assert failed and "project and session planes run separately" in output, output
+
+
+async def test_the_restart_tool_uses_the_effective_lead(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+) -> None:
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, target_id = await _project_with_identity(client, db_uri, factory_on=True)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    effective_lead = identities.create_identity(
+        project_id,
+        actor_user_id=ALICE,
+        name="Coordinator",
+        agent_id=IDENTITY_AGENT_ID,
+    )
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={ROUTER_SETTING: effective_lead.id}
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    lead = _agent_in(db_uri, project_id)
+    lead_id, _token = _session_of(lead)
+    conversations.set_labels(lead_id, {PROJECT_IDENTITY_LABEL_KEY: effective_lead.id})
+    assert identities.set_active_session(project_id, effective_lead.id, lead_id, expected=None)
+    canonical = _agent_in(db_uri, project_id)
+    canonical_id, _token = _session_of(canonical)
+    conversations.set_labels(canonical_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert identities.set_active_session(
+        project_id, LEAD_IDENTITY_UUID, canonical_id, expected=None
+    )
+
+    failed, output = await _call(
+        client,
+        lead,
+        "identity_session",
+        identity_id=target_id,
+        restart=True,
+        session_id="0" * 32,
+    )
+    assert failed and "no live session" in output, output
+    failed, output = await _call(
+        client,
+        canonical,
+        "identity_session",
+        identity_id=target_id,
+        restart=True,
+        session_id="0" * 32,
+    )
+    assert failed and "current Lead" in output, output
+    failed, output = await _call(
+        client,
+        lead,
+        "identity_session",
+        identity_id=effective_lead.id,
+        restart=True,
+        session_id="0" * 32,
+    )
+    assert failed and "cannot restart itself" in output, output
 
 
 async def test_a_side_chat_of_a_role_reads_and_comments_but_doesnt_coordinate(

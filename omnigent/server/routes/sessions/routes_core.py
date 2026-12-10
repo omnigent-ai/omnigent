@@ -377,6 +377,17 @@ ClearSessionIntoFreshSession = Callable[
 # level_cap=None, role_session=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
 PersonSessionArchive = Callable[..., Awaitable[bool]]
+RoleSessionReplace = Callable[
+    [
+        Request,
+        Conversation,
+        str,
+        Callable[[], Awaitable[bool]],
+        Callable[[], Awaitable[Conversation]],
+        Callable[[], Awaitable[None]],
+    ],
+    Awaitable[tuple[str, bool]],
+]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -852,6 +863,7 @@ def register_core_routes(
     pull_request_refresher: server_prs.PullRequestRefresher | None = None,
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
     register_session_archive: Callable[[PersonSessionArchive], None] | None = None,
+    register_role_session_replace: Callable[[RoleSessionReplace], None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
@@ -859,6 +871,8 @@ def register_core_routes(
         start a session for the person making their request.
     :param register_session_archive: Receives the owner archive operation used by
         internal session-plane callers.
+    :param register_role_session_replace: Receives the in-process role replacement
+        operation. Split planes deliberately leave it unavailable.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
 
@@ -6939,6 +6953,8 @@ def register_core_routes(
         prepare: Callable[[], Awaitable[None]] | None = None,
         copy_history: bool = True,
         copied_files: dict[str, str] | None = None,
+        acting_user_id: str | None = None,
+        prepare_stops_source: bool = False,
     ) -> str:
         """
         Continue *source* in a fork on the same placement, superseding it.
@@ -6965,12 +6981,14 @@ def register_core_routes(
             source's items or files; *before_item_id* must then be ``None``.
         :param copied_files: Filled with each source file id and the id of
             the fork's copy.
+        :param prepare_stops_source: Allow an active source only when *prepare*
+            confirms its runner accepted a Stop before the fork is created.
         :returns: The fork's session id.
         :raises OmnigentError: When the caller does not own *source*, it is a
             sub-agent, a side chat or running a turn, or no runner or host can take the fork;
             ``WRONG_REPLICA`` when its runner is live on another replica.
         """
-        user_id = _get_user_id(request, auth_provider)
+        user_id = acting_user_id or _get_user_id(request, auth_provider)
         await _require_access_and_level(
             user_id, source.id, LEVEL_OWNER, permission_store, conversation_store
         )
@@ -7016,7 +7034,9 @@ def register_core_routes(
         # An input still reaching its runner counts as a running turn, whatever
         # status the session shows (a failed one can be recovering).
         status = _session_status_from_cache(source.id, source.live_status)
-        if status == "running" or _session_is_starting(source.id):
+        if _session_is_starting(source.id) or (
+            status == "running" and not (prepare is not None and prepare_stops_source)
+        ):
             raise OmnigentError(
                 f"Stop the current turn before running {command}.",
                 code=ErrorCode.INVALID_INPUT,
@@ -7286,6 +7306,70 @@ def register_core_routes(
         # so a cancellation never strands a half-made successor; meanwhile the
         # move guard refuses a retry.
         return await _finish_despite_cancellation(move(), name=f"continue-{source.id}")
+
+    async def replace_role_session(
+        request: Request,
+        source: Conversation,
+        user_id: str,
+        claim: Callable[[], Awaitable[bool]],
+        revalidate: Callable[[], Awaitable[Conversation]],
+        release: Callable[[], Awaitable[None]],
+    ) -> tuple[str, bool]:
+        """Stop a role session, continue it in a fork, then archive the source."""
+
+        async def stop_source() -> None:
+            stop = getattr(request.app.state, "role_session_stop", None)
+            if stop is None:
+                raise OmnigentError(
+                    "Restart isn't available without the in-process session lifecycle",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+            await stop(request, source.id)
+
+        async def replace() -> tuple[str, bool]:
+            claimed = False
+            try:
+                if not await claim():
+                    raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+                claimed = True
+                source = await revalidate()
+
+                async def stop_and_revalidate() -> None:
+                    await revalidate()
+                    await stop_source()
+                    await revalidate()
+
+                fork_id = await _continue_session_in_fork(
+                    request,
+                    source,
+                    before_item_id=None,
+                    command="restart",
+                    title=source.title or "",
+                    notice=supersession_notice_text,
+                    reason="role_restart",
+                    prepare=stop_and_revalidate,
+                    copy_history=True,
+                    acting_user_id=user_id,
+                    prepare_stops_source=True,
+                )
+                try:
+                    archived = await archive_session_for_person(request, user_id, source.id)
+                except Exception:
+                    archived = False
+                    _logger.warning(
+                        "Replacement role session is ready but its source was not archived",
+                        exc_info=True,
+                        extra={"session_id": source.id, "replacement_session_id": fork_id},
+                    )
+                return fork_id, archived
+            finally:
+                if claimed:
+                    await release()
+
+        return await _finish_despite_cancellation(replace(), name=f"replace-role-{source.id}")
+
+    if register_role_session_replace is not None:
+        register_role_session_replace(replace_role_session)
 
     async def clear_session_into_fresh_session(
         request: Request,

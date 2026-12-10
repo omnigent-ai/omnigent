@@ -1140,12 +1140,16 @@ def register_events_routes(
         [Request, Conversation, Callable[[], Awaitable[None]]], Awaitable[str]
     ]
     | None = None,
+    register_role_session_stop: Callable[[Callable[[Request, str], Awaitable[None]]], None]
+    | None = None,
 ) -> None:
     """Register the events, stream, and delete routes on router.
 
     :param clear_session_into_fresh_session: Continues a claude-sdk session in
         a fresh session on ``/clear`` and returns its id; ``None`` leaves
         claude-sdk ``/clear`` unsupported.
+    :param register_role_session_stop: Receives the ordinary owner Stop lifecycle
+        for in-process Factory role replacement.
     """
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
@@ -4524,6 +4528,17 @@ def register_events_routes(
     # Live-tail only. Clients reconnect via GET /v1/sessions/{id}
     # for snapshot, then open a new stream; events that fire
     # between are deduped client-side by item id (see API.md).
+    if register_role_session_stop is not None:
+
+        async def stop_role_session(request: Request, session_id: str) -> None:
+            await _post_event_impl(
+                request,
+                session_id,
+                SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
+            )
+
+        register_role_session_stop(stop_role_session)
+
     @router.get(
         "/sessions/{session_id}/stream",
         # response_model=None: returns StreamingResponse, not a model.
