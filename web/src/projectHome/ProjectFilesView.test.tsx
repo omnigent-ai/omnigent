@@ -671,10 +671,21 @@ describe("Factory files", () => {
     await screen.findByText("1 / 1");
   });
 
-  it.each(["", "/mount"])(
-    "routes same-project links in Markdown Preview before the session-file fallback: %s",
-    async (prefix) => {
+  it.each([
+    ["", ""],
+    ["/mount", ""],
+    ["", "/proxy/6767"],
+  ])(
+    "routes same-project links in Markdown Preview before the session-file fallback: %s / base %s",
+    async (prefix, deploymentBase) => {
       const state = await serve();
+      vi.stubGlobal("__OMNIGENT_BASE_PATH__", deploymentBase);
+      userEvent.setup();
+      const opened: string[] = [];
+      vi.spyOn(window, "open").mockImplementation((url) => {
+        opened.push(String(url));
+        return null;
+      });
       state.content =
         "[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](/v1/projects/project/files/other/content)\n\n[Download](/v1/projects/project/files/other/content?download=1)\n\n[Same-file review](/v1/projects/project/files/file/content?comment=target)";
       state.comments = [
@@ -693,6 +704,26 @@ describe("Factory files", () => {
         [`${prefix}/?artifact=file&comment=comment`],
       );
       await mode("Preview");
+      const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
+      const related = await screen.findByRole("link", { name: "Related notes" });
+      expect.soft(related).toHaveAttribute("href", contentPath);
+      expect
+        .soft(screen.getByRole("link", { name: "External guide" }))
+        .toHaveAttribute("href", "https://example.com/guide");
+      fireEvent.click(related, { ctrlKey: true });
+      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}`);
+      fireEvent.click(screen.getByRole("link", { name: "Download" }));
+      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}?download=1`);
+      fireEvent.pointerDown(button("File actions"), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
+      const copied = new URL(await navigator.clipboard.readText());
+      expect.soft(copied.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
+      expect(copied.searchParams.get("artifact")).toBe("file");
+      click("Open in new tab");
+      const openedViewer = new URL(opened.pop()!);
+      expect.soft(openedViewer.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
+      expect(openedViewer.searchParams.get("artifact")).toBe("file");
+      expect(openedViewer.searchParams.get("full")).toBe("1");
       fireEvent.click(await screen.findByText("Relative notes"));
       expect(paths).toEqual([]);
       expect(screen.getByTestId("url")).toHaveTextContent("comment=comment");

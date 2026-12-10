@@ -6,6 +6,7 @@ import { ProjectFileScopeContext, projectFileScopeId } from "./projectFileViewer
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
+import { withBasePath } from "@/lib/basePath";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
   useLayoutEffect,
@@ -676,7 +677,7 @@ function ProjectDocumentBody({
     },
   });
   const link = new URL(
-    rebasePath(projectHomePath(projectName ?? projectId, projectId)),
+    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
     window.location.origin,
   );
   link.searchParams.set("artifact", file.id);
@@ -1005,9 +1006,10 @@ export function ProjectFileViewerHost({
       } catch {
         return false;
       }
-      if (newTab || url.searchParams.has("download"))
+      if (newTab || url.searchParams.has("download")) {
+        url.pathname = withBasePath(url.pathname);
         window.open(url.href, "_blank", "noopener,noreferrer");
-      else void open(fileId, null, url.searchParams.get("comment"));
+      } else void open(fileId, null, url.searchParams.get("comment"));
       return true;
     },
     [projectId, level, open],

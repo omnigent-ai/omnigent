@@ -64,6 +64,7 @@ import {
 } from "@/hooks/useFileContent";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
+import { withBasePath } from "@/lib/basePath";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import {
@@ -594,7 +595,7 @@ function ProjectMarkdownLink({
   return (
     <a
       {...props}
-      href={target}
+      href={withBasePath(target)}
       target="_blank"
       rel="noopener noreferrer"
       onClick={(event) => {
