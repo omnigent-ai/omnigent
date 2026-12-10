@@ -42,6 +42,7 @@ import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChange
 import { gridCellComposerKey, useChatStore, type ChatState } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import type { ElicitationBlock } from "@/lib/blocks";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
@@ -3875,5 +3876,109 @@ describe("side-chat composer engine", () => {
     expect(screen.getByTestId("side-chat-input").tagName).toBe("TEXTAREA");
     expect(document.querySelector('[data-composer-engine="codemirror"]')).toBeNull();
     expect(codeMirrorComposerLoad().status).toBe("idle");
+  });
+});
+
+describe("a side chat's pending question", () => {
+  const smartTier = {
+    question: "Where should the smart tier go?",
+    header: "Smart tier",
+    multiSelect: false,
+    options: [
+      { label: "Add to Design Decision 1" },
+      { label: "Add to both matrices" },
+      { label: "Leave it as is" },
+    ],
+  };
+  const questionCard = (status: ElicitationBlock["status"]): ElicitationBlock => ({
+    type: "elicitation",
+    ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "resp_side", itemId: null },
+    elicitationId: "elic_smart_tier",
+    targetSessionId: null,
+    message: "Claude has a question",
+    phase: "pre_tool_use",
+    policyName: "claude_native_permission",
+    contentPreview: "",
+    requestedSchema: {},
+    url: null,
+    status,
+    response:
+      status === "pending"
+        ? null
+        : { action: "accept", content: { [smartTier.question]: "Add to both matrices" } },
+    askUserQuestion: { questions: [smartTier] },
+  });
+  const sideTurn = (question: ElicitationBlock) => [
+    ...itemsToBlocks([
+      {
+        id: "side_prompt",
+        response_id: "resp_side",
+        type: "message",
+        role: "user",
+        status: "completed",
+        content: [{ type: "input_text", text: "Where does the smart tier belong?" }],
+      },
+    ]),
+    question,
+    // The question's own tool call lands after the card and spins until it is answered.
+    ...itemsToBlocks([
+      {
+        id: "side_ask",
+        response_id: "resp_side",
+        type: "function_call",
+        status: "in_progress",
+        name: "AskUserQuestion",
+        call_id: "call_smart_tier",
+        arguments: JSON.stringify({ questions: [smartTier] }),
+      },
+    ]),
+  ];
+  const follows = (earlier: Element, later: Element) =>
+    (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+
+  it("docks below the rest of the turn until it is answered", () => {
+    mockSession.snapshot = { sideChatParentId: "conv_main" };
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({
+      sessionHarness: "claude-native",
+      sessionStatus: "waiting",
+      blocks: sideTurn(questionCard("pending")),
+    });
+    renderPane(
+      <MemoryRouter>
+        <SideChatPane childId={childId} />
+      </MemoryRouter>,
+    );
+
+    const form = screen.getByTestId("ask-user-question-form");
+    expect(within(form).getByText("Add to both matrices")).toBeInTheDocument();
+    const toolCard = screen
+      .getByText("Ask user question")
+      .closest('[data-testid="message-bubble"]');
+    expect(toolCard).not.toBeNull();
+    expect(toolCard!.contains(form)).toBe(false);
+    expect(follows(toolCard!, form)).toBe(true);
+    expect(form.closest('[data-testid="bottom-elicitation"]')).not.toBeNull();
+    expect(follows(form, screen.getByTestId("working-indicator"))).toBe(true);
+    expect(follows(form, screen.getByTestId("side-chat-input"))).toBe(true);
+
+    const submitApproval = vi.fn();
+    useChatStore.setState({ submitApproval });
+    fireEvent.click(within(form).getByLabelText("Add to both matrices"));
+    fireEvent.click(within(form).getByTestId("ask-user-question-submit"));
+    expect(submitApproval).toHaveBeenCalledWith(
+      "elic_smart_tier",
+      "accept",
+      { [smartTier.question]: "Add to both matrices" },
+      undefined,
+      childId,
+    );
+
+    act(() => entry.setState({ blocks: sideTurn(questionCard("responded")) }));
+
+    expect(screen.queryByTestId("ask-user-question-form")).toBeNull();
+    expect(screen.queryByTestId("bottom-elicitation")).toBeNull();
+    const answered = screen.getByTestId("approval-card");
+    expect(answered.closest('[data-testid="message-bubble"]')).not.toBeNull();
   });
 });

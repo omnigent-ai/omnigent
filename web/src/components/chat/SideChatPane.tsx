@@ -34,13 +34,16 @@ import {
 } from "@/lib/renderItems";
 import {
   BubbleView,
+  PendingElicitationCards,
   WorkingIndicatorRow,
   bubbleKey,
+  collectPendingElicitations,
   computeIsWorking,
   computeIsTurnActive,
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
+  stripPendingElicitations,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import {
@@ -539,7 +542,12 @@ export function SideChatPane({
     sessionStatus,
   ]);
 
-  const lastAssistantIndex = liveCandidateAssistantIndex(bubbles);
+  const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
+  const transcriptBubbles = useMemo(
+    () => (pendingElicitations.length === 0 ? bubbles : stripPendingElicitations(bubbles)),
+    [bubbles, pendingElicitations.length],
+  );
+  const lastAssistantIndex = liveCandidateAssistantIndex(transcriptBubbles);
   const showsWorking =
     (!readOnly || fullSession) &&
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
@@ -694,7 +702,7 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                {bubbles.map((bubble, index) => (
+                {transcriptBubbles.map((bubble, index) => (
                   <BubbleView
                     key={bubbleKey(bubble)}
                     bubble={bubble}
@@ -704,6 +712,7 @@ export function SideChatPane({
                   />
                 ))}
               </EditSentMessageContext.Provider>
+              <PendingElicitationCards items={pendingElicitations} />
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (
                 <RunnerStartingIndicator variant="row" status={launch} />
