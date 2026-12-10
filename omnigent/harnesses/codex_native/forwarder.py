@@ -37,6 +37,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     client_for_transport,
     codex_rejects_request_method,
+    read_turn_user_message_client_ids,
 )
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -367,8 +368,6 @@ _CODEX_ERROR_KIND_SAFETY = "safety"
 # Codex reports provider safety refusals only as message text.
 _CODEX_SAFETY_BLOCK_FRAGMENT = "blocked by our safety systems"
 _CODEX_SAFETY_DROP_TIMEOUT_SECONDS = 10.0
-# Recent turns listed to find an interrupted turn's items; newer turns may follow it.
-_INTERRUPTED_TURN_LOOKUP_LIMIT = 4
 _STEER_REDELIVERY_TIMEOUT_SECONDS = 10.0
 _CODEX_REAUTH_HINT = "If this looks like an auth issue, running `codex login` may help."
 _CODEX_OUTPUT_LIMIT_ERROR = "Incomplete response returned, reason: max_output_tokens"
@@ -5908,8 +5907,9 @@ async def _redeliver_interrupted_steers(
     turn_id = _terminal_turn_id_from_params(params)
     if turn_id is None:
         return
-    steers = take_steered_inputs(bridge_dir, turn_id)
-    if not steers or not _turn_status_is_interrupted(_turn_status_from_params(params)):
+    interrupted = _turn_status_is_interrupted(_turn_status_from_params(params))
+    steers = take_steered_inputs(bridge_dir, turn_id, interrupted=interrupted)
+    if not steers or not interrupted:
         return
     thread_id = _thread_id_from_params(params)
     state = read_bridge_state(bridge_dir)
@@ -5917,16 +5917,9 @@ async def _redeliver_interrupted_steers(
         return
     try:
         async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
-            listed = await codex_client.request(
-                "thread/turns/list",
-                {
-                    "threadId": thread_id,
-                    "limit": _INTERRUPTED_TURN_LOOKUP_LIMIT,
-                    "sortDirection": "desc",
-                    "itemsView": "full",
-                },
+            read_client_ids = await read_turn_user_message_client_ids(
+                codex_client, thread_id=thread_id, turn_id=turn_id
             )
-            read_client_ids = _turn_user_message_client_ids(listed, turn_id)
             if read_client_ids is None:
                 # Without the turn's items a re-send could duplicate a message Codex read.
                 _logger.warning(
@@ -5999,33 +5992,6 @@ async def _resend_steer(
         acknowledged_turn_id = result.get("turnId") if isinstance(result, dict) else None
     if isinstance(acknowledged_turn_id, str) and acknowledged_turn_id:
         return acknowledged_turn_id
-    return None
-
-
-def _turn_user_message_client_ids(response: CodexMessage, turn_id: str) -> set[str] | None:
-    """
-    Return the client ids of the user messages one listed turn contains.
-
-    :param response: Codex ``thread/turns/list`` response.
-    :param turn_id: Turn to inspect, e.g. ``"turn_abc123"``.
-    :returns: Its ``userMessage.clientId`` values, or ``None`` when the turn or
-        its items are not in the response.
-    """
-    result = response.get("result")
-    turns = result.get("data") if isinstance(result, dict) else None
-    for turn in turns if isinstance(turns, list) else []:
-        if not isinstance(turn, dict) or turn.get("id") != turn_id:
-            continue
-        items = turn.get("items")
-        if not isinstance(items, list):
-            return None
-        return {
-            item["clientId"]
-            for item in items
-            if isinstance(item, dict)
-            and item.get("type") == "userMessage"
-            and isinstance(item.get("clientId"), str)
-        }
     return None
 
 

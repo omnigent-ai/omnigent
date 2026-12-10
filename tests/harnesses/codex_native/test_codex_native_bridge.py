@@ -19,12 +19,15 @@ from omnigent.harnesses.codex_native.bridge import (
     CODEX_APP_SERVER_STOPPED,
     CodexNativeBridgeState,
     CodexSteeredInput,
+    CodexSteerStatus,
+    acknowledge_steered_input,
     cancel_pending_mcp_startup,
     clear_active_turn_id_if_matches,
     clear_bridge_state,
     codex_home_for_bridge_dir,
     codex_mcp_config_overrides,
     codex_terminal_interactive,
+    discard_steered_input,
     fail_pending_mcp_startup,
     mcp_startup_waiting_detail,
     pending_mcp_servers,
@@ -1775,7 +1778,9 @@ def test_clear_bridge_state_removes_egress_certificate_failure(tmp_path: Path) -
     assert read_certificate_failure(bridge_dir) is None
 
 
-def _steer(turn_id: str, client_message_id: str) -> CodexSteeredInput:
+def _steer(
+    turn_id: str, client_message_id: str, status: CodexSteerStatus = "accepted"
+) -> CodexSteeredInput:
     return CodexSteeredInput(
         turn_id=turn_id,
         client_message_id=client_message_id,
@@ -1783,6 +1788,7 @@ def _steer(turn_id: str, client_message_id: str) -> CodexSteeredInput:
             "threadId": "thread_123",
             "input": [{"type": "text", "text": client_message_id}],
         },
+        status=status,
     )
 
 
@@ -1791,25 +1797,56 @@ def test_steered_inputs_are_taken_once_for_their_turn(bridge_dir: Path) -> None:
     record_steered_input(bridge_dir, _steer("turn_2", "steer_b"))
     record_steered_input(bridge_dir, _steer("turn_1", "steer_c"))
 
-    assert take_steered_inputs(bridge_dir, "turn_1") == [
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == [
         _steer("turn_1", "steer_a"),
         _steer("turn_1", "steer_c"),
     ]
-    assert take_steered_inputs(bridge_dir, "turn_1") == []
-    assert take_steered_inputs(bridge_dir, "turn_2") == [_steer("turn_2", "steer_b")]
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []
+    assert take_steered_inputs(bridge_dir, "turn_2", interrupted=False) == [
+        _steer("turn_2", "steer_b")
+    ]
 
 
-def test_recording_a_steer_again_moves_it_and_keeps_the_newest_records(
+def test_recording_a_steer_again_moves_it_and_keeps_every_unresolved_record(
     bridge_dir: Path,
 ) -> None:
     for index in range(40):
         record_steered_input(bridge_dir, _steer("turn_1", f"steer_{index}"))
     record_steered_input(bridge_dir, _steer("turn_2", "steer_39"))
 
-    assert [steer.client_message_id for steer in take_steered_inputs(bridge_dir, "turn_1")] == [
-        f"steer_{index}" for index in range(8, 39)
+    taken = take_steered_inputs(bridge_dir, "turn_1", interrupted=True)
+    expected_ids = [f"steer_{index}" for index in range(39)]
+    assert [steer.client_message_id for steer in taken] == expected_ids
+    assert take_steered_inputs(bridge_dir, "turn_2", interrupted=True) == [
+        _steer("turn_2", "steer_39")
     ]
-    assert take_steered_inputs(bridge_dir, "turn_2") == [_steer("turn_2", "steer_39")]
+
+
+@pytest.mark.parametrize("interrupted", [True, False], ids=["interrupted", "completed"])
+def test_sent_steer_whose_turn_ends_first_is_left_to_its_sender(
+    bridge_dir: Path, interrupted: bool
+) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a", status="sent"))
+
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=interrupted) == []
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=False) == []
+    assert acknowledge_steered_input(bridge_dir, "steer_a", "turn_1") is interrupted
+    assert acknowledge_steered_input(bridge_dir, "steer_a", "turn_1") is False
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []
+
+
+def test_acknowledged_steer_is_kept_for_the_turn_codex_named(bridge_dir: Path) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a", status="sent"))
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_b", status="sent"))
+
+    assert acknowledge_steered_input(bridge_dir, "steer_a", "turn_2") is False
+    discard_steered_input(bridge_dir, "steer_b")
+
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []
+    assert take_steered_inputs(bridge_dir, "turn_2", interrupted=True) == [
+        _steer("turn_2", "steer_a")
+    ]
+    assert acknowledge_steered_input(bridge_dir, "steer_b", "turn_1") is False
 
 
 def test_relaunch_drops_steers_recorded_for_the_previous_app_server(bridge_dir: Path) -> None:
@@ -1817,4 +1854,4 @@ def test_relaunch_drops_steers_recorded_for_the_previous_app_server(bridge_dir: 
 
     clear_bridge_state(bridge_dir)
 
-    assert take_steered_inputs(bridge_dir, "turn_1") == []
+    assert take_steered_inputs(bridge_dir, "turn_1", interrupted=True) == []

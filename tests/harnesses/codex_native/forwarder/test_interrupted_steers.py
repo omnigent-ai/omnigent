@@ -121,7 +121,9 @@ async def test_interrupted_turn_resends_a_steer_codex_never_read(tmp_path: Path)
     assert codex_client.deliveries() == [("turn/start", _STEER.turn_start_params)]
     state = read_bridge_state(tmp_path)
     assert state is not None and state.active_turn_id == "turn_2"
-    assert take_steered_inputs(tmp_path, "turn_2") == [replace(_STEER, turn_id="turn_2")]
+    assert take_steered_inputs(tmp_path, "turn_2", interrupted=True) == [
+        replace(_STEER, turn_id="turn_2")
+    ]
 
 
 @pytest.mark.asyncio
@@ -142,7 +144,7 @@ async def test_later_dropped_steers_join_the_turn_the_first_one_started(tmp_path
             },
         ),
     ]
-    assert take_steered_inputs(tmp_path, "turn_2") == [
+    assert take_steered_inputs(tmp_path, "turn_2", interrupted=True) == [
         replace(_STEER, turn_id="turn_2"),
         replace(_SECOND_STEER, turn_id="turn_2"),
     ]
@@ -160,8 +162,10 @@ async def test_resent_steer_is_kept_for_a_turn_that_started_first(tmp_path: Path
 
     state = read_bridge_state(tmp_path)
     assert state is not None and state.active_turn_id == "turn_other"
-    assert take_steered_inputs(tmp_path, "turn_never_started") == []
-    assert take_steered_inputs(tmp_path, "turn_other") == [replace(_STEER, turn_id="turn_other")]
+    assert take_steered_inputs(tmp_path, "turn_never_started", interrupted=True) == []
+    assert take_steered_inputs(tmp_path, "turn_other", interrupted=True) == [
+        replace(_STEER, turn_id="turn_other")
+    ]
 
 
 @pytest.mark.asyncio
@@ -182,6 +186,6 @@ async def test_steer_is_not_resent_unless_codex_dropped_it(
     await _end_turn_1(tmp_path, status, codex_client)
 
     assert codex_client.deliveries() == []
-    assert take_steered_inputs(tmp_path, "turn_1") == []
+    assert take_steered_inputs(tmp_path, "turn_1", interrupted=True) == []
     state = read_bridge_state(tmp_path)
     assert state is not None and state.active_turn_id is None
