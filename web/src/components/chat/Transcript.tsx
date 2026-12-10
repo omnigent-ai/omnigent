@@ -598,7 +598,7 @@ function TranscriptImpl({
                 <McpStartupIndicator />
               </>
             )}
-            {/* Frames the initially loaded turn at the top of the viewport. */}
+            {/* Frames a still-running initially loaded turn at the top of the viewport. */}
             <LatestTurnSpacer
               key={display.conversationId ?? "landing"}
               scrollElement={scroller?.el ?? null}
@@ -607,6 +607,7 @@ function TranscriptImpl({
               committedUserIds={display.committedUserIds}
               anchorBubbles={display.streamBubbles}
               hasCommittedAnchor={display.hasCommittedAnchor}
+              replyInProgress={sessionStatus === "running"}
               topGapPx={display.hasTasks ? 16 : undefined}
               measureRef={spacerMeasureRef}
               remeasureNonce={spacerMeasureNonce}
@@ -1477,6 +1478,17 @@ export function VirtualBubbleList({
   const totalSize = virtualizer.getTotalSize();
   const virtualItems = virtualizer.getVirtualItems();
   const range = virtualizer.range;
+
+  // A transcript that fits its viewport never scrolls, so no scroll event replaces
+  // an offset seeded from row estimates; have the virtualizer re-read the real one.
+  useLayoutEffect(() => {
+    if (!scrollEl || disableVirtualization) return;
+    queueMicrotask(() => {
+      const fits = scrollEl.clientHeight > 0 && scrollEl.scrollHeight - scrollEl.clientHeight <= 1;
+      if (fits && Math.abs((virtualizer.scrollOffset ?? 0) - scrollEl.scrollTop) >= 1)
+        scrollEl.dispatchEvent(new Event("scroll"));
+    });
+  }, [scrollEl, totalSize, disableVirtualization, virtualizer]);
 
   // The user turn owning the viewport midpoint, from the virtualizer's model —
   // NOT the windowed DOM. `getVirtualItemForOffset` maps a scroll offset to a

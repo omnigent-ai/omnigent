@@ -2485,9 +2485,10 @@ const MAX_RESERVED_VIEWPORT_FRACTION = 1 / 3;
 const ANCHOR_CAPTURE_MAX_RETRIES = 10;
 
 /**
- * Trailing spacer that pins the initially loaded turn's anchor to the top of
- * the viewport. The anchor is captured once when the hydrated chat surface
- * mounts, so live sends consume the reserved space instead of jumping to top.
+ * Trailing spacer that pins a still-running initially loaded turn's anchor to
+ * the top of the viewport, leaving room for its reply to grow. The anchor is
+ * captured once when the hydrated chat surface mounts, so live sends consume
+ * the reserved space instead of jumping to top. A settled turn reserves nothing.
  */
 export function LatestTurnSpacer({
   scrollElement,
@@ -2496,6 +2497,7 @@ export function LatestTurnSpacer({
   committedUserIds,
   anchorBubbles,
   hasCommittedAnchor: hasCommittedAnchorProp,
+  replyInProgress: replyInProgressProp,
   // Gap left above the pinned anchor. Defaults to clearing the top fade band;
   // with the Plan accordion pinned above (fade dropped, container already below
   // the header), the caller passes the small content inset so a framed turn
@@ -2518,6 +2520,7 @@ export function LatestTurnSpacer({
   committedUserIds?: ReadonlySet<string>;
   anchorBubbles?: readonly Bubble[];
   hasCommittedAnchor?: boolean;
+  replyInProgress?: boolean;
   topGapPx?: number;
   measureRef?: React.RefObject<(() => void) | null>;
   remeasureNonce?: number;
@@ -2527,6 +2530,8 @@ export function LatestTurnSpacer({
   };
   const storeBlockCount = useChatStore((s) => s.blocks.length);
   const blockCount = blockCountProp ?? storeBlockCount;
+  const storeReplyInProgress = useChatStore((s) => s.sessionStatus === "running");
+  const replyInProgress = replyInProgressProp ?? storeReplyInProgress;
   const spacerRef = useRef<HTMLDivElement>(null);
   // The anchor is stored by stable id, not by node reference: the transcript is
   // windowed, so its DOM node is destroyed when the row scrolls out and a fresh
@@ -2586,7 +2591,10 @@ export function LatestTurnSpacer({
     const user = anchorBubbles?.findLast(
       (bubble) => bubble.kind === "user" && initialCommittedUserIdsRef.current!.has(bubble.itemId),
     );
-    if (user?.kind === "user") {
+    if (!replyInProgress) {
+      // A settled reply will not grow, so reserved space would stay blank.
+      initialAnchorRef.current = null;
+    } else if (user?.kind === "user") {
       initialAnchorRef.current = { kind: "user", id: user.itemId };
     } else {
       const assistant = anchorBubbles?.findLast(

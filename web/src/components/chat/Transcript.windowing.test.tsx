@@ -47,7 +47,7 @@ const bubbles = (session: string) =>
     content: [{ type: "input_text", text: `${session} message ${index}` }],
   }));
 
-function makeScroller() {
+function makeScroller(rowSize = rowHeight) {
   const scrollEl = document.createElement("div");
   scrollEl.dataset.testScroller = "";
   document.body.append(scrollEl);
@@ -65,7 +65,7 @@ function makeScroller() {
           viewport,
           parseFloat(wrapper.style.paddingTop) +
             parseFloat(wrapper.style.paddingBottom) +
-            count * rowHeight +
+            count * rowSize +
             Math.max(0, count - 1) * gap,
         );
       },
@@ -91,12 +91,12 @@ function makeScroller() {
   return scrollEl;
 }
 
-function stubRowRects() {
+function stubRowRects(rowSize = rowHeight) {
   const originalRect = HTMLElement.prototype.getBoundingClientRect;
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
     this: HTMLElement,
   ) {
-    if (this.hasAttribute("data-bubble-key")) return { height: rowHeight } as DOMRect;
+    if (this.hasAttribute("data-bubble-key")) return { height: rowSize } as DOMRect;
     if (this.parentElement?.hasAttribute("data-test-scroller"))
       return { top: -this.parentElement.scrollTop } as DOMRect;
     return originalRect.call(this);
@@ -257,6 +257,18 @@ it("mounts the bottom when a scroll element attaches after an empty initial rend
   const keys = mounts();
   expect(keys.length).toBeGreaterThan(0);
   expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
+});
+
+it("mounts every row of a transcript that fits its viewport", async () => {
+  // Eight 40px rows fit the viewport, but their 280px estimates seed a deep offset.
+  stubRowRects(40);
+  const scrollEl = makeScroller(40);
+  const items = bubbles("fits").slice(0, 8);
+  useChatStore.setState({ conversationId: "fits" });
+  render(transcript(scrollEl, "fits", items), { container: scrollEl });
+  await act(async () => {});
+  expect(scrollEl.scrollHeight).toBe(viewport);
+  expect(scrollEl.querySelectorAll("[data-bubble-key]")).toHaveLength(items.length);
 });
 
 it("waits for rows before restoring an initially empty conversation", async () => {
