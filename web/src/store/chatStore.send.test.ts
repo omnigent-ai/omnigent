@@ -2732,6 +2732,46 @@ describe("chatStore — stop", () => {
       expect(useChatStore.getState().stopRequested).toBe(false);
     });
 
+    it("ties a stop to the running turn, not a finished one still on screen", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      // Turn A finished and stays on screen; another client's turn B runs, its id not yet seen.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: { responseId: "resp_a", state: "completed", error: null },
+        status: "idle",
+        sessionStatus: "running",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_b",
+      });
+      // B is the turn the stop was for: it keeps stopping and goes again.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(seen.interrupts).toBeGreaterThanOrEqual(2);
+      const sent = seen.interrupts;
+      // Only a later turn C ends it.
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_c",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(seen.interrupts).toBe(sent);
+    });
+
     it("doesn't carry a stop pressed after its turn ended into another client's turn", async () => {
       vi.useFakeTimers();
       onTestFinished(() => {

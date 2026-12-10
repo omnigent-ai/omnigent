@@ -4291,7 +4291,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       get().conversationId === sessionId ? setActive(patch) : setterFor(sessionId)(patch);
     // The interrupt isn't tied to a turn: a resend after this one ends could stop the next.
     const request = new AbortController();
-    const responseId = state.activeResponse?.responseId ?? null;
+    // Only a live response names the turn; a finished one left on screen is the last turn's.
+    const responseId =
+      state.activeResponse?.state === "streaming" ? state.activeResponse.responseId : null;
     pendingInterrupts.set(sessionId, {
       request,
       responseId,
