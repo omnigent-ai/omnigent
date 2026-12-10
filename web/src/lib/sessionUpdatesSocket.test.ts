@@ -850,7 +850,12 @@ describe("sessionUpdatesSocket after many opens that never connect", () => {
     vi.useRealTimers();
   });
 
-  it("slows its redials, and a request that gets through brings it back to the usual cap", async () => {
+  it("slows its redials, and a request that gets through after failed ones brings it back", async () => {
+    const answer = (status: number, type = "application/json") =>
+      observeServerResponse(() =>
+        Promise.resolve(new Response("{}", { status, headers: { "content-type": type } })),
+      );
+    await answer(200);
     sessionUpdatesSocket.start();
     // A minute of refused upgrades: every reopen fails before it connects.
     for (let failure = 1; failure <= RECONNECT_STRETCH_AFTER; failure += 1) {
@@ -866,13 +871,17 @@ describe("sessionUpdatesSocket after many opens that never connect", () => {
     vi.advanceTimersByTime(RECONNECT_MAX_MS);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
 
-    // A request gets through 1 s into a 20 s wait: the socket redials at the usual 5 s.
+    // A 20 s wait. Successes on routes that never failed say nothing about the socket.
     latestWs().close();
     vi.advanceTimersByTime(1_000);
-    await observeServerResponse(() => Promise.resolve(new Response("{}", { status: 200 })));
-    vi.advanceTimersByTime(RECONNECT_MAX_MS - 1_000 - 1);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
-    vi.advanceTimersByTime(1);
+
+    // A request fails (a restart's gateway error), then one gets through: redial now.
+    await answer(502, "text/html");
+    await answer(200);
+    vi.advanceTimersByTime(0);
     expect(FakeWebSocket.instances.length).toBe(dials + 2);
   });
 });

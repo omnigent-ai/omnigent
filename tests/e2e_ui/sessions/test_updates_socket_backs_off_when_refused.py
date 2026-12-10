@@ -8,8 +8,7 @@ two minutes:
 - The first minute keeps today's pace, so a short outage such as a server restart
   reconnects as quickly as before.
 - After that, the socket slows down.
-Once upgrades are let through again, the socket reconnects soon after the page's
-next successful request.
+Once upgrades are let through again, it reconnects by itself within its longer wait.
 """
 
 from __future__ import annotations
@@ -25,7 +24,8 @@ _EARLY_WINDOW = (0.0, 55.0)
 _LATE_WINDOW = (65.0, _REFUSE_S)
 _MIN_EARLY_DIALS = 9
 _MAX_LATE_DIALS = 6
-_RECONNECT_AFTER_REQUEST_S = 7.0
+# The longest stretched wait is 30 s; allow for the page's own pacing on top.
+_RECONNECT_AFTER_LIFT_S = 35.0
 
 
 @pytest.mark.timeout(420)
@@ -78,16 +78,14 @@ def test_idle_page_backs_off_a_refused_updates_socket(
         f"the socket kept redialing at the short cap: {len(late)} dials in the second minute"
     )
 
-    # Upgrades are let through again. The page's next request gets an answer, and the
-    # socket comes back soon after it instead of sitting out a long wait.
+    # Upgrades are let through again; the socket finds that on its own.
     refusing["on"] = False
     while to_close:
         to_close.pop().close(code=1011, reason="")
     reconnects_before = len(connected)
-    page.get_by_role("link", name="Automations").click()
-    clicked = time.monotonic()
+    lifted = time.monotonic()
     while len(connected) == reconnects_before:
-        assert time.monotonic() - clicked < _RECONNECT_AFTER_REQUEST_S, (
-            "the socket didn't reconnect soon after a request got through"
+        assert time.monotonic() - lifted < _RECONNECT_AFTER_LIFT_S, (
+            "the socket didn't reconnect after upgrades were let through again"
         )
         page.wait_for_timeout(200)

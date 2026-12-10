@@ -20,13 +20,18 @@ export function isNetworkFailure(error: unknown): boolean {
   );
 }
 
-const successListeners = new Set<() => void>();
+const recoveryListeners = new Set<() => void>();
+// Requests since the last success that were refused (429), hit a restart, or got no answer.
+let failuresSinceSuccess = 0;
 
-/** Call *listener* after each observed application request that succeeds. */
-export function subscribeServerSuccess(listener: () => void): () => void {
-  successListeners.add(listener);
+/**
+ * Call *listener* when a request succeeds after earlier ones failed: a rate limit
+ * lifted, or a restarted server is back. Successes with no failure before them don't count.
+ */
+export function subscribeServerRecovered(listener: () => void): () => void {
+  recoveryListeners.add(listener);
   return () => {
-    successListeners.delete(listener);
+    recoveryListeners.delete(listener);
   };
 }
 
@@ -46,18 +51,25 @@ export async function observeServerResponse(
   try {
     const response = await request();
     if (!signal?.aborted) {
-      notifyServerAnswer(isRestartResponse(response));
+      const restarting = isRestartResponse(response);
+      notifyServerAnswer(restarting);
       // Every 429 is a rate limit, whatever its body, and holds back the page's retries.
       if (response.status === 429) {
+        failuresSinceSuccess += 1;
         noteRateLimited(parseRetryAfterMs(response.headers?.get("Retry-After") ?? null));
       } else if (response.ok) {
         noteAnswered();
-        for (const listener of successListeners) listener();
+        const recovered = failuresSinceSuccess > 0;
+        failuresSinceSuccess = 0;
+        if (recovered) for (const listener of recoveryListeners) listener();
+      } else if (restarting) {
+        failuresSinceSuccess += 1;
       }
     }
     return response;
   } catch (error) {
     if (!signal?.aborted && isNetworkFailure(error)) {
+      failuresSinceSuccess += 1;
       notifyServerAnswer(true);
     }
     throw error;
