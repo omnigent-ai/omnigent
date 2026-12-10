@@ -6227,7 +6227,8 @@ async function bindStream(
         // stream. Open it here — mirroring `reconnectStatusPatch` — so the
         // live turn's bubble renders streaming (trace expanded, tool
         // spinners live) instead of prematurely settled and folded.
-        ...(sessionStatus === "running" &&
+        ...(session.status === "running" &&
+        sessionStatus === "running" &&
         session.activeResponseId != null &&
         state.activeResponse?.responseId !== session.activeResponseId
           ? {
