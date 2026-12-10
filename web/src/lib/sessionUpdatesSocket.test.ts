@@ -5,7 +5,9 @@ import {
   HIDDEN_RECONNECT_MS,
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
+  RECONNECT_STRETCH_AFTER,
 } from "./reconnectBackoff";
+import { observeServerResponse } from "./serverRestart";
 import {
   RATE_LIMIT_WAIT_JITTER,
   noteRateLimited,
@@ -825,5 +827,52 @@ describe("sharing the updates socket between tabs", () => {
     // A different routing key is a different replica, so a different group.
     const otherHost = await namesFor("csrf=token-one", "host_b");
     expect(otherHost).not.toEqual(first);
+  });
+});
+
+describe("sessionUpdatesSocket after many opens that never connect", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    setPageHidden(false);
+    vi.spyOn(Math, "random").mockReturnValue(1);
+  });
+
+  afterEach(() => {
+    sessionUpdatesSocket.stop();
+    resetRateLimitWindowForTests();
+    Reflect.deleteProperty(document, "visibilityState");
+    Reflect.deleteProperty(document, "hidden");
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("slows its redials, and a request that gets through brings it back to the usual cap", async () => {
+    sessionUpdatesSocket.start();
+    // A minute of refused upgrades: every reopen fails before it connects.
+    for (let failure = 1; failure <= RECONNECT_STRETCH_AFTER; failure += 1) {
+      latestWs().close();
+      vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    }
+    const dials = FakeWebSocket.instances.length;
+
+    // The next retry waits past the usual cap.
+    latestWs().close();
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A request gets through 1 s into a 20 s wait: the socket redials at the usual 5 s.
+    latestWs().close();
+    vi.advanceTimersByTime(1_000);
+    await observeServerResponse(() => Promise.resolve(new Response("{}", { status: 200 })));
+    vi.advanceTimersByTime(RECONNECT_MAX_MS - 1_000 - 1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+    vi.advanceTimersByTime(1);
+    expect(FakeWebSocket.instances.length).toBe(dials + 2);
   });
 });

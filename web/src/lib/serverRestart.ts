@@ -20,6 +20,16 @@ export function isNetworkFailure(error: unknown): boolean {
   );
 }
 
+const successListeners = new Set<() => void>();
+
+/** Call *listener* after each observed application request that succeeds. */
+export function subscribeServerSuccess(listener: () => void): () => void {
+  successListeners.add(listener);
+  return () => {
+    successListeners.delete(listener);
+  };
+}
+
 export function notifyServerAnswer(restarting: boolean): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new Event(restarting ? SERVER_RESTART_EVENT : SERVER_ANSWER_EVENT));
@@ -42,6 +52,7 @@ export async function observeServerResponse(
         noteRateLimited(parseRetryAfterMs(response.headers?.get("Retry-After") ?? null));
       } else if (response.ok) {
         noteAnswered();
+        for (const listener of successListeners) listener();
       }
     }
     return response;
