@@ -87,6 +87,10 @@ _PROVIDER_CONFIG_KEY = "omnigent.gitprovider"
 # GitHub allows at most 100 labels on a pull request, so no larger edit can apply.
 _MAX_LABEL_EDIT = 100
 _MERGE_METHODS = frozenset({"merge", "squash", "rebase"})
+# A rebase makes no merge commit, so only these take a commit message.
+_COMMIT_MESSAGE_METHODS = frozenset({"merge", "squash"})
+# GitHub's limit on a pull request body, which a squash message often repeats.
+_MAX_COMMIT_BODY_CHARACTERS = 65536
 # A full SHA-1 or SHA-256 commit id; ``gh`` would reject an abbreviation.
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 # Bounds one reviewer edit's request body; the panel sends one reviewer at a time.
@@ -1125,14 +1129,40 @@ def update_pr_labels(
 
 
 def pr_merge_options(
-    root: str, *, session_id: str | None = None, pr_url: str | None = None
+    root: str,
+    *,
+    session_id: str | None = None,
+    pr_url: str | None = None,
+    commit_messages: bool = False,
 ) -> dict[str, Any]:
     """Return the merge methods the selected PR's repository allows.
 
+    :param commit_messages: Also return the provider's default commit messages.
     :raises ValueError: Without a selected tracked PR, or when its provider cannot merge.
     """
     facet, reference = _merge_target(session_id, pr_url)
-    return facet.merge_options(root, reference)
+    return facet.merge_options(root, reference, commit_messages=commit_messages)
+
+
+def _commit_message(
+    merge_method: str, commit_title: object, commit_body: object
+) -> tuple[str | None, str | None]:
+    """Validate a merge's chosen commit title and body; None leaves the provider's default."""
+    if commit_title is None and commit_body is None:
+        return None, None
+    if merge_method not in _COMMIT_MESSAGE_METHODS:
+        raise ValueError("A rebase merge makes no merge commit, so it takes no commit message")
+    if commit_title is not None and (
+        not isinstance(commit_title, str) or not commit_title.strip() or "\n" in commit_title
+    ):
+        raise ValueError("Expected commit_title to be one non-blank line")
+    if commit_body is not None and (
+        not isinstance(commit_body, str) or len(commit_body) > _MAX_COMMIT_BODY_CHARACTERS
+    ):
+        raise ValueError(
+            f"Expected commit_body to be at most {_MAX_COMMIT_BODY_CHARACTERS} characters"
+        )
+    return commit_title, commit_body
 
 
 def _merge_request(merge_method: object, expected_head: object) -> tuple[str, str]:
@@ -1152,18 +1182,30 @@ def merge_pr(
     pr_url: str | None = None,
     merge_method: object = None,
     expected_head: object = None,
+    commit_title: object = None,
+    commit_body: object = None,
 ) -> dict[str, Any]:
     """Merge the selected PR, only while its head is still ``expected_head``.
 
     :param merge_method: ``merge``, ``squash``, or ``rebase``.
     :param expected_head: The full head commit SHA the user reviewed.
+    :param commit_title: The merge or squash commit's title; None keeps the default.
+    :param commit_body: The merge or squash commit's body; None keeps the default.
     :returns: A ``session.github.pr_merge``.
-    :raises ValueError: On an unknown method or malformed SHA, without a
-        selected tracked PR, or when the provider refuses the merge.
+    :raises ValueError: On an unknown method, malformed SHA or commit message,
+        without a selected tracked PR, or when the provider refuses the merge.
     """
     method, head = _merge_request(merge_method, expected_head)
+    title, body = _commit_message(method, commit_title, commit_body)
     facet, reference = _merge_target(session_id, pr_url)
-    return facet.merge(root, reference, merge_method=method, expected_head=head)
+    return facet.merge(
+        root,
+        reference,
+        merge_method=method,
+        expected_head=head,
+        commit_title=title,
+        commit_body=body,
+    )
 
 
 @_invalidates_panel_reads
@@ -1175,6 +1217,8 @@ def merge_pr_as(
     merge_method: object = None,
     expected_head: object = None,
     account: object = None,
+    commit_title: object = None,
+    commit_body: object = None,
 ) -> dict[str, Any]:
     """Merge like :func:`merge_pr`, as ``account``, the account the user confirmed.
 
@@ -1185,6 +1229,7 @@ def merge_pr_as(
         merge as a chosen account. It never merges as the saved account instead.
     """
     method, head = _merge_request(merge_method, expected_head)
+    title, body = _commit_message(method, commit_title, commit_body)
     if not isinstance(account, str) or not account.strip():
         raise ValueError("Expected account to be an account login")
     facet, reference = _merge_target(session_id, pr_url)
@@ -1197,7 +1242,13 @@ def merge_pr_as(
         raise ValueError("This provider can't merge as a chosen account.")
     facet.set_preference(root, reference, account=account, remote=None)
     return facet.merge_as(
-        root, reference, merge_method=method, expected_head=head, account=account
+        root,
+        reference,
+        merge_method=method,
+        expected_head=head,
+        account=account,
+        commit_title=title,
+        commit_body=body,
     )
 
 

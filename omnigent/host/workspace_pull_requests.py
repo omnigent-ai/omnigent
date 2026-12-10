@@ -61,6 +61,16 @@ def _optional(value: str) -> str | None:
     return value or None
 
 
+def _commit_message(
+    request: pb.MergePullRequestRequest | pb.MergePullRequestAsAccountRequest,
+) -> dict[str, str | None]:
+    """The merge's chosen commit title and body; an unset one keeps GitHub's default."""
+    return {
+        field: getattr(request, field) if request.HasField(field) else None
+        for field in ("commit_title", "commit_body")
+    }
+
+
 def _diff(
     reader: WorkspaceReader, call: PullRequestCall, request: pb.GetPullRequestDiffRequest
 ) -> dict[str, Any]:
@@ -141,6 +151,7 @@ def _merge_as(
         merge_method=_optional(request.merge_method),
         expected_head=_optional(request.expected_head_oid),
         account=request.account,
+        **_commit_message(request),
     )
 
 
@@ -282,7 +293,7 @@ PULL_REQUEST_OPS: dict[str, PullRequestOp] = {
         text=request.text,
     ),
     "GetMergeOptions": lambda reader, call, request: reader.github_merge_options(
-        call.session_id, _url(request)
+        call.session_id, _url(request), commit_messages=request.include_commit_messages
     ),
     "CreateComment": lambda reader, call, request: pr_resource.create_pr_comment(
         _root(reader), session_id=call.session_id, pr_url=_url(request), body=request.body
@@ -323,6 +334,7 @@ PULL_REQUEST_OPS: dict[str, PullRequestOp] = {
         pr_url=_url(request),
         merge_method=_optional(request.merge_method),
         expected_head=_optional(request.expected_head_oid),
+        **_commit_message(request),
     ),
     "MergePullRequestAsAccount": _merge_as,
     "DisableAutoMerge": lambda reader, call, request: pr_resource.disable_pr_auto_merge(

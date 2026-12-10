@@ -170,6 +170,67 @@ def test_merge_options_offer_allowed_methods_with_a_default(
     ]
 
 
+_SETTINGS = {
+    "viewerDefaultMergeMethod": "SQUASH",
+    "mergeCommitAllowed": True,
+    "squashMergeAllowed": True,
+    "rebaseMergeAllowed": False,
+}
+_DEFAULT_MESSAGES = {
+    "mergeTitle": "Merge pull request #17 from acme/widgets",
+    "mergeBody": "Add widgets",
+    "squashTitle": "Add widgets (#17)",
+    "squashBody": "* Add widgets\n\nCo-authored-by: Dev <dev@example.com>",
+}
+
+
+@pytest.mark.parametrize(
+    "graphql, expected",
+    [
+        (
+            (0, json.dumps({"data": {"repository": {"pullRequest": _DEFAULT_MESSAGES}}}), ""),
+            {
+                "merge": {
+                    "title": "Merge pull request #17 from acme/widgets",
+                    "body": "Add widgets",
+                },
+                "squash": {
+                    "title": "Add widgets (#17)",
+                    "body": "* Add widgets\n\nCo-authored-by: Dev <dev@example.com>",
+                },
+            },
+        ),
+        # GitHub can't say: the dialog starts blank, and an unedited message stays GitHub's.
+        ((1, "", "HTTP 502"), {}),
+        ((0, json.dumps({"data": {"repository": {"pullRequest": None}}}), ""), {}),
+        ((0, json.dumps({"data": {"repository": {"pullRequest": {"mergeTitle": 1}}}}), ""), {}),
+    ],
+    ids=["read", "gh-fails", "no-pull-request", "malformed"],
+)
+def test_merge_options_with_commit_messages_add_githubs_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    reference: PullRequestRef,
+    graphql: tuple[int | None, str, str],
+    expected: dict[str, object],
+) -> None:
+    calls: list[GhCall] = []
+    responses = [(0, json.dumps(_SETTINGS), ""), graphql]
+    monkeypatch.setattr(github, "_gh", _fake_gh(calls, responses))
+
+    result = github._merge_options("/workspace", reference, commit_messages=True)
+
+    assert result == {
+        "object": "session.github.merge_options",
+        "methods": ["merge", "squash"],
+        "default": "squash",
+        "commit_messages": expected,
+    }
+    argv, token = calls[1]
+    assert argv[:4] == ["api", "graphql", "--hostname", "github.com"]
+    assert argv[-6:] == ["-f", "owner=acme", "-f", "name=widgets", "-F", "number=17"]
+    assert token == "selected-token"
+
+
 @pytest.mark.parametrize(
     "response, message",
     [
@@ -191,14 +252,30 @@ def test_merge_option_failures_are_user_facing(
         github._merge_options("/workspace", reference)
 
 
+@pytest.mark.parametrize(
+    "message, flags",
+    [
+        ({}, []),
+        (
+            {"commit_title": "Add widgets (#17)", "commit_body": "Adds them."},
+            ["--subject", "Add widgets (#17)", "--body", "Adds them."],
+        ),
+        # An emptied description is sent, so GitHub doesn't fill in its default.
+        ({"commit_body": ""}, ["--body", ""]),
+    ],
+    ids=["default-message", "chosen-message", "empty-body"],
+)
 def test_merge_runs_gh_pr_merge_pinned_to_the_head_as_the_pr_account(
-    monkeypatch: pytest.MonkeyPatch, reference: PullRequestRef
+    monkeypatch: pytest.MonkeyPatch,
+    reference: PullRequestRef,
+    message: dict[str, str],
+    flags: list[str],
 ) -> None:
     calls: list[GhCall] = []
     monkeypatch.setattr(github, "_gh", _fake_gh(calls, [(0, "", "")]))
 
     result = github._merge_pr(
-        "/workspace", reference, merge_method="squash", expected_head=HEAD_SHA
+        "/workspace", reference, merge_method="squash", expected_head=HEAD_SHA, **message
     )
 
     assert result == {"object": "session.github.pr_merge", "pr_url": PR_URL}
@@ -213,6 +290,7 @@ def test_merge_runs_gh_pr_merge_pinned_to_the_head_as_the_pr_account(
                 "--squash",
                 "--match-head-commit",
                 HEAD_SHA,
+                *flags,
             ],
             "selected-token",
         )
@@ -381,6 +459,15 @@ def tracked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
         ({"pr_url": None}, "Select a pull request to merge"),
         ({"pr_url": PR_URL.replace("17", "18")}, "not associated"),
         ({"pr_url": GITLAB_MR_URL}, "Merging a GitLab merge request is not supported"),
+        (
+            {"merge_method": "rebase", "commit_title": "Add widgets"},
+            "A rebase merge makes no merge commit",
+        ),
+        ({"commit_title": "  "}, "Expected commit_title to be one non-blank line"),
+        ({"commit_title": "Add\nwidgets"}, "Expected commit_title to be one non-blank line"),
+        ({"commit_title": 7}, "Expected commit_title to be one non-blank line"),
+        ({"commit_body": ["Adds"]}, "Expected commit_body to be at most 65536"),
+        ({"commit_body": "x" * 65537}, "Expected commit_body to be at most 65536"),
     ],
 )
 def test_invalid_merges_never_reach_github(

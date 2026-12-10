@@ -284,6 +284,8 @@ class AccountMergeFacet(Protocol):
         merge_method: str,
         expected_head: str,
         account: str,
+        commit_title: str | None = None,
+        commit_body: str | None = None,
     ) -> dict[str, Any]:
         """Merge like :meth:`PullRequestFacet.merge`, but as ``account``.
 
@@ -597,20 +599,32 @@ class PullRequestFacet(Protocol):
         """
         ...
 
-    def merge_options(self, root: str, reference: PullRequestRef) -> dict[str, Any]:
+    def merge_options(
+        self, root: str, reference: PullRequestRef, *, commit_messages: bool = False
+    ) -> dict[str, Any]:
         """Return a ``session.github.merge_options`` for the PR's repository.
 
-        The orchestrator calls it only with ``merging``.
+        The orchestrator calls it only with ``merging``. With ``commit_messages``, a
+        provider that can merge with a chosen message also returns ``commit_messages``:
+        its default ``{title, body}`` by method, or ``{}`` when it can't read them.
         """
         ...
 
     def merge(
-        self, root: str, reference: PullRequestRef, *, merge_method: str, expected_head: str
+        self,
+        root: str,
+        reference: PullRequestRef,
+        *,
+        merge_method: str,
+        expected_head: str,
+        commit_title: str | None = None,
+        commit_body: str | None = None,
     ) -> dict[str, Any]:
         """Merge the PR with ``merge_method``, refusing if its head is not ``expected_head``.
 
         The orchestrator calls it only with ``merging``, a method from
-        ``merge``, ``squash``, and ``rebase``, and a full commit SHA.
+        ``merge``, ``squash``, and ``rebase``, and a full commit SHA. It passes a
+        commit title or body only with ``merge`` or ``squash``; None keeps the default.
 
         :returns: A ``session.github.pr_merge``.
         :raises ValueError: With a user-facing message when the provider refuses.
