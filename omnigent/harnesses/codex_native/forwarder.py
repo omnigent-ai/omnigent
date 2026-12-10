@@ -3109,6 +3109,8 @@ async def supervise_forwarder(
                 if isinstance(result, BaseException)
                 and not isinstance(result, asyncio.CancelledError)
             ]
+            # A rate limit can't hold up shutdown; undelivered durable events are dead-lettered.
+            _CLOSING_CLIENTS.add(ap_client)
             # Child lanes run first: their queued handlers use the shared tracker.
             for close in (
                 forwarder_state.close_child_streams,
@@ -10772,10 +10774,12 @@ async def _post_session_event_inner(
     rate_limit = _rate_limit_gate(client)
     attempt = 0
     while max_attempts is None or attempt < max_attempts:
-        # A rate limit holds back every post on this client, not just the one it hit.
-        if (rate_limit_wait := rate_limit.remaining_s()) > 0:
-            if max_attempts == 1:
-                # A one-shot post (a streaming delta, a replay) isn't worth the wait.
+        # A rate limit holds back every post on this client, not just the one it hit; check
+        # again after each wait, since another post's 429 can extend it meanwhile.
+        while (rate_limit_wait := rate_limit.remaining_s()) > 0:
+            if not _waits_out_rate_limits(client, max_attempts):
+                # A one-shot post (a streaming delta, a replay) or a shutdown flush doesn't
+                # wait; an undelivered durable event goes to the dead letters.
                 return _PostResult(response=None)
             await _sleep(rate_limit_wait)
         attempt += 1
@@ -10819,7 +10823,7 @@ async def _post_session_event_inner(
         note_native_post_success()
         if response.status_code < 400:
             rate_limit.reset()
-        elif response.status_code == 429 and max_attempts != 1:
+        elif response.status_code == 429 and _waits_out_rate_limits(client, max_attempts):
             # The server didn't take the event: it waits at the gate without using
             # up an attempt, so a bounded event isn't dropped during a rate limit.
             wait = rate_limit.record_rate_limit(response)
@@ -10844,6 +10848,13 @@ async def _post_session_event_inner(
 _RATE_LIMIT_GATES: weakref.WeakKeyDictionary[httpx.AsyncClient, RateLimitGate] = (
     weakref.WeakKeyDictionary()
 )
+# Clients whose forwarder is shutting down: their posts no longer wait out a rate limit.
+_CLOSING_CLIENTS: weakref.WeakSet[httpx.AsyncClient] = weakref.WeakSet()
+
+
+def _waits_out_rate_limits(client: httpx.AsyncClient, max_attempts: int | None) -> bool:
+    """Whether a post waits at the rate-limit gate rather than giving up while it is closed."""
+    return max_attempts != 1 and client not in _CLOSING_CLIENTS
 
 
 def _rate_limit_gate(client: httpx.AsyncClient) -> RateLimitGate:

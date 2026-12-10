@@ -16,6 +16,7 @@ from omnigent.util import http_retry
 from tests.harnesses.codex_native.forwarder._support import (
     _RaisingPostClient,
     _RecordingClient,
+    _usage_event,
 )
 
 
@@ -792,3 +793,56 @@ async def test_a_bounded_event_outlasts_its_attempts_while_rate_limited(
     assert result.response is not None and result.response.status_code == 202
     assert len(posted) == 5
     assert slept == [1.0, 2.0, 4.0, 8.0]
+
+
+@pytest.mark.asyncio
+async def test_a_post_waits_again_when_another_post_extends_the_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post sleeping at the gate re-checks it, so a 429 that lands meanwhile holds it too."""
+    client, posted, slept = _rate_limited_client(monkeypatch, [202])
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    gate = fwd._rate_limit_gate(client)
+    gate.record_rate_limit(httpx.Response(429))  # closed until 101
+
+    async def _advance(delay: float) -> None:
+        slept.append(round(delay, 3))
+        if len(slept) == 1:
+            # Halfway through the wait, another post on this client gets a 429.
+            now[0] += 0.5
+            gate.record_rate_limit(httpx.Response(429))  # now closed until 102.5
+            delay -= 0.5
+        now[0] += delay
+
+    monkeypatch.setattr(fwd, "_sleep", _advance)
+    async with client:
+        result = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_session_status", data={"status": "idle"}
+        )
+
+    assert result.response is not None and result.response.status_code == 202
+    assert slept == [1.0, 1.5]
+    assert posted == ["external_session_status"]
+
+
+@pytest.mark.asyncio
+async def test_a_shutting_down_forwarder_does_not_wait_out_a_rate_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The final usage flush gives up under a sustained 429 and leaves the usage for replay."""
+    client, posted, _slept = _rate_limited_client(monkeypatch, [429] * 10)
+    coalescer = fwd._SessionUsageCoalescer(client, "conv_x", model="gpt-5.5")
+    coalescer.record(_usage_event("thread_123", (10, 0, 5), (10, 0, 5))["params"])
+    fwd._CLOSING_CLIENTS.add(client)
+    token = fwd._dead_letter_dir.set(tmp_path)
+    try:
+        async with client:
+            await asyncio.wait_for(coalescer.close(), timeout=5)
+    finally:
+        fwd._dead_letter_dir.reset(token)
+        fwd._reset_forward_health()
+
+    assert posted == ["external_session_usage"]
+    dead_letters = (tmp_path / "dead_letter.jsonl").read_text().splitlines()
+    assert [json.loads(line)["event_type"] for line in dead_letters] == ["external_session_usage"]

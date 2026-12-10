@@ -1182,15 +1182,17 @@ class _PostRetryTracker:
             for key, entry in self._entries.items()
         )
 
-    def clear(self, key: str) -> None:
+    def clear(self, key: str, *, delivered: bool = True) -> None:
         """
         Remove retry state for a successfully handled event.
 
         :param key: Stable retry key, e.g. ``"hook:2:idle"``.
+        :param delivered: ``False`` after an ambiguous failure the caller won't retry; only a
+            confirmed delivery resets the shared rate-limit backoff.
         :returns: None.
         """
         self.discard(key)
-        if self._rate_limit_gate is not None:
+        if delivered and self._rate_limit_gate is not None:
             self._rate_limit_gate.reset()
         # A cleared key means the post got through (or was ambiguously
         # delivered); reset process-level forward-sync health (#1120).
@@ -4981,7 +4983,7 @@ async def _forward_available_status_events(
                                     seq,
                                     exc_info=True,
                                 )
-                                retry_tracker.clear(retry_key)
+                                retry_tracker.clear(retry_key, delivered=False)
                                 compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
                                 await _mark_compaction_persisted(bridge_dir, seq)
                             else:
@@ -5600,7 +5602,7 @@ async def _handle_compact_summary_item(
                 seq,
                 exc_info=True,
             )
-            retry_tracker.clear(retry_key)
+            retry_tracker.clear(retry_key, delivered=False)
             compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
             await _mark_compaction_persisted(bridge_dir, seq, expect_completion_ack=True)
             return True
