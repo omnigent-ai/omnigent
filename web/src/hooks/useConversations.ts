@@ -31,7 +31,7 @@ import {
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
-import { isSupersededWrite } from "@/lib/supersededWrite";
+import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
 import {
@@ -1181,8 +1181,15 @@ export function useRenameConversation() {
       return previous;
     },
     onError: (err, { id, title }, snapshot) => {
-      // Superseded by a newer rename, which has painted its title and reports for itself.
-      if (isSupersededWrite(err)) return;
+      // Superseded by a newer rename, which has painted its title and reports for itself. If
+      // this one landed anyway, the server holds its title, so that's what to roll back to.
+      if (isSupersededWrite(err)) {
+        const chain = renameBaselines.get(id);
+        if (chain && supersededWriteLanded(err)) {
+          chain.previous = { list: title, session: title, backfill: title };
+        }
+        return;
+      }
       // Restore the first title we managed to snapshot, from before any rename this one
       // replaced. A snapshotted null (previously-untitled row) is a real value to restore;
       // only skip when we never captured a title at all (all sources undefined).

@@ -1674,6 +1674,68 @@ describe("useRenameConversation cache patching", () => {
     expect(toasts).toHaveLength(1);
   });
 
+  it("rolls back to a replaced rename's title when its retry landed before the replacement failed", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const titles: string[] = [];
+    const held: ((response: Response) => void)[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      // "First" is refused, then its retry and "Second" are held for the test to answer.
+      if (titles.length === 1) {
+        return Promise.resolve(
+          mockResponse(
+            { error: { code: "rate_limited", message: "slow down" } },
+            { ok: false, status: 429 },
+          ),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        held.push(resolve);
+      });
+    });
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First", "First"]), { timeout: 3_000 });
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect(titles).toEqual(["First", "First", "Second"]));
+    // The retry of "First" lands, so the server now holds "First"; then "Second" fails.
+    await act(async () => {
+      held[0](
+        mockResponse({
+          id: "conv_x",
+          object: "conversation",
+          title: "First",
+          created_at: 0,
+          updated_at: 300,
+          labels: {},
+        }),
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    held[1](mockResponse({ detail: "boom" }, { ok: false, status: 500 }));
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect({
+      list: row.title,
+      session: queryClient.getQueryData<Session>(["session", "conv_x"])?.title,
+      backfill: queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_x"])?.title,
+    }).toEqual({ list: "First", session: "First", backfill: "First" });
+  });
+
   it("patches the new title into every cached list variant in place", async () => {
     const { queryClient, rendered } = seedAndRename();
 

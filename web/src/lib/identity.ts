@@ -785,7 +785,7 @@ async function sendRetry(
     throw error;
   }
   // A 429 is handled by the next wait, which checks the same thing.
-  if (response.status !== 429 && superseded()) throw supersededWriteError();
+  if (response.status !== 429 && superseded()) throw supersededWriteError(response.ok);
   return response;
 }
 
