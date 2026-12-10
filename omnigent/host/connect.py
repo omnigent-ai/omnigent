@@ -6471,7 +6471,13 @@ class HostProcess:
             encoded_hello = self._encode_frame(hello)
         except Exception as exc:
             raise HostConnectError(f"Could not encode host.hello: {exc}") from exc
-        await self._send_text(ws, encoded_hello)
+        try:
+            await self._send_text(ws, encoded_hello)
+        except ConnectionClosed:
+            # A server refusing this host can close before reading the hello; its reason
+            # is still queued, and the receive loop below would never run to read it.
+            await self._raise_queued_connection_error(ws)
+            raise
         self._first_dial_settled.set()
         self._start_capability_discovery()
         # A completed failed boot probe gets another best-effort chance only
@@ -6686,6 +6692,16 @@ class HostProcess:
             return
         if isinstance(frame, HostConnectionErrorFrame):
             self._raise_connection_error(frame)
+
+    async def _raise_queued_connection_error(
+        self, ws: websockets.asyncio.client.ClientConnection
+    ) -> None:
+        """Raise for a connection-error frame the server sent before closing *ws*, if any."""
+        with contextlib.suppress(ConnectionClosed):
+            while True:
+                raw = await ws.recv()
+                if isinstance(raw, str):
+                    self._raise_connection_error_from_raw(raw)
 
     async def _serve_workspace_call(
         self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCallFrame
