@@ -1908,7 +1908,7 @@ def register_resources_routes(
                 error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
                 code=error.get("code", ErrorCode.INTERNAL_ERROR),
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -2129,14 +2129,14 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
             resource_type="terminal",
             conversation_store=conversation_store,
         )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             target_session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -2185,7 +2185,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner terminal delete failed",
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
@@ -2606,7 +2606,7 @@ def register_resources_routes(
         # 404 after the source deletes its copy.
         if await asyncio.to_thread(file_store.is_blob_key_orphaned, blob_key):
             await asyncio.to_thread(artifact_store.delete, blob_key)
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=file_id,
@@ -2670,9 +2670,8 @@ def register_resources_routes(
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
         await require_session_scope(request, body.source_session_id, "read")
-        if body.source_session_id not in set(
-            _ancestor_session_ids(conversation_store, session_id)
-        ):
+        ancestors = await asyncio.to_thread(_ancestor_session_ids, conversation_store, session_id)
+        if body.source_session_id not in set(ancestors):
             raise OmnigentError(
                 "Source session is not an ancestor of this session",
                 code=ErrorCode.FORBIDDEN,
