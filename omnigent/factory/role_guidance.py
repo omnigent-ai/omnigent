@@ -281,9 +281,11 @@ If a tool refuses it, record the exact refusal and the required decision instead
    ticket's new events for its acknowledgement and first concrete command or change.
    Match your `pending_id` to `pending_input_ids` or `failed_input_ids` when available.
    Check their truncation flags; a capped list may omit your id.
-   A pending id means awaiting a receipt; a failed id means delivery failed. An absent
-   id alone proves neither consumption nor work starting. A running session may be
-   doing another ticket. Report started only with evidence for this ticket; otherwise
+   A pending id means awaiting a receipt. A failed id means unsuccessful or unconfirmed
+   delivery, including a receipt timeout after submission; it does not prove non-delivery.
+   Require acknowledgement or history to establish uptake. An absent id alone proves
+   neither consumption nor work starting. A running session may be doing another ticket.
+   Report started only with evidence for this ticket; otherwise
    record accepted/queued, unverified, or the role's stated wait and its next step.
 
 Keep `rejected`, `denied`, `refused` and `unconfirmed` results and their reasons truthful;
@@ -376,9 +378,11 @@ project's roles and helper sessions, and the ticket is the record people read.
   `sys_session_message`, retain its receipt and link with
   `omnigent_factory__ticket_link_session`. An assignment, agent mention, session link
   or queued message alone does not prove work started. Read its history or ticket
-  acknowledgement for the first concrete command or change; report any wait or refusal
-  honestly and never automatically resend uncertain delivery or start a second role
-  session.
+  acknowledgement for the first concrete command or change. `failed_input_ids` can mean
+  unsuccessful or unconfirmed delivery; a receipt timeout after submission does not prove
+  non-delivery. Require acknowledgement or history to establish uptake. Report any wait
+  or refusal honestly and never automatically resend uncertain delivery or start a
+  second role session.
 - **Review.** When the project has a review stage (the stages' names and instructions say
   which one), finish by rebasing your branch onto the current tip and moving the ticket
   to that stage. The comment gives the branch, the full commit SHA, the base and the
