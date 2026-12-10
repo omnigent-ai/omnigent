@@ -447,7 +447,8 @@ _NAME_END_SHOWN = """(menu) => {
 }"""
 
 
-@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+# Light only: every check is truncation geometry, which the color scheme doesn't change.
+@pytest.mark.parametrize("color_scheme", ["light"])
 def test_a_long_path_gives_up_its_folders_first(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
@@ -692,9 +693,8 @@ _RICH_DIFF_STYLE = """() => {
 }"""
 
 
-@pytest.mark.parametrize(
-    ("color_scheme", "palette"), [("light", None), ("dark", None), ("dark", "dracula")]
-)
+# The dracula case makes every dark-scheme check before it switches palette.
+@pytest.mark.parametrize(("color_scheme", "palette"), [("light", None), ("dark", "dracula")])
 def test_a_markdown_rich_diff_marks_its_changes_and_skips_laying_out_far_sections(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
