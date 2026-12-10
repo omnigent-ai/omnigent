@@ -75,13 +75,11 @@ def server_pid(db_path: Path) -> int:
 
 def process_tree_cpu_s(pid: int) -> float:
     """
-    CPU seconds of *pid*'s threads, the children it reaped and its live descendants.
+    CPU seconds of *pid*'s threads and of its live descendants, each with the children it reaped.
 
     :param pid: The root process, e.g. a server's pid.
     :returns: Cumulative user plus system CPU seconds.
     """
-    fields = _stat_fields(Path(f"/proc/{pid}/stat"))
-    ticks = sum(int(value) for value in fields[11:15])  # utime, stime, cutime, cstime
     children: dict[int, list[int]] = {}
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
@@ -90,14 +88,18 @@ def process_tree_cpu_s(pid: int) -> float:
             except (OSError, ValueError, IndexError):
                 continue
             children.setdefault(parent, []).append(int(entry.name))
-    pending = list(children.get(pid, []))
+    ticks = 0
+    pending = [pid]
     while pending:
-        child = pending.pop()
+        process = pending.pop()
         try:
-            ticks += sum(int(value) for value in _stat_fields(Path(f"/proc/{child}/stat"))[11:13])
+            fields = _stat_fields(Path(f"/proc/{process}/stat"))
         except OSError:
+            if process == pid:
+                raise
             continue
-        pending.extend(children.get(child, []))
+        ticks += sum(int(value) for value in fields[11:15])  # utime, stime, cutime, cstime
+        pending.extend(children.get(process, []))
     return ticks / _CLOCK_TICKS
 
 
