@@ -578,6 +578,7 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
 ) -> None:
     from unittest.mock import AsyncMock
 
+    from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
     from omnigent.server.routes import sessions as session_routes
     from omnigent.server.routes.sessions import routes_events
 
@@ -655,7 +656,29 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
     with pytest.raises(OmnigentError) as failed:
         await app.state.role_session_create.restart(request)
     assert failed.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert stop.await_args.args[2] == {CANCEL_ON_ABANDON: True}
     assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+
+    async def stop_during_restart(*_args: Any) -> bool:
+        session_routes._intentional_stop_sessions[session.id] = runner_id
+        return True
+
+    stop.side_effect = stop_during_restart
+    try:
+        with pytest.raises(OmnigentError, match="stopped by a person"):
+            await app.state.role_session_create.restart(request)
+    finally:
+        session_routes._intentional_stop_sessions.pop(session.id, None)
+    assert runner.delete.await_count == 0
+    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    lost_stop = OmnigentError("stop outcome unknown", code=ErrorCode.RUNNER_UNAVAILABLE)
+    lost_stop.__cause__ = ConnectionError("lost")
+    stop.side_effect = lost_stop
+    with pytest.raises(OmnigentError, match="stop outcome unknown"):
+        await app.state.role_session_create.restart(request)
+    assert store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    store.set_labels(session.id, {PROJECT_IDENTITY_RESTART_LABEL_KEY: "1:expired"})
+    stop.side_effect = None
     stop.return_value = True
     runner.delete.side_effect = httpx.ReadTimeout("lost")
     with pytest.raises(OmnigentError, match="outcome is unknown"):
@@ -669,16 +692,43 @@ async def test_role_restart_refuses_approval_and_allows_a_failed_stop_retry(
     )
     monkeypatch.setattr(session_routes, "_ensure_runner_relay_ready", AsyncMock())
     retried = await app.state.role_session_create.restart(request)
-    assert retried.session_id == session.id and stop.await_count == 3
+    assert retried.session_id == session.id and stop.await_count == 5
     get_runner.return_value = None
     wrong_replica = AsyncMock()
     monkeypatch.setattr(routes_events, "_raise_if_runner_on_another_replica", wrong_replica)
+    ensure_runner = AsyncMock(return_value=(runner, store.get_conversation(session.id)))
     monkeypatch.setattr(
         session_routes,
         "ensure_runner_connected",
-        AsyncMock(return_value=(runner, store.get_conversation(session.id))),
+        ensure_runner,
     )
     runner.delete.reset_mock()
+
+    async def recover_with_pending(**_kwargs: Any) -> tuple[Any, Any]:
+        store.set_pending_elicitation_count(session.id, 1)
+        return runner, store.get_conversation(session.id)
+
+    ensure_runner.side_effect = recover_with_pending
+    with pytest.raises(OmnigentError, match="approval or input"):
+        await app.state.role_session_create.restart(request)
+    assert runner.delete.await_count == 0
+    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    store.set_pending_elicitation_count(session.id, 0)
+
+    async def recover_during_stop(**_kwargs: Any) -> tuple[Any, Any]:
+        session_routes._intentional_stop_sessions[session.id] = runner_id
+        return runner, store.get_conversation(session.id)
+
+    ensure_runner.side_effect = recover_during_stop
+    try:
+        with pytest.raises(OmnigentError, match="stopped by a person"):
+            await app.state.role_session_create.restart(request)
+    finally:
+        session_routes._intentional_stop_sessions.pop(session.id, None)
+    assert runner.delete.await_count == 0
+    assert not store.get_labels(session.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,))
+    ensure_runner.side_effect = None
+    wrong_replica.reset_mock()
     recovered_bound = await app.state.role_session_create.restart(request)
     assert recovered_bound.recovered
     wrong_replica.assert_awaited_once()

@@ -422,14 +422,22 @@ class InProcessRoleSessions:
             raise OmnigentError("The role session is restarting; retry", code=ErrorCode.CONFLICT)
 
         async def restart() -> RoleSessionRestartReply:
+            nonlocal release_claim
+            from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+            from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
+
+            def refuse_intentional_stop(candidate: Conversation) -> None:
+                marker = session_routes._intentional_stop_sessions.get(candidate.id)
+                if marker is not None and marker == candidate.runner_id:
+                    raise OmnigentError(
+                        "The teammate is being stopped by a person", code=ErrorCode.CONFLICT
+                    )
+
+            abandon = {CANCEL_ON_ABANDON: True}
             fresh = await current()
             refuse_pending(fresh)
             runner_router = self._app.state.runner_router
-            stop_marker = session_routes._intentional_stop_sessions.get(fresh.id)
-            if stop_marker is not None and stop_marker == fresh.runner_id:
-                raise OmnigentError(
-                    "The teammate is being stopped by a person", code=ErrorCode.CONFLICT
-                )
+            refuse_intentional_stop(fresh)
             runner_client = await session_routes._get_runner_client(
                 fresh.id, runner_router, conversation=fresh, for_control=True
             )
@@ -451,28 +459,32 @@ class InProcessRoleSessions:
                         "The role session's runner is unavailable; retry the request",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
+                fresh = await current(runner_may_change=True)
+                refuse_pending(fresh)
+                refuse_intentional_stop(fresh)
             else:
-                delivered = await session_routes._stop_session_via_runner(fresh.id, runner_router)
+                release_claim = False
+                delivered = await session_routes._stop_session_via_runner(
+                    fresh.id, runner_router, abandon
+                )
+                release_claim = True
+                refuse_intentional_stop(fresh)
                 if not delivered:
                     raise OmnigentError(
                         "The role session stopped before its restart was confirmed; retry",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
-            from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
-            from omnigent.server.routes._sessions.orchestration import _NativeTerminalCheck
-
             initializer = getattr(self._app.state, "runner_session_initializer", None)
             try:
                 response = await asyncio.wait_for(
                     runner_client.delete(
                         f"/v1/sessions/{fresh.id}",
                         timeout=30.0,
-                        extensions={CANCEL_ON_ABANDON: True},
+                        extensions=abandon,
                     ),
                     timeout=30.0,
                 )
             except (TimeoutError, httpx.HTTPError, ConnectionError) as exc:
-                nonlocal release_claim
                 release_claim = False
                 raise OmnigentError(
                     "The role session restart outcome is unknown; retry in a few minutes",
@@ -491,7 +503,6 @@ class InProcessRoleSessions:
                     "The role session could not be stopped for restart",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
-
             fresh = await current(runner_may_change=recovered)
             labels = await asyncio.to_thread(
                 self._conversations.get_labels, fresh.id, (PROJECT_IDENTITY_RESTART_LABEL_KEY,)
@@ -532,9 +543,7 @@ class InProcessRoleSessions:
                     fresh.id,
                     {FACTORY_STARTED_BY_LABEL_KEY: request.started_by},
                 )
-            return RoleSessionRestartReply(
-                session_id=fresh.id, restarted=True, recovered=recovered
-            )
+            return RoleSessionRestartReply(session_id=fresh.id, recovered=recovered)
 
         release_claim = True
         try:

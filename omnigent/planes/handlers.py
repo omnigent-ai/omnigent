@@ -35,6 +35,7 @@ from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 
 _logger = logging.getLogger(__name__)
+_ROLE_SESSION_PATHS = (ROLE_SESSION_PATH, DELEGATED_ROLE_SESSION_PATH, ROLE_SESSION_RESTART_PATH)
 
 
 class PlaneAuth(Protocol):
@@ -79,11 +80,7 @@ def _create_internal_app(
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
         if not factory_may_be_enabled(owner_app.state.feature_flags):
-            if request.url.path.rstrip("/") in (
-                ROLE_SESSION_PATH,
-                DELEGATED_ROLE_SESSION_PATH,
-                ROLE_SESSION_RESTART_PATH,
-            ):
+            if request.url.path.rstrip("/") in _ROLE_SESSION_PATHS:
                 return _error(503, "retry", "Role session creation is unavailable")
             if disabled_is_gone:
                 return _error(404, "gone", "Factory delivery is disabled")
@@ -96,11 +93,7 @@ def _create_internal_app(
 
     @app.exception_handler(Exception)
     async def unavailable(_request: Request, _exc: Exception) -> JSONResponse:
-        if _request.url.path.rstrip("/") in (
-            ROLE_SESSION_PATH,
-            DELEGATED_ROLE_SESSION_PATH,
-            ROLE_SESSION_RESTART_PATH,
-        ):
+        if _request.url.path.rstrip("/") in _ROLE_SESSION_PATHS:
             _logger.error("Session-plane request failed")
             return _error(503, "retry", "Plane request is unavailable")
         _logger.error("%s failed", operation)
@@ -108,11 +101,7 @@ def _create_internal_app(
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_request: Request, _exc: RequestValidationError) -> JSONResponse:
-        if _request.url.path.rstrip("/") in (
-            ROLE_SESSION_PATH,
-            DELEGATED_ROLE_SESSION_PATH,
-            ROLE_SESSION_RESTART_PATH,
-        ):
+        if _request.url.path.rstrip("/") in _ROLE_SESSION_PATHS:
             return _error(422, "invalid", "Invalid plane request")
         return _error(422, "invalid", f"Invalid {operation.lower()} request")
 

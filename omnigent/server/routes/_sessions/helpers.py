@@ -8666,6 +8666,7 @@ async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
 async def _stop_session_via_runner_impl(
     session_id: str,
     runner_router: Any,
+    extensions: dict[str, Any] | None = None,
 ) -> bool:
     """
     Forward a ``stop_session`` request to the bound runner, surfacing
@@ -8714,6 +8715,7 @@ async def _stop_session_via_runner_impl(
             f"/v1/sessions/{session_id}/events",
             json={"type": _STOP_SESSION_TYPE},
             timeout=5.0,
+            extensions=extensions,
         )
     except (httpx.HTTPError, ConnectionError) as exc:
         # WSTunnelTransport raises bare ConnectionError on tunnel close.

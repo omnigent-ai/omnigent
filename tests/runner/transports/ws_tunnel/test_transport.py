@@ -394,6 +394,39 @@ async def test_a_request_abandoned_after_it_was_written_asks_the_runner_to_stop(
 
 
 @pytest.mark.asyncio
+async def test_an_abandoned_session_stop_cannot_cancel_its_replacement_request() -> None:
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    transport = WSTunnelTransport(reg, "r1")
+    stop = httpx.Request(
+        "POST",
+        "http://runner/v1/sessions/session_1/events",
+        json={"type": "stop_session"},
+        extensions={CANCEL_ON_ABANDON: True},
+    )
+
+    stop_task = asyncio.create_task(transport.handle_async_request(stop))
+    stop_frame = decode_frame((await session.outbound_queue.get()).data)
+    assert isinstance(stop_frame, RequestFrame)
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+    cancel = decode_frame(session.outbound_queue.get_nowait().data)
+    assert isinstance(cancel, RequestCancelFrame) and cancel.id == stop_frame.id
+
+    replacement_task = asyncio.create_task(
+        transport.handle_async_request(_make_request("POST", "/v1/sessions/session_1/events"))
+    )
+    replacement = decode_frame((await session.outbound_queue.get()).data)
+    assert isinstance(replacement, RequestFrame) and replacement.id != cancel.id
+    reg.route_response_frame("r1", ResponseHeadFrame(id=replacement.id, status=204, headers=[]))
+    reg.route_response_frame("r1", ResponseEndFrame(id=replacement.id))
+    response = await replacement_task
+    assert response.status_code == 204
+    await response.aclose()
+
+
+@pytest.mark.asyncio
 async def test_a_request_that_didnt_ask_is_still_delivered_after_its_caller_gives_up() -> None:
     """A session event given up on the server must still reach the runner, as before."""
     reg = TunnelRegistry()
