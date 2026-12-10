@@ -193,7 +193,8 @@ cover side/range selection, partial patches and historical coordinates.
 The existing
 `tests/e2e_ui/github/test_github_tab.py::test_post_top_level_pr_comment`
 covers the separate Comments composer and interleaved commit/force-push history
-through all four entry points. Component and runner tests carry the
+through `rail`, `composer-mobile` and `canvas`; on desktop the composer link
+opens the same panel as `rail`. Component and runner tests carry the
 pagination, old-side placement, revision, permission and failure matrices.
 
 Render recovery has component coverage in
