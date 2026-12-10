@@ -250,8 +250,10 @@ the header menu), and each place is a separate entry point.
   Factory off hides the menu. Source automation capabilities gate only source reads;
   the owner can manage Slack links whenever Factory and beta storage are available.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
-  Lead and the active roles, each opening its session; a role with none says
-  **No session** and opens in the Team dialog, where it starts. On desktop the
+  Lead and the active roles. Selecting any member with an active session opens
+  its chat beside the board; the row remains a normal full-session link for new-tab
+  and modified-click actions. A role with no session says **No session** and opens
+  in the Team dialog, where it starts. On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs

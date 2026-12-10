@@ -5,16 +5,16 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { FactoryAvatar } from "./FactoryAvatar";
 import {
-  projectLeadPanelSearch,
-  leadPanelSurfaceChanged,
+  projectBoardSessionPanelSearch,
+  sessionPanelSurfaceChanged,
   PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
 } from "./projectHomeNavigation";
 import { useFactoryLead } from "./useFactoryLead";
 
-/** Whether the URL names the current Lead session as the project's open side panel. */
-export function isLeadChatOpen(search: URLSearchParams, sessionId: string): boolean {
+/** Whether the URL names a current team session as the project's open side panel. */
+export function isProjectSessionPanelOpen(search: URLSearchParams, sessionId: string): boolean {
   return (
     search.get(PROJECT_PANEL_SESSION_PARAM) === sessionId &&
     !search.has(PROJECT_PANEL_TICKET_PARAM) &&
@@ -43,7 +43,7 @@ export function ProjectLeadButton({
   useLayoutEffect(() => {
     const previous = surface.current;
     const changed =
-      previous.projectId !== projectId || leadPanelSurfaceChanged(previous.search, search);
+      previous.projectId !== projectId || sessionPanelSurfaceChanged(previous.search, search);
     surface.current = { projectId, search };
     if (changed) opening.current = null;
   }, [projectId, search]);
@@ -55,7 +55,7 @@ export function ProjectLeadButton({
   }, []);
   if (!lead || !sessionId) return null;
   const name = lead.name;
-  const open = isLeadChatOpen(search, sessionId);
+  const open = isProjectSessionPanelOpen(search, sessionId);
   const label = open ? `Close ${name} chat` : `Open ${name} chat`;
 
   return (
@@ -67,7 +67,7 @@ export function ProjectLeadButton({
           size={compact ? "icon" : "default"}
           aria-label={compact ? label : undefined}
           aria-expanded={open}
-          aria-controls={open ? "project-lead-panel" : undefined}
+          aria-controls={open ? "project-session-panel" : undefined}
           data-testid="project-lead-button"
           {...{ [PROJECT_LEAD_TRIGGER_ATTRIBUTE]: "" }}
           className={compact ? undefined : "gap-1.5 pl-1.5"}
@@ -89,7 +89,7 @@ export function ProjectLeadButton({
                 opening.current?.request !== request ||
                 !mounted.current ||
                 current.projectId !== projectId ||
-                leadPanelSurfaceChanged(initialSearch, current.search)
+                sessionPanelSurfaceChanged(initialSearch, current.search)
               )
                 return;
               if (result.isError) {
@@ -105,7 +105,7 @@ export function ProjectLeadButton({
               }
               onOpen?.();
               void navigate({
-                search: `?${projectLeadPanelSearch(current.search, nextSessionId)}`,
+                search: `?${projectBoardSessionPanelSearch(current.search, nextSessionId)}`,
               });
             } finally {
               if (opening.current?.request === request) opening.current = null;
