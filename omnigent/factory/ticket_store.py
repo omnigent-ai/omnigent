@@ -1230,6 +1230,167 @@ class SqlAlchemyProjectTicketStore:
             limit=limit,
         )[0]
 
+    def scan_project_keys(self, after: tuple[int, str] | None) -> list[tuple[int, str]]:
+        """Four project keys and a lookahead, without opening their content."""
+        stmt = select(SqlProject.workspace_id, SqlProject.id)
+        if after is not None:
+            stmt = stmt.where(
+                keyset_after(self._dialect, (SqlProject.workspace_id, SqlProject.id), after)
+            )
+        with self._session("scan_project_keys") as session:
+            return [
+                (workspace, project)
+                for workspace, project in session.execute(
+                    stmt.order_by(SqlProject.workspace_id, SqlProject.id).limit(5)
+                )
+            ]
+
+    def scan_ticket_page(
+        self, project_id: str, stages: Sequence[str], *, after: str | None = None
+    ) -> Page[Ticket]:
+        """Merge bounded column seeks, then open only the next hundred tickets."""
+        if not stages or len(stages) > STAGES_MAX:
+            raise TicketStoreError("invalid scan stages")
+        cursor = None
+        if after is not None:
+            created, last_id = _split_cursor(after, 2)
+            cursor = (_cursor_int(created), _require_id(last_id, "cursor"))
+        ticket = SqlProjectTicket
+        ranges = [
+            select(
+                select(ticket.created_at, ticket.id)
+                .with_hint(ticket, "FORCE INDEX (ix_project_tickets_stage)", dialect_name="mysql")
+                .where(
+                    *_project_scope(project_id),
+                    ticket.stage_id == stage,
+                    *self._newest_after(cursor),
+                )
+                .order_by(ticket.created_at.desc(), ticket.id.desc())
+                .limit(101)
+                .subquery()
+            )
+            for stage in stages
+        ]
+        merged = (union_all(*ranges) if len(ranges) > 1 else ranges[0]).subquery()
+        with self._session("scan_ticket_page") as session:
+            keys = list(
+                session.execute(
+                    select(merged)
+                    .order_by(merged.c.created_at.desc(), merged.c.id.desc())
+                    .limit(101)
+                )
+            )
+            ids = [row.id for row in keys[:100]]
+            rows = (
+                select_envelope_rows(
+                    session,
+                    _ticket_select(include_number=self._ticket_numbers_ready()).where(
+                        *_project_scope(project_id), ticket.id.in_(ids)
+                    ),
+                    ticket,
+                )
+                if ids
+                else []
+            )
+        found = {row.id: _ticket(row) for row in rows}
+        items = [found[key.id] for key in keys[:100] if key.id in found]
+        next_cursor = f"{keys[99].created_at}:{keys[99].id}" if len(keys) > 100 else None
+        return Page(items, next_cursor)
+
+    def scan_ticket_activity(
+        self, project_id: str, ticket_ids: Sequence[str]
+    ) -> dict[str, list[PendingNotification]]:
+        """Twenty indexed metadata rows per ticket, combined in one statement."""
+        if not ticket_ids or len(ticket_ids) > 100:
+            raise TicketStoreError("scan activity needs one to a hundred tickets")
+        event = SqlProjectTicketEvent
+        columns = [
+            event.workspace_id,
+            event.project_id,
+            event.ticket_id,
+            event.id,
+            event.position,
+            event.kind,
+            event.user_id,
+            event.session_id,
+            event.agent_id,
+            event.created_at,
+            event.notification_state,
+        ]
+        ranges = [
+            select(
+                select(*columns)
+                .with_hint(
+                    event, "FORCE INDEX (ix_project_ticket_events_position)", dialect_name="mysql"
+                )
+                .where(
+                    event.workspace_id == current_workspace_id(),
+                    event.project_id == project_id,
+                    event.ticket_id == ticket_id,
+                )
+                .order_by(event.position.desc(), event.id.desc())
+                .limit(20)
+                .subquery()
+            )
+            for ticket_id in ticket_ids
+        ]
+        stmt = union_all(*ranges) if len(ranges) > 1 else ranges[0]
+        result: dict[str, list[PendingNotification]] = {}
+        with self._session("scan_ticket_activity") as session:
+            for row in session.execute(stmt):
+                result.setdefault(row.ticket_id, []).append(
+                    PendingNotification(
+                        row.workspace_id,
+                        row.project_id,
+                        row.ticket_id,
+                        row.id,
+                        row.position,
+                        _EVENT_KIND_NAMES.get(row.kind, "unknown"),
+                        EventActor(
+                            row.user_id,
+                            public_session_id(self._session_ids, row.session_id),
+                            row.agent_id,
+                        ),
+                        row.created_at,
+                        row.notification_state,
+                    )
+                )
+        return result
+
+    def append_scan_reminder(
+        self, snapshot: Ticket, *, event_id: str, actor: EventActor, text: str
+    ) -> bool:
+        """Append once under the ticket lock, only while its snapshot is current."""
+        _check_actor(actor, self._session_ids)
+        key = (current_workspace_id(), snapshot.project_id, snapshot.id)
+
+        def write(session: Session) -> bool:
+            row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
+            if row is None or row.stage_id != snapshot.stage_id or row.labels != snapshot.labels:
+                return False
+            if row.next_event_position != snapshot.next_event_position:
+                return False
+            if session.get(SqlProjectTicketEvent, (*key, event_id)) is not None:
+                return False
+            if not _has_room(row, stage_move=False):
+                return False
+            event = _append(
+                session,
+                row,
+                "execution",
+                {"text": text, "system_actor": "board-stall-scanner"},
+                actor,
+                NOTIFICATION_DIGEST_PENDING,
+                session_ids=self._session_ids,
+            )
+            event.id = _require_id(event_id, "event")
+            flush_envelope_rows(session)
+            return True
+
+        return _sized(
+            lambda: run_write_transaction(self._session_immediate, "append_scan_reminder", write)
+        )
+
     def list_tickets_with_roles(
         self,
         project_id: str,

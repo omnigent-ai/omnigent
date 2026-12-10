@@ -2103,14 +2103,19 @@ async def test_outbox_election_statement_budget(
         queries = [s for s in statements if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
         outbox = [s for s in queries if "project_ticket_events" in s]
         lease = [s for s in queries if "beta_factory_queue" in s]
+        boards = [s for s in queries if "FROM projects" in s]
         assert len(outbox) == (0 if background_closed or state == "loser" else scans)
-        assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(
-            state, 0
+        renewal = int(digests and state in {"holder", "flip-off"})
+        assert (
+            len(lease)
+            == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(state, 0)
+            + 2 * renewal
         )
-        assert len(queries) == len(outbox) + len(lease)
-        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
-            db_uri.startswith("sqlite") and state in {"holder", "loser", "flip-off", "unavailable"}
-        )
+        assert len(boards) == int(digests and state in {"holder", "flip-off"})
+        assert len(queries) == len(outbox) + len(lease) + len(boards)
+        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == (
+            int(state in {"holder", "loser", "flip-off", "unavailable"}) + renewal
+        ) * int(db_uri.startswith("sqlite"))
         if state == "flip-off":
             assert worker._lease_until > clock()
             election_features = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
@@ -2125,7 +2130,7 @@ async def test_outbox_election_statement_budget(
             "flag-off-background-closed",
             "flip-off",
         }:
-            # An unleased pass issues the same SQL as legacy timed polling.
+            # Outbox polling keeps its SQL while timed board discovery has its own lease.
             with recorded_statements(engines=[sa.Engine]) as baseline:
                 await worker.run_pass()
             baseline_queries = [
@@ -2150,11 +2155,16 @@ async def test_outbox_election_statement_budget(
                 worker.start(turn_end_enabled=lambda: not background_closed)
                 await asyncio.wait_for(checked.wait(), 5)
             assert intervals == [5.0 if digests else 30.0]
-            assert not any("beta_factory_queue" in s for s in loop_statements)
+            scanner_due = digests and not background_closed and state != "flip-off"
+            assert sum("beta_factory_queue" in s for s in loop_statements) == (
+                2 if scanner_due else 0
+            )
             loop_queries = [
                 s
                 for s in loop_statements
                 if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
+                and "beta_factory_queue" not in s
+                and "FROM projects" not in s
             ]
             assert loop_queries == baseline_queries
         if state == "off":
