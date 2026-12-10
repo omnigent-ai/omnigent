@@ -31,6 +31,7 @@ import http.client
 import os
 import secrets
 import shlex
+import shutil
 import socket
 import stat
 import subprocess
@@ -154,14 +155,63 @@ def _https_origin_key(value: str) -> tuple[str, str, int]:
 _MANAGED_DATABRICKS_AUTH_TYPES = frozenset({"pat", "oauth-m2m", "databricks-cli"})
 
 
-def _profile_pinned_authenticate(profile: str) -> Callable[[object], str]:
-    """Mint SDK tokens, keeping Databricks CLI acquisition pinned to *profile*."""
+def _trusted_databricks_cli(configured: str | None, sandbox: SandboxPolicy | None) -> Any:
+    """Resolve the Databricks CLI the parent will run and reject replaceable paths.
+
+    The CLI runs outside containment with the real credentials, so neither the
+    executable nor any path leading to it may be writable through the sandbox.
+    """
+    from .model_auth import _validate_auth_executable_path
+    from .sandbox import (
+        _launcher_path_variants,
+        _validate_launcher_write_grants,
+        _validate_trusted_hardlink_aliases,
+    )
+
+    untrusted = (
+        "The Databricks CLI must be a trusted executable outside sandbox-writable paths; "
+        "install it outside the workspace and sandbox grants."
+    )
+    if sandbox is None or not sandbox.active:
+        raise OmnigentError(
+            "Databricks CLI profiles require an active sandbox policy.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    name = configured or "databricks"
+    candidate = name if "/" in name else shutil.which(name)
+    if candidate is None or not Path(candidate).expanduser().is_absolute():
+        raise OmnigentError(untrusted, code=ErrorCode.INVALID_INPUT)
+    try:
+        executable = _validate_auth_executable_path(Path(candidate).expanduser())
+        entries = _launcher_path_variants(executable.path) | _launcher_path_variants(
+            Path(candidate).expanduser()
+        )
+        _validate_launcher_write_grants(sandbox, entries, set())
+        _validate_trusted_hardlink_aliases(sandbox, entries, set())
+    except OSError:
+        raise OmnigentError(untrusted, code=ErrorCode.INVALID_INPUT) from None
+    return executable
+
+
+def _profile_pinned_authenticate(profile: str, cli: Any = None) -> Callable[[object], str]:
+    """Mint SDK tokens, keeping Databricks CLI acquisition pinned to *profile*.
+
+    :param cli: Validated CLI executable, required for ``databricks-cli`` configs.
+    """
     cli_source: Any = None
 
     def authenticate(config: object) -> str:
         nonlocal cli_source
         if getattr(config, "auth_type", None) != "databricks-cli":
             return _databricks_authenticate(config)
+        if cli is None:
+            raise OmnigentError(
+                "Databricks CLI authentication requires a validated CLI.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        current = cli.path.stat()
+        if (current.st_dev, current.st_ino) != cli.identity:
+            raise PermissionError("trusted Databricks CLI changed after validation")
         if cli_source is None:
             from databricks.sdk.credentials_provider import DatabricksCliTokenSource
 
@@ -170,7 +220,7 @@ def _profile_pinned_authenticate(profile: str) -> Callable[[object], str]:
             # profile for the same workspace.
             # Only the fields the CLI token source reads; a missing one fails closed.
             pinned_config: Any = SimpleNamespace(
-                databricks_cli_path=getattr(config, "databricks_cli_path", None),
+                databricks_cli_path=str(cli.path),
                 profile=profile,
                 host=None,
                 scopes=getattr(config, "scopes", None),
@@ -207,7 +257,11 @@ def _read_managed_profile(profile: str) -> Mapping[str, str]:
 
     from omnigent.inner.databricks_executor import _databrickscfg_path
 
-    parser = configparser.ConfigParser(interpolation=None)
+    # Like the SDK, treat [DEFAULT] as an ordinary profile that named profiles
+    # do not inherit from.
+    parser = configparser.ConfigParser(
+        interpolation=None, default_section="\x00omnigent-no-default-section"
+    )
     try:
         parser.read(_databrickscfg_path())
     except (configparser.Error, OSError, UnicodeError):
@@ -221,7 +275,9 @@ def _read_managed_profile(profile: str) -> Mapping[str, str]:
     return dict(parser[profile])
 
 
-def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Callable[[], str]:
+def _managed_databricks_profile_secret(
+    profile: str, workspace_host: str, *, sandbox: SandboxPolicy | None = None
+) -> Callable[[], str]:
     """
     Bind the managed Codex gateway token to one profile and workspace.
 
@@ -231,6 +287,7 @@ def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Cal
 
     :param profile: Host-selected ``~/.databrickscfg`` profile.
     :param workspace_host: HTTPS origin the profile must resolve to.
+    :param sandbox: Worker sandbox policy; a CLI it can write to is rejected.
     :returns: A resolver raising :class:`CredentialSourceUnavailable` on failure.
     :raises OmnigentError: If the profile cannot be bound to the workspace.
     """
@@ -254,12 +311,10 @@ def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Cal
     def verify_workspace() -> None:
         # CLI-backed refresh selects by profile name, so a profile edited to
         # target another workspace would otherwise mint that workspace's token.
-        from omnigent.inner.databricks_executor import _read_databrickscfg_host
-
-        current = _read_databrickscfg_host(profile)
         try:
-            matches = current is not None and _https_origin_key(current) == expected_origin
-        except ValueError:
+            current = _read_managed_profile(profile).get("host", "")
+            matches = _https_origin_key(current) == expected_origin
+        except (OmnigentError, ValueError):
             matches = False
         if not matches:
             raise CredentialSourceUnavailable(
@@ -295,27 +350,26 @@ def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Cal
             + " profiles.",
             code=ErrorCode.INVALID_INPUT,
         )
+    cli = None
     if auth_type == "databricks-cli":
+        # Validate before the SDK runs any CLI subprocess, including its version probe.
+        cli = _trusted_databricks_cli(section.get("databricks_cli_path"), sandbox)
         # The SDK's own CLI strategy can fall back to host-only selection, so
         # CLI profiles skip SDK config and mint only through the pinned path.
         cli_config = SimpleNamespace(
-            host=section["host"],
-            workspace_id=section.get("workspace_id"),
-            auth_type=auth_type,
-            databricks_cli_path=section.get("databricks_cli_path"),
+            host=section["host"], workspace_id=section.get("workspace_id"), auth_type=auth_type
         )
         config_factory: Callable[[str], object] = lambda _profile: cli_config  # noqa: E731
-        # The CLI token source caches until expiry; re-check it on every request.
-        refresh_interval = 0.0
     else:
         config_factory = partial(_databricks_config, auth_type=auth_type)
-        refresh_interval = _DATABRICKS_REFRESH_INTERVAL_SECONDS
     try:
         provider = DatabricksProfileTokenProvider(
             profile,
-            refresh_interval=refresh_interval,
+            # The SDK token sources track expiry; an outer cache could replay an
+            # expired bearer, so they decide validity on every request.
+            refresh_interval=0.0,
             config_factory=config_factory,
-            authenticate=_profile_pinned_authenticate(profile),
+            authenticate=_profile_pinned_authenticate(profile, cli),
             verify_refresh=verify_workspace,
         )
     except OmnigentError:
@@ -562,7 +616,7 @@ def prepare_credential_proxy_runtime(
                     "workspace_host"
                 )
             secret_provider = _managed_databricks_profile_secret(
-                source.databricks_profile, source.workspace_host
+                source.databricks_profile, source.workspace_host, sandbox=sandbox
             )
             real_secret = None
         elif entry.source.refresh_interval_seconds is not None:

@@ -922,7 +922,9 @@ Structured Databricks authentication is mutually exclusive with `api_key`,
 Google, model-serving, and OIDC credential selectors prevent launch unless
 `DATABRICKS_CONFIG_PROFILE` exactly matches the explicit profile. The profile
 must use `pat`, `oauth-m2m`, or `databricks-cli` authentication; CLI tokens are
-always requested with `--profile`, so a CLI without that support fails. Sandbox
+always requested with `--profile`, so a CLI without that support fails. The
+`databricks` CLI the host runs must be owned by root or the current user and
+sit outside sandbox-writable paths. Sandbox
 grants and the workspace must not overlap `~/.databrickscfg`, `~/.databricks`,
 or `~/.config/databricks-sdk-py`. The trusted parent mints and refreshes the token and
 sends it only to the configured gateway's exact `POST .../responses` route.
