@@ -1128,7 +1128,9 @@ class ChromeBrowserSession:
             if await self._attach(created_id):
                 return True
         except Exception:
-            await self._close_quietly(created_id)
+            # Once the stream moved to it, only reporting its state failed; it stays open.
+            if self._target_id != created_id:
+                await self._close_quietly(created_id)
             raise
         # A tab no viewer can show would stay open until the runner stops.
         await self._close_quietly(created_id)

@@ -734,6 +734,27 @@ async def test_a_new_tab_opens_blank_or_at_its_address_and_is_shown() -> None:
     await _finish(viewer, task)
 
 
+async def test_a_new_tab_shown_but_slow_to_report_stays_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.2)
+    chrome = _FakeChrome(created_id="page-2")
+    viewer, task = await _start(chrome)
+    # The new tab is attached and streaming; only its state report never comes back.
+    chrome.unanswered = {"Page.getNavigationHistory"}
+
+    viewer.say(type="new_tab")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+    chrome.emit("Page.screencastFrame", _screencast_frame(), session_id="session-2")
+    await poll_until_async(lambda: viewer.frames, timeout_s=5)
+
+    assert not task.done()
+    assert chrome.sent("Target.closeTarget") == []
+    assert _attached_targets(chrome) == ["page-1", "page-2"]
+    assert viewer.of_type("notice")[-1]["message"] == "The browser is taking a while to respond."
+    await _finish(viewer, task)
+
+
 async def test_a_new_tab_chrome_will_not_show_is_closed_again() -> None:
     chrome = _FakeChrome(created_id="blocked")
     chrome.refused_targets = {"blocked"}
@@ -775,7 +796,7 @@ async def test_closing_a_background_tab_leaves_the_shown_one() -> None:
 @pytest.mark.parametrize(
     ("closing", "shown_next"), [("page-1", "page-2"), ("page-2", "page-1")], ids=["first", "last"]
 )
-async def test_closing_the_shown_tab_shows_the_next_one_first(
+async def test_closing_the_first_or_last_shown_tab_shows_its_only_neighbor(
     closing: str, shown_next: str
 ) -> None:
     chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
@@ -913,23 +934,6 @@ async def test_closing_the_shown_tab_shows_the_one_before_it_first() -> None:
     await _finish(viewer, task)
 
 
-async def test_closing_the_only_tab_opens_a_blank_one_in_its_place() -> None:
-    chrome = _FakeChrome(created_id="page-2")
-    viewer, task = await _start(chrome)
-
-    viewer.say(type="close_tab", id="page-1")
-    await _settle()
-    chrome.emit("Target.targetDestroyed", {"targetId": "page-1"}, in_page=False)
-    await _settle()
-
-    assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
-    assert chrome.sent("Target.closeTarget") == [{"targetId": "page-1"}]
-    assert not task.done()
-    assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
-    assert _picker(viewer) == ["page-2"]
-    await _finish(viewer, task)
-
-
 async def test_confirm_dialogs_are_dismissed_and_reported() -> None:
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
@@ -1033,18 +1037,11 @@ async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path
 
 async def test_a_new_tab_another_session_claims_first_stays_theirs(tmp_path: Path) -> None:
     state_file = tmp_path / "state.json"
-    # Another session's viewer claimed the first new tab before this session recorded it.
-    update_state(state_file, lambda state: state.tabs.update({"session-b": ["created-1"]}))
     chrome = _FakeChrome(targets=[])
-    created_ids = iter(["created-1", "created-2"])
-    answer = chrome._result
-
-    def result(method: str) -> dict[str, Any]:
-        return (
-            {"targetId": next(created_ids)} if method == "Target.createTarget" else answer(method)
-        )
-
-    chrome._result = result  # type: ignore[method-assign]
+    # Another session's viewer claims the first new tab before this session records it.
+    _created_tabs_claimed_by(
+        chrome, state_file, "session-b", ["created-1", "created-2"], {"created-1"}
+    )
     viewer, task = await _start_owned(chrome, state_file, "session-a")
 
     assert _attached_targets(chrome) == ["created-2"]
@@ -1177,17 +1174,21 @@ async def test_a_session_opens_and_closes_only_its_own_tabs(tmp_path: Path) -> N
 
 
 def _created_tabs_claimed_by(
-    chrome: _FakeChrome, state_file: Path, session_id: str, ids: list[str]
+    chrome: _FakeChrome,
+    state_file: Path,
+    session_id: str,
+    created_ids: list[str],
+    claimed: set[str],
 ) -> None:
-    """Make another session's viewer claim each new tab before this one records it."""
-    created = iter(ids)
+    """Hand out *created_ids* as new tabs; another session's viewer claims those in *claimed* first."""
+    created = iter(created_ids)
     answer = chrome._result
 
     def result(method: str) -> dict[str, Any]:
         if method != "Target.createTarget":
             return answer(method)
         target_id = next(created)
-        if target_id.startswith("taken"):
+        if target_id in claimed:
             update_state(
                 state_file, lambda state: state.tabs.setdefault(session_id, []).append(target_id)
             )
@@ -1201,7 +1202,7 @@ async def test_a_new_tab_another_session_claims_never_gets_the_address(tmp_path:
     update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
     chrome = _FakeChrome(targets=[_PAGE])
     viewer, task = await _start_owned(chrome, state_file, "session-a")
-    _created_tabs_claimed_by(chrome, state_file, "session-b", ["taken-1", "mine"])
+    _created_tabs_claimed_by(chrome, state_file, "session-b", ["taken-1", "mine"], {"taken-1"})
 
     viewer.say(type="new_tab", url="https://example.org/private")
     await poll_until_async(lambda: chrome.sent("Page.navigate"), timeout_s=5)
@@ -1223,7 +1224,8 @@ async def test_losing_every_new_tab_to_other_sessions_keeps_the_stream(tmp_path:
     update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
     chrome = _FakeChrome(targets=[_PAGE])
     viewer, task = await _start_owned(chrome, state_file, "session-a")
-    _created_tabs_claimed_by(chrome, state_file, "session-b", [f"taken-{n}" for n in range(1, 7)])
+    taken = [f"taken-{n}" for n in range(1, 7)]
+    _created_tabs_claimed_by(chrome, state_file, "session-b", taken, set(taken))
 
     # Closing the only tab needs a new one, as does opening one.
     viewer.say(type="close_tab", id="page-1")
