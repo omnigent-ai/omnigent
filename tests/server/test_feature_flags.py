@@ -433,23 +433,37 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
 
 
 @pytest.mark.parametrize(
-    ("override", "enabled", "intent"),
+    ("feature", "override", "enabled", "intent"),
     [
-        ("", False, FeatureIntent.AUTOMATIC),
-        ("factory", True, FeatureIntent.AUTOMATIC),
-        ("factory,-factory_digest_writes", False, FeatureIntent.OFF),
-        ("factory_digest_writes", True, FeatureIntent.ON),
-        ("factory,-factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_DIGEST_WRITES, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_DIGEST_WRITES, "factory", True, FeatureIntent.AUTOMATIC),
+        (
+            Feature.FACTORY_DIGEST_WRITES,
+            "factory,-factory_digest_writes",
+            False,
+            FeatureIntent.OFF,
+        ),
+        (Feature.FACTORY_DIGEST_WRITES, "factory_digest_writes", True, FeatureIntent.ON),
+        (Feature.FACTORY_DIGEST_WRITES, "factory,-factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_OUTBOX_ELECTION, "", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_OUTBOX_ELECTION, "factory", False, FeatureIntent.AUTOMATIC),
+        (Feature.FACTORY_OUTBOX_ELECTION, "factory_outbox_election", True, FeatureIntent.ON),
+        (
+            Feature.FACTORY_OUTBOX_ELECTION,
+            "factory,-factory_outbox_election",
+            False,
+            FeatureIntent.OFF,
+        ),
     ],
 )
-def test_digest_writes_follow_factory_unless_explicitly_overridden(
-    override: str, enabled: bool, intent: FeatureIntent
+def test_factory_backend_feature_policies(
+    feature: Feature, override: str, enabled: bool, intent: FeatureIntent
 ) -> None:
     """The deployment policy keeps explicit intents distinct from inherited defaults."""
     flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
-    assert flags.enabled(Feature.FACTORY_DIGEST_WRITES) is enabled
-    assert flags.intent(Feature.FACTORY_DIGEST_WRITES) is intent
-    assert "factory_digest_writes" not in flags.frontend_dict()
+    assert flags.enabled(feature) is enabled
+    assert flags.intent(feature) is intent
+    assert feature.value not in flags.frontend_dict()
 
 
 @pytest.mark.parametrize(

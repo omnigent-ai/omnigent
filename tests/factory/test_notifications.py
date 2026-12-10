@@ -25,9 +25,11 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     REVIEWER_SETTING,
@@ -65,12 +67,18 @@ from omnigent.factory.ticket_store import (
     TicketEvent,
 )
 from omnigent.factory.tools import FactoryTools
+from omnigent.planes.api import TurnDeliveryRequest
+from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
+from omnigent.server.host_registry import HostRegistry
+from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
+from tests.factory._beta_helpers import FakeClock
 
 OWNER = "owner@example.com"
 EDITOR = "editor@example.com"
@@ -139,6 +147,7 @@ class _Board:
         self.worker = FactoryNotifications(
             self.factory,
             self.sent,
+            elect_scanner=lambda: True,
             batch_writes_enabled=lambda: self.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
         )
 
@@ -1349,20 +1358,119 @@ async def test_event_cap_provenance_is_private_and_does_not_route_notifications(
         "worker-first-save-inflight",
         "worker-dead-claim",
         "router-window",
+        "local-ticket-event",
+        "local-turn-end",
     ],
 )
 async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, recovery: str
 ) -> None:
-    """A responder's owning replica discovers durable handoffs during startup and idle polling."""
+    """Owning replicas recover handoffs through polling and local events without a lease."""
     from starlette.datastructures import Headers
 
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import ManagedStartupInputs
 
+    if recovery in ("local-ticket-event", "local-turn-end"):
+        # A global poller must not suppress the owning replica's real saved-input delivery.
+        from omnigent.host.frames import HostHelloFrame
+        from omnigent.server.startup_inputs import StartupInputContext
+        from tests._helpers.polling import poll_until_async
+
+        project = board.project()
+        runner = "local-outbox-runner"
+        host = uuid.uuid4().hex
+        lead = board.conversations.create_conversation(
+            project_id=project.id,
+            agent_id=uuid.uuid4().hex,
+            runner_id=runner,
+            host_id=host,
+            workspace="/workspace",
+        )
+        board.conversations.set_labels(lead.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+        board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead.id)
+        ticket = board.ticket(project)
+        other = _Board(db_uri)
+        hosts = HostRegistry()
+        connection = hosts.register(
+            host,
+            cast(Any, object()),
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="User host"),
+            OWNER,
+        )
+        assert not connection.registered_with_managed_token
+        inputs = ManagedStartupInputs(other.conversations, hosts)
+        app = SimpleNamespace(
+            state=SimpleNamespace(
+                host_sharded=True, feature_flags=other.flags, tunnel_registry={runner: object()}
+            )
+        )
+        assert not other.flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+        delivery = InProcessTurnDelivery(app, inputs)
+        delivered = asyncio.Event()
+        idle = asyncio.Event()
+        received = []
+
+        async def dispatch(context: StartupInputContext, session_id, event):
+            assert await context.claim(other.conversations, session_id)
+            received.append(event.data["stable_id"])
+            delivered.set()
+            return {"queued": True}
+
+        inputs.dispatch = dispatch
+
+        async def deliver(session, text, *, actor, stable_id, automatic):
+            return await delivery.deliver(
+                session.id,
+                TurnDeliveryRequest(
+                    workspace_id=current_workspace_id(),
+                    project_id=project.id,
+                    text=text,
+                    user_id=actor.user_id,
+                    stable_id=stable_id,
+                    automatic=automatic,
+                ),
+            )
+
+        async def record_wait(awaitable, timeout):
+            idle.set()
+            return await asyncio.wait_for(awaitable, timeout)
+
+        monkeypatch.setattr(
+            notifications,
+            "asyncio",
+            SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait})),
+        )
+        receiver = FactoryNotifications(other.factory, deliver, elect_scanner=lambda: True)
+        try:
+            await board.worker._run_owned_pass()
+            assert board.worker._lease_until > time.monotonic()
+            receiver.start(turn_end_enabled=lambda: True)
+            await asyncio.wait_for(idle.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
+            assert receiver._lease_until == 0 and receiver._election_at > time.monotonic()
+            writer = other if recovery == "local-ticket-event" else board
+            writer.comment(project, ticket, "@Lead please investigate")
+            if recovery == "local-turn-end":
+                await asyncio.to_thread(other.factory.turn_end, lead, OWNER, "idle")
+            await asyncio.wait_for(delivered.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
+            event = other.factory.tickets.first_event(project.id, ticket, "comment")
+            assert event is not None
+            assert received == [notifications.delivery_id(event, lead.id)]
+            assert other.conversations.get_item(lead.id, received[0]) is not None
+            await poll_until_async(
+                lambda: other.conversations.list_pending_inputs(lead.id) == [], timeout_s=5
+            )
+            assert receiver._lease_until == 0
+        finally:
+            await receiver.stop()
+            await inputs.shutdown()
+            other.factory.close()
+        return
+
     monkeypatch.setattr(notifications, "DIGEST_POLL_SECONDS", 0.01)
     monkeypatch.setattr(notifications, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(notifications, "LEASE_POLL_SECONDS", 0.01)
     project = board.project()
     lead = board.lead(project)
     legacy_inflight = recovery == "router-legacy-inflight"
@@ -1482,10 +1590,10 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
     )
     original_pass = receiver.run_pass
 
-    async def scan() -> bool:
+    async def scan(*, leased: bool = False) -> bool:
         if scanned.is_set():
             await allow_recovery.wait()
-        result = await original_pass()
+        result = await original_pass(leased=leased)
         scanned.set()
         return result
 
@@ -1754,13 +1862,12 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features, interval", [("", 30.0), ("factory_digest_writes", 5.0)])
+@pytest.mark.parametrize("features", ["", "factory_digest_writes"])
 async def test_background_recovery_reads_nothing_while_disabled(
     board: _Board,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     features: str,
-    interval: float,
 ) -> None:
     """A disabled background worker performs no SQL regardless of digest polling cadence."""
     from tests._helpers.statements import recorded_statements
@@ -1775,16 +1882,339 @@ async def test_background_recovery_reads_nothing_while_disabled(
         return await wait_for(awaitable, timeout)
 
     monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
+    project = board.project()
+    session = board.conversations.get_conversation(board.lead(project))
+    assert session is not None
     board.flags = resolve_feature_flags({FEATURES_ENV_VAR: features})
-    with recorded_statements(db_uri) as statements:
-        board.worker.start(turn_end_enabled=lambda: board.flags.enabled(Feature.FACTORY))
-        try:
+    board.worker.start(turn_end_enabled=lambda: board.flags.enabled(Feature.FACTORY))
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
             await wait_for(checked.wait(), 2)
-        finally:
-            await board.worker.stop()
-            board.factory.close()
-    assert statements == []
-    assert intervals == [interval]
+        assert statements == []
+        assert intervals == [60.0]
+        # The callback must survive starting disabled and wake without owning the polling lease.
+        board.flags = resolve_feature_flags({FEATURES_ENV_VAR: f"factory,{features}"})
+        checked.clear()
+        board.worker.wake()
+        await wait_for(checked.wait(), 5)
+        checked.clear()
+        await asyncio.to_thread(board.factory.turn_end, session, OWNER, "idle")
+        await wait_for(checked.wait(), 5)
+        board.flags = resolve_feature_flags({FEATURES_ENV_VAR: ""})
+        checked.clear()
+        with recorded_statements(engines=[sa.Engine]) as off_again:
+            board.worker.wake()
+            await wait_for(checked.wait(), 5)
+            await asyncio.to_thread(board.factory.turn_end, session, OWNER, "idle")
+        assert off_again == []
+        assert board.worker._lease_until == 0
+    finally:
+        await board.worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digests, scans", [(False, 5), (True, 7)])
+@pytest.mark.parametrize(
+    "state",
+    [
+        "holder",
+        "loser",
+        "off",
+        "not-ready",
+        "unavailable",
+        "unsharded",
+        "flag-off-sharded",
+        "flag-off-unsharded",
+        "flag-off-background-closed",
+        "flip-off",
+    ],
+)
+async def test_outbox_election_statement_budget(
+    board: _Board,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    digests: bool,
+    scans: int,
+    state: str,
+) -> None:
+    # Real engines catch hidden loser/off reads and preserve delivery when lease SQL fails.
+    clock = FakeClock()
+    ready = state != "not-ready"
+    election_features = resolve_feature_flags(
+        {
+            FEATURES_ENV_VAR: "factory"
+            if state.startswith("flag-off")
+            else "factory,factory_outbox_election"
+        }
+    )
+    sharded = state not in {"unsharded", "flag-off-unsharded"}
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: ready,
+    )
+    beta = SqlAlchemyBetaFactoryStore(
+        db_uri,
+        gate=lambda _: True,
+        clock=clock,
+    )
+    engine = get_or_create_engine(db_uri)
+
+    def unavailable_lease(cursor, statement, parameters, context):
+        if "beta_factory_queue" in statement:
+            cursor.execute("SELECT * FROM unavailable_notification_lease")
+
+    runtime._stores["beta"] = beta
+    worker = FactoryNotifications(
+        runtime,
+        board.sent,
+        monotonic=clock,
+        elect_scanner=lambda: (
+            sharded and election_features.enabled(Feature.FACTORY_OUTBOX_ELECTION)
+        ),
+        batch_writes_enabled=lambda: digests,
+    )
+    background_closed = state in {"off", "flag-off-background-closed"}
+    worker._enabled = lambda: not background_closed
+    try:
+        # Prime the idle reader outside the budget, including dialect/connection setup.
+        runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
+        if state == "unavailable":
+            sa.event.listen(engine, "do_execute", unavailable_lease)
+        if state in {"holder", "loser", "flip-off"}:
+            beta.acquire_lease(
+                notifications.OUTBOX_LEASE,
+                worker._holder if state != "loser" else "another-owner",
+                120,
+            )
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await worker._run_owned_pass()
+        queries = [s for s in statements if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
+        outbox = [s for s in queries if "project_ticket_events" in s]
+        lease = [s for s in queries if "beta_factory_queue" in s]
+        assert len(outbox) == (0 if background_closed or state == "loser" else scans)
+        assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(
+            state, 0
+        )
+        assert len(queries) == len(outbox) + len(lease)
+        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
+            db_uri.startswith("sqlite") and state in {"holder", "loser", "flip-off", "unavailable"}
+        )
+        if state == "flip-off":
+            assert worker._lease_until > clock()
+            election_features = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
+            with recorded_statements(engines=[sa.Engine]) as disabled:
+                await worker._run_owned_pass()
+            assert not any("beta_factory_queue" in s for s in disabled)
+            assert worker._lease_until == worker._election_at == 0
+        if state in {
+            "unsharded",
+            "flag-off-sharded",
+            "flag-off-unsharded",
+            "flag-off-background-closed",
+            "flip-off",
+        }:
+            # An unleased pass issues the same SQL as legacy timed polling.
+            with recorded_statements(engines=[sa.Engine]) as baseline:
+                await worker.run_pass()
+            baseline_queries = [
+                s for s in baseline if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
+            ]
+            assert len(baseline_queries) == (0 if background_closed else scans)
+            assert worker._lease_until == worker._election_at == 0
+            checked = asyncio.Event()
+            intervals = []
+
+            async def record_wait(awaitable, timeout):
+                intervals.append(timeout)
+                checked.set()
+                return await asyncio.wait_for(awaitable, timeout)
+
+            monkeypatch.setattr(
+                notifications,
+                "asyncio",
+                SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait})),
+            )
+            with recorded_statements(engines=[sa.Engine]) as loop_statements:
+                worker.start(turn_end_enabled=lambda: not background_closed)
+                await asyncio.wait_for(checked.wait(), 5)
+            assert intervals == [5.0 if digests else 30.0]
+            assert not any("beta_factory_queue" in s for s in loop_statements)
+            loop_queries = [
+                s
+                for s in loop_statements
+                if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
+            ]
+            assert loop_queries == baseline_queries
+        if state == "off":
+            assert statements == []
+            assert worker._lease_until == 0
+        if state == "loser":
+            clock.now += 59
+            with recorded_statements(engines=[sa.Engine]) as backoff:
+                for _ in range(3):
+                    await worker._run_owned_pass()
+            assert backoff == []
+            clock.now += 1
+            with recorded_statements(engines=[sa.Engine]) as election:
+                await worker._run_owned_pass()
+            assert sum("beta_factory_queue" in s for s in election) == 1
+            assert not any("project_ticket_events" in s for s in election)
+        if state in {"not-ready", "unavailable"}:
+            assert worker._legacy_polling
+            await worker._run_owned_pass()
+            assert (
+                sum(
+                    record.name == notifications.__name__
+                    and record.levelno == logging.WARNING
+                    and "using legacy polling" in record.getMessage()
+                    for record in caplog.records
+                )
+                == 1
+            )
+    finally:
+        await worker.stop()
+        if sa.event.contains(engine, "do_execute", unavailable_lease):
+            sa.event.remove(engine, "do_execute", unavailable_lease)
+        runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digests", [False, True])
+@pytest.mark.parametrize("scan_error", [False, True])
+async def test_unavailable_beta_preserves_legacy_cadence(
+    board: _Board, db_uri: str, monkeypatch: pytest.MonkeyPatch, digests: bool, scan_error: bool
+) -> None:
+    # Beta outages preserve both successful legacy cadence and the scan-error retry budget.
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        beta_ready=lambda: False,
+    )
+    runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
+    engine = get_or_create_engine(db_uri)
+    checked = asyncio.Event()
+    intervals = []
+
+    def unavailable_outbox(cursor, statement, parameters, context):
+        if "project_ticket_events" in statement:
+            cursor.execute("SELECT * FROM unavailable_notification_outbox")
+
+    async def record_wait(awaitable, timeout):
+        intervals.append(timeout)
+        checked.set()
+        return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(
+        notifications, "asyncio", SimpleNamespace(**(vars(asyncio) | {"wait_for": record_wait}))
+    )
+    worker = FactoryNotifications(
+        runtime, board.sent, elect_scanner=lambda: True, batch_writes_enabled=lambda: digests
+    )
+    if scan_error:
+        sa.event.listen(engine, "do_execute", unavailable_outbox)
+    try:
+        worker.start(turn_end_enabled=lambda: True)
+        await asyncio.wait_for(checked.wait(), 5)
+        assert intervals == [5.0 if digests and not scan_error else 30.0]
+    finally:
+        await worker.stop()
+        if scan_error:
+            sa.event.remove(engine, "do_execute", unavailable_outbox)
+        runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_outbox_lease_race_and_live_off_handover(board: _Board, db_uri: str) -> None:
+    # Competing real transactions and expired ownership expose dialect-specific election bugs.
+    clock = FakeClock()
+    runtimes = [
+        FactoryRuntime(
+            db_uri, enabled_for=lambda _: True, access_provider=SqlProjectShareProvider(db_uri)
+        )
+        for _ in range(2)
+    ]
+    workers = []
+    enabled = [True, True]
+    for index, runtime in enumerate(runtimes):
+        runtime._stores["beta"] = SqlAlchemyBetaFactoryStore(
+            db_uri, gate=lambda _: True, clock=clock
+        )
+        runtime.tickets.pending_notifications((NOTIFICATION_PENDING,))
+        worker = FactoryNotifications(
+            runtime, board.sent, monotonic=clock, elect_scanner=lambda: True
+        )
+        worker._enabled = lambda index=index: enabled[index]
+        workers.append(worker)
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await asyncio.gather(*(w._run_owned_pass() for w in workers))
+        assert sum("project_ticket_events" in s for s in statements) == 5
+        owner = next(i for i, w in enumerate(workers) if w._lease_until > clock())
+        successor = 1 - owner
+        enabled[owner] = False
+        with recorded_statements(engines=[sa.Engine]) as off:
+            await workers[owner]._run_owned_pass()
+        assert off == [] and workers[owner]._lease_until == 0
+        clock.now += 121
+        await workers[successor]._run_owned_pass()
+        assert workers[successor]._lease_until > clock()
+        runtimes[owner].beta.release_lease(notifications.OUTBOX_LEASE, workers[owner]._holder)
+        enabled[owner] = True
+        with recorded_statements(engines=[sa.Engine]) as retry:
+            await workers[owner]._run_owned_pass()
+        assert not any("project_ticket_events" in s for s in retry)
+        assert workers[owner]._lease_until == 0
+    finally:
+        for runtime in runtimes:
+            runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Board) -> None:
+    # Mixed versions may overlap after claiming; real saved inputs must deduplicate the turn.
+    project = board.project()
+    lead = board.conversations.create_conversation(
+        project_id=project.id, agent_id=uuid.uuid4().hex, runner_id="outbox-runner"
+    ).id
+    board.conversations.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    board.factory.identities.set_active_session(project.id, LEAD_IDENTITY_UUID, lead)
+    board.conversations.touch_runner_liveness(["outbox-runner"], int(time.time()))
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "@Lead please investigate")
+    inputs = ManagedStartupInputs(board.conversations, HostRegistry())
+    app = SimpleNamespace(
+        state=SimpleNamespace(host_sharded=True, feature_flags=board.flags, tunnel_registry={})
+    )
+    delivery = InProcessTurnDelivery(app, inputs)
+
+    async def deliver(session, text, *, actor, stable_id, automatic):
+        result = await delivery.deliver(
+            session.id,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=session.project_id,
+                text=text,
+                user_id=actor.user_id,
+                stable_id=stable_id,
+                automatic=automatic,
+            ),
+        )
+        return True if result else result
+
+    current = FactoryNotifications(board.factory, deliver, elect_scanner=lambda: True)
+    legacy = FactoryNotifications(board.factory, deliver)
+    try:
+        await asyncio.gather(current._run_owned_pass(), legacy.run_pass())
+        await legacy.run_pass()
+        pending = board.conversations.list_pending_inputs(lead)
+        assert len(pending) == 1
+        assert "please investigate" in str(pending[0].data)
+    finally:
+        await inputs.shutdown()
 
 
 @pytest.mark.asyncio

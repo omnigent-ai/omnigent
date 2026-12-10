@@ -933,11 +933,11 @@ class ManagedStartupInputs:
 
         async def serve() -> None:
             after = None
-            delay = 0.25
+            idle_delay = 0.25
+            scan_busy = False
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
-                busy = False
                 try:
                     housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
                     ids = await asyncio.to_thread(
@@ -946,17 +946,27 @@ class ManagedStartupInputs:
                     for session_id in ids:
                         if self.hosts.get(host_id) is not connection:
                             return
-                        busy |= await self._recover_session(
+                        scan_busy |= await self._recover_session(
                             app, session_id, connection, housekeeping_enabled=housekeeping_enabled
                         )
                     after = ids[-1] if len(ids) == 32 else None
-                    delay = 0.25 if busy or after else min(delay * 2, 30.0)
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
                     after = None
+                if after is None:
+                    # Full pages alone must not reset the backoff for an idle host.
+                    idle_delay = 0.25 if scan_busy else min(idle_delay * 2, 30.0)
+                    scan_busy = False
+                woken = False
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(wake.wait(), timeout=delay)
+                    await asyncio.wait_for(
+                        wake.wait(), timeout=0.25 if after is not None else idle_delay
+                    )
+                    woken = True
                 wake.clear()
+                if woken and after is not None:
+                    # The wake may be for a session on a page this scan already passed.
+                    scan_busy = True
 
         task = asyncio.create_task(serve(), name=f"startup-inputs-{host_id}")
         self._workers[key] = (connection, task, wake)

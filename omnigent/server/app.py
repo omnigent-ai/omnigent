@@ -2875,6 +2875,13 @@ def create_app(
                 app.state.factory,
                 deliver_factory_turn,
                 owner_scope=factory_owner_scope,
+                elect_scanner=lambda: (
+                    host_sharded
+                    and deployment_gate_enabled(
+                        lambda: app.state.feature_flags.enabled(Feature.FACTORY_OUTBOX_ELECTION),
+                        "factory_outbox_election",
+                    )
+                ),
                 batch_writes_enabled=lambda: deployment_gate_enabled(
                     lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                     "factory_digest_writes",

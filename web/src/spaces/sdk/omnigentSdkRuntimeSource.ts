@@ -200,6 +200,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       applyTheme(data.theme, true);
       return;
     }
+    if (data.kind === 'event' && data.event === 'ui.visibility' && typeof data.hidden === 'boolean') {
+      setHostHidden(data.hidden);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
       deliverPendingInput(data.items, data.answered);
       return;
@@ -419,6 +423,54 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     );
   }
 
+  // Omnigent keeps a page it took off screen running, to show it again at once. Its polls wait
+  // meanwhile, so a page nobody sees asks the server nothing, and all run once it shows again.
+  var hostHidden = false;
+  var shownWaiters = [];
+  function setHostHidden(hidden) {
+    var wasHidden = hostHidden;
+    hostHidden = hidden;
+    if (hidden || !wasHidden) {
+      return;
+    }
+    var waiters = shownWaiters;
+    shownWaiters = [];
+    waiters.forEach(function (waiter) {
+      waiter();
+    });
+    // A poll timed before the page left still waits out its old time: what shows is checked now.
+    if (changeFeed.timer !== null) {
+      scheduleChangeCheck(0);
+    }
+    if (changeFeed.state === 'unsupported') {
+      feedWatchers.forEach(function (record) {
+        record.poll();
+      });
+    }
+    watches.forEach(function (handle) {
+      if (typeof handle.refresh === 'function') {
+        handle.refresh();
+      }
+    });
+  }
+  // A poll's call: sent now, or once the page shows again. One sent as the page left the screen
+  // is turned away by Omnigent, which is no failure: it is asked again once the page shows.
+  function pollCall(method, params, options, watchRead) {
+    if (!hostHidden) {
+      return call(method, params, options, undefined, watchRead).then(null, function (error) {
+        if (hostHidden && error && error.code === 'UNAVAILABLE') {
+          return pollCall(method, params, options, watchRead);
+        }
+        throw error;
+      });
+    }
+    return new Promise(function (resolve) {
+      shownWaiters.push(resolve);
+    }).then(function () {
+      return pollCall(method, params, options, watchRead);
+    });
+  }
+
   function call(method, params, options, operationId, watchRead) {
     options = options || {};
     if (MUTATING.indexOf(method) !== -1) {
@@ -629,7 +681,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var controller = new AbortController();
     changeFeed.controller = controller;
     var params = changeFeed.cursor === null ? {} : { since: changeFeed.cursor };
-    call('data.v1.changes', params, { signal: controller.signal }).then(
+    pollCall('data.v1.changes', params, { signal: controller.signal }).then(
       function (answer) {
         if (generation !== changeFeed.generation) {
           return;
@@ -833,7 +885,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           dirty = false;
           inFlight = true;
           controller = new AbortController();
-          call('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, undefined, true).then(
+          pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
             function (page) {
               inFlight = false;
               if (!active) {
@@ -1127,7 +1179,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       generation += 1;
       var mine = generation;
       controller = new AbortController();
-      call('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
+      pollCall('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
         function (result) {
           if (!active || mine !== generation) {
             return;

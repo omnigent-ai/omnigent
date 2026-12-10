@@ -1624,6 +1624,228 @@ describe("SpaceFrame", () => {
     });
   });
 
+  describe("kept off screen by the frame cache", () => {
+    const SESSIONS_CONTENT = { ...CONTENT, capabilities: ["data.read", "sessions.read"] };
+    function parkable(
+      options: { parked?: boolean; onStopped?: () => void; onStarted?: () => void } = {},
+    ) {
+      const element = (parked: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={SESSIONS_CONTENT}
+            onRevisionChanged={() => {}}
+            parked={parked}
+            onStopped={options.onStopped}
+            onStarted={options.onStarted}
+          />
+        </MemoryRouter>
+      );
+      const view = render(element(options.parked ?? false));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const mount = mountOf(frame);
+      const connect = () => {
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+        return FakeMessageChannel.created[0].port1;
+      };
+      const visibility = (port: FakePort) =>
+        port.postMessage.mock.calls
+          .map(([message]) => message as { event?: string; hidden?: boolean })
+          .filter((message) => message.event === "ui.visibility")
+          .map((message) => message.hidden);
+      return {
+        frame,
+        frameWindow,
+        mount,
+        connect,
+        visibility,
+        park: (parked: boolean) => view.rerender(element(parked)),
+      };
+    }
+    const connections = () => spaceCount(useSpaceRailRequest.getState().frameConnections, "app-1");
+
+    it("makes the frame's polls wait while parked, and counts it as coming up when shown again", () => {
+      const { connect, park, visibility, frame } = parkable();
+      const port = connect();
+      expect(connections()).toBe(1);
+
+      park(true);
+      expect(visibility(port)).toEqual([true]);
+      // The same page, still loaded.
+      expect(document.querySelector("iframe")).toBe(frame);
+      expect(connections()).toBe(1);
+
+      park(false);
+      expect(visibility(port)).toEqual([true, false]);
+      // A page waiting for this space's frame (an opening screen, a handoff) sees it come up.
+      expect(connections()).toBe(2);
+    });
+
+    it("tells its keeper when its page connects, from when it can be kept", () => {
+      const onStarted = vi.fn();
+      const { connect } = parkable({ onStarted });
+      expect(onStarted).not.toHaveBeenCalled();
+
+      connect();
+
+      expect(onStarted).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not start a page that says hello while parked, and tells its keeper", () => {
+      // Its first reads would be refused off screen, and nothing asks for them again.
+      const onStopped = vi.fn();
+      const onStarted = vi.fn();
+      const { frameWindow, mount } = parkable({ parked: true, onStopped, onStarted });
+
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+
+      expect(FakeMessageChannel.created).toHaveLength(0);
+      expect(connections()).toBe(0);
+      expect(onStarted).not.toHaveBeenCalled();
+      expect(onStopped).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps its question about the viewer's sessions off the page they went to, and asks on return", async () => {
+      const { connect, park } = parkable();
+      const port = connect();
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r1",
+              method: "sessions.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+
+      park(true);
+      await waitFor(() =>
+        expect(screen.queryByText("Let this space see your sessions?")).toBeNull(),
+      );
+      // Still undecided: nothing was answered for the viewer.
+      expect(
+        port.postMessage.mock.calls.some(
+          ([message]) => (message as { kind?: string }).kind === "response",
+        ),
+      ).toBe(false);
+
+      park(false);
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
+    it("does not open New session for an action whose session lookup ends after the viewer left", async () => {
+      Object.defineProperty(navigator, "userActivation", {
+        value: { isActive: true },
+        configurable: true,
+      });
+      // Full screen, where a space with no session opens New session and its Create session menu.
+      act(() => useSpaceRailRequest.setState({ fullScreenSpaceId: "app-1" }));
+      let answerLookup: (response: Response) => void = () => {};
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      const fetchMock = vi.fn((url: RequestInfo | URL) =>
+        String(url).endsWith("/actions")
+          ? Promise.resolve(
+              json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } }),
+            )
+          : new Promise<Response>((resolve) => {
+              answerLookup = resolve;
+            }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const element = (parked: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame app={editor} content={CONTENT} onRevisionChanged={() => {}} parked={parked} />
+        </MemoryRouter>
+      );
+      try {
+        const view = render(element(false));
+        const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+        const frameWindow = frame.contentWindow as Window;
+        vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+        const port = FakeMessageChannel.created[0].port1;
+        const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+        act(() => frame.focus());
+        act(() => {
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: "r1",
+                method: "agent.v1.request",
+                params: { action: "run_card", params: {} },
+                deadlineMs: 5_000,
+              },
+            }),
+          );
+        });
+        // Queued, and now looking for the viewer's space session.
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+        view.rerender(element(true));
+        await act(async () => {
+          answerLookup(json({ session_id: null, version: null }));
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          });
+        });
+
+        // The request is queued for its session; nothing opens over the page the viewer went to.
+        await waitFor(() =>
+          expect(
+            port.postMessage.mock.calls
+              .map(([message]) => message as { id?: string; error?: { code: string } })
+              .find((message) => message.id === "r1"),
+          ).toMatchObject({ error: { code: "CANCELLED" } }),
+        );
+        expect(useSpaceRailRequest.getState().createSessionMenuRequested).toBe(false);
+      } finally {
+        Reflect.deleteProperty(navigator, "userActivation");
+        forgetSpaceSessionStarts();
+      }
+    });
+
+    it("tells its keeper when its page stops, so a stopped page is not kept", () => {
+      const onStopped = vi.fn();
+      const { connect, frameWindow, mount } = parkable({ onStopped });
+      connect();
+      expect(onStopped).not.toHaveBeenCalled();
+
+      greet(frameWindow, { type: SPACE_LEAVING_MESSAGE_TYPE, ...mount });
+
+      expect(onStopped).toHaveBeenCalledTimes(1);
+    });
+
+    it("tells its keeper when its page never connects", () => {
+      vi.useFakeTimers();
+      try {
+        const onStopped = vi.fn();
+        parkable({ onStopped });
+        act(() => {
+          vi.advanceTimersByTime(SPACE_LIMITS.connectTimeoutMs);
+        });
+        expect(onStopped).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("stops a frame that announces it is leaving its page, before it goes", () => {
     const { frame } = renderFrame();
     const first = mountOf(frame());
@@ -1906,6 +2128,26 @@ describe("frame error reports and open timing", () => {
       ...body,
     });
   }
+
+  it("sends no report for a frame kept off screen", () => {
+    const element = (parked: boolean) => (
+      <CapabilitiesProvider info="loading">
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} onRevisionChanged={() => {}} parked={parked} />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    );
+    const view = render(element(true));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+
+    report(frame, { category: "script_error", detail: "TypeError" });
+    expect(reported()).not.toHaveBeenCalled();
+
+    // Shown again, its reports go out as before.
+    view.rerender(element(false));
+    report(frame, { category: "script_error", detail: "TypeError" });
+    expect(reported()).toHaveBeenCalledTimes(1);
+  });
 
   it("sends a report from its own frame to the server, with only its enumerated values", () => {
     const { frame } = renderWithCapabilities();
