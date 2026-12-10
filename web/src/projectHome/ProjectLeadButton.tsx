@@ -1,0 +1,106 @@
+import { useEffect, useRef } from "react";
+import { useNavigate, useSearchParams } from "@/lib/routing";
+import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { FactoryAvatar } from "./FactoryAvatar";
+import {
+  projectLeadPanelSearch,
+  PROJECT_LEAD_TRIGGER_ATTRIBUTE,
+  PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+} from "./projectHomeNavigation";
+import { useFactoryLead } from "./useFactoryLead";
+
+/** Whether the URL names the current Lead session as the project's open side panel. */
+export function isLeadChatOpen(search: URLSearchParams, sessionId: string): boolean {
+  return (
+    search.get(PROJECT_PANEL_SESSION_PARAM) === sessionId &&
+    !search.has(PROJECT_PANEL_TICKET_PARAM) &&
+    !search.has("tab")
+  );
+}
+
+/** Opens the current Lead's session beside the board; absent Leads leave no dead action. */
+export function ProjectLeadButton({
+  projectId,
+  compact = false,
+  onOpen,
+}: {
+  projectId: string;
+  compact?: boolean;
+  onOpen?: () => void;
+}) {
+  const navigate = useNavigate();
+  const [search] = useSearchParams();
+  const identities = useFactoryLead(projectId);
+  const { lead } = identities;
+  const sessionId = lead?.active_session_id;
+  const latest = useRef({ projectId, search });
+  latest.current = { projectId, search };
+  const mounted = useRef(true);
+  const opening = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  if (!lead || !sessionId) return null;
+  const name = lead.name;
+  const open = isLeadChatOpen(search, sessionId);
+  const label = open ? `Close ${name} chat` : `Open ${name} chat`;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          size={compact ? "icon" : "default"}
+          aria-label={compact ? label : undefined}
+          aria-expanded={open}
+          aria-controls={open ? "project-lead-panel" : undefined}
+          data-testid="project-lead-button"
+          {...{ [PROJECT_LEAD_TRIGGER_ATTRIBUTE]: "" }}
+          className={compact ? undefined : "gap-1.5 pl-1.5"}
+          onClick={async () => {
+            if (open) {
+              const next = new URLSearchParams(search);
+              next.delete(PROJECT_PANEL_SESSION_PARAM);
+              void navigate({ search: next.size ? `?${next}` : "" }, { replace: true });
+              return;
+            }
+            if (opening.current) return;
+            opening.current = true;
+            const initialSearch = search.toString();
+            try {
+              const result = await identities.refetch();
+              const current = latest.current;
+              if (
+                result.isError ||
+                !mounted.current ||
+                current.projectId !== projectId ||
+                current.search.toString() !== initialSearch
+              )
+                return;
+              const nextSessionId = result.data?.data.find(
+                (identity) => identity.is_lead,
+              )?.active_session_id;
+              if (!nextSessionId) return;
+              onOpen?.();
+              void navigate({
+                search: `?${projectLeadPanelSearch(current.search, nextSessionId)}`,
+              });
+            } finally {
+              opening.current = false;
+            }
+          }}
+        >
+          <FactoryAvatar name={name} colorKey={lead.id} />
+          {!compact && <span className="max-w-32 truncate">{name}</span>}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">{label}</TooltipContent>
+    </Tooltip>
+  );
+}

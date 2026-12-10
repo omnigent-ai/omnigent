@@ -74,10 +74,21 @@ vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
 }));
 vi.mock("@/projectHome/ProjectSessionPanel", () => ({
-  ProjectSessionPanel: ({ sessionId, onClose }: { sessionId: string; onClose: () => void }) => (
+  ProjectSessionPanel: ({
+    sessionId,
+    panelTitle,
+    onClose,
+  }: {
+    sessionId: string;
+    panelTitle?: string;
+    onClose: () => void;
+  }) => (
     <section data-testid="project-session-panel">
-      Chat with {sessionId}
+      {panelTitle ?? `Chat with ${sessionId}`}
       <textarea aria-label="Message" />
+      <Link to={`/c/${sessionId}`} aria-label="Open full session">
+        Expand
+      </Link>
       <button type="button" onClick={onClose}>
         Close panel
       </button>
@@ -233,6 +244,9 @@ function serve({
     if (path === `${project}/factory`) {
       return optedIn ? [200, { ...settings, ...extraSettings?.() }] : [404, {}];
     }
+    if (path === `${project}/identities`) {
+      return [200, { ...list([]), router_identity_id: null }];
+    }
     if (path === `${project}/files` || path === `${project}/files/folders`) return [200, list([])];
     if (path === `${project}/tickets/summary`) {
       return [200, { stages: [{ id: "open", name: "Open", count: 1, more: false }] }];
@@ -365,6 +379,7 @@ function renderHome(
     serverInfo?: Partial<ServerInfo>;
     basename?: string;
     sideChat?: boolean;
+    reactStrictMode?: boolean;
   } = {},
 ) {
   const client =
@@ -409,6 +424,7 @@ function renderHome(
         </TooltipProvider>
       </CapabilitiesProvider>
     </QueryClientProvider>,
+    { reactStrictMode: options.reactStrictMode },
   );
   return client;
 }
@@ -5007,6 +5023,138 @@ function serveRoster(...roles: Record<string, unknown>[]) {
       : undefined;
 }
 
+describe("Factory Lead panel", () => {
+  it("opens under the app's StrictMode effect replay", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, undefined, { reactStrictMode: true });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+  });
+
+  it("opens the same Lead session beside the board, expands it, and closes by toggle or Escape", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true);
+    const board = await screen.findByTestId("factory-ticket-board");
+    const lead = await screen.findByRole("button", { name: "Lead" });
+    expect(lead).toHaveAttribute("aria-expanded", "false");
+
+    fireEvent.click(lead);
+    const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(panel).toBeVisible();
+    expect(board).toBeVisible();
+    expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Lead");
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
+    expect(lead).toHaveAttribute("aria-expanded", "true");
+
+    fireEvent.click(within(panel).getByRole("link", { name: "Open full session" }));
+    expect(screen.getByText("Full session page")).toBeInTheDocument();
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
+    );
+    expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
+
+    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    const composer = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.keyDown(composer, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+  });
+
+  it("closes the Lead panel when a project view takes over", async () => {
+    serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    await screen.findByRole("complementary", { name: "Lead chat" });
+
+    const views = within(screen.getByRole("navigation", { name: "Project views" }));
+    fireEvent.click(views.getByRole("link", { name: "Summary" }));
+
+    await screen.findByTestId("factory-project-summary");
+    expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("?tab=summary");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
+
+    fireEvent.click(views.getByRole("link", { name: "Board" }));
+    expect(await screen.findByRole("button", { name: "Lead" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+  });
+
+  it("refreshes a cached Lead before opening its current session", async () => {
+    let reads = 0;
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        const reply = roster(method, path);
+        if (!reply) return undefined;
+        reads += 1;
+        const [status, page] = reply;
+        return [
+          status,
+          {
+            ...(page as Record<string, unknown>),
+            data: [
+              {
+                ...((page as { data: Record<string, unknown>[] }).data[0] ?? {}),
+                active_session_id: reads === 1 ? "lead-old" : "lead-current",
+              },
+            ],
+          },
+        ];
+      },
+    });
+    renderHome(true);
+    const lead = await screen.findByRole("button", { name: "Lead" });
+    lead.focus();
+
+    fireEvent.click(lead);
+
+    await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-current");
+    expect(lead).toHaveFocus();
+  });
+
+  it("restores the Lead panel from the URL and fills a phone while hiding the board", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, "/projects/Payments?session=lead-1");
+
+    const panel = await screen.findByRole("complementary", { name: "Lead chat" });
+    expect(panel).toHaveClass("w-full", "flex-1");
+    expect(panel).toHaveFocus();
+    expect(screen.getByTestId("factory-ticket-board")).not.toBeVisible();
+    expect(screen.getByRole("button", { name: "Close Lead chat" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+  });
+
+  it("removes the Lead action when the identities API reports no Lead", async () => {
+    const recorded = serve({ owned: true, level: LEVEL_EDIT });
+    renderHome(true);
+    await screen.findByTestId("factory-ticket-board");
+    await waitFor(() =>
+      expect(recorded.some(({ path }) => path.endsWith("/identities?limit=100"))).toBe(true),
+    );
+    expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
+  });
+});
+
 describe("Factory project tools", () => {
   it("shows the project tools as a rail only on Factory boards", async () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
@@ -5469,8 +5617,8 @@ describe("Factory project tools", () => {
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });
     await screen.findByTestId("factory-ticket-board");
-    // Before Team opens, only the owner of a review project reads the roles, for the mark.
-    const reads = owned && stage !== null ? 1 : 0;
+    // Lead discovery reads roles once; an owned review project also reads them for the mark.
+    const reads = 1 + (owned && stage !== null ? 1 : 0);
     await waitFor(() =>
       expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(reads),
     );
@@ -10032,17 +10180,13 @@ describe("Rules contents", () => {
     const projectViews = within(navigation);
     const projectHeader = within(navigation.parentElement!);
     const ticketPanel = () => within(screen.getByTestId("factory-ticket-panel"));
-    // Only the owner, who alone sets reviewers, reads the team for the Team tab's mark.
-    expect(recorded.filter(({ path }) => /\/identities|\/shares/.test(path))).toEqual(
-      owner
-        ? [
-            expect.objectContaining({
-              method: "GET",
-              path: expect.stringMatching(/\/identities\b/),
-            }),
-          ]
-        : [],
+    // Lead discovery reads identities for everyone; the owner also reads reviewer setup.
+    await waitFor(() =>
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(
+        owner ? 2 : 1,
+      ),
     );
+    expect(recorded.filter(({ path }) => path.includes("/shares"))).toEqual([]);
     if (manager && editing) {
       fireEvent.click(await within(board).findByRole("link", { name: /Fix the login redirect/ }));
       fireEvent.change(await ticketPanel().findByRole("textbox", { name: "Comment" }), {

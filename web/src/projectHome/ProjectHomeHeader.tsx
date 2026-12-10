@@ -45,6 +45,7 @@ import { useProjectFolderMenu } from "@/shell/Sidebar";
 import {
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
   PROJECT_ID_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
   projectHomePath,
   projectToolSearch,
 } from "./projectHomeNavigation";
@@ -60,6 +61,7 @@ import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { AttentionDot } from "./FactoryAttentionBadges";
+import { ProjectLeadButton } from "./ProjectLeadButton";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
 
@@ -171,6 +173,8 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     betaAvailable,
     initialStage,
   } = useFactoryProject(projectName);
+  const [searchParams] = useSearchParams();
+  const boardOpen = !searchParams.has("tab");
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
@@ -192,15 +196,24 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     <div className="contents" data-factory-project-header={projectId !== null ? "" : undefined}>
       {projectId === null && <ProjectBoardSearch label={searchLabel} />}
       {projectId !== null && (
-        <FactoryHeaderConnections
-          key={`connections-${projectId}`}
-          projectId={projectId}
-          projectName={projectName}
-          owner={owner}
-          betaAvailable={betaAvailable === true}
-          initialStage={initialStage}
-          compact={isMobile}
-        />
+        <>
+          {boardOpen && (
+            <ProjectLeadButton
+              projectId={projectId}
+              compact={isMobile}
+              onOpen={() => useProjectComposerStore.getState().setOpen(false)}
+            />
+          )}
+          <FactoryHeaderConnections
+            key={`connections-${projectId}`}
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            betaAvailable={betaAvailable === true}
+            initialStage={initialStage}
+            compact={isMobile}
+          />
+        </>
       )}
       {createAction}
       {isMobile && <ProjectHomeActions projectName={projectName} />}
@@ -592,8 +605,10 @@ function ProjectHomeActionsMenu({
           onClose={() => setEditingHomeSpace(null)}
           onSaved={(spaceId) => {
             const next = new URLSearchParams(searchParams);
-            if (spaceId !== null) next.set("tab", "home");
-            else if (next.get("tab") === "home") next.delete("tab");
+            if (spaceId !== null) {
+              next.set("tab", "home");
+              next.delete(PROJECT_PANEL_SESSION_PARAM);
+            } else if (next.get("tab") === "home") next.delete("tab");
             replaceSearchParams(next);
           }}
         />
