@@ -76,13 +76,14 @@ it.each([401, 403, 404])(
     const count = renderCount();
     await advance(1_000);
     expect(count.result.current).toBe(1);
+    const before = reads();
     refused = true;
-    // The next minute's read is refused; let the app's retries settle.
-    await advance(120_000);
+    // The next minute's read is refused, and nothing retries it.
+    await advance(60_000);
     expect(count.result.current).toBe(0);
-    const settled = reads();
+    expect(reads()).toBe(before + 1);
     await advance(180_000);
-    expect(reads()).toBe(settled);
+    expect(reads()).toBe(before + 1);
   },
 );
 

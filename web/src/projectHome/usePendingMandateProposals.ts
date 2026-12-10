@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { factoryKeys, listMandateProposals } from "@/lib/factoryApi";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 
 /** Proposals arrive from agents with no live event, so the count re-reads this often. */
@@ -22,8 +23,9 @@ export function usePendingMandateProposals(
     queryFn: () => listMandateProposals(projectId as string),
     enabled,
     staleTime: 30_000,
-    // A server without the proposal routes, or lost access, stops the re-reads; a passing
-    // failure doesn't.
+    // A server without the proposal routes, or lost access, stops the retries and re-reads;
+    // a passing failure keeps both.
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
     refetchInterval: (query) => (lastingRefusal(query.state.error) ? false : REFRESH_MS),
   });
   // A lasting refusal leaves nothing to count, even proposals read before it.
