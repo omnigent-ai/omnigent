@@ -410,6 +410,20 @@ describe("data story template", () => {
     builderHidden();
   });
 
+  it("keeps the picker and guide hidden when the ideas arrive before the built story", async () => {
+    const { emit, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("ideas", [{ id: "current", version: "v1", value: IDEAS }]);
+    await waitFor(() => expect(byId("ideas").hidden).toBe(true));
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    emit("story", [{ id: "current", version: "v1", value: STORY }]);
+    await waitFor(() => expect(byId("content").hidden).toBe(false));
+    expect(byId("window-label").hidden).toBe(true);
+    expect(byId("guide").hidden).toBe(true);
+    expect(byId("ideas").hidden).toBe(true);
+  });
+
   it("shows a build's stages, then that it is designing once the story is written", async () => {
     const { load, emit, emitActions, ready } = startStory();
     await waitFor(() => expect(ready()).toBe(true));
