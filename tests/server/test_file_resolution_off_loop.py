@@ -13,6 +13,7 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 
 import httpx
+import pytest
 
 from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.server.routes._sessions.orchestration import (
@@ -114,11 +115,13 @@ async def _assert_forward_keeps_loop_responsive(
     labels: dict[str, str],
     forward: Callable[..., Coroutine[object, object, None]],
     *,
+    harness: str | None = None,
+    forged_reference: bool = False,
     keeps_reference: bool = False,
 ) -> None:
     store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'conversations.db'}")
     files = SqlAlchemyFileStore(f"sqlite:///{tmp_path / 'files.db'}")
-    conv = store.create_conversation(workspace=str(tmp_path))
+    conv = store.create_conversation(workspace=str(tmp_path), harness_override=harness)
     if labels:
         store.set_labels(conv.id, labels)
     stored = files.create(
@@ -130,7 +133,7 @@ async def _assert_forward_keeps_loop_responsive(
     artifacts = _BlockingArtifactStore({stored.blob_key or stored.id: _IMAGE_BYTES})
     content: list[dict[str, object]] = [{"type": "input_image", "file_id": stored.id}]
     inline_image = {"type": "input_image", "image_url": "data:image/png;base64,AA=="}
-    if keeps_reference:
+    if forged_reference:
         # A client cannot name an upload reference; only the resolver records one.
         content.append({**inline_image, "upload_file_id": "file_forged"})
     body = SessionEventInput(type="message", data={"role": "user", "content": content})
@@ -184,14 +187,27 @@ async def _assert_forward_keeps_loop_responsive(
     if keeps_reference:
         # A runner harness may store the block without its bytes, by this reference.
         expected_block["upload_file_id"] = stored.id
-    expected = [expected_block, inline_image] if keeps_reference else [expected_block]
+    expected = [expected_block, inline_image] if forged_reference else [expected_block]
     assert [request["content"] for request in posted] == [expected]
 
 
-def test_runner_event_resolves_attachments_off_the_event_loop(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("harness", "keeps_reference"),
+    # Only Claude SDK stores the reference; a Responses runner of any version
+    # may send unknown block fields on to a strict provider schema.
+    [("claude-sdk", True), ("open-responses", False), (None, False)],
+)
+def test_runner_event_resolves_attachments_off_the_event_loop(
+    tmp_path: Path, harness: str | None, keeps_reference: bool
+) -> None:
     asyncio.run(
         _assert_forward_keeps_loop_responsive(
-            tmp_path, {}, _forward_runner_event, keeps_reference=True
+            tmp_path,
+            {},
+            _forward_runner_event,
+            harness=harness,
+            forged_reference=True,
+            keeps_reference=keeps_reference,
         )
     )
 

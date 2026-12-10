@@ -8781,6 +8781,107 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
     assert "BLUEHERON; turns 1-2 read." not in grown_prompt
 
 
+class _StoredSessionServer:
+    """Session items a runner reads back, storing posted compactions the way the server does."""
+
+    def __init__(self, items: list[dict]) -> None:
+        self.items = items
+
+    async def get(self, url: str, **kwargs):
+        import httpx
+
+        assert url.endswith("/items")
+        return httpx.Response(
+            200,
+            json={"data": self.items, "has_more": False},
+            request=httpx.Request("GET", url),
+        )
+
+    async def post(self, url: str, **kwargs):
+        import httpx
+
+        from omnigent.entities.conversation import parse_item_data
+
+        body = kwargs["json"]
+        assert body["type"] == "compaction"
+        stored = parse_item_data("compaction", body["data"]).model_dump()
+        self.items.append({"id": f"cmp_{len(self.items)}", "type": "compaction", **stored})
+        return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
+
+@pytest.mark.asyncio
+async def test_message_sent_while_restored_history_is_summarized_survives_reload() -> None:
+    """A follow-up stored mid-summary replays once after the checkpoint on a cold reload."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import CompactionStarted
+    from omnigent.runner.session_history import build_session_history
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+    from omnigent.server.schemas import CompactionCompletedEvent
+
+    def stored(item_id: str, role: str, text: str) -> dict:
+        return {"id": item_id, "type": "message", "role": role, "content": text}
+
+    server = _StoredSessionServer(
+        [
+            stored(f"msg_{index}", message["role"], message["content"])
+            for index, message in enumerate(_long_prior_messages())
+        ]
+        + [stored("msg_ask", "user", "What is the project code name?")]
+    )
+    history = build_session_history(
+        _background_tasks=set(),
+        _last_server_item_id={},
+        _persist_cancellation_items=AsyncMock(),
+        _session_histories={},
+        _session_spec_cache={},
+        server_client=server,  # type: ignore[arg-type]
+    )
+    summary_paused = asyncio.Event()
+    fake_sdk = _make_recovery_fake_sdk([summary_paused])
+    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+    messages = _translate_input_to_messages(
+        await history.load_history_as_input("conv_1"), include_tool_history=True
+    )
+    events = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        async for event in executor.run_turn(messages, [], ""):
+            events.append(event)
+            if isinstance(event, CompactionStarted):
+                # The server stores a follow-up while the runner holds it for the next turn.
+                server.items.append(stored("msg_follow", "user", "Also, who owns it?"))
+                summary_paused.set()
+    assert isinstance(events[-1], TurnComplete)
+    [completed] = [
+        event
+        for event in _translated(executor, events)
+        if isinstance(event, CompactionCompletedEvent)
+    ]
+    assert completed.covered_item_id == "msg_ask"
+    assert await history.handle_harness_compaction("conv_1", completed.model_dump())
+    server.items.append(stored("msg_answer", "assistant", "It is BLUEHERON."))
+
+    reloaded = await history.load_history_as_input("conv_1")
+    texts = [item["content"] for item in reloaded]
+    assert texts[-3:] == [
+        "What is the project code name?",
+        "Also, who owns it?",
+        "It is BLUEHERON.",
+    ]
+    assert texts.count("Also, who owns it?") == 1
+
+    # A cold claude-sdk client sends the follow-up from the reloaded history exactly once.
+    cold_sdk = _make_recovery_fake_sdk()
+    cold = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+    cold_history = _translate_input_to_messages(
+        [*reloaded, {"type": "message", "role": "user", "content": "Thanks"}],
+        include_tool_history=True,
+    )
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=cold_sdk):
+        [event async for event in cold.run_turn(cold_history, [], "")]
+    [[cold_prompt]] = [client.prompts for client in cold_sdk.turn_clients]
+    assert (await _sent_text(cold_prompt)).count("Also, who owns it?") == 1
+
+
 async def _sent_text(prompt) -> str:
     """A recorded CLI prompt as text: a string, or its structured frames as JSON."""
     if isinstance(prompt, str):

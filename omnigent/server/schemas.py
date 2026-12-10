@@ -6056,6 +6056,9 @@ class CompactionCompletedEvent(_SSEEventBase):
         or ``None`` for server-side compaction (already persisted).
     :param summary_model: Model used for summarization, or ``None``
         if truncation-based or server-side.
+    :param covered_item_id: Stored item id of the last input the
+        ``compacted_messages`` cover, or ``None`` when they cover
+        everything stored before the compaction.
     """
 
     type: Literal["response.compaction.completed"]
@@ -6063,6 +6066,7 @@ class CompactionCompletedEvent(_SSEEventBase):
     summary: str | None = None
     summary_model: str | None = None
     compacted_messages: list[dict[str, Any]] | None = None
+    covered_item_id: str | None = None
 
 
 class CompactionFailedEvent(_SSEEventBase):

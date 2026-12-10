@@ -183,6 +183,17 @@ def build_session_history(
                     server_client=server_client,
                 )
 
+    def _covered_item_index(
+        items: list[_JsonObject], compaction_idx: int, covered_item_id: object
+    ) -> int | None:
+        """Index of the item a checkpoint covers through, when stored before it."""
+        if not isinstance(covered_item_id, str) or not covered_item_id:
+            return None
+        for index in range(compaction_idx - 1, -1, -1):
+            if items[index].get("id") == covered_item_id:
+                return index
+        return None
+
     def _convert_raw_items_to_input(
         items: list[_JsonObject],
     ) -> list[_JsonObject]:
@@ -195,8 +206,17 @@ def build_session_history(
         if compaction_idx is not None:
             c = items[compaction_idx]
             _compacted = cast(list[_JsonObject] | None, c.get("compacted_messages"))
+            remaining = items[compaction_idx + 1 :]
             if _compacted:
                 result.extend(_compacted)
+                covered_idx = _covered_item_index(items, compaction_idx, c.get("covered_item_id"))
+                if covered_idx is not None:
+                    # Items stored while the checkpoint was built come after it.
+                    remaining = [
+                        item
+                        for item in items[covered_idx + 1 :]
+                        if item.get("type") != "compaction"
+                    ]
             else:
                 result.append(
                     {
@@ -222,7 +242,6 @@ def build_session_history(
                         ],
                     }
                 )
-            remaining = items[compaction_idx + 1 :]
         else:
             remaining = items
 
@@ -320,7 +339,15 @@ def build_session_history(
         summary = cast(str, event.get("summary", ""))
         token_count = cast(int, event.get("total_tokens") or 0)
         model = cast(str | None, event.get("summary_model"))
-        last_item_id = _last_server_item_id.get(conv)
+        compacted_messages = cast(list[_JsonObject] | None, event.get("compacted_messages"))
+        raw_covered = event.get("covered_item_id")
+        covered_item_id = (
+            raw_covered
+            if compacted_messages and isinstance(raw_covered, str) and raw_covered
+            else None
+        )
+        # A checkpoint bound to its input covers only through that item.
+        last_item_id = covered_item_id or _last_server_item_id.get(conv)
 
         if not last_item_id:
             _logger.warning(
@@ -331,7 +358,6 @@ def build_session_history(
             )
             return False
 
-        compacted_messages = cast(list[_JsonObject] | None, event.get("compacted_messages"))
         compaction_event: _JsonObject = {
             "type": "compaction",
             "summary": summary,
@@ -341,6 +367,8 @@ def build_session_history(
         }
         if compacted_messages:
             compaction_event["compacted_messages"] = compacted_messages
+        if covered_item_id is not None:
+            compaction_event["covered_item_id"] = covered_item_id
         try:
             await server_client.post(
                 f"/v1/sessions/{conv}/events",

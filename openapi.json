@@ -1911,6 +1911,19 @@
             "default": null,
             "title": "Compacted Messages"
           },
+          "covered_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Stored item id of the last input the `compacted_messages` cover, or `None` when they cover everything stored before the compaction.",
+            "title": "Covered Item Id"
+          },
           "sequence_number": {
             "anyOf": [
               {
@@ -1994,6 +2007,18 @@
               }
             ],
             "title": "Compacted Messages"
+          },
+          "covered_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set when `compacted_messages` cover the history only through this item, e.g. `\"msg_abc123\"`: items stored after it, before this compaction, replay after the checkpoint. `None` means the checkpoint covers everything stored before it.",
+            "title": "Covered Item Id"
           },
           "last_item_id": {
             "description": "The item ID (inclusive) of the last conversation item covered by this summary, e.g. `\"msg_abc123\"`. Items at positions <= this item are summarized and do not need to be loaded for prompt construction.",
@@ -9768,6 +9793,17 @@
               }
             ],
             "title": "Compacted Messages"
+          },
+          "covered_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Covered Item Id"
           },
           "created_at": {
             "description": "Unix epoch seconds of creation.",

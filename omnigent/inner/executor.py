@@ -334,12 +334,17 @@ class CompactionComplete(ExecutorEvent):
         session replays these instead of the full original history.
         ``None`` when the harness cannot export its compacted state
         (e.g. claude-sdk where compaction is internal to the CLI).
+    :param covered_item_id: Stored item id of the last input the compacted
+        messages cover, e.g. ``"msg_abc123"``. Items stored after it, such as a
+        message sent while the summary ran, replay after the checkpoint.
+        ``None`` when the compaction covers everything stored before it.
     """
 
     summary: str
     token_count: int
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
+    covered_item_id: str | None = None
 
 
 @dataclass

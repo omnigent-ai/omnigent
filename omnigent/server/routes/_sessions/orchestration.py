@@ -8746,6 +8746,13 @@ async def _forward_event_to_runner(
             b for b in forwarded_data["content"] if isinstance(b, dict) and "file_id" in b
         ]
         if _unresolved:
+            from omnigent.harness_aliases import is_claude_sdk_harness_name
+
+            # Claude SDK checkpoints a block without its bytes; other harnesses, on
+            # any runner version, may send the reference on to a strict schema.
+            keep_upload_reference = is_claude_sdk_harness_name(
+                await asyncio.to_thread(_resolve_harness, conv)
+            )
             try:
                 # Store and artifact reads are synchronous; keep them off the event loop.
                 forwarded_data["content"] = await asyncio.to_thread(
@@ -8754,8 +8761,7 @@ async def _forward_event_to_runner(
                     file_store,
                     artifact_store,
                     session_id=session_id,
-                    # A runner harness may checkpoint the block without its bytes.
-                    keep_upload_reference=True,
+                    keep_upload_reference=keep_upload_reference,
                 )
                 _logger.debug(
                     "Resolved %d file_id block(s) for session=%s before forwarding",

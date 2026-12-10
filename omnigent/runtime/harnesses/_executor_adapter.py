@@ -1481,6 +1481,7 @@ class ExecutorAdapter(HarnessApp):
                     summary=event.summary,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
+                    covered_item_id=event.covered_item_id,
                 )
             )
         elif isinstance(event, SubAgentStarted):

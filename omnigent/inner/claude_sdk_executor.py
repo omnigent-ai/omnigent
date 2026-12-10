@@ -979,6 +979,12 @@ def _replay_summary_request(
     return blocks
 
 
+def _input_item_id(message: Message) -> str | None:
+    """The stored item id of a turn's initiating message, when it has one."""
+    item_id = message.get("input_item_id")
+    return item_id if isinstance(item_id, str) and item_id else None
+
+
 def _checkpoint_item(message: Message) -> _JsonObject:
     """
     Convert an inner message to the session item a compaction checkpoint stores.
@@ -5824,6 +5830,8 @@ class ClaudeSDKExecutor(Executor):
                                         _checkpoint_item(message)
                                         for message in compaction.messages
                                     ],
+                                    # Messages sent while the summary ran replay after it.
+                                    covered_item_id=_input_item_id(latest_user),
                                 )
                                 prompt = self._build_prompt(
                                     compaction.messages,
