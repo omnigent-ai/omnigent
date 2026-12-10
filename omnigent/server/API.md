@@ -1584,9 +1584,22 @@ data: [DONE]
 404 Not Found — no session with that id
 ```
 
-**Live tail only.** No `starting_after` parameter, no replay of past
-events, no sequence numbers exposed on the wire. Reconnecting clients
-reconcile via the snapshot endpoint — see "Reconnect Contract".
+**Live tail only.** No `starting_after` parameter and no replay of past
+events. Reconnecting clients reconcile via the snapshot endpoint — see
+"Reconnect Contract".
+
+**Stream positions.** A frame may carry an SSE `id:` line,
+`<token>-<seq>`, placing it in the session's stream on this server
+process: published events carry their own, and the first frame (a
+`session.heartbeat`) and any in-flight text replay carry the position
+the stream joined at. Snapshot-on-connect frames, later heartbeats and
+`session.child_session.updated` carry none. Positions compare only when
+their tokens match; a token lasts while the session has at least one
+open stream on that process. A client that opens a second stream while
+its first is still open, and whose first stream has delivered a position
+with the same token and a `seq` at least the second stream's joining
+`seq`, has missed nothing between them. Clients that don't need this can
+ignore `id:`.
 
 The stream stays open until the client disconnects or the conversation
 is closed; events flow in publish order. Multiple subscribers to the
