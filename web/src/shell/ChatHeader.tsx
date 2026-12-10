@@ -199,6 +199,8 @@ interface ChatHeaderProps {
    * for the default folder glyph. Shown as the breadcrumb's leading segment.
    */
   projectIcon?: string | null;
+  /** Show the authorized Factory name before its Lead's session title. */
+  showProjectName?: boolean;
   /**
    * Route the title links to (the parent session, when inside a sub-agent),
    * making the title a way back out. ``undefined`` renders it as plain text.
@@ -383,6 +385,7 @@ export function ChatHeader({
   conversationTitle,
   projectName,
   projectIcon,
+  showProjectName = false,
   titleLinkTo,
   pageTitle,
   pageActions,
@@ -618,6 +621,7 @@ export function ChatHeader({
         conversationId={actionConversation.id}
         projectName={projectName}
         projectIcon={projectIcon}
+        showProjectName={showProjectName}
       />
     ) : null;
   // Click-to-rename on the breadcrumb title, same gating as the folder tag:
@@ -709,6 +713,7 @@ export function ChatHeader({
             conversationTitle={conversationTitle ?? UNTITLED_CONVERSATION_LABEL}
             projectName={projectName}
             projectIcon={projectIcon}
+            showProjectName={showProjectName}
             projectTag={projectTag ?? undefined}
             titleSlot={titleSlot ?? undefined}
             titleLinkTo={titleLinkTo}

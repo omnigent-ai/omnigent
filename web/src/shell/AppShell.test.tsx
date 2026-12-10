@@ -383,7 +383,8 @@ vi.mock("./TerminalsPanel", () => ({
   ),
 }));
 
-import { useConversations } from "@/hooks/useConversations";
+import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
+import { factoryKeys } from "@/lib/factoryApi";
 import {
   useCreateTerminal,
   useTerminals,
@@ -769,6 +770,7 @@ function mockConversations(
     id: string;
     permission_level: number | null;
     labels?: Record<string, string>;
+    project_id?: string | null;
     host_id?: string | null;
     runner_id?: string | null;
     workspace?: string | null;
@@ -787,6 +789,7 @@ function mockConversations(
             created_at: c.created_at ?? 0,
             updated_at: 0,
             labels: c.labels ?? {},
+            project_id: c.project_id,
             permission_level: c.permission_level,
             host_id: c.host_id ?? null,
             runner_id: c.runner_id ?? null,
@@ -1019,6 +1022,198 @@ describe("AppShell header", () => {
     expect(screen.getByText("Docs worker")).toBeInTheDocument();
     expect(screen.queryByText(/Created by/)).toBeNull();
     expect(getSessionSlimMock).not.toHaveBeenCalledWith("conv_manager");
+  });
+
+  it.each([1, 3, 4])(
+    "shows the current Factory name for an off-window Lead (access=%s)",
+    async (permissionLevel) => {
+      const projectId = "0123456789abcdef0123456789abcdef";
+      let projectName = "Example Factory";
+      const projectsMock = vi.mocked(useProjects);
+      projectsMock.mockImplementation(
+        () =>
+          ({
+            data:
+              permissionLevel === 4
+                ? [
+                    { id: "other-project", name: projectName, icon: "🌳" },
+                    { id: projectId, name: projectName, icon: "🚀" },
+                  ]
+                : [],
+          }) as ReturnType<typeof useProjects>,
+      );
+      onTestFinished(() => {
+        projectsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useProjects>);
+      });
+      mockConversations([]);
+      useSessionMock.mockReturnValue({
+        session: {
+          id: "lead-session",
+          title: "Lead",
+          projectId,
+          permissionLevel,
+          labels: {
+            [PROJECT_LABEL_KEY]: "Old Factory",
+            "omnigent.project_identity_id": "00000000000000000000000000000001",
+          },
+          parentSessionId: null,
+          items: [],
+          pendingElicitations: [],
+        } as unknown as Session,
+        isLoading: false,
+        error: null,
+      });
+      const shell = renderShell("/c/lead-session", serverInfo({ factory_available: true }), {
+        rerenderable: true,
+        seedQueryClient: (client) => {
+          client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: [{ id: "orchestrator", name: "Lead" }],
+          });
+          if (permissionLevel !== 4)
+            client.setQueryData(["projects", "by-id", projectId], {
+              id: projectId,
+              name: projectName,
+              config: {},
+            });
+        },
+      });
+      const breadcrumb = screen.getByRole("navigation", { name: "Conversation" });
+      expect(within(breadcrumb).getByText("Example Factory")).toBeInTheDocument();
+      if (permissionLevel === 4)
+        expect(within(breadcrumb).getByTestId("project-icon")).toHaveTextContent("🚀");
+      else expect(screen.getByLabelText(`Project: ${projectName}`)).toHaveClass("opacity-100");
+      expect(breadcrumb).toHaveTextContent("Example Factory/Lead");
+      if (permissionLevel === 4)
+        expect(screen.getByTestId("header-project-tag")).toHaveTextContent("Example Factory");
+
+      projectName = "Renamed Factory";
+      if (permissionLevel !== 4)
+        await act(() =>
+          shell.queryClient.setQueryData(["projects", "by-id", projectId], {
+            id: projectId,
+            name: projectName,
+            config: {},
+          }),
+        );
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      expect(within(breadcrumb).getByText(projectName)).toBeInTheDocument();
+      expect(within(breadcrumb).queryByText("Old Factory")).not.toBeInTheDocument();
+      if (permissionLevel !== 4) {
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+          String(input).endsWith(`/v1/projects/${projectId}`)
+            ? Promise.resolve(Response.json({}, { status: 403 }))
+            : originalFetch(input, init),
+        );
+        onTestFinished(() => {
+          vi.stubGlobal("fetch", originalFetch);
+        });
+        await act(() =>
+          shell.queryClient.invalidateQueries({ queryKey: ["projects", "by-id", projectId] }),
+        );
+        await waitFor(() =>
+          expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
+        );
+      }
+      await act(() =>
+        shell.queryClient.setQueryData(factoryKeys.settings(projectId), { enabled: false }),
+      );
+      expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    ["project-denied", "project", 403],
+    ["project-missing", "project", 404],
+    ["session-only-share", "factory", 403],
+    ["project-access-revoked", "factory", 404],
+    ["role-denied", "identities", 403],
+    ["role-missing", "identities", 404],
+    ["factory-off", "off", 200],
+    ["ordinary-session", "ordinary", 200],
+    ["unfiled-row-stale-snapshot", "unfiled", 200],
+    ["moved-row-stale-snapshot", "moved", 200],
+  ])("does not reveal a Factory for %s", async (scenario, deniedResource, status) => {
+    const projectId = `project-${scenario}`;
+    mockConversations(
+      deniedResource === "unfiled" || deniedResource === "moved"
+        ? [
+            {
+              id: "shared-session",
+              permission_level: 1,
+              project_id: deniedResource === "unfiled" ? null : "different-project",
+            },
+          ]
+        : [
+            {
+              id: "shared-session",
+              permission_level: 1,
+              project_id: projectId,
+              labels:
+                deniedResource === "ordinary" ? {} : { [PROJECT_LABEL_KEY]: "Private Factory" },
+            },
+          ],
+    );
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "shared-session",
+        title: "Lead",
+        projectId,
+        permissionLevel: 1,
+        labels:
+          deniedResource === "ordinary"
+            ? {}
+            : { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+        parentSessionId: null,
+        items: [],
+        pendingElicitations: [],
+      } as unknown as Session,
+      isLoading: false,
+      error: null,
+    });
+    const originalFetch = globalThis.fetch;
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (!path.startsWith(`/v1/projects/${projectId}`)) return originalFetch(input, init);
+      requests.push(path);
+      const resource = path.endsWith("/factory")
+        ? "factory"
+        : path.endsWith("/identities")
+          ? "identities"
+          : "project";
+      if (resource === deniedResource)
+        return Promise.resolve(
+          Response.json({ error: { message: "Private Factory" } }, { status }),
+        );
+      if (resource === "factory") return Promise.resolve(Response.json({ enabled: true }));
+      if (resource === "identities")
+        return Promise.resolve(
+          Response.json({ data: [{ id: "orchestrator", name: "Lead" }], next_cursor: null }),
+        );
+      return Promise.resolve(Response.json({ id: projectId, name: "Private Factory", config: {} }));
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    const shell = renderShell(
+      "/c/shared-session",
+      serverInfo({ factory_available: deniedResource !== "off" }),
+    );
+    if (!["off", "ordinary", "unfiled", "moved"].includes(deniedResource)) {
+      const key =
+        deniedResource === "factory"
+          ? factoryKeys.settings(projectId)
+          : deniedResource === "identities"
+            ? factoryKeys.identities(projectId)
+            : ["projects", "by-id", projectId];
+      await waitFor(() => expect(shell.queryClient.getQueryState(key)?.status).toBe("error"));
+    } else expect(requests).toHaveLength(0);
+    expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent("Lead");
+    expect(screen.queryByText("Private Factory")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Project:/)).not.toBeInTheDocument();
   });
 
   it.each([

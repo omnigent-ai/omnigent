@@ -35,6 +35,14 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("HeaderProjectTag", () => {
+  it("keeps the named Factory segment inside the existing project picker trigger", () => {
+    renderTag(<HeaderProjectTag conversationId="conv-1" projectName="Sprint 42" showProjectName />);
+    expect(screen.getByRole("button", { name: "Project: Sprint 42" })).toHaveTextContent(
+      "Sprint 42",
+    );
+    openTag();
+    expect(screen.getByRole("textbox", { name: "Search or create project" })).toBeInTheDocument();
+  });
   it("labels the trigger by project when filed and by intent when unfiled", () => {
     const { rerender } = renderTag(
       <HeaderProjectTag conversationId="conv-1" projectName="Payments" />,

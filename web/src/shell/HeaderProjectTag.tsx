@@ -7,6 +7,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useMoveToProject } from "@/hooks/useConversations";
+import { cn } from "@/lib/utils";
 import { ProjectPicker, ProjectRowIcon } from "./ProjectPicker";
 
 /**
@@ -24,11 +25,13 @@ export function HeaderProjectTag({
   conversationId,
   projectName,
   projectIcon,
+  showProjectName = false,
 }: {
   conversationId: string;
   projectName: string | null;
   /** The filed project's emoji icon, or `null`/absent for the folder glyph. */
   projectIcon?: string | null;
+  showProjectName?: boolean;
 }) {
   const moveToProject = useMoveToProject();
   const [open, setOpen] = useState(false);
@@ -39,25 +42,36 @@ export function HeaderProjectTag({
   };
 
   return (
-    <div className="hidden md:flex min-w-0 items-center gap-1.5 text-ui shrink-0">
+    <div
+      className={cn(
+        "hidden md:flex min-w-0 items-center gap-1.5 text-ui",
+        !showProjectName && "shrink-0",
+      )}
+    >
       <DropdownMenu open={open} onOpenChange={setOpen}>
         <Tooltip>
           {/* Wrap the dropdown trigger in a real span for the tooltip: two
               `asChild` triggers merged onto the same button drop the tooltip's
               hover handlers (the pattern ViewModeToggle uses). */}
           <TooltipTrigger asChild>
-            <span className="inline-flex">
+            <span className="inline-flex min-w-0">
               <DropdownMenuTrigger asChild>
                 <button
                   type="button"
                   data-testid="header-project-tag"
                   aria-label={projectName ? `Project: ${projectName}` : "Add to project"}
-                  className="breadcrumb-folder flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-100 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none"
+                  className={cn(
+                    "breadcrumb-folder flex h-6 min-w-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-100 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none",
+                    showProjectName && projectName ? "gap-1.5 px-1" : "size-6 shrink-0",
+                  )}
                 >
                   {projectName ? (
                     <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
                   ) : (
                     <FolderPlusIcon className="size-4" />
+                  )}
+                  {showProjectName && projectName && (
+                    <span className="max-w-48 truncate">{projectName}</span>
                   )}
                 </button>
               </DropdownMenuTrigger>
