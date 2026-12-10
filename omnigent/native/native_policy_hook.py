@@ -581,11 +581,7 @@ _EVAL_UNAVAILABLE_ASK_REASON = (
     "Omnigent server); please approve or deny this tool call manually."
 )
 
-# Opt-in override for ``fail_ask_hook_output`` on ``PreToolUse`` when the policy
-# server cannot be reached. Default (unset or ``"ask"``) preserves interactive
-# approval; ``"deny"`` (or any unrecognized non-empty value, failing closed)
-# returns ``permissionDecision: "deny"`` so unattended sessions do not stall on
-# an interactive prompt.
+# Controls the PreToolUse fallback when policy evaluation is unavailable.
 POLICY_UNAVAILABLE_ACTION_ENV = "OMNIGENT_POLICY_UNAVAILABLE_ACTION"
 
 
@@ -595,6 +591,11 @@ def policy_unavailable_action() -> Literal["ask", "deny"]:
     Defaults to ``"ask"`` when :data:`POLICY_UNAVAILABLE_ACTION_ENV` is unset or
     empty. Returns ``"deny"`` when set to ``"deny"`` or any unrecognized non-empty
     value so a misconfigured override never weakens enforcement.
+
+    Note: when runners are launched through host-to-runner environment filtering,
+    include ``OMNIGENT_POLICY_UNAVAILABLE_ACTION`` in
+    ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` before starting the host so the runner
+    relay sees the override.
     """
     raw = os.environ.get(POLICY_UNAVAILABLE_ACTION_ENV, "").strip().lower()
     if raw in ("", "ask"):

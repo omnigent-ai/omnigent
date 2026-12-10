@@ -1452,6 +1452,7 @@ async def test_hook_outage_grid(
     from omnigent.harnesses.claude_native import bridge as relay_bridge
     from omnigent.harnesses.claude_native import hook as permission_hook
 
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     now = 0.0
     attempts: list[tuple[float, dict[str, object]]] = []
     sleeps: list[float] = []
@@ -1626,6 +1627,7 @@ async def test_policy_hook_absolute_deadline(
     from omnigent.harnesses.kimi_native import hook as kimi_hook
     from omnigent.harnesses.pi_native import bridge as pi_bridge
 
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     now = 0.0
     bodies: list[dict[str, object]] = []
     disconnected = threading.Event()
