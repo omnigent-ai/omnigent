@@ -702,9 +702,10 @@ export interface AuthenticatedRequestInit extends RequestInit {
    * Send the request again when a rate limiter refuses it (429), after the page's
    * rate-limit window and a backoff that doubles with each retry, until
    * {@link RATE_LIMITED_WAIT_MAX_MS} from the first refusal, then return the last 429.
-   * A 429 means the request wasn't taken, so sending it again can't apply it twice.
-   * On by default for writes (every method but GET and HEAD); turn it off where the
-   * caller retries 429s itself.
+   * A 429 means the request wasn't taken, so sending it again can't apply it twice,
+   * but a late resend can still act after something newer: a write opts in only
+   * where that's safe, or where `replaces` lets a newer write supersede it.
+   * Reads are never retried here.
    */
   retryRateLimited?: boolean;
   /**
@@ -723,7 +724,7 @@ export async function authenticatedFetch(
   const send = () =>
     observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
   const method = (options?.method ?? "GET").toUpperCase();
-  const retries = options?.retryRateLimited ?? (method !== "GET" && method !== "HEAD");
+  const retries = options?.retryRateLimited === true && method !== "GET" && method !== "HEAD";
   if (!retries) return send();
   const key = options?.replaces;
   if (key === undefined) return sendRetryingRateLimits(send, options?.signal, null);
@@ -759,8 +760,31 @@ async function sendRetryingRateLimits(
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
     if (!(await waitToRetry(write, since, retry, signal))) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
-    response = await send();
+    response = await sendRetry(send, write);
   }
+  return response;
+}
+
+/**
+ * Send a retry. If a newer write with the same key went out while it was in
+ * flight, a failure is reported as superseded, since the newer write owns the
+ * outcome and an ordinary error would roll it back.
+ */
+async function sendRetry(
+  send: () => Promise<Response>,
+  write: { key: string; seq: number } | null,
+): Promise<Response> {
+  if (write === null) return send();
+  const superseded = () => latestReplacements.get(write.key) !== write.seq;
+  let response: Response;
+  try {
+    response = await send();
+  } catch (error) {
+    if (superseded()) throw supersededWriteError();
+    throw error;
+  }
+  // A 429 is handled by the next wait, which checks the same thing.
+  if (!response.ok && response.status !== 429 && superseded()) throw supersededWriteError();
   return response;
 }
 

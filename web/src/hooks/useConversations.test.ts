@@ -2819,6 +2819,54 @@ describe("useStopSession invalidation", () => {
 });
 
 describe("useBulkArchiveConversations", () => {
+  it("doesn't count a row an Undo superseded while its archive waited out a 429 as failed", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH")
+        return Promise.resolve(mockResponse({ object: "list", data: [] }));
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      return Promise.resolve(
+        writes.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 20,
+              labels: {},
+              archived,
+            }),
+      );
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const bulk = renderHook(() => useBulkArchiveConversations(), { wrapper });
+    const single = renderHook(() => useArchiveConversation(), { wrapper });
+
+    bulk.result.current.mutate({ ids: ["conv_a"], archived: true });
+    await waitFor(() => expect(writes).toEqual([true]));
+    // Undo the bulk archive of that row while it waits to retry.
+    single.result.current.mutate({ id: "conv_a", archived: false });
+    await waitFor(() => expect(single.result.current.isSuccess).toBe(true));
+    await waitFor(() => expect(bulk.result.current.isPending).toBe(false));
+
+    expect(bulk.result.current.isError).toBe(false);
+    expect(writes).toEqual([true, false]);
+  });
+
   function renderBulkArchiveHook() {
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },

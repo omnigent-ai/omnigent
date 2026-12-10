@@ -1038,6 +1038,7 @@ export async function forkSession(
   }
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sourceId)}/fork`, {
     method: "POST",
+    retryRateLimited: true,
     headers: {
       "Content-Type": "application/json",
       "X-Omnigent-Client": getClientSurface(),
@@ -1429,21 +1430,8 @@ export async function updateSession(
   if (updates.silent) {
     body.silent = true;
   }
-  // What this PATCH sets: a newer one setting the same fields (a later `/effort`) supersedes
-  // its rate-limited retry, which would restore the older value. Labels merge one by one.
-  const fields = Object.keys(body)
-    .filter((field) => field !== "silent")
-    .map((field) =>
-      field === "labels"
-        ? `labels:${Object.keys(updates.labels ?? {})
-            .sort()
-            .join("+")}`
-        : field,
-    )
-    .sort();
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`, {
     method: "PATCH",
-    replaces: `session:${sessionId}:${fields.join(",")}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -2060,6 +2048,7 @@ export async function approve(
       `${encodeURIComponent(elicitationId)}/resolve`,
     {
       method: "POST",
+      retryRateLimited: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(result),
     },

@@ -137,6 +137,8 @@ async function syncReadState(conversationId: string, failedAction?: string): Pro
       `/v1/sessions/${encodeURIComponent(conversationId)}/read-state`,
       {
         method: "PUT",
+        // A newer sync of this conversation aborts this one (below), so its retry can't land late.
+        retryRateLimited: true,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ last_seen: lastSeen, unread: explicitlyUnread.has(conversationId) }),
         signal: sync.signal,

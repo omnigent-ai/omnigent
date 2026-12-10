@@ -33,7 +33,7 @@ export async function uploadFile(
       body: form,
       signal: guard.signal,
       onUploadProgress: guard.onUploadProgress,
-      retryRateLimited: guard.retryRateLimited,
+      retryRateLimited: guard.retryRateLimited ?? true,
     },
   );
   // Carry the server's reason ("Unsupported attachment type 'application/zip'…"

@@ -1030,6 +1030,7 @@ export async function renameConversation(id: string, title: string): Promise<Con
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     // A newer rename supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
     replaces: `session:${id}:title`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
@@ -1058,6 +1059,7 @@ export async function archiveConversation(
     method: "PATCH",
     // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
     // which would otherwise archive the session again after it.
+    retryRateLimited: true,
     replaces: `session:${id}:archived`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(
@@ -1079,6 +1081,7 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
   const query = deleteBranch ? "?delete_branch=true" : "";
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   // Prefer the server's `error.message` (e.g. runner-offline worktree
   // cleanup) over the bare status line so the delete-failed toast is
@@ -1667,8 +1670,11 @@ export function useBulkArchiveConversations() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
-        else
+        const result = results[i];
+        // A row an Undo superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected") {
+          if (!isSupersededWrite(result.reason)) failed.push(ids[i]);
+        } else
           markConversationSeen(
             ids[i],
             (results[i] as PromiseFulfilledResult<Conversation>).value.updated_at,
@@ -1925,7 +1931,9 @@ export function useBulkMoveToProject() {
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") failed.push(ids[i]);
+        const result = results[i];
+        // A row a newer move superseded didn't fail: the newer write owns it.
+        if (result.status === "rejected" && !isSupersededWrite(result.reason)) failed.push(ids[i]);
       }
       if (failed.length > 0) {
         throw new BulkConversationMutationError("move", { failed, total: ids.length });
@@ -2168,6 +2176,7 @@ export async function setConversationPinned(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    retryRateLimited: true,
     replaces: `session:${id}:label:${PINNED_LABEL_KEY}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -2574,6 +2583,7 @@ export function useSetConversationMuted() {
     mutationFn: async ({ id, muted }: { id: string; muted: boolean }) => {
       const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
         method: "PATCH",
+        retryRateLimited: true,
         replaces: `session:${id}:label:${MUTED_LABEL_KEY}`,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ labels: { [MUTED_LABEL_KEY]: muted ? "1" : "" } }),
@@ -2823,6 +2833,7 @@ export async function moveConversationToProject(
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     // A newer move supersedes this one's rate-limited retry, which would undo it.
+    retryRateLimited: true,
     replaces: `session:${id}:project`,
     headers: { "Content-Type": "application/json" },
     // "" clears membership (unfile); a non-empty id files into that project.
