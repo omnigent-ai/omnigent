@@ -113,11 +113,33 @@ export interface OmnigentSessionListPage {
   nextCursor: string | null;
 }
 
+export type OmnigentTicketItem = Readonly<SpaceTicket>;
+
+export type OmnigentTicketStage = Readonly<SpaceTicketStage>;
+
+export interface OmnigentTicketSummary {
+  stages: OmnigentTicketStage[];
+}
+
+export interface OmnigentTicketListPage {
+  items: OmnigentTicketItem[];
+  nextCursor: string | null;
+}
+
 export interface OmnigentPendingInputChipOptions {
   label?: string;
   alwaysShow?: boolean;
   onError?: (error: OmnigentError) => void;
   onClose?: (result: { answered: boolean }) => void;
+}
+
+export interface OmnigentTickets {
+  readonly canRead: boolean;
+  summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
+  list: (
+    params?: { stageId?: string; limit?: number; cursor?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTicketListPage>;
 }
 
 export interface OmnigentSessions {
@@ -239,6 +261,7 @@ export interface OmnigentClient {
   data: {
     collection: <T extends JsonValue = JsonValue>(name: string) => OmnigentCollection<T>;
   };
+  tickets: OmnigentTickets;
   sessions: OmnigentSessions;
   navigation: OmnigentNavigation;
   agent: OmnigentAgent;
@@ -269,7 +292,7 @@ export interface OmnigentSdk {
 The SDK imports these from the space protocol; they are declared here so the reference is complete.
 
 ```ts
-export type SpaceCapability = "data.read" | "data.write" | "sessions.read";
+export type SpaceCapability = "data.read" | "data.write" | "sessions.read" | "tickets.read";
 
 export const SPACE_NAVIGATION_DISPLAYS = ["tab", "panel", "page"] as const;
 
@@ -295,6 +318,31 @@ export interface SpaceViewerSession {
   unread: boolean;
   needsInput: boolean;
   backgroundWork: boolean;
+}
+
+export interface SpaceTicket {
+  id: string;
+  number: number | null;
+  title: string;
+  stageId: string;
+  needsInput: boolean;
+  updatedAt: number;
+  assignee: SpaceTicketAssignee | null;
+  ownedByViewer: boolean;
+  ownerKey: string | null;
+}
+
+export interface SpaceTicketAssignee {
+  id: string;
+  name: string;
+}
+
+export interface SpaceTicketStage {
+  id: string;
+  name: string;
+  outcome: "done" | "cancelled" | null;
+  count: number | null;
+  more: boolean;
 }
 
 export type SpaceErrorCode =
@@ -344,23 +392,49 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   session is busy or has not started. `running`. `needs_input`: a session doing the work waits for the viewer.
   `done`, `failed`, `cancelled`: how the agent reported it ended. `finished_unreported`: its sessions stopped
   without a report. `interrupted`: a session failed or went offline (`reason` says which). `not_found`. Keep a
-  spinner only for `pending`, `queued`, `running` and `needs_input`; treat any other status as ended.
+  spinner only for `pending`, `queued`, `running` and `needs_input`; treat any other status as ended. After a
+  `sent` or `merged` receipt, the SDK reports an older `pending` snapshot as `queued` for a bounded time
+  after the receipt.
 - **Session starting.** While the viewer's space session is being created, requests are refused with
   `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`. Show "Starting
   session…" while `agent.starting()` is true; `agent.onStarting(listener)` reports each change and returns an
-  unsubscribe function.
+  unsubscribe function. When creation ends, active action watches report `loading` and refresh before the state
+  clears, including when that refresh fails; `loading` can keep the previous items.
 - **Permissions.** `client.can(requirement)` and `client.ui.blockedReason(requirement)` tell the page what this
   viewer may do. `write` changes shared records. `own-write` changes only the viewer's own records of a per-viewer
   collection, which anyone who can view the space may do (`context.permissions.writeOwnData`). `action` runs a
   declared action. Controls marked `data-omnigent-requires` are disabled for people without that access, with the
   reason shown.
 - **Sessions.** `client.sessions` needs the `sessions.read` capability: `canList` is false without it, and calls
-  then fail with `UNSUPPORTED`. The first call asks the viewer to allow it. `onPendingInputChange` reports a failed
+  then fail with `UNSUPPORTED`. The first call asks the viewer to allow it; Allow is remembered in the viewer's browser
+  for this space, across new versions when the viewer owns it and for this version only when they don't, so the
+  question usually comes once. Don't allow lasts
+  for the page load, and Not now fails only that call. `onPendingInputChange` reports a failed
   start through its `onError`; nothing retries it, so call it again to retry. Its listener's second argument,
   `change.answeredSessionIds`, names the sessions the viewer answered since the last report; a session that only
   left the loaded window is not among them. Use `pendingInputChip(sessionId, options)`
   to render a clickable "Needs approval" / "Needs answer" chip that opens Omnigent's answer popover beside itself,
   rather than hand-rolling static badges.
+- **Tickets.** `client.tickets` reads the Factory project whose Home tab shows this space, as the viewer. It needs
+  the `tickets.read` capability and works only while the space is that project's Home. When `canRead` is false (the
+  space was opened on its own, or in a session's side panel), calls fail with `UNSUPPORTED`; show the page as
+  needing a project's Home instead of retrying. `summary()` lists the stages in board order with each one's `id`,
+  `name`, `outcome` (`done` or `cancelled` on an end stage, else null) and `count`. `count` is null when the server
+  could not count, and `more` is true when the server stopped counting at its cap. `list({ stageId, limit, cursor })` returns a page of
+  tickets, newest first, each with `id`, `number` (or null), `title`, `stageId`, `needsInput` and `updatedAt` (Unix
+  seconds), `assignee` (the Factory role the ticket is assigned to, or null; a retired role still counts, and a
+  free-text assignee is never shared), `ownedByViewer` (true when the viewer owns the ticket) and `ownerKey`. An
+  `ownerKey` groups tickets by owner without naming the owner: equal keys mean the same owner, and the key is stable
+  only until the space reloads, so do not store it in records. Tickets carry no description, comments, labels or
+  owner identity. Pass `nextCursor` as `cursor` to continue. Identical reads share a result for about 5 seconds, so
+  poll at a few seconds or more.
+  The viewer is asked before the first ticket call; the call
+  waits for the answer. Allow is remembered in the viewer's browser for this space and project, across new versions
+  when the viewer owns the space and for this version only when they don't, so the question usually comes once. Don't allow lasts for the page load: every
+  later ticket call fails with `PERMISSION_DENIED` and nothing is read. Closing the prompt with Not now fails only that
+  call, and the next call asks again. While the project's Home tab is not on screen, a ticket call fails with `UNAVAILABLE` and reads nothing, with
+  no prompt: it is retryable, so call again once the Home tab is shown. Treat `PERMISSION_DENIED` as the viewer's
+  choice, not a fault, and show a message that the space needs their allowance.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.

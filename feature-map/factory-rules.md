@@ -30,6 +30,18 @@ identity/share pages; edits remain in the existing dialogs.
 - `team`: Roles, router and ordered reviewers use identities pages of at most 100,
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
+- `role-placement`: In Team → Edit team (or a role's No session entry) →
+  Agent & model, human Managers choose the project's
+  placement or another active role's placement on an owner-owned host, and an
+  authorized project, role or server agent. Server agents load in pages of at most
+  100 with an explicit Load more agents control. Role-derived placements and agents
+  load through Load more role choices, using the indexed identity cursor. Unsaved
+  selections and pending saves disable Start session. Saves recheck access and resources,
+  reject stale settings with Reload, and apply only at the next start. Unset agents
+  inherit the server default. Project placement stays owner-only; saving never
+  starts a session or moves a running one. Older servers show an unsupported message.
+  On phones, open Team from the project tool picker, then the same Edit team or
+  No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
   only owners see board readers when returned. These are not product-approver roles.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
@@ -66,6 +78,19 @@ Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while B
 the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
+Inside Home, the Space may read this project's tickets (stage counts and a page of tickets) through
+its `tickets.read` capability; the host reads them as the viewer, shares identical reads for about
+5 seconds, and refuses those calls when the Space is opened outside Home. Before a space's first ticket
+read, the viewer is asked: Allow is remembered in this browser for that space and project, across new
+versions of a space the viewer owns and for the current version of anyone else's (Space details lists **Ask again** to forget it), Don't allow lasts for the
+page load, and Not now (closing the prompt) refuses that call and asks again on the next one. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
+
+When Spaces are on and the project has no other editors (no Edit or Manage grant to
+another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
+Space when none is linked, declares `tickets.read` so the Space reads tickets live, publishes
+it, and asks the owner to link it through **⋯ → Home space**. Once `home_space_id` is set,
+the Lead keeps that Space current and doesn't replace it unless the owner asks. A shared
+project gets no Home space guidance from the Lead.
 
 ## Driving it with the repro environment
 

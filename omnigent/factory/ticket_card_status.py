@@ -138,6 +138,8 @@ def _agent(
         "session_id": session_id,
         "name": None,
         "identity_id": None,
+        # Hidden from the caller, as distinct from a readable session that has no name.
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -154,6 +156,7 @@ def _agent(
         **row,
         "name": names.get(session_id) or session.title,
         "identity_id": roles.get(session_id),
+        "redacted": False,
         "state": state,
         "last_update": session.updated_at,
         "raised_ask": raised_ask,
@@ -236,7 +239,7 @@ def name_linked_sessions(
     access: FactoryAccess,
     page: dict[str, Any],
 ) -> dict[str, Any]:
-    """Add the card's name and role id to each link the caller can read; others get null."""
+    """Add the card's name and role id to each link; ones the caller can't read are redacted."""
     rows = page["data"]
     named = (
         _named_sessions(factory, caller, access, [row["session_id"] for row in rows])
@@ -250,6 +253,7 @@ def name_linked_sessions(
             named.names.get(session_id) or named.sessions[session_id].title if readable else None
         )
         row["identity_id"] = named.roles.get(session_id) if readable else None
+        row["redacted"] = not readable
     return page
 
 

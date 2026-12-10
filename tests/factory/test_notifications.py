@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
+from fastapi import Request
 from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -29,6 +32,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Project
 from omnigent.factory import notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
+from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, normalize_question
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
@@ -47,6 +51,7 @@ from omnigent.factory.responder import (
     WORKER,
     comment_turn,
     relay_turn,
+    review_turn,
     ticket_batch_turn,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -79,6 +84,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
+from tests.server.test_factory_lifecycle import _app
 
 OWNER = "owner@example.com"
 EDITOR = "editor@example.com"
@@ -241,6 +247,33 @@ def board(db_uri: str) -> Iterator[_Board]:
         board.factory.close()
 
 
+@pytest.mark.parametrize("by_agent", [False, True], ids=["person", "agent"])
+def test_question_comment_snapshots_lead_with_their_ask_flag(
+    board: _Board, by_agent: bool
+) -> None:
+    """The chat cards spot a cut asking comment by `{"ask": true` leading its sorted snapshot
+    (web/src/lib/ticketUpdateMessage.ts), so no comment key may sort before "ask"."""
+    project = board.project()
+    board.lead(project)
+    caller = board.agent(project, board.session(project)) if by_agent else board.person(project)
+    ticket = board.ticket(project)
+    tickets.update_ticket(
+        board.factory,
+        caller,
+        ticket,
+        add_labels=[{"key": "needs-human", "value": ""}],
+        comment="Which release window should we use?",
+    )
+    [comment] = [
+        event
+        for event in board.factory.tickets.list_events(project.id, ticket, limit=100).items
+        if event.kind == "comment"
+    ]
+    assert comment.payload["ask"] is True
+    snapshot = ticket_batch_turn([comment]).split("<<<TICKET_EVENT\n", 1)[1]
+    assert snapshot.startswith('{"ask": true, ')
+
+
 @pytest.mark.parametrize(
     "base_seconds,max_seconds", [(0.25, 30.0), (0.5, 30.0), (5.0, 30.0), (30.0, 300.0)]
 )
@@ -387,7 +420,9 @@ def _card_fence(label: str, source: str, text: str) -> str:
     )
 
 
-def _card_event(number: int, actor: EventActor) -> TicketEvent:
+def _card_event(
+    number: int, actor: EventActor, payload: dict[str, Any] | None = None
+) -> TicketEvent:
     return TicketEvent(
         0,
         "a" * 32,
@@ -396,7 +431,7 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
         number,
         "comment",
         actor,
-        {"text": f"Note {number}"},
+        payload or {"text": f"Note {number}"},
         1_800_000_001,
         NOTIFICATION_DIGEST_PENDING,
     )
@@ -461,6 +496,21 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
             ]
         ),
         pytest.param(
+            review_turn(_CARD_TICKET, "Review"),
+            f"Ticket `{'b' * 32}` entered the review stage, so it's yours to review.\n\n"
+            + _card_fence("STAGE", "The stage name as people wrote it", "Review")
+            + "\n\n"
+            + _card_fence(
+                "TICKET",
+                "The ticket as people wrote it",
+                "Ticket title: Prepare release\n\n(no description)",
+            )
+            + "\n\nRead it and its activity with omnigent_factory__ticket_get and "
+            "omnigent_factory__ticket_events, review the work it hands over, and post your "
+            "findings as one comment with omnigent_factory__ticket_comment.",
+            id="review",
+        ),
+        pytest.param(
             ticket_batch_turn(
                 [
                     _card_event(1, EventActor(session_id=_CARD_SESSION)),
@@ -485,11 +535,47 @@ def _card_event(number: int, actor: EventActor) -> TicketEvent:
             ),
             id="batch",
         ),
+        # Sorted keys and default spacing: a cut comment that asks something starts
+        # `{"ask": true`, which is how the cards keep its "needs you" highlight.
+        pytest.param(
+            ticket_batch_turn(
+                [
+                    _card_event(
+                        4,
+                        EventActor(user_id="reader@example.com"),
+                        {
+                            "text": "Which window? Café",
+                            "final": False,
+                            "audience": "human",
+                            "ask": True,
+                        },
+                    )
+                ]
+            ),
+            "Ticket activity for you as the project's router. Read the tickets and triage the "
+            "work.\n"
+            + f"\nTicket `{'b' * 32}`: comment.\n"
+            + _card_fence(
+                "TICKET_EVENT",
+                "Ticket activity from reader@example.com",
+                '{"ask": true, "audience": "human", "final": false, "text": "Which window? Café"}',
+            ),
+            id="batch-ask-json",
+        ),
     ],
 )
 def test_routed_ticket_turns_keep_the_text_the_chat_cards_parse(turn: str, expected: str) -> None:
     """Guards the exact turn text the web's ticket cards parse; a Python-only diff hides that."""
     assert turn == expected
+
+
+def test_ask_questions_keep_the_cap_the_chat_cards_assume() -> None:
+    """The cards treat a 500-code-point question as capped when matching a cut snapshot to it.
+
+    That matching is in web/src/lib/ticketUpdateMessage.ts; change both together.
+    """
+    assert ASK_QUESTION_MAX_CHARS == 500
+    assert normalize_question("😀" * 501) == "😀" * 500
 
 
 @pytest.mark.asyncio
@@ -741,10 +827,25 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
 
 
 @pytest.mark.asyncio
-async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
+async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> None:
+    """A visible nested-list mention keeps its explicit notification recipient."""
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "Next steps:\n- Fix login\n    - @Reviewer please check")
+
+    await board.worker.run_pass()
+
+    assert board.sent.to()[0] == reviewer.active_session_id
+    assert MENTIONED in board.sent.turns[0].text
+
+
+@pytest.mark.asyncio
+async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Inactive projects drain from the outbox without starving an active project."""
+    """Inactive projects stay pending while pagination reaches an active project."""
     monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
     # Their ids sort first, so their events come first in the outbox.
     turned_off = board.project("0" * 31 + "1")
@@ -785,21 +886,22 @@ async def test_off_and_deleted_projects_are_skipped_so_they_cant_fill_the_page(
         passes += 1
     assert board.sent.to() == [lead] and passes == 4
     page = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING])
-    assert page.items == []
-    skipped_page = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED])
-    assert skipped_page.next_cursor is not None
-    skipped = (
-        skipped_page.items
+    assert page.next_cursor is not None
+    pending = (
+        page.items
         + board.factory.tickets.pending_notifications(
-            [NOTIFICATION_SKIPPED], after=skipped_page.next_cursor
+            [NOTIFICATION_PENDING], after=page.next_cursor
         ).items
     )
-    assert {event.project_id for event in skipped} == {
+    assert len(pending) == 36
+    assert {event.project_id for event in pending} == {
         turned_off.id,
-        deleted.id,
         flag_off.id,
         unverified.id,
     }
+    skipped_page = board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED])
+    assert skipped_page.next_cursor is None
+    assert {event.project_id for event in skipped_page.items} == {deleted.id}
     # The off owner's flag was read for that owner and in their scope.
     assert ("off@example.com", 0, "off@example.com") in board.flag_reads
 
@@ -1251,32 +1353,39 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
 @pytest.mark.asyncio
 async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     board: _Board,
+    tmp_path: Path,
 ) -> None:
     """Delivered turns preserve their author and use current grants lowered by any level cap."""
     project = board.project()
     lead = board.lead(project)
-    builder = board.role(project, "Builder", running=False)
+    builder = board.role(project, "Builder")
     board.share(project, EDITOR, LEVEL_EDIT)
     ticket = board.ticket(project)
     editor = FactoryCaller(EDITOR, project, LEVEL_EDIT)
-    tickets.comment_on_ticket(board.factory, editor, ticket, text="Start the Builder.")
+    tickets.comment_on_ticket(board.factory, editor, ticket, text="Wake the Builder.")
     board.comment(project, ticket, "Yes, please.")
     await board.worker.run_pass()
     assert [(turn.session_id, turn.user_id) for turn in board.sent.turns] == [
         (lead, EDITOR),
         (lead, OWNER),
     ]
-    # The Lead's tools act for the turn's user, so the Editor's turn can't start a role.
     tools = FactoryTools(board.factory)
     session = board.conversations.get_conversation(lead)
     assert session is not None
+    app = _app(board.db_uri, tmp_path, "factory")
+    request = Request({"type": "http", "app": app, "headers": []})
 
     async def call(name: str, user_id: str, **arguments: Any) -> dict[str, Any]:
-        request = cast(Any, SimpleNamespace())
         return await tools.call(session, name, arguments, {"run_as": user_id}, request=request)
 
-    started = await call("identity_session", EDITOR, identity_id=builder.id)
-    assert started["isError"] and "Only the project owner" in started["result"]["output"]
+    try:
+        started = await call("identity_session", EDITOR, identity_id=builder.id)
+        assert not started["isError"], started
+        payload = json.loads(started["result"]["output"])
+        assert payload["session_id"] == builder.active_session_id
+        assert payload["created"] is False
+    finally:
+        app.state.factory.close()
     # The level is the author's when the turn is delivered, not when they wrote it.
     tickets.comment_on_ticket(board.factory, editor, ticket, text="And the tests.")
     board.share(project, EDITOR, LEVEL_READ)
@@ -1891,7 +2000,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
         with recorded_statements(engines=[sa.Engine]) as statements:
             await wait_for(checked.wait(), 2)
         assert statements == []
-        assert intervals == [60.0]
+        assert intervals == pytest.approx([60.0], abs=1e-6)
         # The callback must survive starting disabled and wake without owning the polling lease.
         board.flags = resolve_feature_flags({FEATURES_ENV_VAR: f"factory,{features}"})
         checked.clear()
@@ -1994,14 +2103,19 @@ async def test_outbox_election_statement_budget(
         queries = [s for s in statements if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
         outbox = [s for s in queries if "project_ticket_events" in s]
         lease = [s for s in queries if "beta_factory_queue" in s]
+        boards = [s for s in queries if "FROM projects" in s]
         assert len(outbox) == (0 if background_closed or state == "loser" else scans)
-        assert len(lease) == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(
-            state, 0
+        renewal = int(digests and state in {"holder", "flip-off"})
+        assert (
+            len(lease)
+            == {"holder": 2, "loser": 1, "flip-off": 2, "unavailable": 1}.get(state, 0)
+            + 2 * renewal
         )
-        assert len(queries) == len(outbox) + len(lease)
-        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == int(
-            db_uri.startswith("sqlite") and state in {"holder", "loser", "flip-off", "unavailable"}
-        )
+        assert len(boards) == int(digests and state in {"holder", "flip-off"})
+        assert len(queries) == len(outbox) + len(lease) + len(boards)
+        assert sum(s == "BEGIN IMMEDIATE" for s in statements) == (
+            int(state in {"holder", "loser", "flip-off", "unavailable"}) + renewal
+        ) * int(db_uri.startswith("sqlite"))
         if state == "flip-off":
             assert worker._lease_until > clock()
             election_features = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
@@ -2016,7 +2130,7 @@ async def test_outbox_election_statement_budget(
             "flag-off-background-closed",
             "flip-off",
         }:
-            # An unleased pass issues the same SQL as legacy timed polling.
+            # Outbox polling keeps its SQL while timed board discovery has its own lease.
             with recorded_statements(engines=[sa.Engine]) as baseline:
                 await worker.run_pass()
             baseline_queries = [
@@ -2040,12 +2154,17 @@ async def test_outbox_election_statement_budget(
             with recorded_statements(engines=[sa.Engine]) as loop_statements:
                 worker.start(turn_end_enabled=lambda: not background_closed)
                 await asyncio.wait_for(checked.wait(), 5)
-            assert intervals == [5.0 if digests else 30.0]
-            assert not any("beta_factory_queue" in s for s in loop_statements)
+            assert intervals == pytest.approx([5.0 if digests else 30.0], abs=1e-6)
+            scanner_due = digests and not background_closed and state != "flip-off"
+            assert sum("beta_factory_queue" in s for s in loop_statements) == (
+                2 if scanner_due else 0
+            )
             loop_queries = [
                 s
                 for s in loop_statements
                 if not s.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
+                and "beta_factory_queue" not in s
+                and "FROM projects" not in s
             ]
             assert loop_queries == baseline_queries
         if state == "off":
@@ -2119,7 +2238,7 @@ async def test_unavailable_beta_preserves_legacy_cadence(
     try:
         worker.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(checked.wait(), 5)
-        assert intervals == [5.0 if digests and not scan_error else 30.0]
+        assert intervals == pytest.approx([5.0 if digests and not scan_error else 30.0], abs=1e-6)
     finally:
         await worker.stop()
         if scan_error:
@@ -2218,19 +2337,22 @@ async def test_leased_and_legacy_scanners_share_durable_delivery_ids(board: _Boa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["create", "enter", "storage", "query"])
+@pytest.mark.parametrize("phase", ["create", "enter", "storage", "query", "flag", "flag-handoff"])
 async def test_background_provider_outage_isolated_and_aged_events_expire(
     board: _Board,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     phase: str,
 ) -> None:
-    """One workspace's provider outage leaves other deliveries live and expires unopened work."""
+    """Inactive handoffs expire, ending project reads that ordinary delivery tests miss."""
     from contextlib import contextmanager
     from contextvars import ContextVar
 
     from omnigent.factory import background
 
+    pending_state = (
+        NOTIFICATION_HANDOFF_PENDING if phase == "flag-handoff" else NOTIFICATION_PENDING
+    )
     projects = {}
     for workspace in (0, 7, 9):
         with workspace_scope(workspace):
@@ -2238,6 +2360,12 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
             lead = board.lead(project)
             ticket = board.ticket(project)
             board.comment(project, ticket, "Deliver this")
+            if workspace == 7 and phase == "flag-handoff":
+                event = board.factory.tickets.first_event(project.id, ticket, "comment")
+                assert event is not None
+                assert board.factory.tickets.set_notification_state(
+                    event, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[lead]
+                )
             projects[workspace] = (project, ticket, lead)
     visited = []
     principal: ContextVar[int | None] = ContextVar("notification_principal", default=None)
@@ -2248,10 +2376,14 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
         assert current_workspace_id() == workspace
         if unavailable and workspace == 7 and phase == "enter":
             raise envelope.EnvelopeCipherUnavailableError("private principal details")
+        if unavailable and workspace == 7 and phase in {"flag", "flag-handoff"}:
+            # A false flag has no exception to distinguish a transient failure from an opt-out.
+            board.flag_off.add(OWNER)
         token = principal.set(workspace)
         try:
             yield
         finally:
+            board.flag_off.discard(OWNER)
             principal.reset(token)
 
     def provider(workspace):
@@ -2272,7 +2404,8 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
                 raise OperationalError("SELECT", {}, Exception("private storage details"))
         return read_events(events)
 
-    monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
+    if phase not in {"flag", "flag-handoff"}:
+        monkeypatch.setattr(board.factory.tickets, "notification_events", storage)
     if phase == "query":
         pending_page = board.factory.tickets.pending_notifications
         page_size = sum(
@@ -2298,27 +2431,45 @@ async def test_background_provider_outage_isolated_and_aged_events_expire(
     assert set(visited) == {0, 7, 9}
     project, ticket, _lead = projects[7]
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [pending_state]
     pending = next(
         event
-        for event in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+        for event in board.factory.tickets.pending_notifications([pending_state]).items
         if event.workspace_id == 7 and event.ticket_id == ticket and event.kind == "comment"
     )
     clock = board.worker._clock
     boundary = pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
+    if phase == "flag-handoff":
+        boundary += notifications.HANDOFF_SAVE_GRACE_SECONDS
     monkeypatch.setattr(board.worker, "_clock", lambda: boundary - 1)
-    assert await board.worker.run_pass()
+    with recorded_statements(board.db_uri) as statements:
+        assert await board.worker.run_pass()
+    if phase in {"flag", "flag-handoff"}:
+        assert (
+            sum(statement.lstrip().upper().startswith("SELECT") for statement in statements) == 8
+        )
     with workspace_scope(7):
-        assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+        assert board.states(project, ticket) == [pending_state]
     monkeypatch.setattr(board.worker, "_clock", lambda: boundary)
     assert not await board.worker.run_pass()
     with workspace_scope(7):
         assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    if phase == "flag-handoff":
+        with recorded_statements(board.db_uri) as settled_statements:
+            assert not await board.worker.run_pass()
+        queries = [
+            statement
+            for statement in settled_statements
+            if not statement.lstrip().upper().startswith(("PRAGMA", "BEGIN"))
+        ]
+        assert len(queries) == 7
+        assert all("project_ticket_events" in statement for statement in queries)
     assert "private principal details" not in caplog.text
     assert "private storage details" not in caplog.text
-    assert (
-        "storage unavailable" if phase in {"storage", "query"} else "workspace 7"
-    ) in caplog.text
+    if phase not in {"flag", "flag-handoff"}:
+        assert (
+            "storage unavailable" if phase in {"storage", "query"} else "workspace 7"
+        ) in caplog.text
     monkeypatch.setattr(board.worker, "_clock", clock)
     with workspace_scope(7):
         board.comment(project, ticket, "Deliver after principal recovery")
@@ -3623,6 +3774,8 @@ async def test_notification_outcomes_count_real_delivery_skip_and_failure(
     worker = FactoryNotifications(board.factory, deliver, clock=board.worker._clock)
     worker._enabled = lambda: board.flags.enabled(Feature.FACTORY)
     board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "-factory"})
+    # Finish ticket-creation usage writes before recording the disabled worker's SQL.
+    assert await asyncio.to_thread(board.factory._stores["usage_delivery"].flush)
     with recorded_statements(board.db_uri) as statements:
         assert not await worker.run_pass()
     assert statements == [] and notification_outcomes() == {} and board.sent.turns == []

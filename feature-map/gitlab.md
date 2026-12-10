@@ -66,7 +66,7 @@ should also recover. This is separate from provider authentication failures.
   attaches a second project, changes selection, and removes it.
 - Last association removal:
   `tests/e2e_ui/gitlab/test_gitlab_panel.py::test_gitlab_unlink_last_mr_clears_selection`
-  removes the final MR through the rail and both composer surfaces, refreshes,
+  removes the final MR through the rail and the mobile composer, refreshes,
   and verifies no stale selection, error, or fallback link remains. Includes
   an older host's stale selected URL with an empty association list.
 - Partial responses:

@@ -244,7 +244,7 @@ import { useWarmSharedDiffWorkers } from "@/components/diff-review/sharedDiffWor
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
 import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { PullRequestStackScope } from "@/pullRequestPage/PullRequestStack";
-import { changedFilesTabCount } from "@/pullRequestPage/pullRequestSections";
+import { changesTabCount, pullRequestLineTotals } from "@/pullRequestPage/pullRequestSections";
 import { useShownChangesPair } from "@/pullRequestPage/useShownChangesPair";
 import { DiffReviewBaseMenu } from "@/components/diff-review/DiffReviewBaseMenu";
 import { useBaseMenuFocusHandoff } from "@/components/diff-review/useBaseMenuFocusHandoff";
@@ -4275,7 +4275,7 @@ export function PullRequestPanelDetails({
     selectedPrUrl: data.selected_pr_url ?? null,
     titleEditable: canEdit && editCapabilities.details,
     files: completeFiles,
-    lineTotals: completeFiles && changedLineTotals(completeFiles),
+    lineTotals: pullRequestLineTotals(pr, () => completeFiles && changedLineTotals(completeFiles)),
     mergeStatus: pullRequestStatusDisplay(pr, mergeReadiness),
     headChecks: pr.checks,
     heading: showHeading ? <PanelTitle /> : undefined,
@@ -4295,7 +4295,7 @@ export function PullRequestPanelDetails({
       shown: shownTab,
       select: setActiveTab,
       commits: { shown: showCommitsTab, count: commits.data?.total_count },
-      changes: changedFilesTabCount(changes.data),
+      changes: changesTabCount(pr, changes.data),
     },
     sections: {
       reviewers: reviewersSection,

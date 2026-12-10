@@ -507,14 +507,20 @@ async def test_peer_message_is_fenced_before_real_input_policy(manager: Any) -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_cap,caps_enabled", [(None, True), (LEVEL_READ, True), (LEVEL_EDIT, False)]
+)
 async def test_hardened_forward_saves_its_cap_before_delivery(
-    manager: Any, monkeypatch: pytest.MonkeyPatch
+    manager: Any, monkeypatch: pytest.MonkeyPatch, source_cap: int | None, caps_enabled: bool
 ) -> None:
     from omnigent.server.startup_inputs import session_inputs
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 
     env = manager
-    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    env.app.state.factory_forwarded_caps_enabled = lambda: caps_enabled
+    if source_cap is not None:
+        env.conversations.set_labels(env.source, {TURN_LEVEL_CAP_LABEL: str(source_cap)})
     inputs = session_inputs(env.app)
     assert inputs is not None
     runner = _stub_runner(monkeypatch)
@@ -524,11 +530,16 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
             headers=env.headers,
             json={"type": "session_message", "data": {"message": "Please investigate."}},
         )
+        if not caps_enabled:
+            assert response.status_code == 403 and "cap cannot be preserved" in response.text
+            assert not env.conversations.list_pending_inputs(env.router)
+            return
         assert response.is_success, response.text
         [saved] = env.conversations.list_pending_inputs(env.router)
-        assert saved.data.startup_options.factory_level_cap == 2
+        expected = source_cap if source_cap is not None else LEVEL_EDIT
+        assert saved.data.startup_options.factory_level_cap == expected
         labels = env.conversations.get_labels(env.router, ("omnigent.factory_forwarded_caps",))
-        assert json.loads(labels["omnigent.factory_forwarded_caps"]) == {saved.id: 2}
+        assert json.loads(labels["omnigent.factory_forwarded_caps"]) == {saved.id: expected}
     finally:
         await runner.aclose()
 

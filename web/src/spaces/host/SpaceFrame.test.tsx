@@ -19,6 +19,7 @@ import {
   selectionPopupPosition,
   watchSpaceTheme,
 } from "./SpaceFrame";
+import { forgetSpaceConsentEverywhere } from "./spaceConsentStore";
 import type { Space, SpaceContent } from "../api/spaceApi";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
@@ -52,6 +53,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import * as sessionsApi from "@/lib/sessionsApi";
+
+// The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
+const ticketRead = vi.hoisted(() => vi.fn(async () => ({ items: [], nextCursor: null })));
+vi.mock("./spaceTickets", () => ({ createSpaceTicketReader: () => ({ read: ticketRead }) }));
 
 vi.mock("../api/spaceApi", async (importActual) => ({
   ...(await importActual<typeof spaceApi>()),
@@ -142,11 +147,14 @@ function greet(source: MessageEventSource | null, data: unknown) {
 beforeEach(() => {
   FakeMessageChannel.created = [];
   vi.stubGlobal("MessageChannel", FakeMessageChannel);
+  // A remembered Allow must not carry from one test into the next.
+  window.localStorage.clear();
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
   resetSpaceRailRequests();
+  window.localStorage.clear();
 });
 
 describe("buildSpaceHostDocument", () => {
@@ -399,6 +407,104 @@ describe("SpaceFrame", () => {
     const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
     expect(init.context.viewer).toEqual({ id: "u_opaque", displayName: "Ada" });
     expect(JSON.stringify(init)).not.toContain("viewer@example.com");
+  });
+
+  it("tells space code only that tickets can be read here, never which project", () => {
+    const initFor = (capabilities: string[], ticketsProject?: { id: string; name: string }) => {
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={{ ...CONTENT, capabilities }}
+            onRevisionChanged={() => {}}
+            ticketsProject={ticketsProject}
+          />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const { frameId, nonce } = mountOf(frame);
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+      const channel = FakeMessageChannel.created.at(-1) as FakeMessageChannel;
+      const init = (channel.port1.postMessage as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      view.unmount();
+      return init;
+    };
+    const project = { id: "project-1", name: "Payments" };
+    // Any frame code can read the raw init message, so the project must not be in it at all.
+    const namesProject = (init: unknown) => /project-1|Payments/.test(JSON.stringify(init));
+
+    const bound = initFor(["data.read", "tickets.read"], project);
+    expect(bound.context.ticketsAvailable).toBe(true);
+    expect(namesProject(bound)).toBe(false);
+
+    // Without the capability the frame is not even told a project is there.
+    const withoutCapability = initFor(["data.read"], project);
+    expect(withoutCapability.context).not.toHaveProperty("ticketsAvailable");
+    expect(namesProject(withoutCapability)).toBe(false);
+
+    const standalone = initFor(["data.read", "tickets.read"], undefined);
+    expect(standalone.context).not.toHaveProperty("ticketsAvailable");
+  });
+
+  it("reads tickets as the viewer known when the page asks, not when it connected", async () => {
+    ticketRead.mockClear();
+    const frameFor = (viewerId: string | null) => (
+      <MemoryRouter>
+        <SpaceFrame
+          app={{ ...APP, permissions: { ...APP.permissions, manage: true } }}
+          content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+          onRevisionChanged={() => {}}
+          ticketsProject={{ id: "project-1", name: "Payments" }}
+          ticketsViewerId={viewerId}
+          ticketsActive
+        />
+      </MemoryRouter>
+    );
+    // The frame connects before the viewer's identity has loaded.
+    const view = render(frameFor(null));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(async () => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+
+    await list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledOnce());
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: null },
+      expect.anything(),
+      expect.anything(),
+    );
+
+    // The identity arrives; the same connection's next read uses it.
+    view.rerender(frameFor("viewer@example.com"));
+    await list("t2");
+    await waitFor(() => expect(ticketRead).toHaveBeenCalledTimes(2));
+    expect(ticketRead).toHaveBeenLastCalledWith(
+      { projectId: "project-1", viewerId: "viewer@example.com" },
+      expect.anything(),
+      expect.anything(),
+    );
+    expect(FakeMessageChannel.created.at(-1)?.port1).toBe(port);
   });
 
   describe("watch cache hand-off", () => {
@@ -754,12 +860,19 @@ describe("SpaceFrame", () => {
   });
 
   describe("the viewer's sessions", () => {
-    function connectWithSessions() {
+    function connectWithSessions({
+      app = APP,
+      content = {},
+    }: { app?: Space; content?: Partial<SpaceContent> } = {}) {
       const view = render(
         <MemoryRouter>
           <SpaceFrame
-            app={APP}
-            content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
+            app={app}
+            content={{
+              ...CONTENT,
+              capabilities: ["data.read", "sessions.read"],
+              ...content,
+            }}
             onRevisionChanged={() => {}}
           />
         </MemoryRouter>,
@@ -768,7 +881,7 @@ describe("SpaceFrame", () => {
       const frameWindow = frame.contentWindow as Window;
       vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
       greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
-      const port = FakeMessageChannel.created[0].port1;
+      const port = FakeMessageChannel.created.at(-1)!.port1;
       const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
       const list = (id: string) =>
         act(() => {
@@ -789,7 +902,7 @@ describe("SpaceFrame", () => {
         port.postMessage.mock.calls
           .map(([message]) => message as { kind: string; id: string; ok?: boolean })
           .find((message) => message.kind === "response" && message.id === id);
-      return { list, responseFor };
+      return { view, list, responseFor };
     }
 
     it("lists them only after the viewer allows it, asking once per page", async () => {
@@ -821,17 +934,15 @@ describe("SpaceFrame", () => {
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 
-    it("asks again after a frame it stopped for navigating is reloaded", async () => {
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(JSON.stringify({ data: [], has_more: false }), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
-        ),
+    it("does not ask again after a reload of the same revision, once allowed", async () => {
+      const fetchMock = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ data: [], has_more: false }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
       );
+      vi.stubGlobal("fetch", fetchMock);
       const { list, responseFor } = connectWithSessions();
       list("r1");
       fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
@@ -860,7 +971,119 @@ describe("SpaceFrame", () => {
           }),
         );
       });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      // The reloaded page gets its answer, not only a fetch on its behalf.
+      await waitFor(() =>
+        expect(
+          port.postMessage.mock.calls
+            .map(([message]) => message as { kind: string; id: string; ok?: boolean })
+            .find((message) => message.kind === "response" && message.id === "r2"),
+        ).toMatchObject({ ok: true }),
+      );
+      expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
+    });
+
+    it("asks again after Don't allow and Reload space, which starts a new page load", async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const { list } = connectWithSessions();
+      list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+
+      const frame = () => document.querySelector("iframe") as HTMLIFrameElement;
+      // Loads until the space's document leaves its page and the frame is stopped.
+      while (frame() !== null) fireEvent.load(frame());
+      fireEvent.click(screen.getByRole("button", { name: "Reload space" }));
+      const frameWindow = frame().contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame()) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r2",
+              method: "sessions.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("asks again after a reload that shows a new revision of a space the viewer doesn't own", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const first = connectWithSessions();
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
+      first.view.unmount();
+
+      // APP belongs to someone else, so its new revision may be someone else's code.
+      const second = connectWithSessions({ content: { revision_id: "rev-2" } });
+      second.list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
+    it("does not ask again for a new revision of the viewer's own space, once allowed", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const owned = { ...APP, owner_id: APP.viewer_id };
+      const first = connectWithSessions({ app: owned });
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
+      first.view.unmount();
+
+      const second = connectWithSessions({ app: owned, content: { revision_id: "rev-2" } });
+      second.list("r2");
+      await waitFor(() => expect(second.responseFor("r2")).toMatchObject({ ok: true }));
+      expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
+    });
+
+    it("does not remember Don't allow or Not now: a fresh mount asks again", async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const first = connectWithSessions();
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: false }));
+      first.view.unmount();
+
+      const second = connectWithSessions();
+      second.list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+      await waitFor(() => expect(second.responseFor("r2")).toMatchObject({ ok: false }));
+      second.view.unmount();
+
+      const third = connectWithSessions();
+      third.list("r3");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it("refuses the list, and reads nothing, when the viewer does not allow it", async () => {
@@ -1009,7 +1232,7 @@ describe("SpaceFrame", () => {
 
     function connectWithPendingInput(initial: Counts) {
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      function Tree({ sidebar }: { sidebar: never }) {
+      function Tree({ sidebar, parked = false }: { sidebar: never; parked?: boolean }) {
         return (
           <QueryClientProvider client={queryClient}>
             <SidebarDataContext.Provider value={sidebar}>
@@ -1018,12 +1241,19 @@ describe("SpaceFrame", () => {
                   app={APP}
                   content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
                   onRevisionChanged={() => {}}
+                  parked={parked}
                 />
               </MemoryRouter>
             </SidebarDataContext.Provider>
           </QueryClientProvider>
         );
       }
+      // What the tree last showed, so one of the two can change alone.
+      const shown = { counts: initial, parked: false };
+      const rerender = (next: Partial<typeof shown>) => {
+        Object.assign(shown, next);
+        view.rerender(<Tree sidebar={sidebarFor(shown.counts)} parked={shown.parked} />);
+      };
       const view = render(<Tree sidebar={sidebarFor(initial)} />);
       const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
       const frameWindow = frame.contentWindow as Window;
@@ -1077,7 +1307,9 @@ describe("SpaceFrame", () => {
         allow,
         show,
         queryClient,
-        setCounts: (counts: Counts) => view.rerender(<Tree sidebar={sidebarFor(counts)} />),
+        setCounts: (counts: Counts) => rerender({ counts }),
+        /** Takes the frame off screen, kept running, or shows it again. */
+        park: (parked: boolean) => rerender({ parked }),
       };
     }
 
@@ -1114,6 +1346,42 @@ describe("SpaceFrame", () => {
       expect(eventsOf("sessions.pendingInput")).toEqual([
         expect.objectContaining({ items: [], answered: ["sess_1"] }),
       ]);
+    });
+
+    it("reads no prompts and tells the frame nothing while it is kept off screen, then both at once", async () => {
+      const { eventsOf, allow, setCounts, park } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+      await allow("p1");
+      await waitFor(() => expect(sessionsApi.getSession).toHaveBeenCalled());
+
+      park(true);
+      const readsBefore = vi.mocked(sessionsApi.getSession).mock.calls.length;
+      // Another session starts waiting while nobody sees the space.
+      setCounts({
+        local: { sess_1: 1, sess_2: 1 },
+        server: { sess_1: 1, sess_2: 1 },
+        serverUpdatedAt: 1_700_000_500,
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      expect(vi.mocked(sessionsApi.getSession).mock.calls).toHaveLength(readsBefore);
+      expect(eventsOf("sessions.pendingInput")).toEqual([]);
+
+      park(false);
+      // Shown again: its sessions' prompts load, and the frame hears who waits now.
+      await waitFor(() =>
+        expect(vi.mocked(sessionsApi.getSession).mock.calls.length).toBeGreaterThan(readsBefore),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "sess_2" })]),
+        }),
+      );
     });
 
     it("asks the frame to return focus when the viewer closes the sheet with Escape", async () => {
@@ -2083,6 +2351,293 @@ describe("watchSpaceTheme", () => {
 
     stop();
     expect(listeners.size).toBe(0);
+  });
+});
+
+describe("ticket read consent", () => {
+  const HOME_PROJECT = { id: "project-1", name: "Payments" };
+  const MANAGER_APP: Space = { ...APP, permissions: { ...APP.permissions, manage: true } };
+  const PROMPT = "Let this space read this project’s tickets?";
+
+  beforeEach(() => {
+    ticketRead.mockClear();
+    vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
+    FakeMessageChannel.created = [];
+    vi.stubGlobal("MessageChannel", FakeMessageChannel);
+  });
+
+  function connectTickets({
+    app = MANAGER_APP,
+    info = "loading",
+    active = true,
+    project = HOME_PROJECT,
+    content = {},
+  }: {
+    app?: Space;
+    info?: ServerInfo | "loading";
+    active?: boolean;
+    project?: { id: string; name: string };
+    content?: Partial<SpaceContent>;
+  } = {}) {
+    const frameWith = (homeShown: boolean, parked = false) => (
+      <CapabilitiesProvider info={info}>
+        <MemoryRouter>
+          <SpaceFrame
+            app={app}
+            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"], ...content }}
+            onRevisionChanged={() => {}}
+            ticketsProject={project}
+            ticketsViewerId="viewer@example.com"
+            ticketsActive={homeShown}
+            parked={parked}
+          />
+        </MemoryRouter>
+      </CapabilitiesProvider>
+    );
+    const view = render(frameWith(active));
+    const showHome = (homeShown: boolean) => view.rerender(frameWith(homeShown));
+    const park = () => view.rerender(frameWith(active, true));
+    const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+    const frameWindow = frame.contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+    const port = FakeMessageChannel.created.at(-1)?.port1 as FakePort;
+    const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+    const list = (id: string) =>
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id,
+              method: "tickets.v1.list",
+              params: {},
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+    const responseFor = (id: string) =>
+      port.postMessage.mock.calls
+        .map(
+          ([message]) =>
+            message as { kind: string; id: string; ok?: boolean; error?: { code: string } },
+        )
+        .find((message) => message.kind === "response" && message.id === id);
+    return { view, list, responseFor, showHome, park };
+  }
+
+  it("asks before the first ticket read even when the viewer manages the space, and Allow lasts for the page load", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Nothing is read before the viewer answers.
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+
+    list("t2");
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("does not ask again on a reload of the same revision, once allowed", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets();
+    second.list("t2");
+    await waitFor(() => expect(second.responseFor("t2")).toMatchObject({ ok: true }));
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks again in another project's Home, or for another viewer, than the one allowed", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const otherProject = connectTickets({ project: { id: "project-2", name: "Platform" } });
+    otherProject.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    otherProject.view.unmount();
+
+    // The same username under another account registration is another viewer.
+    const otherViewer = connectTickets({
+      app: { ...MANAGER_APP, viewer_principal_id: "43" },
+    });
+    otherViewer.list("t3");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Only the first mount's read, under its own Allow, reached the reader.
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again on the next page load after Ask again forgets the Allow", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    forgetSpaceConsentEverywhere("tickets", MANAGER_APP.viewer_principal_id!, MANAGER_APP.id);
+    const second = connectTickets();
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Nothing is read before the viewer answers again.
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks on every page load when the server does not say who the viewer's account is", async () => {
+    const olderServerApp = { ...MANAGER_APP, viewer_principal_id: undefined };
+    const first = connectTickets({ app: olderServerApp });
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets({ app: olderServerApp });
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again after a reload that shows a new revision of a space the viewer doesn't own", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets({ content: { revision_id: "rev-2" } });
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("still refuses a remembered Allow's reads while the project's Home is not on screen", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const hidden = connectTickets({ active: false });
+    hidden.list("t2");
+    await waitFor(() =>
+      expect(hidden.responseFor("t2")).toMatchObject({
+        ok: false,
+        error: { code: "UNAVAILABLE" },
+      }),
+    );
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses for the page load after Don't allow, without asking again", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(spaceApi.reportSpaceFrameError).toHaveBeenCalledWith("app-1", {
+      category: "consent_declined",
+      detail: "tickets_read",
+    });
+
+    list("t2");
+    await waitFor(() =>
+      expect(responseFor("t2")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks again after Not now, which only dismisses the prompt", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    await screen.findByText(PROMPT);
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "PERMISSION_DENIED" } }),
+    );
+
+    list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).not.toHaveBeenCalled();
+  });
+
+  it("asks once for two first reads that arrive together", async () => {
+    const { list, responseFor } = connectTickets();
+
+    list("t1");
+    list("t2");
+    expect(await screen.findAllByText(PROMPT)).toHaveLength(1);
+    expect(ticketRead).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+
+    await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+    expect(responseFor("t1")).toMatchObject({ ok: true });
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses reads while the project's Home is not on screen, before any prompt", async () => {
+    const { list, responseFor } = connectTickets({ active: false });
+
+    list("t1");
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "UNAVAILABLE" },
+      }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("refuses reads from a frame kept running off screen, without a prompt", async () => {
+    const { list, responseFor, park } = connectTickets();
+
+    park();
+    list("t1");
+
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } }),
+    );
+    expect(ticketRead).not.toHaveBeenCalled();
+    expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("hides the question while the viewer is away from Home, and asks it again on return", async () => {
+    const { list, responseFor, showHome } = connectTickets();
+
+    list("t1");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Away from Home the question is not shown over the other tab; it returns with Home.
+    showHome(false);
+    await waitFor(() => expect(screen.queryByText(PROMPT)).toBeNull());
+    showHome(true);
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
   });
 });
 

@@ -32,14 +32,15 @@ export function getShareableAppLink(
   const transform = getOmnigentTransformShareLink();
   const fallbackLink = `${window.location.origin}${withBasePath(rebased)}`;
   const link = transform ? transform(rebased) : fallbackLink;
-  if (!params) return link;
 
+  // Always resolve the link, so a host transform's relative result still becomes absolute.
   let url: URL;
   try {
     url = new URL(link, window.location.origin);
   } catch {
     url = new URL(fallbackLink);
   }
+  if (!params) return url.toString();
   const target = url.hash.startsWith("#/") ? new URL(url.hash.slice(1), url.origin) : url;
   for (const [key, value] of params) target.searchParams.set(key, value);
   if (target !== url) url.hash = `${target.pathname}${target.search}${target.hash}`;

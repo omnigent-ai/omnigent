@@ -32,11 +32,11 @@ The ticket's activity shows it as an external link; each create still files a ne
 
 Open a Factory project as an Editor and choose New ticket from the header or an
 empty stage lane. Add a title, description
-and media, then Create ticket. On an existing ticket, choose the title or its pencil
-in the ticket body to edit its title, or choose Edit description. The title in the
-compact top bar is read-only. The title pencil focuses the Title input; Escape
-cancels idle edits and returns focus to that title button. You can also use the
-comment composer. Viewers can read existing media but cannot upload or edit.
+and media, then Create ticket. On an existing ticket, choose the pencil beside the
+title in the ticket body to edit it in place, with ✓ and ✕ at the field's end.
+Leaving the field or pressing Enter saves; Escape or ✕ cancels, and focus returns to
+the pencil. Choose Edit description to edit the description. The title in the
+compact top bar is read-only. You can also use the comment composer. Viewers can read existing media but cannot upload or edit.
 Videos also open from the project's Files view using its existing file viewer.
 
 ### Completed-ticket final update
@@ -46,8 +46,8 @@ When the board groups end stages in a folded **Finished** strip, open that strip
 first. Alternatively, open the direct link,
 `/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
 links, ticket links in Files and ticket links in Factory chat cards (router
-activity, and comments routed to a role or relayed in review) open the same
-panel. Chat card links retain the project ID so projects with the same
+activity, comments routed to a role or relayed in review, and a ticket handed
+to the Reviewer as **Ready for review**) open the same panel. Chat card links retain the project ID so projects with the same
 name open the correct board and ticket. For a completed ticket,
 each entry point shows the latest final update directly below the description.
 It includes the full Markdown, timestamp and authenticated project

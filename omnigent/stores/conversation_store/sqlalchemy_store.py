@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -14,6 +14,7 @@ from pathlib import PureWindowsPath
 from typing import Any, Literal, Protocol, cast
 
 from sqlalchemy import (
+    Cast,
     ColumnElement,
     LargeBinary,
     Select,
@@ -67,6 +68,7 @@ from omnigent.db.enum_codecs import (
     encode_conversation_kind,
     encode_item_status,
     encode_item_type,
+    encode_policy_scope,
     encode_session_live_status,
 )
 from omnigent.db.query_context import query_name_scope
@@ -309,6 +311,19 @@ _LIST_ITEMS_MAX_ROWS_PER_STATEMENT = 200
 
 # Max stable ids bound per idempotency-probe statement; each can match a full row.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
+_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_RUN_LABEL_KEY,
+    SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
+)
+
+
+def _is_agent_output(item: NewConversationItem) -> bool:
+    """Whether an item is agent output: an assistant message, tool call or result, or reasoning."""
+    return item.type in {"function_call", "function_call_output", "reasoning", "native_tool"} or (
+        item.type == "message" and getattr(item.data, "role", None) == "assistant"
+    )
+
 
 # How many co-located sessions ``has_other_live_session_in_workspace`` will
 # name before it stops looking. Real directories hold one or two sessions; the
@@ -622,19 +637,15 @@ def _upsert_labels(
     """
     Atomically UPSERT multiple labels on one conversation.
 
-    Dialect-aware: SQLite and PostgreSQL-family databases support
-    ``INSERT ... ON CONFLICT ... DO UPDATE``, so we use
-    their dedicated INSERT builders. Other dialects fall
-    back to a SELECT-then-INSERT/UPDATE path, which is
-    race-safe inside one transaction under SERIALIZABLE or
-    (for SQLite) its default single-writer semantics.
+    Keys whose stored value already matches are left untouched, so their
+    ``updated_at`` keeps the time of the last real change; see
+    :func:`_upsert_prepared_labels`.
 
     :param session: Active SQLAlchemy session (the atomic
         unit of work).
     :param conversation_id: Owning conversation ID.
     :param updates: Non-empty dict of label key → value.
-    :param updated_at: Timestamp to write on every row
-        touched by this call.
+    :param updated_at: Timestamp to write on every row this call changes.
     """
     # Defense-in-depth: clamp every value to the column width so no label
     # writer can overflow ``String(256)`` and raise ``DataError`` on
@@ -648,16 +659,93 @@ def _upsert_labels(
     )
 
 
+_INTERRUPTION_ERROR_LABEL_KEY = "omnigent.last_task_error_code"
+
+
+def _label_stamp_is_read(key: str) -> bool:
+    """Whether readers treat this label's ``updated_at`` as an event time.
+
+    Rewrites of these keys must restamp the row even when the value repeats.
+    """
+    return key == _INTERRUPTION_ERROR_LABEL_KEY or key.startswith(
+        SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX
+    )
+
+
+def _label_restamp_condition(exact: Callable[[Any], Any] = lambda expression: expression) -> Any:
+    """SQL form of :func:`_label_stamp_is_read` for conflict-time filters.
+
+    :param exact: Wraps each compared operand so the comparison is byte-exact
+        on dialects whose default collation is not.
+    """
+    prefix = SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX
+    # ``substr`` instead of ``LIKE``, which ignores ASCII case on SQLite.
+    return or_(
+        exact(SqlConversationLabel.key) == exact(literal(_INTERRUPTION_ERROR_LABEL_KEY)),
+        exact(func.substr(SqlConversationLabel.key, 1, len(prefix))) == exact(literal(prefix)),
+    )
+
+
+def _mysql_byte_exact(expression: Any) -> Any:
+    """Compare as bytes, since MySQL collations usually ignore case and trailing spaces."""
+    return Cast(expression, LargeBinary)
+
+
+def _upsert_skips_unchanged_rows(dialect: str) -> bool:
+    """Whether the dialect's UPSERT can skip unchanged rows in the same statement."""
+    return dialect == "sqlite" or is_postgresql_family(dialect)
+
+
+def _stored_label_values(
+    session: Session, conversation_id: str, keys: list[str]
+) -> dict[str, str]:
+    """Read the stored values of *keys* in one query."""
+    with query_name_scope("omnigent.conversation_store.select_labels_before_upsert"):
+        return dict(
+            session.execute(
+                select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(keys),
+                )
+            )
+            .tuples()
+            .all()
+        )
+
+
 def _upsert_prepared_labels(
     session: Session,
     conversation_id: str,
     updates: dict[str, str],
     updated_at: int,
+    *,
+    known_changed: bool = False,
 ) -> None:
-    """UPSERT label values already normalized for the persistence schema."""
+    """UPSERT label values already normalized for the persistence schema.
+
+    Unchanged values keep their row and timestamp on SQLite, PostgreSQL and
+    MySQL, decided at write time so a batch is never split against a concurrent
+    writer. Dialects without a conflict-time filter first read the keys once and
+    skip the write entirely when the whole batch already matches; other
+    dialects' ``merge`` fallback restamps every key in a batch it writes.
+
+    :param known_changed: The caller already read these keys and passes only
+        values that differ, so the pre-write read is skipped.
+    """
+    if not updates:
+        return
     dialect = session.bind.dialect.name if session.bind is not None else ""
+    if not known_changed and not _upsert_skips_unchanged_rows(dialect):
+        stored = _stored_label_values(session, conversation_id, list(updates))
+        if all(
+            stored.get(key) == value and not _label_stamp_is_read(key)
+            for key, value in updates.items()
+        ):
+            return
     rows = [
         {
+            "workspace_id": current_workspace_id(),
             "conversation_id": conversation_id,
             "key": key,
             "value": value,
@@ -665,71 +753,74 @@ def _upsert_prepared_labels(
         }
         for key, value in updates.items()
     ]
-    if dialect == "sqlite" or is_postgresql_family(dialect):
-        _dialect_upsert_labels(session, dialect, rows)
+    statement = _label_upsert_statement(dialect, rows)
+    if statement is not None:
+        session.execute(statement)
         return
-    # Generic dialect fallback — SELECT-then-INSERT/UPDATE in
-    # one transaction. Safe for the v1 "one active workflow
-    # per conversation" invariant (POLICIES.md §10); the
-    # SQLite / Postgres dialect-specific paths above give
-    # true atomic UPSERT for the supported production dbs.
     for row in rows:
-        existing = session.get(
-            SqlConversationLabel,
-            (current_workspace_id(), row["conversation_id"], row["key"]),
-        )
-        if existing is None:
-            session.add(SqlConversationLabel(**row))
-        else:
-            # mypy sees existing.{value,updated_at} as the
-            # Mapped[...] descriptor types; at runtime these
-            # are plain attributes that accept the target
-            # Python type directly. SQLAlchemy's ORM handles
-            # the coercion.
-            existing.value = row["value"]  # type: ignore[assignment]
-            existing.updated_at = row["updated_at"]  # type: ignore[assignment]
+        session.merge(SqlConversationLabel(**row))
 
 
-def _dialect_upsert_labels(
-    session: Session,
-    dialect: str,
-    rows: list[dict[str, Any]],
-) -> None:
+def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | None:
     """
-    Dialect-specific UPSERT path for SQLite / PostgreSQL-family databases.
+    Build one multi-row label UPSERT for the session's dialect.
 
-    Extracted from ``_upsert_labels`` so the two branches
-    (which use different ``insert`` builders producing
-    incompatible type variances at the mypy level) each live
-    in their own narrow scope. The outer function selects the
-    branch; this one executes it.
+    Existing rows whose value is unchanged keep their timestamp, except keys
+    whose timestamp is read as an event time. SQLite and PostgreSQL-family
+    databases skip such rows with ``ON CONFLICT DO UPDATE ... WHERE``; MySQL and
+    MariaDB keep ``updated_at`` in ``ON DUPLICATE KEY UPDATE``.
 
-    :param session: Active SQLAlchemy session.
-    :param dialect: ``"sqlite"``, ``"postgresql"``, or ``"cockroachdb"`` (the
-        outer function gates all other dialects onto the
-        generic fallback path).
+    :param dialect: SQLAlchemy dialect name, e.g. ``"sqlite"``, ``"postgresql"``,
+        ``"cockroachdb"`` or ``"mysql"``.
     :param rows: Pre-built row dicts to upsert.
+    :returns: The statement, or ``None`` for a dialect without an UPSERT builder.
     """
     # Typed as Any to sidestep the mypy variance issue between
-    # the two dialect-specific ``Insert`` classes; the runtime
-    # shape of both classes is identical for our use.
+    # the dialect-specific ``Insert`` classes; their runtime use is identical.
     stmt: Any
+    if dialect in ("mysql", "mariadb"):
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+        stmt = mysql_insert(SqlConversationLabel).values(rows)
+        unchanged = and_(
+            _mysql_byte_exact(SqlConversationLabel.value)
+            == _mysql_byte_exact(stmt.inserted.value),
+            ~_label_restamp_condition(_mysql_byte_exact),
+        )
+        # MySQL applies assignments left to right, so compare before ``value`` changes.
+        return stmt.on_duplicate_key_update(
+            [
+                (
+                    "updated_at",
+                    case(
+                        (unchanged, SqlConversationLabel.updated_at),
+                        else_=stmt.inserted.updated_at,
+                    ),
+                ),
+                ("value", stmt.inserted.value),
+            ]
+        )
     if dialect == "sqlite":
         from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
         stmt = sqlite_insert(SqlConversationLabel).values(rows)
-    else:
+    elif is_postgresql_family(dialect):
         from sqlalchemy.dialects.postgresql import insert as pg_insert
 
         stmt = pg_insert(SqlConversationLabel).values(rows)
-    stmt = stmt.on_conflict_do_update(
+    else:
+        return None
+    return stmt.on_conflict_do_update(
         index_elements=["workspace_id", "conversation_id", "key"],
         set_={
             "value": stmt.excluded.value,
             "updated_at": stmt.excluded.updated_at,
         },
+        where=or_(
+            SqlConversationLabel.value != stmt.excluded.value,
+            _label_restamp_condition(),
+        ),
     )
-    session.execute(stmt)
 
 
 def _fetch_labels(
@@ -1399,6 +1490,58 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Raw SQL bypasses the Uuid16 decorator; bind the 16-byte form.
                 {"workspace_id": current_workspace_id(), "id": uuid_to_bytes(conversation_id)},
             )
+
+    def _lock_and_load_conversation(
+        self,
+        session: Session,
+        conversation_id: str,
+        label_keys: Sequence[str] = (),
+    ) -> tuple[SqlConversation | None, dict[str, str]]:
+        """
+        Lock the conversation like :meth:`_lock_conversation` and load its row
+        and the requested labels in the same read.
+
+        Where ``FOR UPDATE`` is supported this is one statement; the label
+        scalar subqueries are not locked. On SQLite the no-op ``UPDATE`` lock
+        runs first, then one plain ``SELECT``.
+
+        Under ``READ COMMITTED`` the labels come from the statement's snapshot,
+        so a label committed while ``FOR UPDATE`` waited is not seen; callers
+        that need it must re-read after locking.
+
+        :returns: The locked row (``None`` when it does not exist) and the
+            requested labels that are set, keyed by label key.
+        """
+        workspace_id = current_workspace_id()
+        label_columns = [
+            select(SqlConversationLabel.value)
+            .where(
+                SqlConversationLabel.workspace_id == workspace_id,
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key == key,
+            )
+            .scalar_subquery()
+            for key in label_keys
+        ]
+        stmt = (
+            select(SqlConversation, *label_columns)
+            .where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if self._supports_for_update:
+            stmt = stmt.with_for_update()
+        else:
+            self._lock_conversation(session, conversation_id)
+        row = session.execute(stmt).first()
+        if row is None:
+            return None, {}
+        labels = {
+            key: value for key, value in zip(label_keys, row[1:], strict=True) if value is not None
+        }
+        return row[0], labels
 
     def create_conversation(
         self,
@@ -2134,11 +2277,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         Upsert guardrails labels on a conversation.
 
         Single-transaction batched UPSERT — either every key
-        lands or none do (POLICIES.md §6.3). The dialect-aware
-        path dispatches to ``INSERT ... ON CONFLICT`` on
-        SQLite / PostgreSQL; other dialects fall back to
-        SELECT-then-INSERT/UPDATE inside the same transaction.
-        Empty updates is a no-op.
+        lands or none do (POLICIES.md §6.3). Keys whose value
+        is unchanged are not rewritten, so their ``updated_at``
+        stays at the last real change. Empty updates is a no-op.
 
         :param conversation_id: The conversation to update,
             e.g. ``"conv_abc123"``.
@@ -2781,16 +2922,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         from omnigent.stores.conversation_store import apply_session_usage_delta
 
         def write(session: Session) -> dict[str, Any]:
-            q = select(SqlConversationMetadata).where(
+            # Select only the usage column: the lock is held on the row either
+            # way, and this avoids loading the full metadata row (incl. blobs).
+            q = select(SqlConversationMetadata.session_usage).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id == conversation_id,
             )
             if self._meta_supports_for_update:
                 q = q.with_for_update()
-            meta = session.scalars(q).first()
-            current: dict[str, Any] = (
-                dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
-            )
+            raw_usage = session.scalars(q).first()
+            current: dict[str, Any] = dict(json.loads(raw_usage)) if raw_usage else {}
             apply_session_usage_delta(current, delta)
             session.execute(
                 update(SqlConversationMetadata)
@@ -2812,10 +2953,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Atomically add *delta_usd* to a user's spend for one UTC day.
 
-        Dialect-aware: SQLite and PostgreSQL both support
-        ``INSERT ... ON CONFLICT ... DO UPDATE``, used here for a true
-        atomic increment (``cost_usd = cost_usd + :delta``) so
-        concurrent turns never lose updates. Other dialects fall back
+        Dialect-aware: SQLite, PostgreSQL and MySQL support an atomic
+        upsert (``ON CONFLICT ... DO UPDATE`` / ``ON DUPLICATE KEY
+        UPDATE``), used here for a true atomic increment
+        (``cost_usd = cost_usd + :delta``) so concurrent turns never
+        lose updates. Other dialects fall back
         to a SELECT-then-INSERT/UPDATE inside the same transaction.
         ``delta_usd <= 0`` is a no-op (never creates a row).
 
@@ -2832,7 +2974,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> None:
             require_active_account(session, user_id)
             dialect = session.bind.dialect.name if session.bind is not None else ""
-            if dialect == "sqlite" or is_postgresql_family(dialect):
+            if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
                 self._upsert_daily_cost_dialect(session, dialect, user_id, day_utc, delta_usd, now)
                 return
             # Generic dialect fallback — SELECT-then-INSERT/UPDATE in one
@@ -2871,8 +3013,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         now: int,
     ) -> None:
         """
-        Atomic ``INSERT ... ON CONFLICT DO UPDATE`` increment for
-        SQLite / PostgreSQL.
+        Atomic upsert increment for SQLite / PostgreSQL (``ON CONFLICT DO
+        UPDATE``) and MySQL / MariaDB (``ON DUPLICATE KEY UPDATE``).
 
         Extracted from :meth:`add_daily_cost` so each method stays
         small; the outer method selects the dialect branch and this
@@ -2881,8 +3023,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         existing ``cost_usd`` is incremented by the new row's value.
 
         :param session: Active SQLAlchemy session.
-        :param dialect: ``"sqlite"`` or ``"postgresql"`` (the caller
-            gates all other dialects onto the generic fallback).
+        :param dialect: ``"sqlite"``, ``"postgresql"``, ``"mysql"`` or
+            ``"mariadb"`` (the caller gates all other dialects onto the
+            generic fallback).
         :param user_id: The user the cost is attributed to, e.g.
             ``"alice@example.com"``.
         :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g.
@@ -2894,6 +3037,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         # dialect-specific ``Insert`` classes; their runtime shape is
         # identical for this UPSERT.
         stmt: Any
+        if dialect in ("mysql", "mariadb"):
+            from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+            stmt = mysql_insert(SqlUserDailyCost).values(
+                user_id=user_id,
+                day_utc=day_utc,
+                cost_usd=delta_usd,
+                updated_at=now,
+            )
+            session.execute(
+                stmt.on_duplicate_key_update(
+                    cost_usd=SqlUserDailyCost.cost_usd + stmt.inserted.cost_usd,
+                    updated_at=stmt.inserted.updated_at,
+                )
+            )
+            return
         if dialect == "sqlite":
             from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -3020,10 +3179,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> None:
             require_active_account(session, user_id)
             dialect = session.bind.dialect.name if session.bind is not None else ""
-            if dialect == "sqlite" or is_postgresql_family(dialect):
+            if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
                 # Typed as Any to sidestep the mypy variance between the
-                # two dialect-specific ``Insert`` classes.
+                # dialect-specific ``Insert`` classes.
                 stmt: Any
+                if dialect in ("mysql", "mariadb"):
+                    from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+                    mysql_stmt = mysql_insert(SqlUserDailyCost).values(
+                        user_id=user_id,
+                        day_utc=day_utc,
+                        cost_usd=0.0,
+                        ask_approved_usd=ask_approved_usd,
+                        updated_at=now,
+                    )
+                    # Touch only the approval (+ stamp), never the accumulated cost.
+                    session.execute(
+                        mysql_stmt.on_duplicate_key_update(
+                            ask_approved_usd=mysql_stmt.inserted.ask_approved_usd,
+                            updated_at=mysql_stmt.inserted.updated_at,
+                        )
+                    )
+                    return
                 if dialect == "sqlite":
                     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -3543,32 +3720,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected: str,
         status: str | None,
     ) -> bool:
-        item = self.get_item(conversation_id, item_id)
-        if item is None or item.response_id != PENDING_INPUT_RESPONSE_ID:
-            return False
+        match = (
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+            SqlConversationItem.id == item_id,
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            SqlConversationItem.status == encode_item_status(expected),
+        )
+        statement = (
+            delete(SqlConversationItem).where(*match)
+            if status is None
+            else update(SqlConversationItem)
+            .where(*match)
+            .values(status=encode_item_status(status))
+        )
 
         def write(session: Session) -> bool:
+            # Settlement decides from the statuses it reads under this lock, so a
+            # transition must not slip between its read and its deletes.
             self._lock_conversation(session, conversation_id)
-            row = session.get(
-                SqlConversationItem,
-                (
-                    current_workspace_id(),
-                    conversation_id,
-                    item_id,
-                    item.created_at,
-                ),
-            )
-            if (
-                row is None
-                or row.response_id != PENDING_INPUT_RESPONSE_ID
-                or row.status != encode_item_status(expected)
-            ):
-                return False
-            if status is None:
-                session.delete(row)
-            else:
-                row.status = encode_item_status(status)
-            return True
+            result = cast("CursorResult[Any]", session.execute(statement))
+            return result.rowcount > 0
 
         return run_write_transaction(
             self._conv_session_immediate, "transition_pending_input", write
@@ -3999,15 +4171,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
+        # Only agent output can latch scheduled-run activity, so other appends
+        # skip loading those labels. Output racing a run's start predates its
+        # prompt, so the snapshot read need not see that run's label.
+        activity_label_keys = (
+            _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
+            if any(_is_agent_output(item) for item in items)
+            else ()
+        )
+
         def write(session: Session) -> list[ConversationItem]:
             # Built fresh on every attempt: a CockroachDB 40001 replay must
             # re-run the dedup probe against a fresh snapshot and rebuild the
             # result list rather than appending to a previous attempt's.
             persisted: list[ConversationItem] = []
-            # Lock the conversation row to serialize position writes.
-            # On PostgreSQL this is a row-level FOR UPDATE lock; on
-            # SQLite the database-level lock already serializes.
-            self._lock_conversation(session, conversation_id)
+            # Lock the conversation row to serialize position writes, loading
+            # the row and scheduled-run labels used below in the same read.
+            conv_row, scheduled_run_labels = self._lock_and_load_conversation(
+                session, conversation_id, activity_label_keys
+            )
             if delivery_claim is not None:
                 # Lock order: destination conversation, then worker receipt label.
                 # Re-pinning locks only the label; it never locks the destination.
@@ -4172,7 +4354,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                     )
 
-            conv_row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
             has_new_conversation_activity = any(
                 item.type != "resource_event"
                 and (item.stable_id is None or item.stable_id not in existing_by_id)
@@ -4258,7 +4439,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session.execute(insert(SqlConversationItem), row_values)
             insert_fts_bulk(session, fts_rows)
             self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
-            self._record_scheduled_run_activity(session, conversation_id, fresh_items, now)
+            self._record_scheduled_run_activity(
+                session, conversation_id, fresh_items, scheduled_run_labels, now
+            )
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
@@ -4278,38 +4461,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         session: Session,
         conversation_id: str,
         fresh_items: list[tuple[int, NewConversationItem]],
+        labels: Mapping[str, str],
         stamp: int,
     ) -> None:
-        """Latch the session-creating run's activity independently of continuations."""
-        if not any(
-            item.type in {"function_call", "function_call_output", "reasoning", "native_tool"}
-            or (item.type == "message" and getattr(item.data, "role", None) == "assistant")
-            for _, item in fresh_items
-        ):
+        """Latch the session-creating run's activity independently of continuations.
+
+        ``labels`` holds the conversation's scheduled-run labels, read under its lock.
+        """
+        if not any(_is_agent_output(item) for _, item in fresh_items):
             return
-        labels = dict(
-            session.execute(
-                select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-                    SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id == conversation_id,
-                    SqlConversationLabel.key.in_(
-                        (
-                            SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
-                            SCHEDULED_TASK_RUN_LABEL_KEY,
-                            SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
-                        )
-                    ),
-                )
-            )
-            .tuples()
-            .all()
-        )
         run_id = labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) or labels.get(
             SCHEDULED_TASK_RUN_LABEL_KEY
         )
         if run_id and labels.get(SCHEDULED_TASK_ACTIVITY_LABEL_KEY) != run_id:
             _upsert_prepared_labels(
-                session, conversation_id, {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id}, stamp
+                session,
+                conversation_id,
+                {SCHEDULED_TASK_ACTIVITY_LABEL_KEY: run_id},
+                stamp,
+                known_changed=True,
             )
 
     def _fold_latest_activity_error(
@@ -4358,7 +4528,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         }
         changed = {key: value for key, value in labels.items() if stored.get(key) != value}
         if changed:
-            _upsert_prepared_labels(session, conversation_id, changed, stamp)
+            _upsert_prepared_labels(session, conversation_id, changed, stamp, known_changed=True)
 
     def list_projects(
         self,
@@ -5497,7 +5667,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # binding + per-session override blob) and Omnigent (metadata).
         def update_ap(
             ap_sess: Session,
-        ) -> tuple[SqlConversation, dict[str, str], bool, bool] | None:
+        ) -> tuple[SqlConversation, bool, bool] | None:
             row_query = select(SqlConversation).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.id == conversation_id,
@@ -5507,13 +5677,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             row = ap_sess.scalar(row_query)
             if not row:
                 return None
+            # Only real value changes write the row and stamp ``updated_at``, which
+            # drives sidebar ordering; a PATCH resending current values is a no-op.
             ap_changed = False
-            if title is not None:
+            if title is not None and (title or "") != row.title:
                 row.title = title or ""
                 ap_changed = True
             # This pure JSON merge stays beside the locked read so partial updates
             # preserve keys changed by another writer. It is deterministic on replay.
             overrides = _decode_session_overrides(row.session_overrides)
+            original_overrides = dict(overrides)
             overrides_changed = False
             reasoning_effort_changed = False
             model_override_changed = False
@@ -5559,15 +5732,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             if share_workspace_files is not None:
                 overrides["share_workspace_files"] = "on" if share_workspace_files else None
                 overrides_changed = True
-            if overrides_changed:
+            if overrides_changed and overrides != original_overrides:
                 row.session_overrides = _encode_session_overrides(overrides)
                 ap_changed = True
             if archived is not None:
                 # archived lives on the AP conversations row; a visible state change.
                 # Record the archive time as a label on the false->true transition
                 # only, so a redundant re-archive PATCH can't reset the retention
-                # clock; unarchiving clears it. Same transaction as the flag, and
-                # ahead of the _fetch_labels below, so the response carries it.
+                # clock; unarchiving clears it. Same transaction as the flag.
                 if archived and not row.archived:
                     _upsert_labels(
                         ap_sess, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
@@ -5590,8 +5762,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                 if archived:
                     self._clear_stuck_tool_call_labels(conversation_id, session=ap_sess)
-                row.archived = archived
-                ap_changed = True
+                if row.archived != archived:
+                    row.archived = archived
+                    ap_changed = True
             if label_updates:
                 if label_updates.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)
@@ -5603,8 +5776,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ap_changed = True
             if ap_changed:
                 row.updated_at = now
-            labels = _fetch_labels(ap_sess, conversation_id)
-            return row, labels, reasoning_effort_changed, model_override_changed
+            return row, reasoning_effort_changed, model_override_changed
 
         ap_result = run_write_transaction(
             self._conv_session_immediate,
@@ -5613,7 +5785,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if ap_result is None:
             return None
-        row, labels, reasoning_effort_changed, model_override_changed = ap_result
+        row, reasoning_effort_changed, model_override_changed = ap_result
+        meta: SqlConversationMetadata | None = None
         if terminal_launch_args is not None:
             recreated_metadata_kind = encode_conversation_kind(
                 "sub_agent" if row.parent_conversation_id else "default"
@@ -5646,8 +5819,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "update_conversation_metadata",
                 update_metadata,
             )
-        else:
-            meta = self._get_meta(conversation_id)
+        # Labels are read after commit so the conversation row lock is not held for it.
+        with (
+            shared_read_scope(),
+            self._conv_session("select_updated_conversation_labels") as labels_session,
+        ):
+            labels = _fetch_labels(labels_session, conversation_id)
+            if meta is None:
+                meta = self._get_meta(conversation_id)
         return ConversationUpdateResult(
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,
@@ -8507,6 +8686,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             session.execute(
                 delete(SqlPolicy).where(
                     SqlPolicy.workspace_id == current_workspace_id(),
+                    # ix_policies_scope_session leads with scope; without it MySQL
+                    # cannot seek on session_id and scans the workspace's policies.
+                    SqlPolicy.scope == encode_policy_scope("session"),
                     SqlPolicy.session_id.in_(batch_ids),
                 )
             )

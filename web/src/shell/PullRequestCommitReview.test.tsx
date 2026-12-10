@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { parsePatchFiles } from "@pierre/diffs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DiffReviewProps } from "@/components/diff-review/DiffReview";
@@ -198,11 +198,10 @@ describe("PullRequestCommitReview", () => {
     expect(hostLink).toMatchObject({ id: "open-on-code-host", label: "Open in Example Host" });
   });
 
-  it("opens its find from the toolbar, and shares the saved wrap preference", () => {
+  it("leaves its find to ⌘F, with no toolbar button, and shares the saved wrap preference", () => {
     renderCommit();
-    expect(review.props!.findOpen).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: "Find in changes" }));
-    expect(review.props!.findOpen).toBe(true);
+    expect(screen.queryByRole("button", { name: "Find in changes" })).toBeNull();
+    expect(review.props!.source?.toolbar).toBeUndefined();
     act(() => review.props!.onWrapLinesChange!(true));
     expect(review.props!.wrapLines).toBe(true);
     expect(readFileViewPreferences().wrapLines).toBe(true);

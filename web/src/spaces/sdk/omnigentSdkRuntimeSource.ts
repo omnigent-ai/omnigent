@@ -68,6 +68,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var watches = new Set();
   // Viewer-wide action watches; a request queued from this page wakes each one.
   var actionWakers = new Set();
+  // All action watches, including watches for specific IDs.
+  var actionWatches = new Set();
+  var startingRefresh = null;
+  var deliveredActions = new Map();
   // When this page last queued an action; a viewer watch created soon after starts on the requested cadence.
   var lastActionSubmittedAt = null;
   function wakeActionWatches() {
@@ -440,7 +444,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (changeFeed.state === 'unsupported') {
       feedWatchers.forEach(function (record) {
-        record.poll();
+        record.resume();
       });
     }
     watches.forEach(function (handle) {
@@ -460,8 +464,31 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         throw error;
       });
     }
-    return new Promise(function (resolve) {
-      shownWaiters.push(resolve);
+    var signal = options && options.signal;
+    return new Promise(function (resolve, reject) {
+      // A poll cancelled while it waits (its watch was disposed) stops waiting then, rather
+      // than being kept until the page shows.
+      function cancelled() {
+        var at = shownWaiters.indexOf(shown);
+        if (at !== -1) {
+          shownWaiters.splice(at, 1);
+        }
+        reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
+      }
+      function shown() {
+        if (signal) {
+          signal.removeEventListener('abort', cancelled);
+        }
+        resolve();
+      }
+      if (signal && signal.aborted) {
+        cancelled();
+        return;
+      }
+      shownWaiters.push(shown);
+      if (signal) {
+        signal.addEventListener('abort', cancelled);
+      }
     }).then(function () {
       return pollCall(method, params, options, watchRead);
     });
@@ -484,6 +511,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (options.signal && options.signal.aborted) {
       return rejected('CANCELLED', 'The call was cancelled', operationId);
+    }
+    if (method === 'agent.v1.request' && agentStarting) {
+      return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
     }
     if (pending.size >= LIMITS.maxInFlightRequests) {
       return rejected('RESOURCE_EXHAUSTED', 'Too many calls in flight', operationId);
@@ -513,7 +543,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return new Promise(function (resolve, reject) {
       var timer = null;
       var onAbort = null;
-      var sessionCall = method.indexOf('sessions.v1.') === 0;
+      var sessionCall = method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
       var entry = {
         method: method,
         sessionCall: sessionCall,
@@ -552,7 +582,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
         }, deadlineMs);
       }
-      // A session call waits for the viewer's decision with no deadline, as the host's own does.
+      // A session or ticket call waits for the viewer's decision with no deadline, as the host's does.
       if (!(sessionCall && consentHeld)) arm();
       if (options.signal) {
         onAbort = function () {
@@ -955,6 +985,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             clearTimeout(timer);
             poll();
           },
+          // The page shows again: a read that waited for that is this one, so only a watch
+          // with none under way reads.
+          resume: function () {
+            if (!inFlight) {
+              record.poll();
+            }
+          },
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
             // A watch whose own reads are failing keeps its retry backoff.
@@ -1075,6 +1112,25 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var IDLE_ACTION_POLL_MS = 30000;
   // After a request from this page, the requested cadence holds this long even if the first answer shows no action.
   var ACTION_WAKE_WINDOW_MS = 60000;
+  var MAX_DELIVERED_ACTIONS = 100;
+  // A sent receipt outruns a pending progress snapshot; keep the correction bounded.
+  function rememberDelivery(id) {
+    deliveredActions.delete(id);
+    deliveredActions.set(id, Date.now());
+    while (deliveredActions.size > MAX_DELIVERED_ACTIONS) deliveredActions.delete(deliveredActions.keys().next().value);
+  }
+  function actionProgressItems(items) {
+    var now = Date.now();
+    deliveredActions.forEach(function (at, id) { if (now - at >= ACTION_WAKE_WINDOW_MS) deliveredActions.delete(id); });
+    return items.map(function (item) {
+      if (!item || typeof item.id !== 'string' || !deliveredActions.has(item.id)) return item;
+      if (item.status !== 'pending') return item;
+      return Object.assign({}, item, { status: 'queued' });
+    });
+  }
+  function actionProgress(result) {
+    return Object.assign({}, result, { items: actionProgressItems(result.items || []) });
+  }
   // Any other status an item reports, including not_found, counts as finished.
   var OPEN_ACTION_STATUSES = ['pending', 'queued', 'running', 'needs_input'];
   function actionIsSettled(items, actionIds) {
@@ -1106,6 +1162,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var openAction = true;
     var wakeUntil = actionIds.length === 0 && lastActionSubmittedAt !== null ? lastActionSubmittedAt + ACTION_WAKE_WINDOW_MS : 0;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
+    var refreshWaiters = [];
+    function finishRefreshWaiters() {
+      var waiters = refreshWaiters.splice(0);
+      waiters.forEach(function (done) { done(); });
+    }
     function cadence() {
       return openAction || Date.now() < wakeUntil ? intervalMs : Math.max(intervalMs, IDLE_ACTION_POLL_MS);
     }
@@ -1121,7 +1182,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return null;
     }
     function emit() {
-      var frozen = Object.freeze(Object.assign({}, snapshot, { action: watchedAction(snapshot.items) }));
+      var items = actionProgressItems(snapshot.items);
+      var frozen = Object.freeze(Object.assign({}, snapshot, { items: items, action: watchedAction(items) }));
       try {
         listener(frozen);
       } catch (error) {
@@ -1156,6 +1218,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           openAction = !actionIsSettled(result.items, actionIds);
           snapshot = { status: 'live', items: result.items, updatedAt: new Date().toISOString(), error: null };
           emit();
+          finishRefreshWaiters();
           if (mine === generation) {
             schedule(cadence());
           }
@@ -1173,6 +1236,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             error: error instanceof OmnigentError ? error : new OmnigentError('INTERNAL', String(error)),
           };
           emit();
+          finishRefreshWaiters();
           if (!terminal && mine === generation) {
             schedule(Math.min(cadence() * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
           }
@@ -1202,8 +1266,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         }
         watches.delete(handle);
         actionWakers.delete(wake);
+        actionWatches.delete(actionWatch);
+        finishRefreshWaiters();
       },
     };
+    var actionWatch = {
+      delivered: function (id) {
+        if (!active || (actionIds.length && actionIds.indexOf(id) === -1)) return;
+        emit();
+        handle.refresh();
+      },
+      afterStarting: function (done, alreadyPolling) {
+        if (!active) { done(); return; }
+        refreshWaiters.push(done);
+        if (alreadyPolling) return;
+        snapshot = Object.assign({}, snapshot, { status: 'loading', error: null });
+        emit();
+        handle.refresh();
+      },
+    };
+    actionWatches.add(actionWatch);
     // A request queued from this page: the viewer's own actions may now be open, so poll at the
     // requested cadence and check now.
     function wake() {
@@ -1220,6 +1302,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     watches.add(handle);
     emit();
     poll();
+    if (active && startingRefresh) holdStartingForWatch(actionWatch, startingRefresh, true);
     return Object.freeze(handle);
   }
 
@@ -1572,6 +1655,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // one. Only clicks are held and the root marked; the page's own disabled state is left alone,
   // so nothing needs restoring when the session is ready.
   var agentStarting = false;
+  var startingGeneration = 0;
   var startingListeners = [];
   var startingGuardInstalled = false;
   function holdActionWhileStarting(event) {
@@ -1589,10 +1673,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     event.preventDefault();
     event.stopImmediatePropagation();
   }
-  function setAgentStarting(starting) {
-    if (starting === agentStarting) {
-      return;
-    }
+  function publishAgentStarting(starting) {
+    if (starting === agentStarting) return;
     agentStarting = starting;
     if (typeof document !== 'undefined' && document.documentElement) {
       if (!startingGuardInstalled && typeof document.addEventListener === 'function') {
@@ -1618,6 +1700,35 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     startingListeners.slice().forEach(function (listener) {
       try { listener(starting); } catch (error) { /* A failing listener can't stop the others. */ }
     });
+  }
+  function finishStartingRefresh(batch) {
+    if (!batch.collecting && !batch.remaining && startingRefresh === batch && batch.generation === startingGeneration) {
+      clearTimeout(batch.timer);
+      startingRefresh = null;
+      publishAgentStarting(false);
+    }
+  }
+  function holdStartingForWatch(watch, batch, alreadyPolling) {
+    batch.remaining += 1;
+    watch.afterStarting(function () { batch.remaining -= 1; finishStartingRefresh(batch); }, alreadyPolling);
+  }
+  function setAgentStarting(starting) {
+    var generation = ++startingGeneration;
+    if (startingRefresh) clearTimeout(startingRefresh.timer);
+    if (starting) { startingRefresh = null; publishAgentStarting(true); return; }
+    if (!agentStarting) return;
+    // Keep the guard until the watches answer, but never beyond one request deadline.
+    var batch = { generation: generation, remaining: 0, collecting: true, timer: null };
+    startingRefresh = batch;
+    batch.timer = setTimeout(function () {
+      if (startingRefresh === batch && generation === startingGeneration) {
+        startingRefresh = null;
+        publishAgentStarting(false);
+      }
+    }, LIMITS.defaultDeadlineMs);
+    Array.from(actionWatches).forEach(function (watch) { holdStartingForWatch(watch, batch); });
+    batch.collecting = false;
+    finishStartingRefresh(batch);
   }
   var guardContext = null;
   function blockedReason(context, requirement) {
@@ -1770,6 +1881,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return blockedReason(context, requirement) === null;
       },
       data: Object.freeze({ collection: makeCollection }),
+      tickets: Object.freeze({
+        // Only a Home space of a Factory project has a project to read; it is bound by the host.
+        canRead: hasCapability('tickets.read') && context.ticketsAvailable === true,
+        summary: function (options) {
+          return call('tickets.v1.summary', {}, options);
+        },
+        list: function (params, options) {
+          return call('tickets.v1.list', params || {}, options);
+        },
+      }),
       sessions: Object.freeze({
         canList: hasCapability('sessions.read'),
         list: function (params, options) {
@@ -1819,6 +1940,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               return receipt;
             }
             var actionId = receipt.actionId;
+            if (receipt.delivery === 'sent' || receipt.delivery === 'merged') {
+              rememberDelivery(actionId);
+              Array.from(actionWatches).forEach(function (watch) { watch.delivered(actionId); });
+            }
             // The receipt can follow its own action: receipt.watch(listener).
             return Object.freeze(Object.assign({}, receipt, {
               id: actionId,
@@ -1830,7 +1955,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           });
         },
         progress: function (actionIds, options) {
-          return call('agent.v1.progress', { actionIds: actionIds || [] }, options);
+          return call('agent.v1.progress', { actionIds: actionIds || [] }, options).then(actionProgress);
         },
         watch: function (first, second, third) {
           var watched = actionWatchArguments(first, second, third);

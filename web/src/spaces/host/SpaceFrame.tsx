@@ -49,6 +49,7 @@ import type {
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
+import { createSpaceTicketReader } from "./spaceTickets";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -57,6 +58,12 @@ import {
   spaceSessionUrl,
 } from "./spacePages";
 import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
+import {
+  type SpaceConsentKind,
+  type SpaceConsentScope,
+  isSpaceConsentRemembered,
+  rememberSpaceConsent,
+} from "./spaceConsentStore";
 import {
   pendingInputTargets,
   retainedItemsBySession,
@@ -257,6 +264,7 @@ const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set<SpaceCapability>([
   "data.read",
   "data.write",
   "sessions.read",
+  "tickets.read",
 ]);
 
 function grantedCapabilities(content: SpaceContent): SpaceCapability[] {
@@ -337,6 +345,15 @@ export interface SpaceFrameProps {
   /** The comments panel stacks below it on small screens, so the frame may shrink to fit. */
   commentsStacked?: boolean;
   /**
+   * The Factory project whose Home tab shows this space. Its tickets are readable by the space's
+   * `tickets.v1.*` calls; without it (a space opened on its own) those calls are refused.
+   */
+  ticketsProject?: { id: string; name: string };
+  /** The signed-in viewer's Factory user id, so ticket reads can say which tickets are theirs. */
+  ticketsViewerId?: string | null;
+  /** Whether the project's Home tab is on screen; ticket reads are refused while it is not. */
+  ticketsActive?: boolean;
+  /**
    * Kept running off screen by the frame cache, to show again later. Its polls wait, and
    * nothing of it shows over the page the viewer is on.
    */
@@ -349,6 +366,8 @@ export interface SpaceFrameProps {
 
 interface PendingConfirmation {
   resolve: (allowed: boolean) => void;
+  /** What an Allow remembers, captured when the question opened; none in a preview. */
+  scope: SpaceConsentScope | null;
 }
 
 /** A session's answer UI the frame asked to show, named by the token the frame got back. */
@@ -454,11 +473,16 @@ export function SpaceFrame({
   sessionId,
   onAddComment,
   commentsStacked = false,
+  ticketsProject,
+  ticketsViewerId = null,
+  ticketsActive = false,
   parked = false,
   onStopped,
   onStarted,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
+  // One reader per mount, so identical ticket reads within its window share one request.
+  const [ticketReader] = useState(() => createSpaceTicketReader());
   // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
   const [previewRpc] = useState(() => createPreviewRpc(undefined, previewRecords));
   const colorScheme = useResolvedThemeMode();
@@ -475,6 +499,12 @@ export function SpaceFrame({
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
   const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
+  // The viewer's answer to letting this mount read the project's tickets, asked once per page load.
+  const [ticketsAccess, setTicketsAccess] = useState<PendingConfirmation | null>(null);
+  const ticketsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
+  // The consent decisions open now; the calls they hold wait while any is open.
+  const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -482,8 +512,26 @@ export function SpaceFrame({
   );
 
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
-  const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
-  latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+  const latestRef = useRef({
+    app,
+    content,
+    onRevisionChanged,
+    colorScheme,
+    sessionId,
+    ticketsProject,
+    ticketsViewerId,
+    ticketsActive,
+  });
+  latestRef.current = {
+    app,
+    content,
+    onRevisionChanged,
+    colorScheme,
+    sessionId,
+    ticketsProject,
+    ticketsViewerId,
+    ticketsActive,
+  };
   const onStoppedRef = useRef(onStopped);
   onStoppedRef.current = onStopped;
   const onStartedRef = useRef(onStarted);
@@ -699,17 +747,67 @@ export function SpaceFrame({
     return items.map((item) => ({ ...item }));
   }, []);
 
+  // Pauses the deadlines of the calls a consent decision holds, while any decision is open.
+  const setConsentWaiting = useCallback((kind: "sessions" | "tickets", waiting: boolean) => {
+    const waits = consentWaitsRef.current;
+    if (waiting) waits.add(kind);
+    else waits.delete(kind);
+    bridgeRef.current?.setConsentPending(waits.size > 0);
+  }, []);
+
+  // The scope a consent decision covers, from what is on screen now.
+  const consentScopeFor = useCallback(
+    (kind: SpaceConsentKind): SpaceConsentScope | null => {
+      if (preview) return null;
+      const latest = latestRef.current;
+      // The username alone would carry an Allow to an account that later takes the same name.
+      const viewerId = latest.app.viewer_principal_id;
+      if (viewerId === undefined) return null;
+      const projectId = latest.ticketsProject?.id;
+      if (kind === "tickets" && projectId === undefined) return null;
+      return {
+        kind,
+        viewerId,
+        spaceId: latest.app.id,
+        ...(kind === "tickets" ? { projectId } : {}),
+        revisionId: latest.content.revision_id,
+        ownsSpace: latest.app.owner_id === latest.app.viewer_id,
+      };
+    },
+    [preview],
+  );
+
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first. Only Allow
-  // lasts for the page load; a refusal is asked again by the next call.
+  // viewer's sessions where its author can read them, so the viewer decides first. Allow is
+  // remembered in this browser; Don't allow lasts for this page load; Not now asks again.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
-      setSessionsAccess({ resolve });
-      // The calls waiting on this decision keep their deadlines paused until it is made.
-      bridgeRef.current?.setConsentPending(true);
+      const scope = consentScopeFor("sessions");
+      if (scope !== null && isSpaceConsentRemembered(scope)) {
+        resolve(true);
+        return;
+      }
+      setSessionsAccess({ resolve, scope });
+      setConsentWaiting("sessions", true);
     });
     return sessionsAccessRef.current;
-  }, []);
+  }, [consentScopeFor, setConsentWaiting]);
+
+  // Space code that reads the project's tickets could copy them where others who can reach the
+  // space see them, and only the server knows who can, so the viewer always decides first. The
+  // same answers as for sessions apply; a remembered Allow replaces only the question.
+  const askTicketsAccess = useCallback(() => {
+    ticketsAccessRef.current ??= new Promise<boolean>((resolve) => {
+      const scope = consentScopeFor("tickets");
+      if (scope !== null && isSpaceConsentRemembered(scope)) {
+        resolve(true);
+        return;
+      }
+      setTicketsAccess({ resolve, scope });
+      setConsentWaiting("tickets", true);
+    });
+    return ticketsAccessRef.current;
+  }, [consentScopeFor, setConsentWaiting]);
 
   const listSessions = useCallback(
     async (request: SpaceSessionListRequest, signal: AbortSignal) => {
@@ -936,6 +1034,9 @@ export function SpaceFrame({
   useEffect(() => {
     if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
   }, [sessionsAccess]);
+  useEffect(() => {
+    if (ticketsAccess !== null) declineTicketsAccessRef.current?.focus();
+  }, [ticketsAccess]);
 
   // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
   // button only dismiss the dialog ("Not now"), so the next call asks again.
@@ -945,13 +1046,31 @@ export function SpaceFrame({
         reportFrameError("consent_declined", "sessions_read");
         if (!remembered) sessionsAccessRef.current = null;
       }
-      bridgeRef.current?.setConsentPending(false);
+      setConsentWaiting("sessions", false);
       setSessionsAccess((pending) => {
+        if (allowed && pending?.scope) rememberSpaceConsent(pending.scope);
         pending?.resolve(allowed);
         return null;
       });
     },
-    [reportFrameError],
+    [reportFrameError, setConsentWaiting],
+  );
+
+  // The same semantics as the sessions decision, for the project's tickets.
+  const settleTicketsAccess = useCallback(
+    (allowed: boolean, remembered = false) => {
+      if (!allowed) {
+        reportFrameError("consent_declined", "tickets_read");
+        if (!remembered) ticketsAccessRef.current = null;
+      }
+      setConsentWaiting("tickets", false);
+      setTicketsAccess((pending) => {
+        if (allowed && pending?.scope) rememberSpaceConsent(pending.scope);
+        pending?.resolve(allowed);
+        return null;
+      });
+    },
+    [reportFrameError, setConsentWaiting],
   );
 
   const connect = useCallback(
@@ -992,6 +1111,13 @@ export function SpaceFrame({
         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
         ...(preview ? { preview: true } : {}),
       };
+      // A preview has no project; its ticket calls are refused like any unbound space.
+      const ticketsBoundTo = preview ? undefined : latest.ticketsProject;
+      // The frame learns only that tickets can be read here, and only with the capability: the
+      // project's id and name stay in the host, since any frame code can read this context.
+      if (ticketsBoundTo && context.capabilities.includes("tickets.read")) {
+        context.ticketsAvailable = true;
+      }
       // A preview's data is in memory and a different one each time, so it is never kept.
       const watchCache = preview
         ? undefined
@@ -1034,6 +1160,39 @@ export function SpaceFrame({
         actionProgress: preview ? async () => [] : actionProgress,
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
+        tickets: ticketsBoundTo
+          ? {
+              read: async (request, signal) => {
+                // Home stays mounted while Board is shown; a hidden Home reads nothing.
+                if (!latestRef.current.ticketsActive || parkedRef.current) {
+                  throw new BridgeError(
+                    "UNAVAILABLE",
+                    "Open the project's Home tab to read its tickets.",
+                  );
+                }
+                if (!(await askTicketsAccess())) {
+                  throw new BridgeError(
+                    "PERMISSION_DENIED",
+                    "The viewer did not allow this space to read this project's tickets.",
+                  );
+                }
+                // The viewer may have left Home, or the call ended, while the prompt was open.
+                if (!latestRef.current.ticketsActive || parkedRef.current) {
+                  throw new BridgeError(
+                    "UNAVAILABLE",
+                    "Open the project's Home tab to read its tickets.",
+                  );
+                }
+                signal.throwIfAborted();
+                return ticketReader.read(
+                  // Read when asked: the viewer's identity can resolve after the frame connects.
+                  { projectId: ticketsBoundTo.id, viewerId: latestRef.current.ticketsViewerId },
+                  request,
+                  signal,
+                );
+              },
+            }
+          : undefined,
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
         onRevisionChanged: () => {
           reportFrameError("revision_changed", "REVISION_CHANGED");
@@ -1073,6 +1232,8 @@ export function SpaceFrame({
       requestAction,
       showPendingInput,
       showSelection,
+      ticketReader,
+      askTicketsAccess,
     ],
   );
 
@@ -1080,9 +1241,12 @@ export function SpaceFrame({
   const stopLeavingFrame = useCallback(() => {
     bridgeRef.current?.dispose();
     bridgeRef.current = null;
-    // A reloaded space asks again before it reads the viewer's sessions.
+    // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
+    ticketsAccessRef.current = null;
+    setTicketsAccess(null);
+    consentWaitsRef.current.clear();
     closePendingInput();
     setClosedReason("navigated");
   }, [closePendingInput]);
@@ -1336,6 +1500,63 @@ export function SpaceFrame({
         />
       )}
       <Dialog
+        // Away from Home the question waits, as a parked frame's does.
+        open={ticketsAccess !== null && !parked && ticketsActive}
+        onOpenChange={(open) => !open && settleTicketsAccess(false)}
+      >
+        <DialogContent
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineTicketsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.tickets_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
+          <DialogHeader>
+            <DialogTitle>Let this space read this project’s tickets?</DialogTitle>
+            <DialogDescription>
+              {app.name} wants to read the tickets of {ticketsProject?.name ?? "this project"} while
+              this page is open, with your access to that project: each ticket’s title, stage, and
+              whether it needs your input or is yours. The people this space is shared with may be
+              able to see what it reads: its code could save ticket details where they can see them,
+              or send them out of Omnigent. Whether you allow this or not, space code can also send
+              out records and other data it reads. If you allow it, Omnigent remembers that in this
+              browser. In a space you own, that also covers new versions published by people who can
+              edit it; in anyone else’s, a new version asks again.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              ref={declineTicketsAccessRef}
+              variant="outline"
+              className="mobile-touch-target"
+              componentId="spaces.tickets_access.decline"
+              onClick={() => settleTicketsAccess(false, true)}
+            >
+              Don’t allow
+            </Button>
+            <Button
+              className="mobile-touch-target"
+              componentId="spaces.tickets_access.allow"
+              onClick={() => settleTicketsAccess(true)}
+            >
+              Allow
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
         // A parked frame's question waits, still open, for the viewer to come back to it.
         open={sessionsAccess !== null && !parked}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
@@ -1368,7 +1589,9 @@ export function SpaceFrame({
               sessions your Inbox lists as waiting for your answer, including any shared with you
               there. Its code could save them where other people with access to this space can see
               them, or send them out of Omnigent. Whether you allow this or not, space code can also
-              send out records and other data it reads.
+              send out records and other data it reads. If you allow it, Omnigent remembers that in
+              this browser. In a space you own, that also covers new versions published by people
+              who can edit it; in anyone else’s, a new version asks again.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

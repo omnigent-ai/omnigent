@@ -10852,6 +10852,12 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     "total_cost_usd": 1.25,
                     "usage_by_model": {"example-model": {"input_tokens": 12, "output_tokens": 4}},
                     "pending_elicitations": [{"id": "el_1"}, {"id": "el_2"}],
+                    "pending_inputs": [
+                        {"pending_id": "pending_handoff", "content": [{"text": "private task"}]}
+                    ],
+                    "failed_inputs": [
+                        {"pending_id": "pending_failed", "content": [{"text": "private failure"}]}
+                    ],
                 },
             )
         if request.method == "GET" and request.url.path == "/v1/runners/runner_1/status":
@@ -10907,10 +10913,51 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     # blocked session is waiting on.
     assert info["pending_elicitation_count"] == 2
     assert info["pending_elicitations"] == [{"id": "el_1"}, {"id": "el_2"}]
+    # A running session can still have an unconsumed handoff. Expose its receipt,
+    # without copying pending or failed message content into metadata.
+    assert info["pending_input_ids"] == ["pending_handoff"]
+    assert info["failed_input_ids"] == ["pending_failed"]
+    assert info["pending_input_ids_truncated"] is False
+    assert info["failed_input_ids_truncated"] is False
+    assert "private task" not in output and "private failure" not in output
+    assert "pending_inputs" not in info and "failed_inputs" not in info
     # Metadata-only: the full transcript and usage totals are never embedded.
     assert "items" not in info
     assert "total_cost_usd" not in info
     assert "usage_by_model" not in info
+
+
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        pytest.param(None, None, id="older-server"),
+        pytest.param([], [], id="no-pending-inputs"),
+        pytest.param({}, None, id="invalid-list"),
+        pytest.param([{"pending_id": "pending_valid"}, {}], None, id="incomplete-evidence"),
+        pytest.param([{"pending_id": 1}], None, id="invalid-id"),
+        pytest.param([{"pending_id": ""}], None, id="empty-id"),
+        pytest.param([None], None, id="invalid-entry"),
+        pytest.param([{"pending_id": "x" * 129}], None, id="oversized-id"),
+    ],
+)
+def test_session_input_ids_preserves_unknown_evidence(
+    inputs: object, expected: list[str] | None
+) -> None:
+    """Missing or malformed receipts must not look like a known empty pending queue."""
+    from omnigent.runner.tool_dispatch import _session_input_ids
+
+    assert _session_input_ids(inputs) == (expected, False)
+
+
+def test_session_input_ids_caps_receipts_and_reports_truncation() -> None:
+    """Long failure history stays bounded, with omitted evidence clearly marked."""
+    from omnigent.runner.tool_dispatch import _session_input_ids
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+
+    inputs = [{"pending_id": f"pending_{index}"} for index in range(MAX_PENDING_INPUTS + 1)]
+    identifiers, truncated = _session_input_ids(inputs)
+    assert identifiers == [f"pending_{index}" for index in range(MAX_PENDING_INPUTS)]
+    assert truncated is True
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,8 @@ import type {
   SpaceCapability,
   SpaceNavigationDisplay,
   SpacePendingInputItem,
+  SpaceTicket,
+  SpaceTicketStage,
   SpaceViewerSession,
   SpaceWireErrorCode,
 } from "./spaceProtocol";
@@ -166,6 +168,26 @@ export interface OmnigentSessionListPage {
   nextCursor: string | null;
 }
 
+/**
+ * One of the bound Factory project's tickets, with the overview's fields only. `ownerKey` equals
+ * another ticket's only when both have the same owner; it lasts until the space reloads, so do not
+ * store it in records.
+ */
+export type OmnigentTicketItem = Readonly<SpaceTicket>;
+
+/** One stage of the bound project's board. */
+export type OmnigentTicketStage = Readonly<SpaceTicketStage>;
+
+export interface OmnigentTicketSummary {
+  stages: OmnigentTicketStage[];
+}
+
+export interface OmnigentTicketListPage {
+  items: OmnigentTicketItem[];
+  /** Pass as `cursor` to read the next page, or null at the end. */
+  nextCursor: string | null;
+}
+
 export interface OmnigentPendingInputChipOptions {
   /** Label shown when live pending state has not reported a kind for this session. Default: "Needs response". */
   label?: string;
@@ -179,6 +201,18 @@ export interface OmnigentPendingInputChipOptions {
   onError?: (error: OmnigentError) => void;
   /** Called when the answer UI opened from the chip closes. */
   onClose?: (result: { answered: boolean }) => void;
+}
+
+export interface OmnigentTickets {
+  /** False unless the space is the Home of a Factory project and the viewer's revision has `tickets.read`. */
+  readonly canRead: boolean;
+  /** The project's stages with how many tickets each holds. A count the server capped has `more` set. */
+  summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
+  /** Newest first. `limit` is 1–50 (default 20); pass `nextCursor` as `cursor` for the next page. */
+  list: (
+    params?: { stageId?: string; limit?: number; cursor?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTicketListPage>;
 }
 
 export interface OmnigentSessions {
@@ -302,6 +336,8 @@ export interface OmnigentActionReceipt {
  * - `finished_unreported`: its sessions stopped without the agent reporting how it went.
  * - `interrupted`: a session failed, went offline or never started it; `reason` says which.
  * - `not_found`. Handle unknown statuses as finished.
+ * A sent or merged receipt makes an older `pending` read appear `queued` for a bounded time
+ * after the receipt.
  */
 export interface OmnigentActionProgress {
   id: string;
@@ -324,7 +360,7 @@ export interface OmnigentActionProgress {
  * action's status from `items` (or `action`).
  */
 export interface OmnigentActionWatchSnapshot {
-  /** `loading` before the first read, then `live`; `reconnecting` or `stale` after failed reads. */
+  /** `loading` before the first read or a post-creation refresh, then `live`; `reconnecting` or `stale` after failed reads. */
   status: OmnigentWatchStatus;
   /** One entry per watched action (or the viewer's recent actions when none were given). */
   items: OmnigentActionProgress[];
@@ -385,7 +421,8 @@ export interface OmnigentAgent {
    * that session has the requests made before it. Meanwhile requests are refused with
    * `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`
    * and marks the page root `data-omnigent-session-starting`. Show those controls as waiting,
-   * for example "Starting session…".
+   * for example "Starting session…". Once creation ends, active action watches refresh before
+   * this becomes false; a failed refresh also releases it.
    */
   starting: () => boolean;
   /** Calls `listener` with `starting()` each time it changes. Returns an unsubscribe. */
@@ -424,6 +461,7 @@ export interface OmnigentClient {
   data: {
     collection: <T extends JsonValue = JsonValue>(name: string) => OmnigentCollection<T>;
   };
+  tickets: OmnigentTickets;
   sessions: OmnigentSessions;
   navigation: OmnigentNavigation;
   agent: OmnigentAgent;

@@ -41,7 +41,8 @@ import {
   within,
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
-import { useEffect } from "react";
+import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
+import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
 import * as readStateHooks from "@/hooks/useUnseenConversations";
 import { getOmnigentServerIdentity } from "@/lib/host";
@@ -308,6 +309,8 @@ function renderSidebar(
   extensions: ExtensionCatalogItem[] = [],
   onClose = vi.fn(),
   config: SidebarConfig = sidebarConfig,
+  // Around the whole tree, as AppShell's providers are around the real sidebar.
+  wrapper?: ComponentType<{ children: ReactNode }>,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let currentOpen = open;
@@ -327,7 +330,7 @@ function renderSidebar(
     </QueryClientProvider>
   );
   onTestFinished(() => qc.clear());
-  const result = render(tree());
+  const result = render(tree(), { wrapper });
   // Re-render the same tree, as a query does when the hook mocks return new data.
   return {
     ...result,
@@ -339,6 +342,29 @@ function renderSidebar(
       result.rerender(tree());
     },
   };
+}
+
+// A session on screen with Pull Requests v2's tabs sidebar, whose chat shows no PR link.
+function OnScreenSession({
+  id,
+  showPullRequests,
+  children,
+}: {
+  id: string;
+  showPullRequests: () => void;
+  children: ReactNode;
+}) {
+  const value = useMemo(
+    () =>
+      ({
+        conversationId: id,
+        showPullRequests,
+        showsPullRequestTabs: true,
+        openGithubTab: () => {},
+      }) as unknown as NonNullable<ContextType<typeof FileViewerContext>>,
+    [id, showPullRequests],
+  );
+  return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
 // Owner and Archived live in the sidebar's filter menu; the default owner is Me.
@@ -5970,8 +5996,17 @@ describe("Sidebar view options", () => {
         object: "session.github.info",
         available: true,
         branch: "onboarding-flow",
+        // An older host sends no provider, which means GitHub.
         repo: { name_with_owner: "omnigent-ai/omnigent" },
-        pr: { number: 419, state: "OPEN", is_draft: true },
+        pr: {
+          number: 419,
+          state: "OPEN",
+          is_draft: true,
+          url: "https://github.com/omnigent-ai/omnigent/pull/419",
+          // Opened from a fork, so its branch lives there, not upstream.
+          head_ref: "onboarding-flow",
+          head_repository_url: "https://github.com/contributor/omnigent",
+        },
       },
     });
     mockConversations([
@@ -5996,7 +6031,156 @@ describe("Sidebar view options", () => {
       );
     });
     expect(usePullRequestInfoMock).toHaveBeenCalledWith("conv_gh");
+    // Each value links to its page on the code host, and the branch's name can be copied.
+    const tooltip = screen.getByTestId("session-tooltip-content");
+    expect(tooltip).not.toHaveAttribute("role");
+    expect(within(tooltip).getByRole("link", { name: "omnigent" })).toHaveAttribute(
+      "href",
+      "https://github.com/omnigent-ai/omnigent",
+    );
+    expect(within(tooltip).getByRole("link", { name: "#419" })).toHaveAttribute(
+      "href",
+      "https://github.com/omnigent-ai/omnigent/pull/419",
+    );
+    expect(within(tooltip).getByRole("link", { name: "onboarding-flow" })).toHaveAttribute(
+      "href",
+      "https://github.com/contributor/omnigent/tree/onboarding-flow",
+    );
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    onTestFinished(() => {
+      Reflect.deleteProperty(navigator, "clipboard");
+    });
+    fireEvent.click(within(tooltip).getByRole("button", { name: "Copy branch name" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("onboarding-flow"));
   });
+
+  it.each(["javascript:alert(1)", "/settings", "https:settings", "https:/settings"])(
+    "keeps the PR and branch plain for %s",
+    async (url) => {
+      usePullRequestInfoMock.mockReturnValue({
+        data: {
+          object: "session.github.info",
+          available: true,
+          branch: "onboarding-flow",
+          provider: "github",
+          repo: { name_with_owner: "omnigent-ai/omnigent" },
+          pr: {
+            number: 419,
+            state: "OPEN",
+            url,
+            head_ref: "onboarding-flow",
+            head_repository_url: url,
+          },
+        },
+      });
+      mockConversations([conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent" })]);
+      renderGroupingSidebar();
+
+      fireEvent.pointerEnter(screen.getByRole("link", { name: "conv_gh" }), {
+        pointerType: "mouse",
+      });
+      const branchRow = await screen.findByTestId("session-tooltip-branch");
+      expect(branchRow).toHaveTextContent("onboarding-flow");
+      expect(within(branchRow).queryByRole("link")).toBeNull();
+      expect(within(screen.getByTestId("session-tooltip-pr")).queryByRole("link")).toBeNull();
+    },
+  );
+
+  it.each([
+    { row: "conv_gh", url: "https://github.com/omnigent-ai/omnigent/pull/419", inSidebar: true },
+    {
+      row: "conv_other",
+      url: "https://github.com/omnigent-ai/omnigent/pull/419",
+      inSidebar: false,
+    },
+    // Offline: only the server's stored PR, on an Enterprise host no live info names.
+    { row: "conv_gh", url: "https://ghe.example.com/acme/app/pull/7", inSidebar: true },
+    // The host answers that it can't read the checkout, naming no provider.
+    {
+      row: "conv_gh",
+      url: "https://ghe.example.com/acme/app/pull/7",
+      inSidebar: true,
+      unavailable: true,
+    },
+  ])(
+    "opens a card's PR in the sidebar only for the session on screen: $row, $url",
+    async ({ row, url, inSidebar, unavailable }) => {
+      const live = url.startsWith("https://github.com/");
+      usePullRequestInfoMock.mockReturnValue(
+        live
+          ? {
+              data: {
+                object: "session.github.info",
+                available: true,
+                provider: "github",
+                repo: { name_with_owner: "omnigent-ai/omnigent" },
+                pr: { number: 419, state: "OPEN", url },
+              },
+            }
+          : {
+              data: unavailable
+                ? { object: "session.github.info", available: false, provider: null }
+                : undefined,
+            },
+      );
+      const stored = live
+        ? {}
+        : {
+            pull_request: {
+              url,
+              provider: "github",
+              repository: "acme/app",
+              number: 7,
+              title: "Ship it",
+              state: "OPEN",
+              is_draft: false,
+            },
+          };
+      mockConversations([
+        conv("conv_gh", "Codex", { workspace: "/Users/me/omnigent", ...stored }),
+        conv("conv_other", "Codex", { workspace: "/Users/me/omnigent", ...stored }),
+      ]);
+      const showPullRequests = vi.fn();
+      renderSidebar(
+        true,
+        "/",
+        undefined,
+        {
+          ...FALLBACK_SERVER_INFO,
+          features: {
+            ...FALLBACK_SERVER_INFO.features,
+            sidebar_grouping_ui: true,
+            workspace_sidebar_v2: true,
+            pull_requests_v2: true,
+            pull_request_open_in_omnigent: true,
+          },
+        },
+        [],
+        vi.fn(),
+        sidebarConfig,
+        ({ children }) => (
+          <OnScreenSession id="conv_gh" showPullRequests={showPullRequests}>
+            {children}
+          </OnScreenSession>
+        ),
+      );
+
+      fireEvent.pointerEnter(screen.getByRole("link", { name: row }), { pointerType: "mouse" });
+      const prLink = await screen.findByRole("link", { name: live ? "#419" : "#7" });
+      expect(within(screen.getByTestId("session-tooltip-repo")).getByRole("link")).toHaveAttribute(
+        "href",
+        live ? "https://github.com/omnigent-ai/omnigent" : "https://ghe.example.com/acme/app",
+      );
+      // A click the app doesn't take follows the link to the code host.
+      expect(fireEvent.click(prLink)).toBe(!inSidebar);
+      if (inSidebar) {
+        expect(showPullRequests).toHaveBeenCalledWith({ kind: "pull", url }, { classic: "stay" });
+      } else {
+        expect(showPullRequests).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it.each([
     {
@@ -6089,6 +6273,7 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "OPEN",
       expected: "Merged",
+      branchLinked: false,
     },
     {
       storedNumber: 420,
@@ -6096,6 +6281,7 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "OPEN",
       expected: "Ready to merge",
+      branchLinked: true,
     },
     {
       storedNumber: 419,
@@ -6103,6 +6289,7 @@ describe("Sidebar view options", () => {
       storedDraft: true,
       liveState: "OPEN",
       expected: "Draft",
+      branchLinked: true,
     },
     {
       storedNumber: 419,
@@ -6110,22 +6297,26 @@ describe("Sidebar view options", () => {
       storedDraft: false,
       liveState: "CLOSED",
       expected: "Open",
+      branchLinked: true,
     },
   ])(
     "uses a newer stored lifecycle only for the same PR: $storedNumber",
-    async ({ storedNumber, storedState, storedDraft, liveState, expected }) => {
+    async ({ storedNumber, storedState, storedDraft, liveState, expected, branchLinked }) => {
       const now = Date.now();
       usePullRequestInfoMock.mockReturnValue({
         dataUpdatedAt: now - 10_000,
         data: {
           object: "session.github.info",
           available: true,
+          branch: "fix/x",
           pr: {
             url: "https://github.com/omnigent-ai/omnigent/pull/419",
             number: 419,
             state: liveState,
             is_draft: false,
             merge_state_status: "CLEAN",
+            head_ref: "fix/x",
+            head_repository_url: "https://github.com/omnigent-ai/omnigent",
           },
         },
       });
@@ -6151,6 +6342,16 @@ describe("Sidebar view options", () => {
       expect(await screen.findByTestId("session-tooltip-pr")).toHaveTextContent(
         `PR#419 · ${expected}`,
       );
+      // The branch links only while the lifecycle shown is open; a merged PR's may be deleted.
+      const branchLink = within(screen.getByTestId("session-tooltip-branch")).queryByRole("link");
+      if (branchLinked) {
+        expect(branchLink).toHaveAttribute(
+          "href",
+          "https://github.com/omnigent-ai/omnigent/tree/fix/x",
+        );
+      } else {
+        expect(branchLink).toBeNull();
+      }
     },
   );
 

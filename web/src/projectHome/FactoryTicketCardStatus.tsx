@@ -9,8 +9,11 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { BotIcon, CircleDashedIcon, HourglassIcon } from "lucide-react";
 import { AvatarStack } from "@/components/PresenceAvatars";
-import { TooltipProvider } from "@/components/ui/tooltip";
+import { RunningDot } from "@/components/RunningDot";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   factoryKeys,
   listTicketSessionNames,
@@ -122,7 +125,7 @@ function isStale(status: TicketCardStatus, now: number): boolean {
   return now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
 }
 
-/** Recorded list facts only; this hint grants no response or session access. */
+/** The card's wait, as one line; its sessions' activity is the corner mark. */
 export function TicketCardStatusLine({
   status,
   ask,
@@ -135,36 +138,13 @@ export function TicketCardStatusLine({
 }) {
   const { enabled, viewerId } = useCardStatus();
   const now = useContext(CardStatusClock);
-  if (!enabled || !status) return null;
-  const agents = status.agents;
-  const known = agents?.filter((agent) => agent.state !== "unknown") ?? [];
-  const updates = known.flatMap((agent) => (agent.last_update !== null ? [agent.last_update] : []));
-  const lastUpdate = updates.length ? Math.max(...updates) : null;
-  const stale = isStale(status, now);
-  const elapsed = elapsedSinceReceipt(status, now);
-  const updateAge =
-    lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
-  const running = known.some((agent) => agent.state === "running");
-  let text: string | null = null;
-  const personWait = status.wait?.kind === "person";
+  if (!enabled || !status?.wait) return null;
+  const personWait = status.wait.kind === "person";
   // The card's hand mark already says the ticket waits on the viewer.
-  if (personWait && askNeedsViewer(ask, viewerId)) text = null;
-  else if (personWait && waitChip === "shown") text = null;
-  else if (status.wait)
-    text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
-  else if (running) {
-    if (stale) text = "Session activity unknown";
-    else if (updateAge !== null && updateAge >= STALL_MS) {
-      const minutes = Math.floor(updateAge / 60_000);
-      text = `Possibly stalled · no recorded session update for ${minutes} min`;
-    } else text = "Linked session running";
-  } else if (
-    agents === null ||
-    agents.some((agent) => !["idle", "archived"].includes(agent.state))
-  ) {
-    text = "Session activity unknown";
-  }
-  if (!text) return null;
+  if (personWait && askNeedsViewer(ask, viewerId)) return null;
+  if (personWait && waitChip === "shown") return null;
+  const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
+  const text = waitText(status.wait, serverNow, viewerId, ask);
   return (
     <span
       data-testid="factory-card-status"
@@ -180,13 +160,134 @@ export function TicketCardStatusLine({
   );
 }
 
+/** A linked session's name, "Untitled session" when it has none, or null when it's hidden. */
+function sessionName(row: { name?: string | null; redacted?: boolean }): string | null {
+  // Older servers send no flag, so their null names stay hidden.
+  return row.name || (row.redacted === false ? "Untitled session" : null);
+}
+
+/**
+ * A linked session that isn't a role's: a neutral bot, not initials its title would make up.
+ * The filled, opaque disc still reads as an avatar when the stack half-covers it.
+ */
+function SessionPlaceholderAvatar() {
+  return (
+    <Avatar
+      aria-hidden
+      data-testid="factory-session-placeholder"
+      className="size-5 bg-card-solid after:hidden"
+    >
+      <AvatarFallback className="bg-muted-foreground/15 text-muted-foreground">
+        <BotIcon aria-hidden className="size-3" />
+      </AvatarFallback>
+    </Avatar>
+  );
+}
+
+export interface CardActivity {
+  /** A session working, every working one gone quiet, or facts too old or unclear to tell. */
+  kind: "running" | "stalled" | "unknown";
+  lines: { id: string; title: string; detail?: string }[];
+}
+
+/** What the card's corner mark says about its linked sessions, from recorded facts only. */
+export function cardActivity(status: TicketCardStatus, now: number): CardActivity | null {
+  const agents = status.agents;
+  const running = agents?.filter((agent) => agent.state === "running") ?? [];
+  const elapsed = elapsedSinceReceipt(status, now);
+  if (running.length > 0 && !isStale(status, now)) {
+    const lines = running.map((agent) => {
+      const name = sessionName(agent) ?? "Linked session";
+      if (agent.last_update === null)
+        return { id: agent.session_id, title: `${name} · working`, stalled: false };
+      const age = Math.max(0, (status.observed_at - agent.last_update) * 1000) + elapsed;
+      if (age >= STALL_MS)
+        return {
+          id: agent.session_id,
+          title: `${name} · possibly stalled`,
+          detail: `No recorded session update for ${Math.floor(age / 60_000)} min`,
+          stalled: true,
+        };
+      return {
+        id: agent.session_id,
+        title: `${name} · working`,
+        detail: `Last update ${new Date(agent.last_update * 1000).toLocaleString()}`,
+        stalled: false,
+      };
+    });
+    return {
+      kind: lines.every((line) => line.stalled) ? "stalled" : "running",
+      lines: lines.map(({ stalled: _stalled, ...line }) => line),
+    };
+  }
+  if (
+    running.length > 0 ||
+    agents === null ||
+    agents.some((agent) => !["idle", "archived"].includes(agent.state))
+  ) {
+    return { kind: "unknown", lines: [{ id: "unknown", title: "Session activity unknown" }] };
+  }
+  return null;
+}
+
+/**
+ * The card's top-right mark for its linked sessions: a spinner while one works, an hourglass
+ * when they've gone quiet, or a dashed circle when the board can't tell.
+ */
+export function TicketCardActivity({ status }: { status: TicketCardStatus | null | undefined }) {
+  const { enabled } = useCardStatus();
+  const now = useContext(CardStatusClock);
+  if (!enabled || !status) return null;
+  const activity = cardActivity(status, now);
+  if (!activity) return null;
+  const label = activity.lines
+    .map((line) => (line.detail ? `${line.title}, ${line.detail}` : line.title))
+    .join(". ");
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            role="img"
+            aria-label={label}
+            data-testid="factory-card-activity"
+            data-activity={activity.kind}
+            className="mt-1 inline-flex size-4 shrink-0 items-center justify-center"
+          >
+            {activity.kind === "running" ? (
+              <RunningDot className="size-3.5" />
+            ) : activity.kind === "stalled" ? (
+              <HourglassIcon aria-hidden className="size-3.5 text-amber-600 dark:text-amber-400" />
+            ) : (
+              <CircleDashedIcon aria-hidden className="size-3.5 text-muted-foreground" />
+            )}
+          </span>
+        </TooltipTrigger>
+        <TooltipContent {...CARD_TOOLTIP_GUARDS}>
+          <span className="flex flex-col gap-1">
+            {activity.lines.map((line) => (
+              <span key={line.id} className="flex flex-col">
+                <span className="font-medium">{line.title}</span>
+                {line.detail && <span className="text-muted-foreground">{line.detail}</span>}
+              </span>
+            ))}
+          </span>
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
 /** The card footer's linked agents: overlapping avatars named in one tooltip, then `+N`. */
 export function TicketCardAgents({
   ticketId,
   status,
+  activityMark = true,
 }: {
   ticketId: string;
   status: TicketCardStatus | null | undefined;
+  /** The card shows its activity mark, whose label names each working session. */
+  activityMark?: boolean;
 }) {
   const { enabled, projectId } = useCardStatus();
   const now = useContext(CardStatusClock);
@@ -196,9 +297,12 @@ export function TicketCardAgents({
   const capped = status.agents_total_capped === true;
   const count = `${total}${capped ? "+" : ""} ${total === 1 ? "agent" : "agents"}`;
   const agents = status.agents;
-  const named = (agents ?? []).flatMap((agent) =>
-    agent.name !== null ? [{ ...agent, name: agent.name }] : [],
-  );
+  const named = (agents ?? []).flatMap((agent) => {
+    const name = sessionName(agent);
+    // Only a role's current session has initials; older servers leave out its role.
+    const roleless = agent.identity_id === null || !agent.name;
+    return name !== null ? [{ ...agent, name, roleless }] : [];
+  });
   const stale = isStale(status, now);
   return (
     <span className="flex shrink-0 items-center tabular-nums">
@@ -216,7 +320,9 @@ export function TicketCardAgents({
             items={named.map((agent) => ({
               id: agent.session_id,
               name: agent.name,
-              avatar: (
+              avatar: agent.roleless ? (
+                <SessionPlaceholderAvatar />
+              ) : (
                 <FactoryAvatar
                   name={agent.name}
                   colorKey={agent.identity_id ? apiRoleId(agent.identity_id) : undefined}
@@ -242,9 +348,11 @@ export function TicketCardAgents({
         {named.length > 0 && `${count}. `}
         {agents?.map((agent) => {
           if (agent.state === "unknown") return "Session activity unknown. ";
+          // The corner mark already names each working session and its last update.
+          if (activityMark && agent.state === "running" && !stale) return "";
           const state =
             stale && agent.state === "running" ? "Session activity unknown" : agent.state;
-          return `${agent.name ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
+          return `${sessionName(agent) ?? "Linked session"}: ${state}. ${agent.last_update !== null ? `Last recorded session update: ${new Date(agent.last_update * 1000).toLocaleString()}. ` : ""}`;
         })}
       </span>
     </span>
@@ -274,7 +382,7 @@ export function agentTooltipNames(
     return { names: [...known], closed: 0, unread: Math.max(0, total - known.length) };
   }
   const read = new Map(
-    rows.flatMap((row) => (row.session_id ? [[row.session_id, row.name] as const] : [])),
+    rows.flatMap((row) => (row.session_id ? [[row.session_id, sessionName(row)] as const] : [])),
   );
   const names = known.flatMap((agent) => {
     if (!read.has(agent.session_id)) return [agent];
