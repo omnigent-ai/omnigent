@@ -30,4 +30,8 @@ exclude-newer = "P7D"
 #   past P7D.
 # - nimble-python: the verified Agent API V2 1.2 contract release, required by
 #   nimble_research for typed run fields. Drop once it has aged past P7D.
-exclude-newer-package = { cwsandbox = "2026-06-12T00:00:00Z", google-antigravity = "2026-06-12T00:00:00Z", nimble-python = "2026-07-29T00:00:00Z" }
+# - OpenTelemetry API 1.46.1 fixes FastAPI logger compatibility. The SDK,
+#   distro, semantic conventions, instrumentations, and exporters below have
+#   linked version requirements across the project's extras. These releases
+#   were published 2026-12-04; remove the exceptions once aged past P7D.
+exclude-newer-package = { cwsandbox = "2026-06-12T00:00:00Z", google-antigravity = "2026-06-12T00:00:00Z", nimble-python = "2026-07-29T00:00:00Z", opentelemetry-api = "2026-12-05T00:00:00Z", opentelemetry-distro = "2026-12-05T00:00:00Z", opentelemetry-exporter-http-transport = "2026-12-05T00:00:00Z", opentelemetry-exporter-otlp-common = "2026-12-05T00:00:00Z", opentelemetry-exporter-otlp-proto-common = "2026-12-05T00:00:00Z", opentelemetry-exporter-otlp-proto-grpc = "2026-12-05T00:00:00Z", opentelemetry-exporter-otlp-proto-http = "2026-12-05T00:00:00Z", opentelemetry-instrumentation = "2026-12-05T00:00:00Z", opentelemetry-instrumentation-aiohttp-client = "2026-12-05T00:00:00Z", opentelemetry-instrumentation-asgi = "2026-12-05T00:00:00Z", opentelemetry-instrumentation-fastapi = "2026-12-05T00:00:00Z", opentelemetry-instrumentation-httpx = "2026-12-05T00:00:00Z", opentelemetry-instrumentation-sqlalchemy = "2026-12-05T00:00:00Z", opentelemetry-proto = "2026-12-05T00:00:00Z", opentelemetry-sdk = "2026-12-05T00:00:00Z", opentelemetry-semantic-conventions = "2026-12-05T00:00:00Z", opentelemetry-util-http = "2026-12-05T00:00:00Z" }
