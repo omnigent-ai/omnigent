@@ -5,12 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 
 import httpx
 
 from omnigent.harness_aliases import is_native_harness
 from omnigent.runner.side_chat_guard import is_scheduled_role_run, record_session_snapshot
-from omnigent.runtime.project_instructions_notice import session_nonce, update_channel_note
+from omnigent.runtime.project_instructions_notice import (
+    instructions_update_block,
+    session_nonce,
+    update_channel_note,
+)
 from omnigent.runtime.project_ticket_instructions import (
     PROJECT_CONVERSATION_INSTRUCTION,
     PROJECT_TICKET_WORK_INSTRUCTION,
@@ -189,10 +194,10 @@ PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
 # The same change, worded for the context a compacted, resumed or cleared session restarts on.
 PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
     "Omnigent: this session's project instructions changed after it launched. The current "
-    "versions below replace the copy in your system prompt and the launch instructions after "
-    "this block (mandate, role charter or persona, and related guidance); follow them from "
-    "now on. If this context shows only as a saved-output preview, read the whole saved file "
-    "now.\n\n"
+    "versions below replace the matching project instructions (mandate, role charter or "
+    "persona, and related guidance) in your system prompt and in the launch text after this "
+    "block; the rest of that text still applies. Follow them from now on. If this context "
+    "shows only as a saved-output preview, read the whole saved file now.\n\n"
 )
 
 
@@ -201,6 +206,32 @@ def session_start_instructions(update: str) -> str:
     return PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + update.removeprefix(
         PROJECT_INSTRUCTIONS_UPDATED_NOTICE
     )
+
+
+def deliver_claude_instructions_update(bridge_dir: Path, update: str, session_id: str) -> None:
+    """Hand *update*, from :func:`project_instructions_update`, to a Claude-native session.
+
+    Its next prompt carries it once; every later SessionStart (compact, resume, clear) leads
+    with it, since compaction drops the prompt's copy. Both are in the nonce-carrying block
+    the session's launch note authorizes, which is all a session may take as an update.
+    """
+    from omnigent.harnesses.claude_native.bridge import (
+        write_instructions_update,
+        write_startup_instructions_update,
+    )
+
+    nonce = session_nonce(session_id)
+    write_instructions_update(bridge_dir, instructions_update_block(update, nonce))
+    session_start = instructions_update_block(session_start_instructions(update), nonce)
+    try:
+        write_startup_instructions_update(bridge_dir, session_start)
+    except OSError:
+        # The prompt still carries the edit; only a later compaction misses it.
+        _logger.warning(
+            "Could not keep changed project instructions for the next SessionStart",
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
 
 
 # The context size, in tokens, at which each launched role session compacts, from the

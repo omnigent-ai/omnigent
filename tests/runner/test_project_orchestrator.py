@@ -507,6 +507,40 @@ async def test_a_running_session_gets_changed_project_text_once_on_its_next_turn
     )
 
 
+def test_a_claude_native_edit_reaches_its_next_prompt_and_every_later_session_start(
+    tmp_path, monkeypatch
+):
+    from omnigent.harnesses.claude_native.bridge import (
+        CLAUDE_STARTUP_CONTEXT_FILE,
+        read_instructions_update,
+    )
+    from omnigent.runner.project_orchestrator import (
+        PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
+        PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
+        deliver_claude_instructions_update,
+    )
+    from omnigent.runtime.project_instructions_notice import session_nonce
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
+    update = PROJECT_INSTRUCTIONS_UPDATED_NOTICE + "## Project mandate\nNew rules."
+    # Only a block with the nonce the launch note names counts as an update.
+    opening = f'<omnigent-project-instructions nonce="{session_nonce("s1")}">\n'
+    bridge = tmp_path / "bridge"
+    deliver_claude_instructions_update(bridge, update, "s1")
+    prompt = read_instructions_update(bridge)
+    assert prompt is not None and prompt.startswith(opening + PROJECT_INSTRUCTIONS_UPDATED_NOTICE)
+    session_start = (bridge / CLAUDE_STARTUP_CONTEXT_FILE).read_text()
+    assert session_start.startswith(opening + PROJECT_INSTRUCTIONS_SESSION_START_NOTICE)
+    assert "New rules." in prompt and "New rules." in session_start
+    # Keeping the SessionStart copy is best-effort: the prompt still carries the edit.
+    unwritable = tmp_path / "unwritable"
+    (unwritable / CLAUDE_STARTUP_CONTEXT_FILE).mkdir(parents=True)
+    deliver_claude_instructions_update(unwritable, update, "s1")
+    assert read_instructions_update(unwritable) == prompt
+
+
 async def test_a_session_this_runner_never_launched_gets_its_text_once_after_a_restart():
     from omnigent.runner.project_orchestrator import (
         PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
