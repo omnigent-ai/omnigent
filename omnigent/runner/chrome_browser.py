@@ -72,9 +72,12 @@ from omnigent.runner.chrome_browser_state import (
     SETUP_RUNNING,
     ChromeBrowserState,
     ChromeTabRequests,
+    ChromeTabRequestsFile,
     host_chrome_turned_off,
     read_state,
+    read_tab_requests,
     update_state,
+    update_tab_requests,
 )
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 
@@ -185,7 +188,7 @@ class TabRequestLedger(Protocol):
 
     @property
     def scope(self) -> str:
-        """The session the requests are for."""
+        """The session, and Chrome, the requests are for."""
         ...
 
     async def read(self) -> ChromeTabRequests: ...
@@ -216,13 +219,17 @@ class MemoryTabRequests:
 
 # Kept across a session's connections, as a viewer asks again after a lost one.
 _remembered_tab_requests: dict[str, MemoryTabRequests] = {}
-# Requests being carried out by this runner, by session, so one asked again waits for it.
+# Requests being carried out by this runner, by ledger scope, so one asked again waits for it.
 _tab_requests_in_flight: set[tuple[str, str]] = set()
 
 
-def remembered_tab_requests(session_id: str | None) -> MemoryTabRequests:
-    """The answered requests this runner keeps for *session_id*."""
-    scope = session_id or ""
+def remembered_tab_requests(session_id: str | None, browser_url: str) -> MemoryTabRequests:
+    """The answered requests this runner keeps for *session_id* in the Chrome at *browser_url*.
+
+    The browser endpoint names one run of Chrome, so a restarted Chrome, whose tabs are all new,
+    starts with no answers, as host-owned Chrome's do.
+    """
+    scope = f"{browser_url}\n{session_id or ''}"
     ledger = _remembered_tab_requests.pop(scope, None) or MemoryTabRequests(scope)
     # Most recently used last, so the oldest session is the one forgotten.
     _remembered_tab_requests[scope] = ledger
@@ -379,21 +386,21 @@ class TabOwnership:
         return self.session_id
 
     async def read(self) -> ChromeTabRequests:
-        """This session's answered new-tab requests, as recorded in the state file."""
-        state = await asyncio.to_thread(read_state, self.state_file)
-        return state.tab_requests.get(self.session_id, ChromeTabRequests())
+        """This session's answered new-tab requests, as recorded beside the state file."""
+        requests = await asyncio.to_thread(read_tab_requests, self.state_file)
+        return requests.sessions.get(self.session_id, ChromeTabRequests())
 
     async def record(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
-        """Record how *request_id* ended in the state file; returns the session's requests."""
+        """Record how *request_id* ended; returns the session's requests."""
         recorded = ChromeTabRequests()
 
-        def change(state: ChromeBrowserState) -> None:
+        def change(requests: ChromeTabRequestsFile) -> None:
             nonlocal recorded
-            previous = state.tab_requests.get(self.session_id, ChromeTabRequests())
+            previous = requests.sessions.get(self.session_id, ChromeTabRequests())
             recorded = previous.with_answer(request_id, tab_id)
-            state.tab_requests[self.session_id] = recorded
+            requests.sessions[self.session_id] = recorded
 
-        await asyncio.to_thread(update_state, self.state_file, change)
+        await asyncio.to_thread(update_tab_requests, self.state_file, change)
         return recorded
 
     async def launch_error(self) -> str | None:
@@ -925,7 +932,13 @@ class ChromeBrowserSession:
                 self._note_tab({"targetId": created_id, "type": "page", "url": "about:blank"})
             if self._ownership is None:
                 return created_id
-            if await self._ownership.add(created_id):
+            try:
+                added = await self._ownership.add(created_id)
+            except Exception:
+                # Unrecorded, no session would ever close it; the next attach would claim it.
+                await self._close_quietly(created_id)
+                raise
+            if added:
                 self._owned.add(created_id)
                 return created_id
         raise ChromeBrowserError(
@@ -1244,16 +1257,21 @@ class ChromeBrowserSession:
             return
         if method == "Target.targetDestroyed":
             target_id = str(params.get("targetId", ""))
+            order = self._shown_tab_ids()
             self._tabs.pop(target_id, None)
             self._refused.pop(target_id, None)
             self._closing.discard(target_id)
             if self._ownership is not None and target_id in self._owned:
                 self._owned.discard(target_id)
                 await self._ownership.remove(target_id)
-            if params.get("targetId") == self._target_id:
-                raise ChromeBrowserError(
-                    "the page was closed", close_code=WS_CLOSE_CHROME_BROWSER_PAGE_GONE
-                )
+            if target_id == self._target_id:
+                # Closed elsewhere, as by another viewer of the session: the stream moves to a
+                # neighbor, as a close from here does, rather than reconnecting to the first tab.
+                if not await self._show_neighbor_of(target_id, order):
+                    raise ChromeBrowserError(
+                        "the page was closed", close_code=WS_CLOSE_CHROME_BROWSER_PAGE_GONE
+                    )
+                return
             await self._send_state()
             return
         event_session_id = event.get("sessionId")
@@ -1464,27 +1482,41 @@ class ChromeBrowserSession:
         try:
             shown = await self._show_new_tab()
         except Exception:
-            # Shown already when only reporting its state failed.
+            # Shown already when only reporting its state failed, as when the viewer just left:
+            # it still gets its page before the answer says it opened.
             opened = self._target_id if self._target_id != shown_before else None
+            if opened is not None:
+                with contextlib.suppress(Exception):
+                    await self._load_page_in_new_tab(url)
             await self._answer_request(request_id, opened)
+            # The answer goes out with the next state, even if no event comes to send one.
+            self._state_unsent = True
             raise
         if not shown:
             await self._answer_request(request_id, None)
             await self._send_refused_notice(_FailedTabAction("new_tab"))
             return
+        # Loaded before the answer, so a tab answered as opened has its page or a notice.
+        problem = await self._load_page_in_new_tab(url)
         await self._answer_request(request_id, self._target_id)
+        if problem is not None:
+            # The tab is open and shown; only loading its page failed.
+            await self._send_notice(problem)
         if request_id is not None:
             await self._send_state()
+
+    async def _load_page_in_new_tab(self, url: str | None) -> str | None:
+        """Load *url* in the tab just opened; returns why it didn't, for a notice."""
         # Only once the tab is this session's: another session may claim a new tab first.
         if url is None:
-            return
+            return None
         try:
             await self._page("Page.navigate", {"url": url})
         except CdpCommandError:
-            # The tab is open and shown; only loading its page failed.
-            await self._send_notice("The browser didn't open that page. Try again.")
+            return "The browser didn't open that page. Try again."
         except TimeoutError:
-            await self._send_notice("The browser is taking a while to respond.")
+            return "The browser is taking a while to respond."
+        return None
 
     async def _show_new_tab(self) -> bool:
         """Open a blank tab of this session's and show it; False when Chrome won't show it.
@@ -1537,12 +1569,20 @@ class ChromeBrowserSession:
         await self._send_state()
 
     async def _show_instead_of(self, closing_id: str, order: list[str]) -> None:
-        """Move the stream off *closing_id*: to the tab before it, else after it, else a new one.
-
-        Before first, as the workspace's Browser pages do.
+        """Move the stream off *closing_id*: to a neighbor, else a new blank tab.
 
         :raises CdpCommandError: When Chrome won't show even a new blank tab; the
             stream stays on *closing_id*.
+        """
+        if await self._show_neighbor_of(closing_id, order):
+            return
+        if not await self._show_new_tab():
+            raise CdpCommandError("Chrome refused the new tab")
+
+    async def _show_neighbor_of(self, closing_id: str, order: list[str]) -> bool:
+        """Show the tab before *closing_id* in *order*, else after it, as Browser pages do.
+
+        :returns: False when no other tab of the viewer's could be shown.
         """
         index = order.index(closing_id) if closing_id in order else len(order)
         for target_id in [*reversed(order[:index]), *order[index + 1 :]]:
@@ -1550,15 +1590,11 @@ class ChromeBrowserSession:
                 continue
             try:
                 if await self._attach(target_id):
-                    return
+                    return True
             except (CdpCommandError, TimeoutError):
-                # Shown already, and only what followed failed: it stays.
-                if self._target_id == target_id:
-                    return
                 # E.g. the tab closed meanwhile; the next one may still do.
                 continue
-        if not await self._show_new_tab():
-            raise CdpCommandError("Chrome refused the new tab")
+        return False
 
     async def _resize(self, payload: Mapping[str, Any]) -> None:
         viewport = clamp_viewport(payload.get("width"), payload.get("height"))
@@ -1661,7 +1697,7 @@ async def bridge_chrome_browser_to_websocket(
             ownership=ownership,
             profile_setup=profile_setup,
             profile_state=ProfileStateReader(state_path),
-            tab_requests=ownership or remembered_tab_requests(session_id),
+            tab_requests=ownership or remembered_tab_requests(session_id, websocket_url),
         ).run()
     except ChromeBrowserError as exc:
         if exc.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE and ownership is not None:

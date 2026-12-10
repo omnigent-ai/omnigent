@@ -13,7 +13,7 @@ import { createSessionQueue } from "./sessionQueue";
 export interface ChromeBrowserNewTab {
   url?: string;
   /** Names the request to the host, which opens one tab for it however often it is sent. */
-  requestId?: string;
+  requestId: string;
 }
 
 const newTabs = createSessionQueue<ChromeBrowserNewTab>();
@@ -30,13 +30,10 @@ export function resetChromeBrowserCommandsForTests(): void {
 /** Ask the session's pane for a new tab; it opens once the pane is live. */
 export function queueChromeBrowserNewTab(
   conversationId: string,
-  url?: string,
-  requestId?: string,
+  url: string | undefined,
+  requestId: string,
 ): void {
-  newTabs.push(conversationId, {
-    ...(url !== undefined && { url }),
-    ...(requestId !== undefined && { requestId }),
-  });
+  newTabs.push(conversationId, { ...(url !== undefined && { url }), requestId });
 }
 
 /** The new tabs waiting for the session's pane, oldest first, removed from the queue. */
@@ -72,17 +69,15 @@ export interface ChromeBrowserTabsReport {
   tabs: ChromeBrowserTab[];
   /** The tab the host shows. */
   shownTabId: string | null;
-  /** Whether the host opens and closes tabs; an older one leaves the rail one Chrome browser tab. */
+  /**
+   * Whether the host opens and closes tabs, answering new ones by request id; an older one
+   * leaves the rail one Chrome browser tab.
+   */
   tabControls: boolean;
   /** The first report of a connection, when the host may have lost the session's tabs. */
   firstOfConnection: boolean;
-  /**
-   * How the session's new-tab requests ended, from a host that answers them by id. It is the
-   * only word on them there; an older host leaves it out.
-   */
-  requests?: TabRequestAnswers;
-  /** From an older host: the tab the oldest of the rail's new tabs opened as. */
-  openedTabId?: string;
+  /** How the session's new-tab requests ended, the only word the rail takes on them. */
+  requests: TabRequestAnswers;
   /** A tab action the host couldn't carry out. */
   failed?: FailedTabAction;
 }

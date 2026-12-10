@@ -11,7 +11,6 @@ import { ChromeBrowserPane, type ChromeBrowserPaneProps } from "./ChromeBrowserP
 import {
   queueChromeBrowserNewTab,
   queueChromeBrowserClose,
-  takeChromeBrowserCloses,
   takeChromeBrowserNewTabs,
 } from "@/lib/chromeBrowserCommands";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
@@ -2077,42 +2076,35 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     { id: "t1", title: "Home", url: "https://example.com/" },
     { id: "t2", title: "Docs", url: "https://example.org/" },
   ];
-  // What a host that answers new tabs by request has answered; null for an older host.
-  let answers: { opened: Record<string, string>; failed: string[] } | null = null;
+  // What the host has answered of the new tabs asked for, by request id.
+  let answers: { opened: Record<string, string>; failed: string[] } = { opened: {}, failed: [] };
   const stateOn = (tabId: string, tabs = TABS) => ({
     ...STATE,
     url: tabs.find((tab) => tab.id === tabId)?.url ?? "",
     tab_id: tabId,
     tabs,
-    ...(answers && {
-      opened_requests: { ...answers.opened },
-      failed_requests: [...answers.failed],
-    }),
+    opened_requests: { ...answers.opened },
+    failed_requests: [...answers.failed],
   });
   const NEW_TAB = { id: "t3", title: "about:blank", url: "about:blank" };
-  const ready = () => ({
-    type: "ready",
-    read_only: false,
-    tab_controls: true,
-    ...(answers && { tab_requests: true }),
-  });
+  const ready = () => ({ type: "ready", read_only: false, tab_controls: true, tab_requests: true });
   /** Every new tab the pane sent, on any connection, oldest first. */
   const newTabsSent = () => FakeWebSocket.instances.flatMap((each) => each.sentOfType("new_tab"));
   /** The host opened the *index*th new tab sent as *tabId*, or none for it. */
   const answer = (index: number, tabId: string | null) => {
     const requestId = String(newTabsSent()[index]?.request_id);
-    if (tabId === null) answers?.failed.push(requestId);
-    else if (answers) answers.opened[requestId] = tabId;
+    if (tabId === null) answers.failed.push(requestId);
+    else answers.opened[requestId] = tabId;
   };
   const urlsOf = (sent: { url?: unknown }[]) => sent.map((message) => message.url);
 
   beforeEach(() => {
     localStorage.clear();
     resetChromeBrowserTabsForTests();
+    answers = { opened: {}, failed: [] };
   });
   afterEach(() => {
-    takeChromeBrowserNewTabs("conv_1");
-    takeChromeBrowserCloses("conv_1");
+    resetChromeBrowserTabsForTests();
     localStorage.clear();
   });
 
@@ -2151,12 +2143,13 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     await receive(stateOn("t1"));
     expect(onTabsChange).not.toHaveBeenCalled();
 
-    await receive({ type: "ready", read_only: false, tab_controls: true });
+    await receive(ready());
     await receive({ ...stateOn("t1"), title: "Home again" });
 
+    const requests = { opened: {}, failed: [] };
     expect(onTabsChange.mock.calls.map(([report]) => report)).toEqual([
-      { tabs: TABS, shownTabId: "t1", tabControls: true, firstOfConnection: true },
-      { tabs: TABS, shownTabId: "t1", tabControls: true, firstOfConnection: false },
+      { tabs: TABS, shownTabId: "t1", tabControls: true, firstOfConnection: true, requests },
+      { tabs: TABS, shownTabId: "t1", tabControls: true, firstOfConnection: false, requests },
     ]);
     // The rail lists the tabs, so the pane's picker is gone.
     expect(screen.queryByRole("combobox", { name: "Browser tab" })).toBeNull();
@@ -2208,57 +2201,63 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     expect(socket(1).sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
   });
 
-  it("opens a queued new tab once live, and reports the tab it opened as", async () => {
+  it("opens a queued new tab once live, and passes on the host's answer", async () => {
     const { onTabsChange } = renderWithRail();
-    act(() => queueChromeBrowserNewTab("conv_1"));
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
     expect(socket().sentOfType("new_tab")).toEqual([]);
 
     await connect();
 
-    expect(socket().sentOfType("new_tab")).toEqual([{ type: "new_tab" }]);
+    expect(socket().sentOfType("new_tab")).toEqual([{ type: "new_tab", request_id: "r1" }]);
     const address = screen.getByRole("textbox", { name: "Address bar" });
     expect(address).toHaveValue("");
     expect(address).toHaveFocus();
+    answers.opened.r1 = "t3";
     await receive(stateOn("t3", [...TABS, NEW_TAB]));
-    expect(onTabsChange).toHaveBeenLastCalledWith(expect.objectContaining({ openedTabId: "t3" }));
-    // The same tab again opened nothing new.
-    await receive({ ...stateOn("t3", [...TABS, NEW_TAB]), title: "Loaded" });
     expect(onTabsChange).toHaveBeenLastCalledWith(
-      expect.not.objectContaining({ openedTabId: expect.anything() }),
+      expect.objectContaining({ requests: { opened: { r1: "t3" }, failed: [] } }),
     );
   });
 
-  it("keeps its picker and drops the rail's new tabs for a host that doesn't say it opens tabs", async () => {
-    const { onTabsChange, onNewTabsDropped } = renderWithRail();
-    act(() => queueChromeBrowserNewTab("conv_1"));
-    await connect(0, {});
+  it.each([
+    ["doesn't say it opens tabs", { tab_requests: true }],
+    ["opens tabs but doesn't answer them by request", { tab_controls: true }],
+  ])(
+    "keeps its picker and drops the rail's new tabs for a host that %s",
+    async (_case, readyMessage) => {
+      const { onTabsChange, onNewTabsDropped } = renderWithRail();
+      act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+      await connect(0, readyMessage);
 
-    expect(onTabsChange).toHaveBeenLastCalledWith(expect.objectContaining({ tabControls: false }));
-    expect(screen.getByRole("combobox", { name: "Browser tab" })).toBeInTheDocument();
-    expect(socket().sentOfType("new_tab")).toEqual([]);
-    expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
-  });
+      expect(onTabsChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ tabControls: false }),
+      );
+      expect(screen.getByRole("combobox", { name: "Browser tab" })).toBeInTheDocument();
+      expect(socket().sentOfType("new_tab")).toEqual([]);
+      expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("keeps the rail's new tabs through a dropped stream and while off screen", async () => {
     vi.useFakeTimers();
     const { onNewTabsDropped, rerender } = renderWithRail();
     await connect();
     act(() => socket(0).drop(4502));
-    act(() => queueChromeBrowserNewTab("conv_1"));
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
     expect(socket(0).sentOfType("new_tab")).toEqual([]);
 
     act(() => {
       vi.advanceTimersByTime(120_000);
     });
     await connect(1);
-    expect(socket(1).sentOfType("new_tab")).toEqual([{ type: "new_tab" }]);
+    expect(socket(1).sentOfType("new_tab")).toEqual([{ type: "new_tab", request_id: "r1" }]);
 
     rerender({ active: false });
-    act(() => queueChromeBrowserNewTab("conv_1", "https://example.org/"));
+    act(() => queueChromeBrowserNewTab("conv_1", "https://example.org/", "r2"));
     rerender({ active: true });
     await connect(2);
     expect(socket(2).sentOfType("new_tab")).toEqual([
-      { type: "new_tab", url: "https://example.org/" },
+      { type: "new_tab", url: "https://example.org/", request_id: "r2" },
     ]);
     expect(onNewTabsDropped).not.toHaveBeenCalled();
   });
@@ -2270,14 +2269,14 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       const { onNewTabsDropped } = renderWithRail();
       if (phase === "sent") {
         await connect();
-        act(() => queueChromeBrowserNewTab("conv_1"));
+        act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
         expect(socket(0).sentOfType("new_tab")).toHaveLength(1);
         act(() => socket(0).drop(4502));
         act(() => {
           vi.advanceTimersByTime(120_000);
         });
       } else {
-        act(() => queueChromeBrowserNewTab("conv_1"));
+        act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
       }
 
       act(() => socket(phase === "sent" ? 1 : 0).closed(4404));
@@ -2304,12 +2303,6 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       ) : null;
     }
     const railTabs = () => rail?.tabs?.map((tab) => tab.id);
-    beforeEach(() => {
-      answers = { opened: {}, failed: [] };
-    });
-    afterEach(() => {
-      answers = null;
-    });
 
     it("shows a new tab asked for while hidden once the host opens it, not the old one", async () => {
       writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });

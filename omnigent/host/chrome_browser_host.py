@@ -45,9 +45,11 @@ from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserState,
+    ChromeTabRequestsFile,
     chrome_browser_dir,
     state_file_path,
     update_state,
+    update_tab_requests,
 )
 
 _logger = logging.getLogger(__name__)
@@ -665,12 +667,13 @@ class ChromeBrowserHost:
         """
         pages = await self._list_pages()
         closing: list[str] = []
+        ended: list[str] = []
 
         def mark(state: ChromeBrowserState) -> None:
             current = {**state.session_runners, **launches}
             for session in [s for s, runner in current.items() if runner == runner_id]:
                 state.session_runners.pop(session, None)
-                state.tab_requests.pop(session, None)
+                ended.append(session)
                 for target_id in state.tabs.pop(session, []):
                     if target_id not in state.closing_tabs:
                         state.closing_tabs.append(target_id)
@@ -690,6 +693,13 @@ class ChromeBrowserHost:
             closing.extend(state.closing_tabs)
 
         await asyncio.to_thread(update_state, self._state_file, mark)
+
+        # Their requests' answers go with their tabs, so a request asked again opens a tab again.
+        def forget_requests(requests: ChromeTabRequestsFile) -> None:
+            for session in ended:
+                requests.sessions.pop(session, None)
+
+        await asyncio.to_thread(update_tab_requests, self._state_file, forget_requests)
         if not closing or self._port is None:
             return
         closed = await self._close_targets(closing)
@@ -881,8 +891,9 @@ class ChromeBrowserHost:
         def forget(state: ChromeBrowserState) -> None:
             state.tabs = {}
             state.closing_tabs = []
-            state.tab_requests = {}
 
+        # The requests' answers name the old tabs too.
+        update_tab_requests(self._state_file, lambda requests: requests.sessions.clear())
         return update_state(self._state_file, forget)
 
     def _record_launched(self) -> None:

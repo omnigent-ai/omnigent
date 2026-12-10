@@ -7,6 +7,7 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { randomUUID } from "@/lib/randomUUID";
 import {
+  isChromeTabRequestId,
   isPersistableBrowserUrl,
   readSessionWorkspaceState,
   type RestoringChromeBrowserTab,
@@ -128,6 +129,21 @@ function inRailOrder(
   return [...known, ...reported.filter((tab) => !place.has(tab.id))];
 }
 
+/**
+ * The request reopening the remembered tab *tabId*, on its *attempt*th try. Named after the
+ * tab, so every window and device of the session asks the same and the host opens it once.
+ */
+function restoreRequestId(tabId: string, attempt: number): string {
+  const id = `restore-${tabId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40)}-${attempt}`;
+  return isChromeTabRequestId(id) ? id : `restore-${attempt}`;
+}
+
+/** The request for *tab*'s next try, once the host answered its last one with no tab. */
+function nextRestoreRequestId(tab: RestoringChromeBrowserTab): string {
+  const tried = Number(/-(\d+)$/.exec(tab.requestId ?? "")?.[1] ?? -1);
+  return restoreRequestId(tab.id, tried + 1);
+}
+
 /** A tab showing nothing yet, as the host opens one. */
 function isBlankTab(tab: ChromeBrowserTab): boolean {
   return tab.url === "about:blank" || tab.url === "";
@@ -225,13 +241,11 @@ export function useChromeBrowserTab(conversationId: string) {
       })),
     [update],
   );
-  /** The pane sent the new tab with *requestId*, else the oldest not sent yet. */
+  /** The pane sent the new tab with *requestId*. */
   const markNewTabSent = useCallback(
-    (requestId?: string) =>
+    (requestId: string) =>
       update((previous) => {
-        const index = previous.opening.findIndex((tab) =>
-          requestId === undefined ? !tab.sent && !tab.failed : tab.requestId === requestId,
-        );
+        const index = previous.opening.findIndex((tab) => tab.requestId === requestId);
         if (index === -1) return previous;
         const opening = [...previous.opening];
         opening[index] = { ...opening[index], sent: true };
@@ -431,7 +445,7 @@ export function useChromeBrowserTab(conversationId: string) {
           // A remembered page stays on the rail, where it can be closed, and is tried again on
           // the next connection, as a new request: this one has its answer.
           restoring = restoring.map((each) =>
-            each.id === tab.restoreId ? { ...each, requestId: randomUUID() } : each,
+            each.id === tab.restoreId ? { ...each, requestId: nextRestoreRequestId(each) } : each,
           );
           return { ...tab, sent: false, failed: true, show: false };
         };
@@ -439,21 +453,14 @@ export function useChromeBrowserTab(conversationId: string) {
         if (report.firstOfConnection) {
           const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
           const lostAll = saved.length > 0 && !saved.some((tab) => listed.has(tab.id));
-          // Sent on an earlier connection, unanswered: a host that answers by id is asked again,
-          // which opens no second tab; an older one can't say, so the tab counts as failed. A
-          // remembered page is tried again below either way. One taken off the rail waits only
-          // for an answer already given, to close its tab.
+          // Sent on an earlier connection, unanswered: asked again by the same id, which opens
+          // no second tab. A refused page is tried again below. One taken off the rail isn't
+          // asked again, but is kept until an answer says which tab to close, however late.
           opening = opening.flatMap((tab) => {
-            if (!tab.sent && !tab.failed) return [tab];
-            if (tab.cancelled && answers?.opened[tab.requestId] !== undefined) return [tab];
-            if (tab.failed || tab.cancelled) return [];
-            if (answers !== undefined) {
-              resend.push(tab);
-              return [{ ...tab, sent: false }];
-            }
-            if (tab.restoreId === undefined)
-              results.push([tab.key, { ok: false, reason: "failed" }]);
-            return [];
+            if ((!tab.sent && !tab.failed) || tab.cancelled) return [tab];
+            if (tab.failed) return [];
+            resend.push(tab);
+            return [{ ...tab, sent: false }];
           });
           // After a Stop or a Chrome restart the host has none of the saved tabs, so reopen
           // them at their pages, as Browser pages restore, with any still being reopened. They
@@ -468,14 +475,14 @@ export function useChromeBrowserTab(conversationId: string) {
           }
           if (restoring.length === 0) restoringShown = null;
           restoring = restoring.map((tab) =>
-            tab.requestId === undefined ? { ...tab, requestId: randomUUID() } : tab,
+            tab.requestId === undefined ? { ...tab, requestId: restoreRequestId(tab.id, 0) } : tab,
           );
           const underway = new Set(opening.map((tab) => tab.restoreId));
           const again = restoring.filter((tab) => !underway.has(tab.id));
           if (again.length > 0) {
             const reopening = again.map((tab) => ({
               key: `opening-${++lastOpeningKey}`,
-              requestId: tab.requestId ?? randomUUID(),
+              requestId: tab.requestId ?? restoreRequestId(tab.id, 0),
               title: tab.title,
               show: tab.id === restoringShown,
               cancelled: false,
@@ -489,36 +496,25 @@ export function useChromeBrowserTab(conversationId: string) {
             resend.push(...reopening);
             // The host's blank tab stood in for the lost ones; a blank tab the user asked for
             // stays.
-            const asked = new Set(Object.values(answers?.opened ?? {}));
+            const asked = new Set(Object.values(answers.opened));
             if (lostAll) replacing = [...blank].filter((id) => !asked.has(id));
           }
         }
-        if (answers !== undefined) {
-          // The host names the tab each request opened, on any connection, so these are settled
-          // by that alone. A failed remembered page waits for the next connection.
-          opening = opening.flatMap((tab) => {
-            if (tab.failed) return [tab];
-            const opened = answers.opened[tab.requestId];
-            if (opened !== undefined) {
-              finish(tab, opened);
-              return [];
-            }
-            if (!answers.failed.includes(tab.requestId)) return [tab];
-            return fail(tab) ?? [];
-          });
-        }
+        // The host names the tab each request opened, on any connection, so new tabs are
+        // settled by that alone. A failed remembered page waits for the next connection.
+        opening = opening.flatMap((tab) => {
+          if (tab.failed) return [tab];
+          const opened = answers.opened[tab.requestId];
+          if (opened !== undefined) {
+            finish(tab, opened);
+            return [];
+          }
+          if (!answers.failed.includes(tab.requestId)) return [tab];
+          return fail(tab) ?? [];
+        });
         // Only what is still waiting is asked for: the rest has its answer already.
         const waiting = new Set(opening.filter((tab) => !tab.failed).map((tab) => tab.requestId));
         resend.splice(0, resend.length, ...resend.filter((tab) => waiting.has(tab.requestId)));
-        // An older host: its next new tab shown is the oldest one sent.
-        const answered = answers === undefined ? opening.find((tab) => tab.sent) : undefined;
-        if (report.openedTabId !== undefined && answered !== undefined) {
-          opening = opening.filter((tab) => tab !== answered);
-          finish(answered, report.openedTabId);
-        } else if (report.failed?.action === "new_tab" && answered !== undefined) {
-          const kept = fail(answered);
-          opening = opening.flatMap((tab) => (tab !== answered ? [tab] : kept ? [kept] : []));
-        }
         const failedTab = report.failed?.tabId;
         let { open, closingLast } = previous;
         // The host kept a tab it couldn't close, so it goes back on the rail.

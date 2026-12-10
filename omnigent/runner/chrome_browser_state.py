@@ -36,6 +36,9 @@ STATE_FILE_NAME: Final[str] = "state.json"
 # runners rewrite the state file and older ones drop unknown fields. Like the state file it is
 # the profile's, so hosts sharing a data folder share it; see docs/chrome-browser.md.
 TURNED_OFF_FILE_NAME: Final[str] = "turned-off"
+# Beside the state file: how each session's new-tab requests ended. A file of its own for the
+# same reason, as an older runner rewriting the state file would drop them.
+TAB_REQUESTS_FILE_NAME: Final[str] = "tab-requests.json"
 
 # Values of ChromeBrowserSetup.state. Kept as plain strings so an older reader
 # accepts a state a newer host adds.
@@ -48,9 +51,9 @@ _LOCK_TIMEOUT_S: Final[float] = 10.0
 # What ChromeBrowserState.tab_owner returns for a tab being closed: no session can claim it.
 CLOSING_TAB_OWNER: Final[str] = "<closing>"
 
-# Answered new-tab requests kept per session, of each kind; a viewer asks again only for
-# requests a lost connection left unanswered, which are recent.
-MAX_TAB_REQUESTS: Final[int] = 50
+# Answered new-tab requests kept per session; a viewer asks again only for requests a lost
+# connection left unanswered, which are recent.
+MAX_TAB_REQUESTS: Final[int] = 100
 
 
 class ChromeBrowserSetup(BaseModel):
@@ -67,33 +70,53 @@ class ChromeBrowserSetup(BaseModel):
     close_when_done: bool = False
 
 
-class ChromeTabRequests(BaseModel):
-    """How a session's new-tab requests ended, by the viewer's request id, oldest first."""
+class TabRequestAnswer(BaseModel):
+    """How one new-tab request ended."""
 
     model_config = ConfigDict(extra="ignore")
 
-    # Request id -> the tab (DevTools target id) it opened.
-    opened: dict[str, str] = Field(default_factory=dict)
-    # Requests no tab opened for.
-    failed: list[str] = Field(default_factory=list)
+    request_id: str
+    # The tab (DevTools target id) it opened; None when none did.
+    tab_id: str | None = None
+
+
+class ChromeTabRequests(BaseModel):
+    """How a session's new-tab requests ended, by the viewer's request id."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Oldest first, which decides what is dropped: a list, as saving sorts an object's keys.
+    answers: list[TabRequestAnswer] = Field(default_factory=list)
+
+    @property
+    def opened(self) -> dict[str, str]:
+        """Request id -> the tab it opened."""
+        return {a.request_id: a.tab_id for a in self.answers if a.tab_id is not None}
+
+    @property
+    def failed(self) -> list[str]:
+        """Requests no tab opened for."""
+        return [a.request_id for a in self.answers if a.tab_id is None]
 
     def answered(self, request_id: str) -> bool:
         """Whether *request_id* has ended, either way."""
-        return request_id in self.opened or request_id in self.failed
+        return any(a.request_id == request_id for a in self.answers)
 
     def with_answer(self, request_id: str, tab_id: str | None) -> ChromeTabRequests:
         """These requests with *request_id* opened as *tab_id*, or failed when it is None."""
-        opened = dict(self.opened)
-        failed = [each for each in self.failed if each != request_id]
-        opened.pop(request_id, None)
-        if tab_id is None:
-            failed.append(request_id)
-        else:
-            opened[request_id] = tab_id
-        return ChromeTabRequests(
-            opened=dict(list(opened.items())[-MAX_TAB_REQUESTS:]),
-            failed=failed[-MAX_TAB_REQUESTS:],
-        )
+        kept = [a for a in self.answers if a.request_id != request_id]
+        kept.append(TabRequestAnswer(request_id=request_id, tab_id=tab_id))
+        return ChromeTabRequests(answers=kept[-MAX_TAB_REQUESTS:])
+
+
+class ChromeTabRequestsFile(BaseModel):
+    """Contents of ``tab-requests.json``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    # Session id -> how its viewers' new-tab requests ended. Dropped with the session's tabs:
+    # a request whose tab is gone with them is opened again when asked again.
+    sessions: dict[str, ChromeTabRequests] = Field(default_factory=dict)
 
 
 class ChromeBrowserState(BaseModel):
@@ -117,9 +140,6 @@ class ChromeBrowserState(BaseModel):
     closing_tabs: list[str] = Field(default_factory=list)
     # Session id -> the runner that last showed its tabs, which may serve several sessions.
     session_runners: dict[str, str] = Field(default_factory=dict)
-    # Session id -> how its viewers' new-tab requests ended. Kept with ``tabs``: a request
-    # whose tab is gone with them is opened again when asked again.
-    tab_requests: dict[str, ChromeTabRequests] = Field(default_factory=dict)
 
     def tab_owner(self, target_id: str) -> str | None:
         """Return the session that owns *target_id*, :data:`CLOSING_TAB_OWNER`, or None."""
@@ -163,8 +183,12 @@ def write_state(path: Path, state: ChromeBrowserState) -> None:
     Callers that change existing state should use :func:`update_state`, which
     also holds the lock.
     """
+    _write_model(path, state)
+
+
+def _write_model(path: Path, model: BaseModel) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(state.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
+    text = json.dumps(model.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
     fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -191,6 +215,36 @@ def update_state(path: Path, change: Callable[[ChromeBrowserState], None]) -> Ch
         change(state)
         write_state(path, state)
         return state
+
+
+def tab_requests_path(state_file: Path) -> Path:
+    """Return the new-tab request file beside *state_file*."""
+    return state_file.parent / TAB_REQUESTS_FILE_NAME
+
+
+def read_tab_requests(state_file: Path) -> ChromeTabRequestsFile:
+    """Read the request file beside *state_file*; missing or invalid reads as empty."""
+    path = tab_requests_path(state_file)
+    try:
+        return ChromeTabRequestsFile.model_validate_json(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ChromeTabRequestsFile()
+    except (OSError, ValidationError) as exc:
+        _logger.warning("Ignoring unreadable Chrome browser tab requests %s: %s", path, exc)
+        return ChromeTabRequestsFile()
+
+
+def update_tab_requests(
+    state_file: Path, change: Callable[[ChromeTabRequestsFile], None]
+) -> ChromeTabRequestsFile:
+    """Read the request file beside *state_file*, apply *change* in place, and write it back."""
+    path = tab_requests_path(state_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", timeout=_LOCK_TIMEOUT_S):
+        requests = read_tab_requests(state_file)
+        change(requests)
+        _write_model(path, requests)
+        return requests
 
 
 def host_chrome_turned_off(state_file: Path | None) -> bool:

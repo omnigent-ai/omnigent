@@ -1163,13 +1163,13 @@ interface WorkspacePanelProps {
   subagentPanelOpener?: SubagentPanelOpener;
 }
 
-/** A closed tab that Reopen Closed Tab (⇧⌘T) can bring back. */
 /** A Chrome browser entry in the rail: a Chrome tab, a new one opening, or the single tab. */
 type ChromeRailTab =
   | { kind: "tab"; key: string; id: string; label: string }
   | { kind: "opening"; key: string; openingKey: string; label: string }
   | { kind: "single"; key: "chrome-browser"; label: string };
 
+/** A closed tab that Reopen Closed Tab (⇧⌘T) can bring back. */
 type ClosedTab =
   | { kind: "file"; path: string }
   | { kind: "panel"; tab: DefaultWorkspaceTab }
@@ -2334,8 +2334,7 @@ function WorkspacePanelImpl({
     openNewChromeTab(navigableStartUrl(closed.url ?? "") ?? undefined, (result) => {
       reopeningTabs.delete(closed);
       if (result.ok) {
-        const current = closedTabsBySession.get(conversationId) ?? [];
-        if (current.includes(closed)) current.splice(current.indexOf(closed), 1);
+        forgetClosedTab(conversationId, closed);
       } else if (result.reason === "unsupported") {
         toast.error("This session's host can't reopen Chrome tabs.");
       } else if (result.reason === "failed") {

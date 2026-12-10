@@ -124,6 +124,9 @@ vi.mock("./ContentSearchPanel", () => ({
   },
 }));
 // The Chrome pane's last props, so a test can read what the rail asked of it and report tabs.
+// The pane is stubbed: these tests cover the rail's wiring and what it shows, and stand in for
+// the pane's reports. What reaches the host is tested with the real pane and rail hook in
+// ChromeBrowserPane.test.tsx.
 const chromePane = vi.hoisted(() => ({ props: null as ChromeBrowserPaneProps | null }));
 vi.mock("@/components/ChromeBrowserPane/ChromeBrowserPane", () => ({
   ChromeBrowserPane: (props: ChromeBrowserPaneProps) => {
@@ -1566,19 +1569,18 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       shownTabId: string | null,
       extra: {
         tabControls?: boolean;
-        openedTabId?: string;
+        /** The host's answers: request id -> the tab it opened. */
+        opened?: Record<string, string>;
         failed?: { action: "close_tab"; tabId: string };
       } = {},
     ) =>
       act(() => {
-        // The pane sends a new tab before the host can say what it opened as.
-        if (extra.openedTabId !== undefined) chromePane.props?.onNewTabSent?.();
         chromePane.props?.onTabsChange?.({
           tabs,
           shownTabId,
           tabControls: extra.tabControls ?? true,
           firstOfConnection: false,
-          ...(extra.openedTabId === undefined ? {} : { openedTabId: extra.openedTabId }),
+          requests: { opened: extra.opened ?? {}, failed: [] },
           ...(extra.failed === undefined ? {} : { failed: extra.failed }),
         });
       });
@@ -1709,7 +1711,8 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       await openNewChromeBrowser();
 
       // Asked twice before the host answered: one new tab.
-      expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
+      const asked = takeChromeBrowserNewTabs("conv_ws");
+      expect(asked).toEqual([{ requestId: expect.any(String) }]);
       const tabs = screen.getAllByRole("tab", { name: "New tab" });
       expect(tabs).toHaveLength(2);
       expect(tabs[1]).toHaveAttribute("aria-selected", "true");
@@ -1726,7 +1729,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       expect(chromePane.props?.pickedTabId).toBeNull();
 
       const opened = { id: "t4", title: "", url: "about:blank" };
-      report([...TABS, opened], "t1", { openedTabId: "t4" });
+      report([...TABS, opened], "t1", { opened: { [asked[0].requestId]: "t4" } });
       expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(2);
       expect(screen.getAllByRole("tab", { name: "New tab" })[1]).toHaveAttribute(
         "aria-selected",
@@ -3356,8 +3359,7 @@ describe("WorkspacePanel desktop menu commands", () => {
       // The first opens the Chrome browser on the host's own tabs.
       expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([]);
 
-      // Pressed twice more before the host answered: one new tab, shown in the rail meanwhile.
-      act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
+      // Pressed again, it asks for a new tab, shown in the rail meanwhile.
       act(() => sendCommand({ command: "new-browser-tab", browserViewId: null }));
       expect(takeChromeBrowserNewTabs("conv_ws")).toEqual([{ requestId: expect.any(String) }]);
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
@@ -3735,17 +3737,16 @@ describe("WorkspacePanel desktop menu commands", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "Close Guide" }));
       act(() => sendCommand({ command: "reopen-closed-tab", browserViewId: null }));
-      expect(takeChromeBrowserNewTabs("conv_switch")).toEqual([
-        { url: "https://example.org/guide", requestId: expect.any(String) },
-      ]);
+      const asked = takeChromeBrowserNewTabs("conv_switch");
+      expect(asked).toEqual([{ url: "https://example.org/guide", requestId: expect.any(String) }]);
 
       rerender({ conversationId: "conv_other" });
       rerender({ conversationId: "conv_switch" });
       // Still opening after the round trip, then settled by the host.
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
-      // The pane sends it, and the host then opens it.
-      act(() => chromePane.props?.onNewTabSent?.());
+      // The pane sends it, and the host then says it opened it.
+      act(() => chromePane.props?.onNewTabSent?.(asked[0].requestId));
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
       act(() =>
         chromePane.props?.onTabsChange?.({
@@ -3753,7 +3754,7 @@ describe("WorkspacePanel desktop menu commands", () => {
           shownTabId: "t9",
           tabControls: true,
           firstOfConnection: false,
-          openedTabId: "t9",
+          requests: { opened: { [asked[0].requestId]: "t9" }, failed: [] },
         }),
       );
 
@@ -3782,6 +3783,7 @@ describe("WorkspacePanel desktop menu commands", () => {
           shownTabId: "t1",
           tabControls: true,
           firstOfConnection: false,
+          requests: { opened: {}, failed: [] },
           failed: { action: "close_tab", tabId: "t2" },
         }),
       );
@@ -3814,12 +3816,11 @@ describe("WorkspacePanel desktop menu commands", () => {
       // Still in the history, so the next Reopen Closed Tab tries again, and succeeds.
       takeChromeBrowserNewTabs("conv_reopen");
       reopen();
-      expect(takeChromeBrowserNewTabs("conv_reopen")).toEqual([
-        { url: "https://example.org/guide", requestId: expect.any(String) },
-      ]);
+      const asked = takeChromeBrowserNewTabs("conv_reopen");
+      expect(asked).toEqual([{ url: "https://example.org/guide", requestId: expect.any(String) }]);
       const reopened = { id: "t9", title: "Guide", url: "https://example.org/guide" };
-      // The pane sends it, and the host then opens it.
-      act(() => chromePane.props?.onNewTabSent?.());
+      // The pane sends it, and the host then says it opened it.
+      act(() => chromePane.props?.onNewTabSent?.(asked[0].requestId));
       expect(screen.getByRole("tab", { name: "New tab" })).toBeInTheDocument();
       act(() =>
         chromePane.props?.onTabsChange?.({
@@ -3827,7 +3828,7 @@ describe("WorkspacePanel desktop menu commands", () => {
           shownTabId: "t9",
           tabControls: true,
           firstOfConnection: false,
-          openedTabId: "t9",
+          requests: { opened: { [asked[0].requestId]: "t9" }, failed: [] },
         }),
       );
       expect(screen.getByRole("tab", { name: "Guide" })).toHaveAttribute("aria-selected", "true");

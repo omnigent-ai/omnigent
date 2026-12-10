@@ -16,11 +16,14 @@ from omnigent.runner.chrome_browser_state import (
     ChromeBrowserSetup,
     ChromeBrowserState,
     ChromeTabRequests,
+    ChromeTabRequestsFile,
     host_chrome_turned_off,
     read_state,
+    read_tab_requests,
     record_host_chrome_turned_off,
     state_file_path,
     update_state,
+    update_tab_requests,
     write_state,
 )
 
@@ -42,7 +45,6 @@ def test_round_trip_keeps_every_field(tmp_path: Path) -> None:
         tabs={"session-a": ["TAB1", "TAB2"]},
         closing_tabs=["TAB3"],
         session_runners={"session-a": "runner-1"},
-        tab_requests={"session-a": ChromeTabRequests(opened={"r1": "TAB1"}, failed=["r2"])},
     )
 
     write_state(path, state)
@@ -138,15 +140,47 @@ def test_turning_host_chrome_off_survives_any_runners_rewrite_of_the_state(
     record_host_chrome_turned_off(path, False)
 
 
-def test_a_request_answer_replaces_its_earlier_one_and_old_answers_are_dropped() -> None:
+def test_a_request_answer_replaces_its_earlier_one() -> None:
     requests = ChromeTabRequests().with_answer("r1", None).with_answer("r1", "TAB1")
-    assert requests == ChromeTabRequests(opened={"r1": "TAB1"})
+
+    assert requests.opened == {"r1": "TAB1"}
+    assert requests.failed == []
     assert requests.answered("r1")
     assert not requests.answered("r2")
 
-    for index in range(MAX_TAB_REQUESTS + 5):
-        requests = requests.with_answer(f"o{index}", f"TAB{index}").with_answer(f"f{index}", None)
 
-    assert len(requests.opened) == len(requests.failed) == MAX_TAB_REQUESTS
-    assert "r1" not in requests.opened
-    assert requests.failed[-1] == f"f{MAX_TAB_REQUESTS + 4}"
+def test_the_oldest_answers_are_dropped_first_across_saves(tmp_path: Path) -> None:
+    state_file = state_file_path(tmp_path)
+
+    def answer(request_id: str, tab_id: str | None) -> None:
+        def change(requests: ChromeTabRequestsFile) -> None:
+            session = requests.sessions.get("session-a", ChromeTabRequests())
+            requests.sessions["session-a"] = session.with_answer(request_id, tab_id)
+
+        update_tab_requests(state_file, change)
+
+    # Ids whose order sorts the other way to the order they were answered in, saved each time.
+    for index in reversed(range(MAX_TAB_REQUESTS + 5)):
+        answer(f"r{index:03d}", None if index % 2 else f"TAB{index}")
+
+    session = read_tab_requests(state_file).sessions["session-a"]
+    assert len(session.answers) == MAX_TAB_REQUESTS
+    # The five answered first are the ones gone; the newest stays.
+    kept = {each.request_id for each in session.answers}
+    assert not kept & {f"r{index:03d}" for index in range(MAX_TAB_REQUESTS, MAX_TAB_REQUESTS + 5)}
+    assert session.opened["r000"] == "TAB0"
+
+
+def test_an_older_runner_rewriting_the_state_keeps_the_request_answers(tmp_path: Path) -> None:
+    state_file = state_file_path(tmp_path)
+    update_tab_requests(
+        state_file,
+        lambda requests: requests.sessions.update(
+            {"session-a": ChromeTabRequests().with_answer("r1", "TAB1")}
+        ),
+    )
+
+    # An older runner knows only the state file's own fields, and rewrites all of it.
+    write_state(state_file, ChromeBrowserState(tabs={"session-b": ["TAB2"]}))
+
+    assert read_tab_requests(state_file).sessions["session-a"].opened == {"r1": "TAB1"}

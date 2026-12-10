@@ -53,6 +53,7 @@ from omnigent.runner.chrome_browser_state import (
     ChromeBrowserSetup,
     ChromeBrowserState,
     read_state,
+    read_tab_requests,
     state_file_path,
     update_state,
 )
@@ -141,7 +142,7 @@ async def test_a_crashed_chrome_restarts_on_the_same_address_and_the_runner_reat
     await poll_until_async(lambda: viewer.of_type("state"))
     first_tab = viewer.of_type("state")[-1]["tab_id"]
     viewer.say(type="new_tab", request_id="r1")
-    await poll_until_async(lambda: read_state(host.state_file).tab_requests)
+    await poll_until_async(lambda: read_tab_requests(host.state_file).sessions)
 
     os.kill(first_pid, signal.SIGKILL)
 
@@ -153,7 +154,7 @@ async def test_a_crashed_chrome_restarts_on_the_same_address_and_the_runner_reat
     # The old Chrome's tab ids are dropped, with the requests they answered, and the session
     # gets a tab in the new one.
     assert read_state(host.state_file).tabs == {}
-    assert read_state(host.state_file).tab_requests == {}
+    assert read_tab_requests(host.state_file).sessions == {}
     viewer = _FakeViewer()
     bridge = await _bridge(viewer, host, "session-a")
     await poll_until_async(lambda: viewer.of_type("state"))
@@ -410,13 +411,13 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     assert set(tabs) == {"session-a", "session-b"}
     for viewer in viewers.values():
         viewer.say(type="new_tab", request_id="r1")
-    await poll_until_async(lambda: len(read_state(host.state_file).tab_requests) == 2)
+    await poll_until_async(lambda: len(read_tab_requests(host.state_file).sessions) == 2)
 
     await host.close_runner_tabs("runner-a", {"session-a": "runner-a", "session-b": "runner-b"})
 
     assert set(read_state(host.state_file).tabs) == {"session-b"}
     # Its requests went with its tabs, so one asked again opens a tab again.
-    assert set(read_state(host.state_file).tab_requests) == {"session-b"}
+    assert set(read_tab_requests(host.state_file).sessions) == {"session-b"}
     assert read_state(host.state_file).closing_tabs == []
     async with httpx.AsyncClient(trust_env=False) as client:
         listed = (
