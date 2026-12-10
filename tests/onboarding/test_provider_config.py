@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -590,33 +591,84 @@ def test_gateway_databricks_auth_is_structured_and_exclusive() -> None:
             load_providers({"providers": {"cyber": {"kind": kind, "openai": family}}})
 
 
+_TYPE_ERROR = "auth.type must be 'databricks'"
+_WORKSPACE_ERROR = "auth.workspace_host must be an HTTPS workspace origin"
+_PROFILE_ERROR = "auth.profile must be a non-empty string"
+
+
 @pytest.mark.parametrize(
-    "auth",
+    "auth,diagnostic",
     [
-        {"type": "other", "workspace_host": "https://workspace.example.com", "profile": "p"},
-        {"type": "databricks", "workspace_host": "http://workspace.example.com", "profile": "p"},
-        {
-            "type": "databricks",
-            "workspace_host": "https://workspace.example.com:8443",
-            "profile": "p",
-        },
-        {
-            "type": "databricks",
-            "workspace_host": "https://workspace.example.com/path",
-            "profile": "p",
-        },
-        {"type": "databricks", "workspace_host": "https://@workspace.example.com", "profile": "p"},
-        {"type": "databricks", "workspace_host": "https://[workspace", "profile": "p"},
-        {"type": "databricks", "workspace_host": "https://workspace.example.com", "profile": ""},
-        {
-            "type": "databricks",
-            "workspace_host": "https://workspace.example.com",
-            "profile": "profile\nforged-log-line",
-        },
+        (
+            {"type": "other", "workspace_host": "https://workspace.example.com", "profile": "p"},
+            _TYPE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "http://workspace.example.com",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com:8443",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com:0",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com/path",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://@workspace.example.com",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {"type": "databricks", "workspace_host": "https://[workspace", "profile": "p"},
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com",
+                "profile": "",
+            },
+            _PROFILE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com",
+                "profile": "profile\nforged-log-line",
+            },
+            _PROFILE_ERROR,
+        ),
     ],
 )
-def test_gateway_databricks_auth_rejects_untrusted_shapes(auth: dict[str, str]) -> None:
-    with pytest.raises(OmnigentError):
+def test_gateway_databricks_auth_rejects_untrusted_shapes(
+    auth: dict[str, str], diagnostic: str
+) -> None:
+    with pytest.raises(OmnigentError, match=re.escape(diagnostic)):
         load_providers(
             {
                 "providers": {

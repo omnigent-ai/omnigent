@@ -39,6 +39,8 @@ import time
 from collections.abc import Buffer, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from urllib.parse import urlsplit
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -129,7 +131,8 @@ def _https_origin_key(value: str) -> tuple[str, str, int]:
     """Return a canonical HTTPS origin key, rejecting non-origin URLs."""
     parsed = urlsplit(value)
     try:
-        port = parsed.port or 443
+        # An explicit ``:0`` must not collapse into the default HTTPS port.
+        port = 443 if parsed.port is None else parsed.port
     except ValueError as error:
         raise ValueError("Databricks workspace host has an invalid port") from error
     if (
@@ -143,6 +146,45 @@ def _https_origin_key(value: str) -> tuple[str, str, int]:
     ):
         raise ValueError("Databricks workspace host must be an HTTPS origin")
     return ("https", parsed.hostname.lower(), 443)
+
+
+# Methods whose credentials live only in the profile file or the Databricks CLI
+# cache, both of which the managed sandbox keeps unreachable.
+_MANAGED_DATABRICKS_AUTH_TYPES = frozenset({"pat", "oauth-m2m", "databricks-cli"})
+
+
+def _profile_pinned_authenticate(profile: str) -> Callable[[object], str]:
+    """Mint SDK tokens, keeping Databricks CLI acquisition pinned to *profile*."""
+    cli_source: Any = None
+
+    def authenticate(config: object) -> str:
+        nonlocal cli_source
+        if getattr(config, "auth_type", None) != "databricks-cli":
+            return _databricks_authenticate(config)
+        if cli_source is None:
+            from databricks.sdk.credentials_provider import DatabricksCliTokenSource
+
+            # With no host, a CLI that cannot honor ``--profile`` fails instead
+            # of falling back to host-only selection, which can pick another
+            # profile for the same workspace.
+            # Only the fields the CLI token source reads; a missing one fails closed.
+            pinned_config: Any = SimpleNamespace(
+                databricks_cli_path=getattr(config, "databricks_cli_path", None),
+                profile=profile,
+                host=None,
+                scopes=getattr(config, "scopes", None),
+                get_scopes=getattr(config, "get_scopes", lambda: None),
+                disable_async_token_refresh=True,
+            )
+            cli_source = DatabricksCliTokenSource(pinned_config)
+        token = cli_source.token()
+        if str(token.token_type).lower() != "bearer" or not token.access_token:
+            raise OmnigentError(
+                "Databricks CLI returned a non-Bearer token.", code=ErrorCode.INVALID_INPUT
+            )
+        return str(token.access_token)
+
+    return authenticate
 
 
 def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Callable[[], str]:
@@ -198,7 +240,11 @@ def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Cal
     if (message := ambient_override_message()) is not None:
         raise OmnigentError(message, code=ErrorCode.INVALID_INPUT)
     try:
-        provider = DatabricksProfileTokenProvider(profile, verify_refresh=verify_workspace)
+        provider = DatabricksProfileTokenProvider(
+            profile,
+            authenticate=_profile_pinned_authenticate(profile),
+            verify_refresh=verify_workspace,
+        )
     except OmnigentError:
         raise OmnigentError(
             f"Cannot load Databricks profile {profile!r}. Check that the Databricks SDK is "
@@ -213,6 +259,14 @@ def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Cal
         raise OmnigentError(
             f"Databricks profile {profile!r} resolves to {provider.workspace_url!r}, "
             f"not configured workspace {configured_workspace!r}.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if provider.auth_type not in _MANAGED_DATABRICKS_AUTH_TYPES:
+        raise OmnigentError(
+            f"Databricks profile {profile!r} uses {provider.auth_type or 'unknown'!r} "
+            "authentication; managed gateway auth supports only "
+            + ", ".join(sorted(_MANAGED_DATABRICKS_AUTH_TYPES))
+            + " profiles.",
             code=ErrorCode.INVALID_INPUT,
         )
 
@@ -700,6 +754,7 @@ class DatabricksProfileTokenProvider:
         # Unified hosts front many workspaces under one hostname; the profile's
         # recorded workspace id is the selector their APIs route by.
         self.workspace_id = str(getattr(self._config, "workspace_id", "") or "").strip() or None
+        self.auth_type = str(getattr(self._config, "auth_type", "") or "") or None
 
     def resolve(self) -> str:
         """

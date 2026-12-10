@@ -502,11 +502,16 @@ def test_worker_resolution_protects_databricks_profile_credentials(
     assert policy.credential_source_paths == [
         (home / ".databrickscfg").resolve(),
         (home / ".databricks").resolve(),
+        (home / ".config" / "databricks-sdk-py").resolve(),
     ]
-    sandbox.credential_source_paths = None
-    sandbox.read_roots = [home / ".databricks" / "token-cache.json"]
-    with pytest.raises(ValueError, match="protected credential paths"):
-        resolve_sandbox(spec, sandbox.write_roots[0])
+    for grant in (
+        home / ".databricks" / "token-cache.json",
+        home / ".config" / "databricks-sdk-py" / "oauth",
+    ):
+        sandbox.credential_source_paths = None
+        sandbox.read_roots = [grant]
+        with pytest.raises(ValueError, match="protected credential paths"):
+            resolve_sandbox(spec, sandbox.write_roots[0])
 
 
 @pytest.mark.parametrize("phase", ["headers", "body"])

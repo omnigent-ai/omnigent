@@ -521,7 +521,15 @@ def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> N
 
 @pytest.mark.parametrize(
     "grant",
-    ["read_paths", "nested_read_paths", "write_paths", "write_files", "home_read", "cwd"],
+    [
+        "read_paths",
+        "nested_read_paths",
+        "sdk_oauth_cache",
+        "write_paths",
+        "write_files",
+        "home_read",
+        "cwd",
+    ],
 )
 def test_codex_gateway_databricks_binding_rejects_grants_reaching_profile_credentials(
     config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, grant: str
@@ -547,6 +555,8 @@ def test_codex_gateway_databricks_binding_rejects_grants_reaching_profile_creden
         sandbox.read_paths = ["~/.databricks"]
     elif grant == "nested_read_paths":
         sandbox.read_paths = [str(home / ".databricks" / "token-cache.json")]
+    elif grant == "sdk_oauth_cache":
+        sandbox.read_paths = ["~/.config/databricks-sdk-py/oauth"]
     elif grant == "write_paths":
         sandbox.write_paths = [str(home / ".databricks")]
     elif grant == "write_files":

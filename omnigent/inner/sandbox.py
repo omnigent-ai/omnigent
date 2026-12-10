@@ -1135,9 +1135,14 @@ def protect_credential_source(
 
 
 def databricks_profile_credential_paths() -> tuple[Path, ...]:
-    """Return the profile file and CLI token cache read by parent-side profile auth."""
+    """Return the profile file and token caches read by parent-side profile auth."""
     home = Path.home()
-    return (home / ".databrickscfg", home / ".databricks")
+    return (
+        home / ".databrickscfg",
+        home / ".databricks",
+        # The SDK's browser-login cache, protected even though managed auth rejects it.
+        home / ".config" / "databricks-sdk-py",
+    )
 
 
 def protect_credential_paths(paths: Iterable[Path], policy: SandboxPolicy, *, cwd: Path) -> None:
