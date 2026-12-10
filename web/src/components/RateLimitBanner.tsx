@@ -63,12 +63,23 @@ export function RateLimitBanner() {
     let disposed = false;
     let waitEndTimer: ReturnType<typeof setTimeout> | undefined;
     let running: Promise<boolean> | null = null;
+    let askedDuringPass = false;
     let clearedByPass = false;
-    // One recovery pass at a time; a lift or a wait's end during a pass joins it.
-    const pass = (): Promise<boolean> =>
-      (running ??= refreshWhatFailed(queryClient).finally(() => {
+    // One recovery pass at a time. A lift or a wait's end during a pass joins it,
+    // and a read that gave up after the pass looked gets one more look at the next wait's end.
+    const pass = (): Promise<boolean> => {
+      if (running !== null) {
+        askedDuringPass = true;
+        return running;
+      }
+      running = refreshWhatFailed(queryClient).finally(() => {
         running = null;
-      }));
+        if (!askedDuringPass || disposed) return;
+        askedDuringPass = false;
+        atWaitEnd();
+      });
+      return running;
+    };
     // Every 429 (a pass's own included) waits for the page's wait to run out, then
     // re-reads what gave up: no success may come to lift the page, or it was never
     // marked limited. A pass with nothing failed sends nothing.

@@ -342,6 +342,73 @@ it("clears the notice at the wait's end when nothing failed is left to re-read",
   expect(screen.queryByRole("status")).toBeNull();
 });
 
+it("looks again after a pass for a read that gave up while it ran", async () => {
+  const client = new QueryClient();
+  let slowReads = 0;
+  let releaseSlow: (() => void) | undefined;
+  function SlowRead() {
+    useQuery({
+      queryKey: ["slow"],
+      queryFn: () => {
+        slowReads += 1;
+        if (slowReads === 1) {
+          noteRateLimited(5_000);
+          return Promise.reject(new Error("429 Too Many Requests"));
+        }
+        return new Promise<number>((resolve) => {
+          releaseSlow = () => resolve(1);
+        });
+      },
+      retry: false,
+    });
+    return null;
+  }
+  let lateReads = 0;
+  let refuseLate: (() => void) | undefined;
+  function LateRead() {
+    useQuery({
+      queryKey: ["late"],
+      queryFn: () => {
+        lateReads += 1;
+        if (lateReads > 1) return Promise.resolve(2);
+        return new Promise<number>((_resolve, reject) => {
+          refuseLate = () => {
+            noteRateLimited(5_000);
+            reject(new Error("429 Too Many Requests"));
+          };
+        });
+      },
+      retry: false,
+    });
+    return null;
+  }
+  render(
+    <QueryClientProvider client={client}>
+      <RateLimitBanner />
+      <SlowRead />
+      <LateRead />
+    </QueryClientProvider>,
+  );
+  // The first read failed; at the wait's end a pass re-reads it, and that read hangs.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(7_000);
+  });
+  expect(slowReads).toBe(2);
+  // The other read gives up with a 429 during that pass, and its wait ends mid-pass.
+  await act(async () => {
+    refuseLate?.();
+    await vi.advanceTimersByTimeAsync(7_000);
+  });
+  expect(lateReads).toBe(1);
+  // Once the running pass settles, the next wait's end re-reads it, with no click.
+  await act(async () => {
+    releaseSlow?.();
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(lateReads).toBe(2);
+  expect(client.getQueryState(["late"])?.status).toBe("success");
+});
+
 function AlwaysFailingRead({ name, error }: { name: string; error: Error }) {
   useQuery({
     queryKey: [name],
