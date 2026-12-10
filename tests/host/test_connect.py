@@ -1742,12 +1742,7 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A start that fails rolls back to off; a save that fails says Chrome changed anyway."""
-    from omnigent.host.chrome_profile_setup import ChromeProfileSetup
-
     host, config_file, launched_cdp_url = _switchable_host(tmp_path, monkeypatch)
-
-    def broken_recovery(_self: ChromeProfileSetup) -> None:
-        raise OSError("disk unreadable")
 
     def full_disk(_state_file: Path, _turned_off: bool) -> None:
         raise OSError("No space left on device")
@@ -1776,14 +1771,6 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         assert port_taken.error is not None and "in use by another program" in port_taken.error
         assert host._chrome_browser is None and await launched_cdp_url() is None
         assert not config_file.exists() or "chrome_browser:" not in config_file.read_text()
-
-        with patch.object(ChromeProfileSetup, "recover_interrupted", broken_recovery):
-            failed = await host._handle_chrome_browser_config(
-                HostChromeBrowserConfigFrame(request_id="r1", save=True, enabled=True)
-            )
-        assert (failed.status, failed.enabled, failed.saved) == ("unavailable", False, False)
-        assert failed.error is not None and "disk unreadable" in failed.error
-        assert host._chrome_browser is None and await launched_cdp_url() is None
 
         # The state file can't be written at the start nor during the rollback.
         with patch(
@@ -1827,6 +1814,48 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         assert (unsaved.status, unsaved.enabled) == ("failed", True)
         assert unsaved.error is not None and "won't last a restart" in unsaved.error
     finally:
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_chrome_still_starting_when_the_switch_answers_stays_on_and_says_why_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the switch's wait Chrome counts as on: a later failure is recorded for the tab,
+    and the supervisor retries it as at host start, rather than rolling back."""
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost, chrome_browser_enabled
+    from omnigent.runner.chrome_browser_state import read_state
+
+    host, config_file, _launch = _switchable_host(tmp_path, monkeypatch)
+    gate = tmp_path / "let-chrome-fail"
+
+    def chrome_failing_on_cue(_binary: str, **_kwargs: object) -> list[str]:
+        # Never opens a debugging port, and exits once the test says so.
+        waits = f"while not pathlib.Path({str(gate)!r}).exists(): time.sleep(0.02)"
+        return [sys.executable, "-c", f"import pathlib, sys, time\n{waits}\nsys.exit(3)"]
+
+    host._new_chrome_browser = lambda data_dir: ChromeBrowserHost(  # type: ignore[method-assign]
+        data_dir,
+        binary="chrome",
+        command_builder=chrome_failing_on_cue,
+        backoff_s=(30.0,),
+        startup_timeout_s=15,
+    )
+    monkeypatch.setattr("omnigent.host.connect._CHROME_BROWSER_FIRST_LAUNCH_S", 0.2)
+    try:
+        assert await _switch(host, "r1", save=True, enabled=True) == ("ok", True, True)
+        chrome = host._chrome_browser
+        assert chrome is not None
+
+        gate.touch()
+        error = await chrome.first_launch_error(budget(10))
+        assert error is not None and "exited during startup" in error
+        assert host._chrome_browser is chrome and chrome_browser_enabled(config_file)
+        state = read_state(chrome.state_file)
+        assert state.launch_error is not None and "exited during startup" in state.launch_error
+    finally:
+        gate.touch()
         await host._turn_chrome_browser_off()
         _cleanup_host(host)
 

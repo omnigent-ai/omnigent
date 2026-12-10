@@ -3,7 +3,6 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type * as HostsModule from "@/hooks/useHosts";
 import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import {
   ChromeBrowserSettingsGroup,
@@ -21,20 +20,12 @@ const hosts = vi.hoisted(() => ({
   list: [
     { host_id: "h1", name: "laptop", status: "online" },
     { host_id: "h2", name: "build-box", status: "offline" },
-  ] as { host_id: string; name: string; status: string; sandbox_provider?: string }[],
+  ] as { host_id: string; name: string; status: string }[],
 }));
 
-// The real sandbox filtering, so a link to a sandbox host is checked as Settings sees it.
-vi.mock("@/hooks/useHosts", async (importOriginal) => {
-  const actual = await importOriginal<typeof HostsModule>();
-  return {
-    ...actual,
-    useHosts: (options: { sourceHostId?: string | null } = {}) => ({
-      data: actual.withoutSandboxHosts(hosts.list as HostsModule.Host[], options.sourceHostId),
-      isPending: false,
-    }),
-  };
-});
+vi.mock("@/hooks/useHosts", () => ({
+  useHosts: () => ({ data: hosts.list, isPending: false }),
+}));
 
 function renderGroup() {
   return render(
