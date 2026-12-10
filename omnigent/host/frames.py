@@ -1961,7 +1961,8 @@ class HostChromeBrowserConfigResultFrame:
     """Host → server: host-owned Chrome's state after the read or change.
 
     :param status: ``"ok"``, ``"busy"`` (setup or a copy holds Chrome), ``"unavailable"``
-        (Chrome isn't installed, or another host owns the profile) or ``"failed"``.
+        (Chrome isn't installed, or another host owns the profile) or ``"failed"`` (the host
+        couldn't record that Chrome is off, so left it on, or couldn't save config.yaml).
     :param enabled: Whether the host runs its own Chrome now.
     :param saved: Whether ``host.chrome_browser: host`` is in its config.yaml.
     :param requested_by_flag: The host was started with ``--chrome-browser``.

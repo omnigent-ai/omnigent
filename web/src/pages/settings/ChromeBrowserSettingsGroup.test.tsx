@@ -1,10 +1,9 @@
 // Guards the Chrome browser group in Settings: a host's own Chrome switch, and its own profile
 // setup, read, edited and saved.
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type * as IdentityModule from "@/lib/identity";
 import {
   ChromeBrowserSettingsGroup,
   formFromSetting,
@@ -23,21 +22,19 @@ const hostChromeRoute = vi.hoisted(() => ({
   put: vi.fn<(url: string, body: unknown) => Promise<[number, unknown]>>(),
 }));
 
-vi.mock("@/lib/identity", async (importOriginal) => ({
-  ...(await importOriginal<typeof IdentityModule>()),
-  authenticatedFetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    if (!url.endsWith("/chrome_browser/host_chrome")) throw new Error(`unexpected fetch ${url}`);
-    const [status, body] =
-      init?.method === "PUT"
-        ? await hostChromeRoute.put(url, JSON.parse(String(init.body)))
-        : await hostChromeRoute.get(url);
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: { "Content-Type": "application/json" },
-    });
-  },
-}));
+/** The network under the app's own fetch helpers, answering only the host_chrome route. */
+async function fakeNetwork(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const url = String(input);
+  if (!url.endsWith("/chrome_browser/host_chrome")) throw new Error(`unexpected fetch ${url}`);
+  const [status, body] =
+    init?.method === "PUT"
+      ? await hostChromeRoute.put(url, JSON.parse(String(init.body)))
+      : await hostChromeRoute.get(url);
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
 
 const HOST_CHROME_URL = "/v1/hosts/h1/chrome_browser/host_chrome";
 
@@ -88,6 +85,7 @@ beforeEach(() => {
   vi.mocked(saveHostProfileSetup).mockReset();
   hostChromeRoute.get.mockReset().mockResolvedValue(hostChrome());
   hostChromeRoute.put.mockReset();
+  vi.stubGlobal("fetch", vi.fn(fakeNetwork));
   hosts.list = [
     { host_id: "h1", name: "laptop", status: "online" },
     { host_id: "h2", name: "build-box", status: "offline" },
@@ -574,6 +572,52 @@ describe("the host's own Chrome", () => {
     ).toBeEnabled();
     expect(within(hostChromeRow()).queryByRole("alert")).not.toBeInTheDocument();
     expect(hostChromeRoute.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a change's answer over a read the host sent before it", async () => {
+    hostChromeRoute.get.mockResolvedValueOnce(hostChrome({ enabled: true, saved: true }));
+    hosts.list = [{ host_id: "h1", name: "laptop", status: "online" }];
+    const user = userEvent.setup();
+    const { rerender } = renderGroup();
+    const toggle = await screen.findByRole("switch", { name: "Run a Chrome browser on this host" });
+    expect(toggle).toBeChecked();
+
+    // The host drops and comes back; its new read is slow and still says "on".
+    let answerRead: (answer: [number, unknown]) => void = () => {};
+    hostChromeRoute.get.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answerRead = resolve;
+        }),
+    );
+    hosts.list = [{ host_id: "h1", name: "laptop", status: "offline" }];
+    rerender(
+      <MemoryRouter>
+        <ChromeBrowserSettingsGroup />
+      </MemoryRouter>,
+    );
+    hosts.list = [{ host_id: "h1", name: "laptop", status: "online" }];
+    rerender(
+      <MemoryRouter>
+        <ChromeBrowserSettingsGroup />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(hostChromeRoute.get).toHaveBeenCalledTimes(2));
+
+    hostChromeRoute.put.mockResolvedValue(hostChrome({ enabled: false, saved: false }));
+    await user.click(toggle);
+    expect(toggle).not.toBeChecked();
+    // Let the late read's response go all the way through the client before checking.
+    await act(async () => {
+      answerRead(hostChrome({ enabled: true, saved: true }));
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    expect(toggle).not.toBeChecked();
+    expect(within(hostChromeRow()).getByRole("status")).toHaveTextContent(
+      "The host stopped its Chrome",
+    );
   });
 
   it("picks the host a Chrome browser tab's link names", async () => {

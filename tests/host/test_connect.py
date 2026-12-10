@@ -1778,7 +1778,27 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         assert host._chrome_browser is None and await launched_cdp_url() is None
         # Nothing stays half attached, so the next request starts Chrome afresh.
         assert await _switch(host, "r1c", save=True, enabled=True) == ("ok", True, True)
-        assert await _switch(host, "r1d", save=True, enabled=False) == ("ok", False, False)
+        chrome = host._chrome_browser
+        assert chrome is not None and await chrome.wait_until_launched(timeout=budget(15))
+
+        # Only the off marker can't be written: running sessions wouldn't learn Chrome is
+        # off, so Chrome stays on, attached as before, and the owner is told.
+        def off_marker_fails(state_file: Path, turned_off: bool) -> None:
+            if turned_off:
+                raise OSError("No space left on device")
+
+        with patch(
+            "omnigent.runner.chrome_browser_state.record_host_chrome_turned_off", off_marker_fails
+        ):
+            kept_on = await host._handle_chrome_browser_config(
+                HostChromeBrowserConfigFrame(request_id="r1d", save=True, enabled=False)
+            )
+        assert (kept_on.status, kept_on.enabled, kept_on.saved) == ("failed", True, True)
+        assert kept_on.error is not None and "left Chrome on" in kept_on.error
+        assert host._chrome_browser is chrome and chrome.pid is not None
+        assert host._chrome_profile_setup is not None and host._chrome_sign_in_copier is not None
+        assert await launched_cdp_url() == chrome.cdp_url
+        assert await _switch(host, "r1e", save=True, enabled=False) == ("ok", False, False)
 
         config_file.parent.mkdir(parents=True, exist_ok=True)
         config_file.write_text("host: [unclosed\n", encoding="utf-8")
@@ -1788,6 +1808,49 @@ async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
         assert (unsaved.status, unsaved.enabled) == ("failed", True)
         assert unsaved.error is not None and "won't last a restart" in unsaved.error
     finally:
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_cancelled_turn_off_leaves_chrome_for_the_hosts_shutdown_to_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown cancels frame handlers first; Chrome must still be there for it to stop."""
+    import threading
+
+    from omnigent.runner import chrome_browser_state
+
+    host, _config_file, _launch = _switchable_host(tmp_path, monkeypatch)
+    real_record = chrome_browser_state.record_host_chrome_turned_off
+    writing, release = threading.Event(), threading.Event()
+
+    def slow_record(state_file: Path, turned_off: bool) -> None:
+        if turned_off:
+            writing.set()
+            release.wait(timeout=10)
+        real_record(state_file, turned_off)
+
+    try:
+        assert await _switch(host, "r1", save=True, enabled=True) == ("ok", True, True)
+        chrome = host._chrome_browser
+        assert chrome is not None and await chrome.wait_until_launched(timeout=budget(15))
+        with patch(
+            "omnigent.runner.chrome_browser_state.record_host_chrome_turned_off", slow_record
+        ):
+            turning_off = asyncio.create_task(_switch(host, "r2", save=True, enabled=False))
+            await asyncio.to_thread(writing.wait, 10)
+            turning_off.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turning_off
+            release.set()
+
+        # Still attached, so the shutdown's own cleanup stops it.
+        assert host._chrome_browser is chrome and chrome.pid is not None
+        await host._chrome_browser.stop()
+        assert chrome.pid is None
+    finally:
+        release.set()
         await host._turn_chrome_browser_off()
         _cleanup_host(host)
 

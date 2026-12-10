@@ -6,7 +6,6 @@ import type * as HostModule from "@/lib/host";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
-import type * as IdentityModule from "@/lib/identity";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import {
   cancelChromeBrowserSetup,
@@ -33,22 +32,16 @@ const hostChromeRoute = vi.hoisted(() => ({
   get: vi.fn<(url: string) => Promise<[number, unknown]>>(),
 }));
 
-vi.mock("@/lib/identity", async (importOriginal) => {
-  const actual = await importOriginal<typeof IdentityModule>();
-  return {
-    ...actual,
-    authenticatedFetch: async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (!url.endsWith("/chrome_browser/host_chrome"))
-        return actual.authenticatedFetch(input, init);
-      const [status, body] = await hostChromeRoute.get(url);
-      return new Response(JSON.stringify(body), {
-        status,
-        headers: { "Content-Type": "application/json" },
-      });
-    },
-  };
-});
+/** The network under the app's fetch helpers; only the hint's host_chrome read is expected. */
+async function fakeNetwork(input: RequestInfo | URL): Promise<Response> {
+  const url = String(input);
+  if (!url.endsWith("/chrome_browser/host_chrome")) throw new Error(`unexpected fetch ${url}`);
+  const [status, body] = await hostChromeRoute.get(url);
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
 
 const NO_MENU_OPTIONS = { signIn: false, copySignIns: false };
 const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
@@ -196,6 +189,7 @@ beforeEach(() => {
   hostChromeRoute.get
     .mockReset()
     .mockResolvedValue([409, { status: "not_supported", error: "Update the host." }]);
+  vi.stubGlobal("fetch", vi.fn(fakeNetwork));
   vi.mocked(startChromeBrowserSetup).mockResolvedValue({ status: "started" });
   vi.mocked(getChromeBrowserSetup).mockResolvedValue({ status: "idle" });
   vi.mocked(cancelChromeBrowserSetup).mockResolvedValue({ status: "ok" });

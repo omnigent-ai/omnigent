@@ -4,7 +4,7 @@
  * starts, which pages need a signed-in profile, and which sites "Copy from my Chrome" starts with.
  */
 
-import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { SettingsGroup } from "@/components/SettingsGroup";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -352,14 +352,17 @@ function HostChromeSetting({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Bumped by each change, so a read sent before it can't overwrite what the change reported.
+  const changes = useRef(0);
 
   // Read again each time the host comes back online, so a read that failed while it was away
   // doesn't leave the switch missing.
   useEffect(() => {
     if (offline) return;
     let current = true;
+    const changesBefore = changes.current;
     void getHostChrome(hostId).then((result) => {
-      if (!current) return;
+      if (!current || changes.current !== changesBefore) return;
       if (result.answered) {
         setState(result);
         setLoadError(null);
@@ -371,6 +374,7 @@ function HostChromeSetting({
   }, [hostId, offline]);
 
   const toggle = async (enabled: boolean) => {
+    changes.current += 1;
     setBusy(true);
     setError(null);
     setNotice(null);

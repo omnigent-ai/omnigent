@@ -35,8 +35,8 @@ export async function callHostChromeBrowserRoute(
   const fields = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
   // The host's owner, not the session's: errorText's own 403 text names sessions.
   if (response.status === 403) return { status: "forbidden", fields, error: notOwner };
-  // The routes answer every 404 with a status; a bare one means a server without them.
-  if (response.status === 404 && typeof fields.status !== "string") {
+  // FastAPI's own answer to a path it has no route for, as opposed to "host not found".
+  if (response.status === 404 && fields.detail === "Not Found") {
     return { status: "server_not_supported", fields, error: errorText(fields, 404) };
   }
   const status = typeof fields.status === "string" ? fields.status : "error";

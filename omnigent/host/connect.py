@@ -4110,36 +4110,45 @@ class HostProcess:
         _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser.cdp_url}")
         return None
 
-    async def _turn_chrome_browser_off(self) -> None:
-        """Stop the host-owned Chrome; every runner then shows no Chrome browser."""
+    async def _turn_chrome_browser_off(self, *, must_record: bool = False) -> str | None:
+        """Stop the host-owned Chrome; every runner then shows no Chrome browser.
+
+        :param must_record: Leave Chrome running, and say why, when the off marker
+            runners check can't be written; otherwise stop it anyway.
+        :returns: Why Chrome was left running, or ``None`` once it's stopped.
+        """
         from omnigent.host import crash_reporting
         from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
 
-        chrome_browser, setup = self._chrome_browser, self._chrome_profile_setup
+        chrome_browser = self._chrome_browser
+        setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
         if chrome_browser is None:
-            return
-        # Before the first await, so no setup, reset or copy starts meanwhile: a reset's
-        # profile wipe would erase the marker below.
+            return None
+        # Before the first await, so no setup, reset or copy starts while Chrome stops.
         self._chrome_profile_setup = None
         self._chrome_sign_in_copier = None
+        # First: runners launched while Chrome ran keep its address, and only this marker
+        # tells them it's gone.
         try:
-            if setup is not None:
-                with contextlib.suppress(Exception):
-                    await setup.close()
-            # Runners launched while it ran keep its address; this tells them it's gone.
-            try:
-                await asyncio.to_thread(
-                    record_host_chrome_turned_off, chrome_browser.state_file, True
+            await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, True)
+        except OSError as exc:
+            _logger.warning("Could not record that the host's Chrome is off", exc_info=True)
+            if must_record:
+                self._chrome_profile_setup, self._chrome_sign_in_copier = setup, copier
+                return (
+                    "The host couldn't record that its Chrome is off for running sessions, "
+                    f"so it left Chrome on: {exc}"
                 )
-            except OSError:
-                _logger.warning("Could not record that the host's Chrome is off", exc_info=True)
-            await chrome_browser.stop()
-        finally:
-            # After the stop, so a stop signal meanwhile still stops Chrome, and the orphan
-            # reaper, which skips Chrome's pid only while it is attached, leaves its exit alone.
-            crash_reporting.set_signal_exit_callback(None)
-            self._chrome_browser = None
+        if setup is not None:
+            with contextlib.suppress(Exception):
+                await setup.close()
+        await chrome_browser.stop()
+        # Only once Chrome has stopped: a cancelled or failed stop leaves it attached, so the
+        # host's shutdown, its stop signal and the orphan reaper still see it.
+        crash_reporting.set_signal_exit_callback(None)
+        self._chrome_browser = None
         _print_host_status("Chrome browser: host-owned Chrome turned off")
+        return None
 
     async def _handle_chrome_browser_config(
         self, frame: HostChromeBrowserConfigFrame
@@ -4181,7 +4190,9 @@ class HostProcess:
                         "Browser setup, a reset or a sign-in copy is running. Try again when "
                         "it finishes.",
                     )
-                await self._turn_chrome_browser_off()
+                error = await self._turn_chrome_browser_off(must_record=True)
+                if error is not None:
+                    return await asyncio.to_thread(result, "failed", error)
             # Shares the profile setup's lock: both rewrite the host: section of config.yaml.
             async with self._chrome_profile_setup_save_lock:
                 try:

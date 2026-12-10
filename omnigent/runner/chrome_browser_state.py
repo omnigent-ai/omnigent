@@ -32,6 +32,9 @@ CHROME_BROWSER_STATE_FILE_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_STATE_FILE"
 
 CHROME_BROWSER_DIR_NAME: Final[str] = "chrome-browser"
 STATE_FILE_NAME: Final[str] = "state.json"
+# Beside the state file; present while the host's owner has turned host-owned Chrome off.
+# A file of its own, as runners rewrite the state file and an older one drops unknown fields.
+TURNED_OFF_FILE_NAME: Final[str] = "turned-off"
 
 # Values of ChromeBrowserSetup.state. Kept as plain strings so an older reader
 # accepts a state a newer host adds.
@@ -80,9 +83,6 @@ class ChromeBrowserState(BaseModel):
     closing_tabs: list[str] = Field(default_factory=list)
     # Session id -> the runner that last showed its tabs, which may serve several sessions.
     session_runners: dict[str, str] = Field(default_factory=dict)
-    # The host's owner turned host-owned Chrome off; runners given its address before
-    # then treat the host as having no Chrome browser until the host starts Chrome again.
-    turned_off: bool = False
 
     def tab_owner(self, target_id: str) -> str | None:
         """Return the session that owns *target_id*, :data:`CLOSING_TAB_OWNER`, or None."""
@@ -162,13 +162,17 @@ def host_chrome_turned_off(state_file: Path | None) -> bool:
     A runner checks this before each use of the host-owned Chrome, since the
     address it was started with stays in its environment after Chrome stops.
     """
-    return state_file is not None and read_state(state_file).turned_off
+    return state_file is not None and (state_file.parent / TURNED_OFF_FILE_NAME).exists()
 
 
 def record_host_chrome_turned_off(state_file: Path, turned_off: bool) -> None:
-    """Record that the host turned its Chrome off, or is starting it again."""
+    """Record that the host turned its Chrome off, or is starting it again.
 
-    def mark(state: ChromeBrowserState) -> None:
-        state.turned_off = turned_off
-
-    update_state(state_file, mark)
+    :raises OSError: The marker couldn't be written or removed.
+    """
+    marker = state_file.parent / TURNED_OFF_FILE_NAME
+    if turned_off:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
