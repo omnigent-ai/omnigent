@@ -96,10 +96,8 @@ _PROBE_ENV = "SERVER_GC_PROBE_DIR"
 _DELTA = "response.output_text.delta"
 _WORDS = ("alpha", "beta", "gamma", "runner", "host", "session", "stream", "cache")
 
-# Test-owned instrumentation, installed in the server process before the CLI starts and
-# identical on every branch. Per collection it reads two clocks; it never walks the heap.
-# A thread answers ``req-<label>.json`` files with ``snap-<label>.json``; only an explicit
-# ``freeze_count`` request reads gc.get_freeze_count(), which walks the frozen set.
+# Test-owned gc.callbacks timer, run in the server before the CLI; identical on every branch.
+# Two clock reads per collection, no heap walk (protocol: GcProbe).
 _GC_PROBE_BOOTSTRAP = r"""
 import gc as _gc
 import json as _json
@@ -198,7 +196,12 @@ main()
 
 
 class GcProbe:
-    """Reads the server's GC counters through the bootstrap's request files."""
+    """Reads the server's GC counters through the bootstrap's request files.
+
+    A thread in the server answers each ``req-<label>.json`` with ``snap-<label>.json``.
+    Only a ``freeze_count`` request reads ``gc.get_freeze_count()``, which walks the frozen
+    set, so the test asks for it once, after the window.
+    """
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory
@@ -358,11 +361,12 @@ async def _drive(
         turns: list[Turn] = []
 
         async def loop(subs: list[Subscriber]) -> None:
-            while time.monotonic() < stop:
+            # At least one turn each, so a zero-length warmup still launches every runner.
+            while True:
                 turns.append(
                     await _run_turn(clients[0], subs[0], f"stream {uuid.uuid4().hex[:8]}")
                 )
-                if turns[-1].done is None:
+                if turns[-1].done is None or time.monotonic() >= stop:
                     return
 
         await asyncio.gather(*(loop(subs) for subs in subscribers))
