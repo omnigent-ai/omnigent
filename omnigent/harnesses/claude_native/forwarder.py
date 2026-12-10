@@ -2617,7 +2617,11 @@ async def _forward_one_subagent(
                     session_id=entry.child_conversation_id,
                     max_transient_attempts=_SUBAGENT_BATCH_MAX_TRANSIENT_ATTEMPTS,
                 )
-                if not decision.exhausted:
+                # A rate-limited batch is retried whole: splitting it sends one post per item.
+                rate_limited = (
+                    isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+                )
+                if not decision.exhausted or rate_limited:
                     _logger.warning(
                         "Failed to forward claude-native sub-agent item batch; "
                         "child=%s items=%s attempt=%s permanent=%s "
