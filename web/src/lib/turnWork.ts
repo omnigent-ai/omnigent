@@ -68,6 +68,8 @@ export interface TurnSource {
   kind: TurnSourceKind;
   /** Path, table name, URL or search text. */
   value: string;
+  /** The MCP server whose table this is; a table's name alone is unique only on its server. */
+  server?: string;
   /** Calls that used this source, in turn order. */
   items: ToolRenderItem[];
 }
@@ -77,10 +79,7 @@ export interface TurnWork {
   sources: TurnSource[];
 }
 
-interface SourceRef {
-  kind: TurnSourceKind;
-  value: string;
-}
+type SourceRef = Pick<TurnSource, "kind" | "value" | "server">;
 
 /** A query a call ran, read from its name and arguments alone. */
 interface QueryCall {
@@ -116,10 +115,10 @@ export function collectTurnWork(items: readonly RenderItem[]): TurnWork {
   const queries: TurnQuery[] = [];
   const sources = new Map<string, TurnSource>();
   const addSources = (refs: SourceRef[], item: ToolRenderItem) => {
-    for (const { kind, value } of refs) {
-      const key = `${kind}:${value}`;
+    for (const ref of refs) {
+      const key = JSON.stringify([ref.kind, ref.server ?? null, ref.value]);
       const existing = sources.get(key);
-      if (existing === undefined) sources.set(key, { key, kind, value, items: [item] });
+      if (existing === undefined) sources.set(key, { key, ...ref, items: [item] });
       else if (!existing.items.includes(item)) existing.items.push(item);
     }
   };
@@ -239,7 +238,10 @@ function completedWithoutFailure(item: ToolCallItem): boolean {
   // A native read's output is the file's text; `sys_os_read` returns a JSON result record.
   const fileText =
     toolCallCategory({ name, args }) === "read" && stripOmnigentPrefix(name) !== "sys_os_read";
-  return readResult(item.output, { fileText }).failure === null;
+  const result = readResult(item.output, { fileText });
+  if (result.failure !== null) return false;
+  // A statement API's failed, cancelled or pending state, for SQL too plain to list.
+  return statementArguments(args).length === 0 || statementState(result.parsed) === null;
 }
 
 interface RecordedResult {
@@ -347,6 +349,8 @@ const SQL_KEY_SUFFIXES = new Set(["query", "text", "statement", "string", "comma
 // Keys that hold SQL only when the tool runs queries and the text reads as SQL.
 const QUERY_KEY_WORDS = new Set(["query", "statement"]);
 const QUERY_TOOL_WORDS = new Set(["query", "statement"]);
+// Keys whose SQL-reading value is a statement the call ran (`query_text`, `stmt`).
+const STATEMENT_KEY_WORDS = new Set(["query", "statement", "stmt"]);
 // Tools that take SQL or code without running it, in verb and noun form (`sql_formatter`).
 const NON_EXECUTING_TOOL_WORDS = new Set([
   "lint",
@@ -368,7 +372,7 @@ const NON_EXECUTING_TOOL_WORDS = new Set([
 ]);
 // Statement openings, strict enough that "Show me the top customers" is not SQL.
 const SQL_START_RE =
-  /^(?:with\s+\w+(?:\s*\([^)]*\))?\s+as\s*\(|select\s[\s\S]*\bfrom\s|select\s+[\d'"*(@-]|show\s+(?:tables|views|databases|schemas|catalogs|columns|functions|grants|partitions|create|tblproperties)\b|(?:describe|desc)\s+(?:table|extended|formatted|detail|history|schema|database|catalog|function|[\w`"]+\.[\w`"]+)|explain\s+(?:select|with|insert|update|delete|analyze|extended|formatted|cost)\b|insert\s+(?:into|overwrite)\s|update\s+\S+\s+set\s|delete\s+from\s|merge\s+into\s|create\s+(?:or\s+replace\s+)?(?:temp\s+|temporary\s+)?(?:table|view|schema|database|index|function)\b|alter\s+(?:table|view|schema)\s|drop\s+(?:table|view|schema|database|index)\b|pragma\s|values\s*\()/i;
+  /^(?:with\s+\w+(?:\s*\([^)]*\))?\s+as\s*\(|select\s[\s\S]*\bfrom\s|select\s+[\d'"*(@-]|show\s+(?:tables|views|databases|schemas|catalogs|columns|functions|grants|partitions|create|tblproperties)\b|(?:describe|desc)\s+(?:table|extended|formatted|detail|history|schema|database|catalog|function|[\w`"]+\.[\w`"]+)|explain\s+(?:select|with|insert|update|delete|analyze|extended|formatted|cost)\b|insert\s+(?:into|overwrite)\s|(?:replace|upsert)\s+into\s+[\w.`"]+\s*(?:\(|values\b|select\b|set\b)|truncate\s+(?:table\s+(?:if\s+exists\s+)?(?:\w+|`[^`\n]*`|"[^"\n]*")(?:\.(?:\w+|`[^`\n]*`|"[^"\n]*"))*\s*(?:;|$|partition\b|\()|(?:(?:\w+|`[^`\n]*`|"[^"\n]*")(?:\.(?:\w+|`[^`\n]*`|"[^"\n]*"))+|(?:`[^`\n]*`|"[^"\n]*"))\s*(?:;|$)|\w+\s*;\s*$)|update\s+\S+\s+set\s|delete\s+from\s|merge\s+into\s|create\s+(?:or\s+replace\s+)?(?:temp\s+|temporary\s+)?(?:table|view|schema|database|index|function)\b|alter\s+(?:table|view|schema)\s|drop\s+(?:table|view|schema|database|index)\b|pragma\s|values\s*\()/i;
 // Operators, function calls, qualified names or clauses prose rarely has; commas
 // and spaced parentheses are ordinary punctuation ("from EMEA (last month)").
 const SQL_STRUCTURE_RE =
@@ -400,26 +404,50 @@ function sqlArgument(tool: string, args: Record<string, unknown>): string | null
   for (const [key, value] of Object.entries(args)) {
     if (typeof value !== "string" || value.trim() === "") continue;
     const keyWords = identifierWords(key);
-    const [first, second, ...rest] = keyWords;
-    if (
-      first === "sql" &&
-      rest.length === 0 &&
-      (second === undefined || SQL_KEY_SUFFIXES.has(second))
-    ) {
-      return value;
-    }
-    const last = keyWords.at(-1);
-    if (last === undefined || !QUERY_KEY_WORDS.has(last)) continue;
+    if (isSqlKey(keyWords)) return value;
+    if (!isQueryKey(keyWords)) continue;
     // A SQL tool's statement needs no FROM (`SELECT current_catalog()`), only a
     // keyword and SQL punctuation; a generic query tool's text must read fully as SQL.
-    const statement = withoutLeadingComments(value);
-    const readsAsSql =
-      looksLikeSql(value) ||
-      (SQL_KEYWORD_START_RE.test(statement) && SQL_STRUCTURE_RE.test(statement));
-    if (sqlTool && readsAsSql) return value;
+    if (sqlTool && readsAsSql(value)) return value;
     if (queryTool && looksLikeSql(value) && SQL_STRUCTURE_RE.test(value)) return value;
   }
   return null;
+}
+
+/** `sql`, `sql_query`, `sqlText`: a key that holds SQL by its name. */
+function isSqlKey(keyWords: readonly string[]): boolean {
+  const [first, second, ...rest] = keyWords;
+  return (
+    first === "sql" && rest.length === 0 && (second === undefined || SQL_KEY_SUFFIXES.has(second))
+  );
+}
+
+function isQueryKey(keyWords: readonly string[]): boolean {
+  const last = keyWords.at(-1);
+  return last !== undefined && QUERY_KEY_WORDS.has(last);
+}
+
+/** A statement opening, or a SQL keyword followed by SQL punctuation. */
+function readsAsSql(value: string): boolean {
+  const statement = withoutLeadingComments(value);
+  return (
+    looksLikeSql(value) ||
+    (SQL_KEYWORD_START_RE.test(statement) && SQL_STRUCTURE_RE.test(statement))
+  );
+}
+
+/**
+ * Every statement a call's arguments hold, though too plain to list as SQL
+ * (`DELETE FROM orders`): a SQL-named value, or a query value that reads as SQL.
+ */
+function statementArguments(args: Record<string, unknown>): string[] {
+  return Object.entries(args).flatMap(([key, value]) => {
+    if (typeof value !== "string" || value.trim() === "") return [];
+    const keyWords = identifierWords(key);
+    if (isSqlKey(keyWords)) return [value];
+    const queryKey = keyWords.some((word) => STATEMENT_KEY_WORDS.has(word));
+    return queryKey && readsAsSql(value) ? [value] : [];
+  });
 }
 
 /** Conservatively read-only: a read opening and no write keyword anywhere. */
@@ -670,13 +698,21 @@ function sourceRefs(
     if (path !== undefined) out.push({ kind: "file", value: path });
   }
   const reads = query === null && readsItsTargets(name, args);
-  // A read-only SQL body still leaves `create_table`'s `table` a write target.
+  // A read-only SQL body still leaves `create_table`'s `table` a write target, and
+  // a statement too plain to list as SQL (`DELETE FROM orders`) still writes it.
+  const statements = [
+    ...(query?.language === "sql" ? [query.text] : []),
+    ...statementArguments(args),
+  ];
   const readsTable =
-    query === null
-      ? reads
-      : query.language === "sql" && isReadOnlySql(query.text) && !writesItsTargets(name, args);
+    (query === null ? reads : query.language === "sql" && !writesItsTargets(name, args)) &&
+    statements.every(isReadOnlySql);
   const table = readsTable ? argumentTable(args) : null;
-  if (table !== null) out.push({ kind: "table", value: table });
+  // Same-named tables on two MCP servers may be different databases' tables.
+  const { server } = splitToolName(name);
+  if (table !== null) {
+    out.push({ kind: "table", value: table, ...(server === undefined ? {} : { server }) });
+  }
   if (reads) {
     for (const key of URL_KEYS) {
       const url = webUrl(ownValue(args, key));

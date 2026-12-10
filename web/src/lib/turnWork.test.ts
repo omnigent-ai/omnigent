@@ -1,3 +1,4 @@
+// Which recorded tool calls a turn lists as queries and sources, and with what outcome.
 import { describe, expect, it } from "vitest";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
 import { collectTurnWork, hasTurnWork, looksLikeSql, webUrl } from "@/lib/turnWork";
@@ -260,6 +261,19 @@ describe("collectTurnWork", () => {
       ["web_search", "fed rate 2026", [search]],
     ]);
     expect(work.queries).toEqual([]);
+
+    // A table name is one source per server, however often that server reads it.
+    const one = tool("o1", "mcp__one__read_table", { table: "orders" }, "{}");
+    const oneAgain = tool("o2", "mcp__one__read_table", { table: "orders" }, "{}");
+    const two = tool("t1", "mcp__two__read_table", { table: "orders" }, "{}");
+    const local = tool("l1", "read_table", { table: "orders" }, "{}");
+    const scoped = collectTurnWork([one, two, oneAgain, local]).sources;
+    expect(scoped.map((source) => [source.value, source.server, source.items])).toEqual([
+      ["orders", "one", [one, oneAgain]],
+      ["orders", "two", [two]],
+      ["orders", undefined, [local]],
+    ]);
+    expect(new Set(scoped.map((source) => source.key)).size).toBe(3);
   });
 
   it("leaves out edits, a shell cat and non-web URLs", () => {
@@ -713,6 +727,12 @@ describe("collectTurnWork", () => {
         { sql: "SELECT * FROM source_table", table: "dest_table" },
         "{}",
       ),
+      // Statements too plain to list as SQL still write their table.
+      tool("plaindelete", "run_query", { query: "DELETE FROM orders", table: "orders" }, "{}"),
+      tool("plaindrop", "run_query", { query: "DROP TABLE orders", table: "orders" }, "{}"),
+      tool("upsert", "query_table", { query: "UPSERT INTO orders VALUES (1)", table: "o" }, "{}"),
+      tool("trunc", "query_table", { query_text: "TRUNCATE TABLE orders", table: "o" }, "{}"),
+      tool("stmt", "read_table", { stmt: "-- tidy\nDELETE FROM orders", table: "o" }, "{}"),
     ]);
     expect(work.sources).toEqual([]);
     expect(work.queries.map((query) => [query.text.slice(0, 12), query.status])).toEqual([
@@ -723,6 +743,28 @@ describe("collectTurnWork", () => {
       ["SELECT * FRO", "completed"],
     ]);
     expect(work.queries[3]!.error).toBe("FileNotFoundError");
+    const plainWrite = tool("w", "run_query", { query: "DELETE FROM orders", table: "o" }, "{}");
+    expect(hasTurnWork([plainWrite])).toBe(false);
+  });
+
+  it("keeps a table read with a natural-language query, whatever word it opens with", () => {
+    const questions = [
+      "set of customers who churned",
+      "call volume by region",
+      "update history for orders",
+      "show customers who moved into Texas",
+      "select customers who moved into Texas",
+    ];
+    const calls = questions.map((query, index) =>
+      tool(`q${index}`, "query_table", { query, table: "customers" }, "{}"),
+    );
+    // Only a statement's state is the call's outcome; a job record's is not.
+    const job = tool("job", "read_table", { table: "jobs" }, '{"status":{"state":"RUNNING"}}');
+    expect(hasTurnWork(calls)).toBe(true);
+    expect(collectTurnWork([...calls, job]).sources).toMatchObject([
+      { kind: "table", value: "customers", items: calls },
+      { kind: "table", value: "jobs", items: [job] },
+    ]);
   });
 
   it("reports a statement API's own failure and pending state", () => {
@@ -738,6 +780,21 @@ describe("collectTurnWork", () => {
     expect(work.queries).toMatchObject([
       { status: "failed", error: "TABLE_OR_VIEW_NOT_FOUND", resultSize: null },
       { status: "running", error: null, resultSize: null },
+    ]);
+
+    // A statement too plain to list as SQL read nothing until it succeeds either.
+    const plain = { query: "SELECT id FROM users", table: "users" };
+    const plainWork = collectTurnWork([
+      tool("pf", "execute_query", plain, '{"status":{"state":"FAILED","error":{"message":"x"}}}'),
+      tool("pp", "execute_query", plain, '{"status":{"state":"PENDING"}}'),
+    ]);
+    expect(plainWork).toEqual({ queries: [], sources: [] });
+    const succeeded = '{"status":{"state":"SUCCEEDED"}}';
+    expect(collectTurnWork([tool("ps", "execute_query", plain, succeeded)]).sources).toHaveLength(
+      1,
+    );
+    expect(collectTurnWork([tool("ok", "execute_query", plain, "{}")]).sources).toMatchObject([
+      { kind: "table", value: "users" },
     ]);
   });
 
@@ -836,6 +893,17 @@ describe("looksLikeSql", () => {
     "DESCRIBE TABLE main.sales.orders",
     "describe main.sales.orders",
     "INSERT INTO t VALUES (1)",
+    "REPLACE INTO t VALUES (1)",
+    "UPSERT INTO main.s.t SELECT * FROM u",
+    "TRUNCATE TABLE t",
+    "TRUNCATE main.s.t;",
+    "TRUNCATE main.s.t",
+    "TRUNCATE t;",
+    'TRUNCATE TABLE "a"."b";',
+    "TRUNCATE `t`",
+    "TRUNCATE TABLE IF EXISTS main.s.t",
+    "TRUNCATE TABLE t PARTITION (p=1)",
+    "REPLACE INTO t(a) VALUES (1)",
   ])("accepts %s", (text) => {
     expect(looksLikeSql(text)).toBe(true);
   });
@@ -845,6 +913,13 @@ describe("looksLikeSql", () => {
     "Describe the revenue trend",
     "Select the best option",
     "What were sales last week?",
+    "Truncate the output to 10 lines",
+    "truncate long descriptions",
+    "truncate everything",
+    "truncate everything.",
+    "truncate a.b then the rest",
+    "truncate table of contents",
+    "Replace into the summary the totals",
   ])("rejects %s", (text) => {
     expect(looksLikeSql(text)).toBe(false);
   });

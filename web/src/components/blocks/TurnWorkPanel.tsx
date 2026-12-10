@@ -149,14 +149,7 @@ function QueryEntry({ query, position }: { query: TurnQuery; position: number })
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground">
         <Icon className="size-3.5 shrink-0" aria-hidden />
         <span className="font-medium text-foreground">{query.label}</span>
-        {query.server !== undefined && (
-          <Badge
-            variant="outline"
-            className="h-[1.15rem] shrink-0 rounded px-1 font-normal text-muted-foreground text-sm"
-          >
-            {mcpServerDisplayName(query.server)}
-          </Badge>
-        )}
+        {query.server !== undefined && <ServerBadge server={query.server} />}
         {query.status !== null && (
           <span className={STATUS[query.status].className}>{STATUS[query.status].label}</span>
         )}
@@ -180,6 +173,18 @@ function QueryEntry({ query, position }: { query: TurnQuery; position: number })
       {query.error !== null && <ToolErrorBox>{query.error}</ToolErrorBox>}
       <ToolCallDisclosure item={query.item} name={`Full tool call for query ${position}`} />
     </article>
+  );
+}
+
+/** The MCP server a query ran on or a table belongs to. */
+function ServerBadge({ server }: { server: string }) {
+  return (
+    <Badge
+      variant="outline"
+      className="h-[1.15rem] shrink-0 rounded px-1 font-normal text-muted-foreground text-sm"
+    >
+      {mcpServerDisplayName(server)}
+    </Badge>
   );
 }
 
@@ -214,6 +219,7 @@ function SourceEntry({ source }: { source: TurnSource }) {
       <span className="min-w-0 truncate">
         <SourceValue source={source} />
       </span>
+      {source.server !== undefined && <ServerBadge server={source.server} />}
       <span className="shrink-0 text-muted-foreground">
         {tools.join(", ")}
         {calls > 1 && ` ×${calls}`}

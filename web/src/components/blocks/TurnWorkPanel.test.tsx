@@ -1,3 +1,4 @@
+// The Sources button and panel: what an answer's queries and sources show and do.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -121,6 +122,21 @@ describe("Show your work", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Close sources" }));
     expect(screen.queryByTestId("turn-work-panel")).toBeNull();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("names the server of each same-named table", () => {
+    renderBubble(
+      answerBubble("completed", [
+        tool("one", "mcp__databricks__read_table", { table: "orders" }, "{}"),
+        tool("two", "mcp__postgres__read_table", { table: "orders" }, "{}"),
+      ]),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sources" }));
+    const sources = screen.getAllByTestId("turn-work-source");
+    expect(sources.map((source) => source.textContent)).toEqual([
+      expect.stringMatching(/^orders.*Databricks/),
+      expect.stringMatching(/^orders.*postgres/),
+    ]);
   });
 
   it("copies a shell command exactly as recorded, though it shows it unwrapped", async () => {
