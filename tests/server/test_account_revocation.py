@@ -454,6 +454,10 @@ def test_daily_budget_write_obeys_account_lifecycle(
         "ask_approved_usd": 0.0,
     }, response.text
     assert response.status_code == (401 if actor == "owner" else 409), response.text
+    if operation == "cost":
+        # The rejected report's usage rolls back with its daily cost: still the first report's.
+        saved = conversations.get_conversation(session_id)
+        assert saved is not None and saved.session_usage["total_cost_usd"] == pytest.approx(0.1)
     if revocation == "delete":
         replacement = replace_account()
     new_session = create_session(replacement, guardrails=guardrails).json()["session_id"]
