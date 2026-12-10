@@ -696,6 +696,26 @@ def test_trackers_sharing_a_rate_limit_gate_back_off_together(
     assert items.record_failure("item:b", limited, session_id="conv_retry").delay_s == 1.0
 
 
+def test_a_rate_limit_that_exhausts_a_key_still_closes_the_shared_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A batch's last allowed attempt hitting a 429 still holds back the session's other posts."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    request = httpx.Request("POST", "http://omnigent/v1/sessions/conv_x/events")
+    limited = httpx.HTTPStatusError(
+        "rate limited", request=request, response=httpx.Response(429, request=request)
+    )
+    gate = RateLimitGate()
+    batches = forwarder._PostRetryTracker(rate_limit_gate=gate)
+
+    decision = batches.record_failure(
+        "subagent-batch:a", limited, session_id="conv_retry", max_transient_attempts=1
+    )
+
+    assert decision.exhausted is True
+    assert 0.9 < gate.remaining_s() <= 1.0
+
+
 def test_permanent_4xx_still_exhausts_at_three() -> None:
     tracker = forwarder._PostRetryTracker(max_permanent_attempts=3)
     exc = _http_status_error(400, {"error": "bad_request"})

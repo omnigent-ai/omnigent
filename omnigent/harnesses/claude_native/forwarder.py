@@ -1256,6 +1256,12 @@ class _PostRetryTracker:
                 and entry.attempts >= max(1, max_transient_attempts)
             )
         )
+        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+        # A 429 holds back the session's other posts even when it exhausts this key.
+        rate_limit_wait = 0.0
+        if self._rate_limit_gate is not None and response is not None:
+            if response.status_code == 429:
+                rate_limit_wait = self._rate_limit_gate.record_rate_limit(response)
         if give_up:
             self._entries.pop(key, None)
             return _PostRetryDecision(
@@ -1271,11 +1277,7 @@ class _PostRetryTracker:
         )
         # Honor a rate limit's Retry-After and jitter every wait, so sessions
         # limited together don't retry together.
-        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
-        delay_s = retry_wait_seconds(response, backoff=backoff_s)
-        if self._rate_limit_gate is not None and response is not None:
-            if response.status_code == 429:
-                delay_s = max(delay_s, self._rate_limit_gate.record_rate_limit(response))
+        delay_s = max(retry_wait_seconds(response, backoff=backoff_s), rate_limit_wait)
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,

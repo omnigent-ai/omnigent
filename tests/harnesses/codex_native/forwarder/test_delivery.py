@@ -723,7 +723,7 @@ def test_post_retry_delay_waits_for_retry_after_and_spreads_out() -> None:
 
 
 def _rate_limited_client(
-    monkeypatch: pytest.MonkeyPatch, statuses: list[int]
+    monkeypatch: pytest.MonkeyPatch, statuses: list[int], headers: dict[str, str] | None = None
 ) -> tuple[httpx.AsyncClient, list[str], list[float]]:
     """Return a client answering *statuses* in order, the posted event types, and the sleeps.
 
@@ -743,7 +743,7 @@ def _rate_limited_client(
 
     def _handle(request: httpx.Request) -> httpx.Response:
         posted.append(json.loads(request.content)["type"])
-        return httpx.Response(next(replies), json={})
+        return httpx.Response(next(replies), headers=headers, json={})
 
     monkeypatch.setattr(fwd, "_sleep", _advance)
     client = httpx.AsyncClient(transport=httpx.MockTransport(_handle), base_url="http://test")
@@ -831,7 +831,9 @@ async def test_a_shutting_down_forwarder_does_not_wait_out_a_rate_limit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The final usage flush gives up under a sustained 429 and leaves the usage for replay."""
-    client, posted, _slept = _rate_limited_client(monkeypatch, [429] * 10)
+    client, posted, slept = _rate_limited_client(
+        monkeypatch, [429] * 10, headers={"Retry-After": "120"}
+    )
     coalescer = fwd._SessionUsageCoalescer(client, "conv_x", model="gpt-5.5")
     coalescer.record(_usage_event("thread_123", (10, 0, 5), (10, 0, 5))["params"])
     fwd._CLOSING_CLIENTS.add(client)
@@ -844,5 +846,7 @@ async def test_a_shutting_down_forwarder_does_not_wait_out_a_rate_limit(
         fwd._reset_forward_health()
 
     assert posted == ["external_session_usage"]
+    # Not even the server's 120 s hint holds up shutdown.
+    assert slept == []
     dead_letters = (tmp_path / "dead_letter.jsonl").read_text().splitlines()
     assert [json.loads(line)["event_type"] for line in dead_letters] == ["external_session_usage"]
