@@ -4,6 +4,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { retryRateLimitedConversationLoads } from "@/store/chatStore";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import {
+  clearPageRateLimited,
   isPageRateLimited,
   RATE_LIMIT_BASE_MS,
   rateLimitRefusalCount,
@@ -61,25 +62,57 @@ export function RateLimitBanner() {
   useEffect(() => {
     let disposed = false;
     let againTimer: ReturnType<typeof setTimeout> | undefined;
-    // A refresh stopped by a new 429 tries again after the page's growing wait: fewer
+    let waitEndTimer: ReturnType<typeof setTimeout> | undefined;
+    let running: Promise<boolean> | null = null;
+    let clearedByPass = false;
+    // One recovery pass at a time; a lift or a wait's end during a pass joins it.
+    const pass = (): Promise<boolean> =>
+      (running ??= refreshWhatFailed(queryClient).finally(() => {
+        running = null;
+      }));
+    // A pass stopped by a new 429 tries again after the page's growing wait: fewer
     // than three 429s in a row don't mark the page limited again, so no later lift may
-    // come to refresh what is still failed. It stops once a refresh isn't refused, or
-    // once the page is limited again and the next lift takes over.
+    // come. It stops once a pass isn't refused, or once the page is limited again.
     const refresh = (): void => {
-      void refreshWhatFailed(queryClient).then((refusedAgain) => {
+      void pass().then((refusedAgain) => {
         if (!refusedAgain || disposed || isPageRateLimited()) return;
         clearTimeout(againTimer);
         againTimer = setTimeout(refresh, Math.max(rateLimitWaitMs(), RATE_LIMIT_BASE_MS));
       });
     };
+    // If the wait runs out and no success lifts the page, the failed reads may be its
+    // only requests: re-read them, then clear the notice unless one is refused again.
+    const atWaitEnd = (): void => {
+      clearTimeout(waitEndTimer);
+      waitEndTimer = setTimeout(
+        retryAtWaitEnd,
+        Math.max(rateLimitRemainingMs(), RATE_LIMIT_BASE_MS),
+      );
+    };
+    const retryAtWaitEnd = (): void => {
+      if (disposed || !isPageRateLimited()) return;
+      if (rateLimitRemainingMs() > 0) return atWaitEnd();
+      void pass().then((refusedAgain) => {
+        if (disposed || !isPageRateLimited()) return;
+        if (refusedAgain) return atWaitEnd();
+        clearedByPass = true;
+        clearPageRateLimited();
+      });
+    };
     const unsubscribe = subscribePageRateLimit((limited) => {
       setRateLimited(limited);
       clearTimeout(againTimer);
-      if (!limited) refresh();
+      clearTimeout(waitEndTimer);
+      if (limited) return atWaitEnd();
+      // The pass that cleared it already re-read everything.
+      if (clearedByPass) clearedByPass = false;
+      else refresh();
     });
+    if (isPageRateLimited()) atWaitEnd();
     return () => {
       disposed = true;
       clearTimeout(againTimer);
+      clearTimeout(waitEndTimer);
       unsubscribe();
     };
   }, [queryClient]);

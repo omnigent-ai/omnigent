@@ -103,6 +103,12 @@ export function noteAnswered(): void {
   setPageRateLimited(false);
 }
 
+/** Stop marking the page rate limited once its wait passed and nothing it retried was refused. */
+export function clearPageRateLimited(): void {
+  refusalsInARow = 0;
+  setPageRateLimited(false);
+}
+
 function setPageRateLimited(rateLimited: boolean): void {
   if (pageRateLimited === rateLimited) return;
   pageRateLimited = rateLimited;

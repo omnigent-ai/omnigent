@@ -265,6 +265,52 @@ it("tries again at the page's wait when a conversation load is refused again", a
   expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(2);
 });
 
+it("re-reads what failed when the wait runs out with no other traffic, and clears the notice", async () => {
+  const client = new QueryClient();
+  serverRefuses = true;
+  render(
+    <QueryClientProvider client={client}>
+      <FailedRead />
+      <RateLimitBanner />
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await vi.runOnlyPendingTimersAsync();
+  });
+  refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
+  expect(screen.getByRole("status")).toBeInTheDocument();
+
+  // Still refused at the wait's end: the notice stays and waits again.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(6_000);
+  });
+  expect(reads).toBe(2);
+  expect(screen.getByRole("status")).toBeInTheDocument();
+
+  // The limit lifts, though nothing else on the page sends a request.
+  serverRefuses = false;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(reads).toBe(3);
+  expect(client.getQueryState(["rate-limited-read"])?.status).toBe("success");
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+it("clears the notice at the wait's end when nothing failed is left to re-read", async () => {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <RateLimitBanner />
+    </QueryClientProvider>,
+  );
+  refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
+  expect(screen.getByRole("status")).toBeInTheDocument();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(6_000);
+  });
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
 function AlwaysFailingRead({ name, error }: { name: string; error: Error }) {
   useQuery({
     queryKey: [name],
