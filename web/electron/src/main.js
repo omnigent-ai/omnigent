@@ -66,6 +66,7 @@ const {
   normalizeSavedServerUrl,
   fetchServerManifest,
   isDatabricksManagedServerUrl,
+  isDatabricksOAuthServerUrl,
   isLoopbackServerUrl,
   databricksWorkspaceUiUrl,
   PRE_MANIFEST_BASELINE,
@@ -74,6 +75,11 @@ const {
 } = require("./url");
 const { parseOmnigentDeepLink, chooseDeepLinkStrategy, acceptCliDeepLink } = require("./deepLink");
 const { startDesktopOpenServer } = require("./desktopOpenServer");
+const {
+  createDatabricksHostIdentities,
+  connectedWorkspacesBehind,
+  pageWorkspaceId,
+} = require("./databricksFrontDoor");
 const {
   parseServerLabels,
   serverLabel,
@@ -7155,8 +7161,30 @@ async function openConversationFromBrowser(link) {
  * make the app connect to a new server or show a prompt.
  */
 async function startDesktopOpenListener() {
+  const isConnected = (origin) => knownOrigins().includes(origin) || isPinnedServerUrl(origin);
+  const { identityOf } = createDatabricksHostIdentities({
+    isDatabricksHost: isDatabricksOAuthServerUrl,
+  });
+  // A Databricks account's shared host serves pages for workspaces the app reaches on their own hosts.
+  const workspacesBehind = (origin) => {
+    const pinned = [...windows.values()].map((state) => state.origin).filter(Boolean);
+    return connectedWorkspacesBehind(
+      origin,
+      [...new Set([...knownOrigins(), ...pinned])],
+      identityOf,
+    );
+  };
+  // Asked ahead, so the first page to look for the app isn't kept waiting on these hosts.
+  for (const origin of knownOrigins()) void identityOf(origin);
   desktopOpenServer = await startDesktopOpenServer({
-    isKnownOrigin: (origin) => knownOrigins().includes(origin) || isPinnedServerUrl(origin),
+    isKnownOrigin: (origin) =>
+      isConnected(origin) || workspacesBehind(origin).then((behind) => behind.length > 0),
+    serverOriginFor: async (origin, pageUrl) => {
+      if (isConnected(origin)) return origin;
+      const workspaceId = pageWorkspaceId(origin, pageUrl);
+      const workspaces = workspaceId === null ? [] : await workspacesBehind(origin);
+      return workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.origin ?? null;
+    },
     openLink: openConversationFromBrowser,
   });
   console.log(

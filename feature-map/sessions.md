@@ -914,7 +914,11 @@ the header menu), and each place is a separate entry point.
   Omnigent desktop app?**; **Open in app** opens it there and makes later links
   move on their own. Turn it on or off under Settings → General → Conversation
   links → **Open conversations in the desktop app**. Links to a file or to
-  Canvas stay in the browser.
+  Canvas stay in the browser. On a Databricks account's shared host, which
+  serves several workspaces, the address's `?o=<workspace id>` picks the
+  workspace: the app opens the conversation there if it is connected to that
+  workspace, and otherwise (or when the address names none) the conversation
+  stays in the browser.
 
 **Pop out a session (desktop layouts):** open a session's header ⋯ menu, or a
 sidebar row's menu or right-click menu, and choose **Open in new window**. A
@@ -1864,8 +1868,8 @@ feature overrides cannot enable unavailable ticket routes.
   runner; a child bound to a runner of its own still tears it down.
 - **`stop`, `side-chat-lifecycle`, hosted side chats (own environment):**
   `tests/e2e_ui/sessions/test_stop_side_chats.py::test_stop_session_stops_hosted_side_chats`
-  drives both desktop sidebar menus and the mobile long-press menu with a real
-  host. Side chats share their parent's runner. Closing one leaves its parent
+  drives the desktop row's actions menu and the mobile long-press menu with a
+  real host. Side chats share their parent's runner. Closing one leaves its parent
   and sibling working; stopping the parent stops that shared runner and keeps
   all histories. An unrelated session stays online, and a new side chat
   relaunches its parent before both share the replacement runner.
