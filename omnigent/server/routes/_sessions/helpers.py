@@ -11038,13 +11038,18 @@ async def _stream_live_events(
     emitting ``session.heartbeat`` events on a fixed cadence (see
     :data:`_SESSION_STREAM_HEARTBEAT_INTERVAL_S`). Without that,
     a stream that sits between turns has nothing crossing the wire;
-    the client's SSE read-timeout and this route's
-    ``request.is_disconnected()`` check (only polled on event
-    arrival) both lag for minutes after a half-open socket forms
+    the client's SSE read-timeout and the server's disconnect
+    detection both lag for minutes after a half-open socket forms
     (e.g. after a laptop sleep). The heartbeat gives both sides a
     regular byte to fire against.
 
-    :param request: The FastAPI request, used to detect disconnect.
+    A client disconnect ends the stream without a per-event check:
+    ``StreamingResponse`` cancels this generator when the ASGI server
+    reports ``http.disconnect``, or when a send to the gone client
+    fails, whether or not events are flowing.
+
+    :param request: The FastAPI request, used to authorize
+        child-session events.
     :param session_id: Session/conversation identifier whose stream
         to subscribe to, e.g. ``"conv_abc123"``.
     :param on_subscribed: Optional snapshot-on-connect hook forwarded to
@@ -11100,8 +11105,6 @@ async def _stream_live_events(
             )
         ) as live_events:
             async for event in live_events:
-                if await request.is_disconnected():
-                    break
                 event_type = event.get("type")
                 if not isinstance(event_type, str):
                     raise ValueError(
