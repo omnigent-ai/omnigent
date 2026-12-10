@@ -9,6 +9,7 @@ import type * as SideChatAnchorsModule from "@/lib/sideChatAnchors";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { createSideChat } from "@/lib/sessionsApi";
 import { fetchSideChats, type SideChatRow } from "@/lib/sideChatAnchors";
+import type { Session } from "@/lib/types";
 import type { Bubble } from "@/lib/renderItems";
 import { useChatStore } from "@/store/chatStore";
 import { BubbleView } from "./chatBubbleParts";
@@ -23,7 +24,12 @@ vi.mock("@/lib/sideChatAnchors", async (importOriginal) => ({
   fetchSideChats: vi.fn(),
 }));
 
+vi.mock("@/hooks/useSession", () => ({
+  useSession: () => ({ session: mockSession, isLoading: false, error: null }),
+}));
+
 const PARENT = "conv_parent";
+let mockSession: Partial<Session> | null = { id: "conv_parent" };
 const initialStoreState = useChatStore.getState();
 
 function assistant(responseId: string, lifecycle: "completed" | "streaming" = "completed") {
@@ -74,6 +80,7 @@ function listSideChats(rows: SideChatRow[]) {
 }
 
 beforeEach(() => {
+  mockSession = { id: PARENT };
   useChatStore.setState({ ...initialStoreState, conversationId: PARENT, sideChatToOpen: null });
   vi.mocked(createSideChat).mockReset();
   vi.mocked(fetchSideChats).mockReset();
@@ -139,6 +146,24 @@ describe("side chat from a response", () => {
 
     expect(screen.queryByTestId("side-chat-from-response")).toBeNull();
   });
+
+  it.each([
+    ["its parent id", { sideChatParentId: "conv_other" }],
+    ["its side-chat label", { labels: { "omnigent.side_chat": "1" } }],
+    ["no session yet", null],
+  ])(
+    "is not offered, with no links, in a side chat opened directly (%s)",
+    async (_name, session) => {
+      mockSession = session as Partial<Session> | null;
+      listSideChats([{ id: "conv_side_1", title: "Side chat", source_response_id: "resp_1" }]);
+      renderTranscript();
+
+      await Promise.resolve();
+      expect(screen.queryByTestId("side-chat-from-response")).toBeNull();
+      expect(screen.queryByTestId("side-chat-link")).toBeNull();
+      expect(fetchSideChats).not.toHaveBeenCalled();
+    },
+  );
 
   it("is not offered outside the transcript provider", () => {
     render(

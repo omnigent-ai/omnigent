@@ -15,6 +15,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { useSession } from "@/hooks/useSession";
 import { createSideChat } from "@/lib/sessionsApi";
 import {
   fetchSideChats,
@@ -62,9 +63,17 @@ export function SideChatAnchorsProvider({
   children: ReactNode;
 }) {
   const queryClient = useQueryClient();
+  // A side chat opened directly (`/c/<id>`) renders as a main chat, but has no side
+  // chats of its own; wait for the session so it never flashes the action.
+  const { session } = useSession(conversationId);
+  const isSideChat =
+    session === null ||
+    session.sideChatParentId != null ||
+    session.labels?.["omnigent.side_chat"] === "1";
   const enabled =
     conversationId !== null &&
     !isTempConvId(conversationId) &&
+    !isSideChat &&
     supportsSideChat(harness, canStartSideChat);
   const { data: rows } = useQuery({
     queryKey: sideChatsQueryKey(conversationId ?? ""),

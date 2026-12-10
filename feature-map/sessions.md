@@ -421,6 +421,13 @@ the header menu), and each place is a separate entry point.
   writable side chat; Reply on side-chat text quotes it in that chat. Both preserve
   interleaved comments and existing attachments; removing a quote keeps its comments.
   Live side chats accept pasted images in every reply text field.
+- `side-chat-anchors`: Side chat from here, in a response's hover actions, starts a
+  side chat whose copied history ends at that response; other entry points copy the
+  whole history. Each side chat records the response it branched from (the last
+  assistant reply when none is chosen), and the parent shows "1 side chat" or "N side
+  chats" under that response: one opens its tab, several open a menu. Only the owner
+  sees them. Neither appears inside a side chat or for Codex native sessions, and side
+  chats from before this was recorded get no link.
 - `unarchive`: offered on archived rows, in bulk selection, and in the header
   menu of an archived session. Unarchiving a row in Settings › Archived opens
   the restored session, unless you have moved on before it finishes. An archived session opened from ⌘K search or a

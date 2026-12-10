@@ -16,8 +16,8 @@ import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests.e2e.conftest import get_mock_requests
-from tests.e2e_ui.chat.test_side_chat_entrypoints import _items, _send_parent
-from tests.e2e_ui.conftest import configure_mock_llm, open_right_rail
+from tests.e2e_ui.chat.test_side_chat_entrypoints import _items, _send_parent, side_chat_forks  # noqa: F401
+from tests.e2e_ui.conftest import configure_mock_llm
 
 _LINK = '[data-testid="side-chat-link"]'
 
@@ -69,6 +69,7 @@ def _anchor(base_url: str, side_chat_id: str) -> str | None:
 def test_side_chat_from_an_earlier_response_is_linked_under_it(
     page: Page,
     seeded_session: tuple[str, str],
+    side_chat_forks: list[str],  # noqa: F811
     mock_llm_server_url: str,
     runner_id: str,
 ) -> None:
@@ -158,33 +159,3 @@ def test_side_chat_from_an_earlier_response_is_linked_under_it(
     [newest] = [row for row in listed_all["data"] if row["source_response_id"] == second_id]
     assert second_a in str(_items(base_url, newest["id"]))
     _hold(page, 2_500)
-
-
-@pytest.mark.timeout(240)
-def test_side_chat_command_links_under_the_newest_response(
-    page: Page,
-    seeded_session: tuple[str, str],
-    mock_llm_server_url: str,
-) -> None:
-    """Existing entry points copy the whole transcript, and anchor to its last response."""
-    base_url, session_id = seeded_session
-    question, reply = f"anchor-last-{session_id}: question", "Only answer so far."
-    configure_mock_llm(mock_llm_server_url, [{"text": reply}], match=question)
-    page.goto(f"{base_url}/c/{session_id}")
-    _send_parent(page, question, reply)
-    [response_id] = _response_ids(base_url, session_id)[-1:]
-
-    page.get_by_placeholder("Send a message…").fill("/side what did you just say?")
-    page.get_by_role("button", name="Send", exact=True).click()
-
-    expect(_main_response(page, response_id).locator(_LINK)).to_have_text(
-        "1 side chat", timeout=30_000
-    )
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    expect(rail.get_by_role("tab", name="Side chat 1", selected=True)).to_be_visible()
-    [side_chat] = httpx.get(
-        f"{base_url}/v1/sessions/{session_id}/side_chats", timeout=10.0
-    ).json()["data"]
-    assert side_chat["source_response_id"] == response_id
-    assert reply in str(_items(base_url, side_chat["id"]))

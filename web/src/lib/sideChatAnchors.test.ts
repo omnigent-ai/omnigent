@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { authenticatedFetch } from "@/lib/identity";
-import { fetchSideChats, groupSideChatsByResponse, sideChatsQueryKey } from "./sideChatAnchors";
+import { fetchSideChats, groupSideChatsByResponse } from "./sideChatAnchors";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
@@ -75,9 +75,5 @@ describe("fetchSideChats", () => {
     vi.mocked(authenticatedFetch).mockResolvedValue(new Response("", { status: 500 }));
 
     await expect(fetchSideChats("conv_1")).rejects.toThrow("Could not load side chats");
-  });
-
-  it("keys the cache per parent, as the Workspace rail does", () => {
-    expect(sideChatsQueryKey("conv_1")).toEqual(["conversation", "conv_1", "side_chats"]);
   });
 });

@@ -25,6 +25,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
+    ResourceEventData,
     StoredFile,
 )
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, OmnigentError
@@ -693,14 +694,32 @@ def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
     assert response.json()["side_chat_parent_id"] is None
 
 
+def _turn(
+    item_id: str, text: str, response_id: str, *, assistant: bool = False
+) -> ConversationItem:
+    """A persisted message; a user turn has a ``turn_`` id, an assistant reply a ``resp_`` one."""
+    return ConversationItem(
+        id=item_id,
+        type="message",
+        status="completed",
+        response_id=response_id,
+        created_at=1,
+        data=MessageData(
+            role="assistant" if assistant else "user",
+            agent="assistant" if assistant else None,
+            content=[{"type": "output_text" if assistant else "input_text", "text": text}],
+        ),
+    )
+
+
 def _side_chat_source_store() -> _ConversationStore:
-    """A source with two answered turns, ``resp_001`` then ``resp_002``."""
+    """A source with two answered turns: replies ``resp_001`` and ``resp_002``."""
     source = _make_conversation()
     items = [
-        _make_item("9980c8a9248139f14f4165e5d53088aa", "Q1", response_id="resp_001"),
-        _make_item("0fd4e86b2daa009cd9929641dbd7dab6", "A1", response_id="resp_001"),
-        _make_item("8b30166735242c192258d4974f662a5f", "Q2", response_id="resp_002"),
-        _make_item("5d1d3b4e0a7c4c6c9a2f7a3b7e0c1d11", "A2", response_id="resp_002"),
+        _turn("9980c8a9248139f14f4165e5d53088aa", "Q1", "turn_001"),
+        _turn("0fd4e86b2daa009cd9929641dbd7dab6", "A1", "resp_001", assistant=True),
+        _turn("8b30166735242c192258d4974f662a5f", "Q2", "turn_002"),
+        _turn("5d1d3b4e0a7c4c6c9a2f7a3b7e0c1d11", "A2", "resp_002", assistant=True),
     ]
     return _ConversationStore({source.id: source}, {source.id: items})
 
@@ -721,21 +740,7 @@ def test_side_chat_from_a_response_is_truncated_and_anchored_to_it() -> None:
     assert labels[SIDE_CHAT_SOURCE_LABEL_KEY] == source_id
     assert labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_001"
     assert store.fork_calls[-1]["up_to_response_id"] == "resp_001"
-    assert [item["response_id"] for item in response.json()["items"]] == ["resp_001"] * 2
-
-
-def test_side_chat_without_a_response_is_anchored_to_the_last_one() -> None:
-    store = _side_chat_source_store()
-    source_id = "e9f8f58523cec9a57d3bdf93be543e8c"
-    client = TestClient(_build_app(store))
-
-    response = client.post(f"/v1/sessions/{source_id}/fork", json={"side_chat": True})
-
-    assert response.status_code == 201, response.text
-    assert response.json()["labels"][SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_002"
-    # The full transcript is still copied.
-    assert store.fork_calls[-1]["up_to_response_id"] is None
-    assert len(response.json()["items"]) == 4
+    assert [item["response_id"] for item in response.json()["items"]] == ["turn_001", "resp_001"]
 
 
 def test_side_chat_of_an_empty_session_has_no_anchor() -> None:
@@ -778,6 +783,63 @@ def test_plain_fork_neither_gets_nor_copies_a_side_chat_anchor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_side_chat_without_a_response_is_anchored_to_the_last_assistant_reply(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The default anchor skips user turns and journal markers, which render no reply."""
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="side-chat-default-anchor")
+    parent = store.create_conversation(agent_id=agent["id"])
+
+    def append(response_id: str, role: str | None, text: str = "") -> None:
+        data: Any = (
+            MessageData(
+                role=role,
+                agent="assistant" if role == "assistant" else None,
+                content=[
+                    {"type": "output_text" if role == "assistant" else "input_text", "text": text}
+                ],
+            )
+            if role
+            else ResourceEventData(
+                event_type="session.resource.created",
+                resource_id="journal_marker",
+                resource_type="journal",
+            )
+        )
+        store.append(
+            parent.id,
+            [
+                NewConversationItem(
+                    type="message" if role else "resource_event",
+                    response_id=response_id,
+                    data=data,
+                    status="completed",
+                )
+            ],
+        )
+
+    async def side_chat() -> dict[str, Any]:
+        response = await client.post(f"/v1/sessions/{parent.id}/fork", json={"side_chat": True})
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    # No reply yet: a question is being answered, so there is nothing to link under.
+    append("turn_1", "user", "First question")
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in (await side_chat())["labels"]
+
+    append("resp_1", "assistant", "First answer")
+    append("journal_1", None)
+    append("turn_2", "user", "A newer question, still being answered")
+    started = await side_chat()
+
+    assert started["labels"][SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_1"
+    # The whole transcript is still copied.
+    copied = [item["response_id"] for item in started["items"]]
+    assert "turn_2" in copied and "resp_1" in copied
+
+
+@pytest.mark.asyncio
 async def test_side_chat_listing_carries_each_anchor_for_the_owner_alone(
     auth_client: httpx.AsyncClient, client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -801,7 +863,9 @@ async def test_side_chat_listing_carries_each_anchor_for_the_owner_alone(
                     type="message",
                     response_id=response_id,
                     data=MessageData(
-                        role="user", content=[{"type": "input_text", "text": response_id}]
+                        role="assistant",
+                        agent="assistant",
+                        content=[{"type": "output_text", "text": response_id}],
                     ),
                     status="completed",
                 )
