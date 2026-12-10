@@ -590,7 +590,7 @@ def test_github_com_helper_never_vends_an_enterprise_secret(
     monkeypatch.setattr(sys, "stdout", out)
     assert h.main(["--server", "http://s", "--host-id", "hid", "--host-token", "tok", "get"]) == 0
     assert out.getvalue() == ""
-    # The server is told which host the secret would go to, so it can withhold it too.
+    # Asked on behalf of github.com, which the server also reads from an unnamed request.
     assert asked == ["github.com"]
 
 
@@ -603,9 +603,12 @@ def test_fetch_names_the_host_only_when_asked(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(h.httpx, "get", fake_get)
     h._fetch("http://s", "hid", "launch-tok")
+    h._fetch("http://s", "hid", "launch-tok", "github.com")
     h._fetch("http://s", "hid", "launch-tok", "ghe.example.com")
+    # github.com is the server's default, so its request stays as it always was.
     assert seen[0]["params"] is None
-    assert seen[1]["params"] == {"credential_host": "ghe.example.com"}
+    assert seen[1]["params"] is None
+    assert seen[2]["params"] == {"credential_host": "ghe.example.com"}
 
 
 def test_configure_host_git_clears_enterprise_broker_when_unlinked(

@@ -103,13 +103,17 @@ def _fetch(
     A generic 404 from a proxy or missing route must not enable shared credentials.
 
     :param github_host: The GitHub host the secret will be sent to. The server
-        returns the secret only when this is its own host; ``None`` (a probe that
-        only scopes the helper) counts as github.com.
+        returns the secret only when this is its own host. Sent only for a host
+        other than github.com: an unnamed request already means github.com.
     """
+    # github.com is what the server assumes, so naming it would only change a
+    # request that older servers, proxies and path-matching fakes already know.
+    named = github_host not in (None, DEFAULT_HOST)
+    params = {"credential_host": github_host} if named else None
     try:
         resp = httpx.get(
             _credential_url(server, host_id),
-            params={"credential_host": github_host} if github_host else None,
+            params=params,
             headers={**client_identity_headers(), MANAGED_HOST_TOKEN_HEADER: host_token},
             timeout=_TIMEOUT_S,
         )
