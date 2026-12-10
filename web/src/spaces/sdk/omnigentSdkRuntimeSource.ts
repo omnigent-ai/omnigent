@@ -196,12 +196,20 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       applyTheme(data.theme, true);
       return;
     }
+    if (data.kind === 'event' && data.event === 'ui.visibility' && typeof data.hidden === 'boolean') {
+      setHostHidden(data.hidden);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
-      deliverPendingInput(data.items);
+      deliverPendingInput(data.items, data.answered);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInputClosed' && typeof data.token === 'string') {
       settlePendingInputShown(data.token, data.answered === true);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInputFocus' && typeof data.token === 'string') {
+      restorePendingInputFocus(data.token);
       return;
     }
     if (data.kind !== 'response' || typeof data.id !== 'string') {
@@ -411,6 +419,77 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     );
   }
 
+  // Omnigent keeps a page it took off screen running, to show it again at once. Its polls wait
+  // meanwhile, so a page nobody sees asks the server nothing, and all run once it shows again.
+  var hostHidden = false;
+  var shownWaiters = [];
+  function setHostHidden(hidden) {
+    var wasHidden = hostHidden;
+    hostHidden = hidden;
+    if (hidden || !wasHidden) {
+      return;
+    }
+    var waiters = shownWaiters;
+    shownWaiters = [];
+    waiters.forEach(function (waiter) {
+      waiter();
+    });
+    // A poll timed before the page left still waits out its old time: what shows is checked now.
+    if (changeFeed.timer !== null) {
+      scheduleChangeCheck(0);
+    }
+    if (changeFeed.state === 'unsupported') {
+      feedWatchers.forEach(function (record) {
+        record.resume();
+      });
+    }
+    watches.forEach(function (handle) {
+      if (typeof handle.refresh === 'function') {
+        handle.refresh();
+      }
+    });
+  }
+  // A poll's call: sent now, or once the page shows again. One sent as the page left the screen
+  // is turned away by Omnigent, which is no failure: it is asked again once the page shows.
+  function pollCall(method, params, options, watchRead) {
+    if (!hostHidden) {
+      return call(method, params, options, undefined, watchRead).then(null, function (error) {
+        if (hostHidden && error && error.code === 'UNAVAILABLE') {
+          return pollCall(method, params, options, watchRead);
+        }
+        throw error;
+      });
+    }
+    var signal = options && options.signal;
+    return new Promise(function (resolve, reject) {
+      // A poll cancelled while it waits (its watch was disposed) stops waiting then, rather
+      // than being kept until the page shows.
+      function cancelled() {
+        var at = shownWaiters.indexOf(shown);
+        if (at !== -1) {
+          shownWaiters.splice(at, 1);
+        }
+        reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
+      }
+      function shown() {
+        if (signal) {
+          signal.removeEventListener('abort', cancelled);
+        }
+        resolve();
+      }
+      if (signal && signal.aborted) {
+        cancelled();
+        return;
+      }
+      shownWaiters.push(shown);
+      if (signal) {
+        signal.addEventListener('abort', cancelled);
+      }
+    }).then(function () {
+      return pollCall(method, params, options, watchRead);
+    });
+  }
+
   function call(method, params, options, operationId, watchRead) {
     options = options || {};
     if (MUTATING.indexOf(method) !== -1) {
@@ -457,7 +536,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return new Promise(function (resolve, reject) {
       var timer = null;
       var onAbort = null;
-      var sessionCall = method.indexOf('sessions.v1.') === 0;
+      var sessionCall = method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
       var entry = {
         method: method,
         sessionCall: sessionCall,
@@ -496,7 +575,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
         }, deadlineMs);
       }
-      // A session call waits for the viewer's decision with no deadline, as the host's own does.
+      // A session or ticket call waits for the viewer's decision with no deadline, as the host's does.
       if (!(sessionCall && consentHeld)) arm();
       if (options.signal) {
         onAbort = function () {
@@ -618,7 +697,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var controller = new AbortController();
     changeFeed.controller = controller;
     var params = changeFeed.cursor === null ? {} : { since: changeFeed.cursor };
-    call('data.v1.changes', params, { signal: controller.signal }).then(
+    pollCall('data.v1.changes', params, { signal: controller.signal }).then(
       function (answer) {
         if (generation !== changeFeed.generation) {
           return;
@@ -699,7 +778,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return guarded(function () {
           page = page || {};
           var params = { collection: name, limit: clamp(page.limit, LIMITS.maxListLimit, 1, LIMITS.maxListLimit) };
-          if (page.cursor !== undefined) {
+          // nextCursor is null at the end of the pages, so a null cursor means the first page;
+          // treat it like an omitted cursor so nextCursor can be passed back directly.
+          if (page.cursor !== undefined && page.cursor !== null) {
             params.cursor = requireString(page.cursor, 'cursor', 4096);
           }
           return call('data.v1.list', params, options);
@@ -820,7 +901,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           dirty = false;
           inFlight = true;
           controller = new AbortController();
-          call('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, undefined, true).then(
+          pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
             function (page) {
               inFlight = false;
               if (!active) {
@@ -896,6 +977,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }
             clearTimeout(timer);
             poll();
+          },
+          // The page shows again: a read that waited for that is this one, so only a watch
+          // with none under way reads.
+          resume: function () {
+            if (!inFlight) {
+              record.poll();
+            }
           },
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
@@ -1089,7 +1177,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       generation += 1;
       var mine = generation;
       controller = new AbortController();
-      call('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
+      pollCall('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
         function (result) {
           if (!active || mine !== generation) {
             return;
@@ -1358,12 +1446,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return button;
   }
 
-  function deliverPendingInput(items) {
+  var noPendingInputChange = Object.freeze({ answeredSessionIds: Object.freeze([]) });
+  function deliverPendingInput(items, answered) {
     pendingInputReports += 1;
     pendingInputItems = copyPendingInput(items);
     syncPendingInputChips(pendingInputItems);
+    var answeredIds = Array.isArray(answered) ? answered.filter(function (id) { return typeof id === 'string'; }) : [];
+    var change = Object.freeze({ answeredSessionIds: Object.freeze(answeredIds) });
     pendingInputListeners.slice().forEach(function (entry) {
-      try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
+      try { entry.listener(pendingInputItems, change); } catch (error) { setTimeout(function () { throw error; }, 0); }
     });
   }
   function onPendingInputChange(listener, onError) {
@@ -1377,7 +1468,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var report = pendingInputReports;
       setTimeout(function () {
         // A newer report already reached this listener: the one it was added with is out of date.
-        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current);
+        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current, noPendingInputChange);
       }, 0);
     } else if (!pendingInputSubscribing) {
       pendingInputSubscribing = true;
@@ -1398,13 +1489,50 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (index !== -1) pendingInputListeners.splice(index, 1);
     };
   }
-  // The answer UI Omnigent opened for showPendingInput, by token, until it closes.
+  // The answer UI Omnigent opened for showPendingInput, by token, until it closes. Its trigger is the
+  // element that had focus when it was asked for; it takes focus back when the host asks.
   var pendingInputShown = new Map();
+  var pendingFocusReturn = new Map();
+  function applyPendingInputFocus(shown) {
+    // Leave focus alone once the viewer has moved it inside the space, or the client is gone.
+    var active = document.activeElement;
+    var stillWhereSheetLeftIt =
+      !active || active === document.body || active === document.documentElement || active === shown.trigger;
+    if (disposed || !stillWhereSheetLeftIt) return;
+    var target = focusReturnTarget(shown);
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+  function restorePendingInputFocus(token) {
+    var shown = pendingFocusReturn.get(token);
+    if (!shown) return;
+    pendingFocusReturn.delete(token);
+    applyPendingInputFocus(shown);
+  }
   function settlePendingInputShown(token, answered) {
-    var resolve = pendingInputShown.get(token);
-    if (!resolve) return;
+    var shown = pendingInputShown.get(token);
+    if (!shown) return;
     pendingInputShown.delete(token);
-    resolve(Object.freeze({ answered: answered }));
+    shown.resolve(Object.freeze({ answered: answered }));
+    if (!disposed) {
+      pendingFocusReturn.clear();
+      pendingFocusReturn.set(token, shown);
+    }
+  }
+  // The space can re-render the control that opened the answer UI, so its old node may be gone; the
+  // interactive element now at the same spot is the control the viewer used.
+  function focusReturnTarget(shown) {
+    if (
+      shown.trigger &&
+      shown.trigger.isConnected &&
+      shown.trigger !== document.body &&
+      shown.trigger !== document.documentElement
+    ) {
+      return shown.trigger;
+    }
+    var rect = shown.rect;
+    if (!rect || typeof document.elementFromPoint !== 'function') return null;
+    var at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return at && at.closest ? at.closest('button, a[href], input, select, textarea, [tabindex]') : null;
   }
   function showPendingInput(sessionId, options) {
     options = options || {};
@@ -1412,12 +1540,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
       return rejected('INVALID_ARGUMENT', 'showPendingInput needs an anchor element');
     }
-    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rectOf(anchor) }, options).then(function (result) {
+    var active = document.activeElement;
+    // Prefer the supplied anchor when focus remained on body/root (e.g. pointer clicks in WebKit).
+    var trigger =
+      active && active !== document.body && active !== document.documentElement ? active : anchor;
+    var rect = rectOf(anchor);
+    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rect }, options).then(function (result) {
       var token = result && result.token;
       if (typeof token !== 'string') {
         throw new OmnigentError('INTERNAL', 'The host answered without a token', false);
       }
-      return new Promise(function (resolve) { pendingInputShown.set(token, resolve); });
+      return new Promise(function (resolve) { pendingInputShown.set(token, { resolve: resolve, trigger: trigger, rect: rect }); });
     });
   }
 
@@ -1429,6 +1562,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     Array.from(pendingInputShown.keys()).forEach(function (token) {
       settlePendingInputShown(token, false);
     });
+    pendingFocusReturn.clear();
     Array.from(pendingInputChips).forEach(function (entry) {
       dropPendingInputChip(entry);
     });
@@ -1666,6 +1800,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return blockedReason(context, requirement) === null;
       },
       data: Object.freeze({ collection: makeCollection }),
+      tickets: Object.freeze({
+        // Only a Home space of a Factory project has a project to read; it is bound by the host.
+        canRead: hasCapability('tickets.read') && context.ticketsAvailable === true,
+        summary: function (options) {
+          return call('tickets.v1.summary', {}, options);
+        },
+        list: function (params, options) {
+          return call('tickets.v1.list', params || {}, options);
+        },
+      }),
       sessions: Object.freeze({
         canList: hasCapability('sessions.read'),
         list: function (params, options) {

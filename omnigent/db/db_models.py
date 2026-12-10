@@ -1092,6 +1092,9 @@ class SqlProjectTicket(OmnigentBase):
     kind: Mapped[str | None] = mapped_column(
         String(64).evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
+    number: Mapped[int | None] = mapped_column(
+        BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1151,7 +1154,26 @@ class SqlProjectTicket(OmnigentBase):
             "created_at",
             "id",
         ),
+        Index(
+            "uq_project_tickets_number",
+            "workspace_id",
+            "project_id",
+            "number",
+            unique=True,
+        ),
     )
+
+
+class SqlProjectTicketCounter(OmnigentBase):
+    """The last committed ticket number allocated within one project."""
+
+    __tablename__ = "project_ticket_counters"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    last_number: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
 class SqlProjectTicketEvent(OmnigentBase):
@@ -1639,11 +1661,10 @@ class SqlConversationLabel(ConversationBase):
         regardless of what the YAML author wrote — the parser
         coerces scalar / list values during spec load
         (POLICIES.md §14).
-    :param updated_at: Unix epoch seconds of the last write.
-        Single timestamp for each row; on UPSERT the row's
-        timestamp is refreshed even when the value is
-        unchanged (matches omnigent parity and keeps
-        debugging timelines accurate).
+    :param updated_at: Unix epoch seconds of the last value change.
+        A label set to its current value is not rewritten, except keys
+        whose timestamp readers treat as an event time (see
+        ``_label_stamp_is_read`` in the conversation store).
     """
 
     __tablename__ = "conversation_labels"

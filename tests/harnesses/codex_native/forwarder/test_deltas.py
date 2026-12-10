@@ -1,4 +1,4 @@
-"""Deltas tests for Codex forwarder."""
+"""Guard Codex delta ordering, backpressure and flush cadence."""
 
 from __future__ import annotations
 
@@ -577,3 +577,28 @@ async def test_agent_message_forwards_codex_phase(
         assert "phase" not in item_data
     else:
         assert item_data["phase"] == expected_phase
+
+
+@pytest.mark.asyncio
+async def test_default_delta_flush_waits_for_the_200ms_batch_window() -> None:
+    # Guard the request-rate budget through the real coalescer and an HTTP boundary fake.
+    posted = asyncio.Event()
+    elapsed: list[float] = []
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        elapsed.append(loop.time() - started)
+        posted.set()
+        return httpx.Response(202, json={"queued": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(record), base_url="http://example.test"
+    ) as client:
+        coalescer = fwd._OutputTextDeltaCoalescer(client, "conv_flush")
+        try:
+            await coalescer.append("hello", message_id="message-1")
+            await asyncio.wait_for(posted.wait(), timeout=3)
+            assert elapsed[0] >= 0.18, elapsed
+        finally:
+            await coalescer.close()

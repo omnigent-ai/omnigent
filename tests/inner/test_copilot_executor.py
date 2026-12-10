@@ -13,6 +13,7 @@ gated e2e test.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -25,6 +26,7 @@ from omnigent.inner import copilot_executor
 from omnigent.inner.copilot_executor import (
     COPILOT_HOST_ENV_VAR,
     CopilotExecutor,
+    CopilotGatewayConfig,
     _accumulate_usage,
     _ambient_github_token,
     _build_copilot_prompt,
@@ -35,6 +37,7 @@ from omnigent.inner.copilot_executor import (
     _permission_policy_input,
     _resolve_model,
     _resolve_reasoning_effort,
+    gateway_provider_config,
 )
 from omnigent.inner.executor import (
     CompactionComplete,
@@ -79,6 +82,7 @@ class _FakeEvent:
 class _FakeSession:
     def __init__(self, state: dict[str, Any], send_exc: Exception | None = None) -> None:
         self._state = state
+        self.session_id = f"sdk-session-{len(state['create_kwargs'])}"
         self._handlers: list[Any] = []
         self._send_exc = send_exc
 
@@ -150,6 +154,7 @@ def _install_fake_copilot(
     state: dict[str, Any] = {
         "client_kwargs": [],
         "create_kwargs": [],
+        "resume_calls": [],
         "sent": [],
         "started": 0,
         "client_closed": 0,
@@ -175,6 +180,10 @@ def _install_fake_copilot(
             state["create_kwargs"].append(kwargs)
             if create_exc is not None:
                 raise create_exc
+            return _FakeSession(state, send_exc=send_exc)
+
+        async def resume_session(self, session_id: str, **kwargs: Any) -> _FakeSession:
+            state["resume_calls"].append((session_id, kwargs))
             return _FakeSession(state, send_exc=send_exc)
 
     class _Tool:
@@ -1425,4 +1434,190 @@ async def test_run_turn_usage_accumulates_cache_read_write_through_events(
         "cache_creation_input_tokens": 8,
         "total_tokens": 16,
     }
+    await ex.close()
+
+
+_GATEWAY_HOST = "https://workspace.example.com"
+
+
+def _gateway(tmp_path: Any, refresh_interval_s: float = 900.0) -> CopilotGatewayConfig:
+    """A gateway whose token command prints the next numbered fixture token."""
+    counter = tmp_path / "mint-count"
+    command = (
+        f"n=$(( $(cat {counter} 2>/dev/null || echo 0) + 1 )); echo $n > {counter}; "
+        'printf "fixture-bearer-%s" "$n"'
+    )
+    return CopilotGatewayConfig(
+        host=_GATEWAY_HOST, auth_command=command, refresh_interval_s=refresh_interval_s
+    )
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        (
+            "databricks-claude-sonnet-4-6",
+            {"type": "anthropic", "base_url": f"{_GATEWAY_HOST}/ai-gateway/anthropic"},
+        ),
+        (
+            "databricks-gpt-5-5",
+            {
+                "type": "openai",
+                "wire_api": "responses",
+                "base_url": f"{_GATEWAY_HOST}/ai-gateway/codex/v1",
+            },
+        ),
+        (
+            "databricks-meta-llama-3-3-70b-instruct",
+            {
+                "type": "openai",
+                "wire_api": "completions",
+                "base_url": f"{_GATEWAY_HOST}/ai-gateway/mlflow/v1",
+            },
+        ),
+    ],
+)
+def test_gateway_provider_config_routes_model_family_to_surface(
+    model: str, expected: dict[str, str]
+) -> None:
+    gateway = CopilotGatewayConfig(host=_GATEWAY_HOST, auth_command="unused")
+    provider = gateway_provider_config(gateway, model, "fixture-bearer")
+    assert {key: provider[key] for key in expected} == expected
+    assert provider["bearer_token"] == "fixture-bearer"
+    headers = provider["headers"]
+    assert isinstance(headers, dict)
+    assert headers["Databricks-Custom-Coding-Agent"] == "copilot"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefix", ["databricks/", "Databricks/", "DATABRICKS/"], ids=["lower", "mixed", "upper"]
+)
+async def test_gateway_session_uses_byok_provider_without_github_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, prefix: str
+) -> None:
+    def _no_github_lookup(host: str | None = None) -> str:
+        raise AssertionError("gateway mode must not resolve a GitHub token")
+
+    monkeypatch.setattr(copilot_executor, "_ambient_github_token", _no_github_lookup)
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
+    ex = CopilotExecutor(model=f"{prefix}databricks-claude-sonnet-4-6", gateway=_gateway(tmp_path))
+    events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
+    assert [e for e in events if isinstance(e, TurnComplete)]
+    client_kwargs = state["client_kwargs"][0]
+    assert client_kwargs["use_logged_in_user"] is False
+    assert "github_token" not in client_kwargs
+    create_kwargs = state["create_kwargs"][0]
+    # The ``databricks/`` route prefix is dropped; the endpoint name is kept.
+    assert create_kwargs["model"] == "databricks-claude-sonnet-4-6"
+    assert create_kwargs["provider"]["type"] == "anthropic"
+    assert create_kwargs["provider"]["bearer_token"] == "fixture-bearer-1"
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_token_refresh_resumes_same_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    state = _install_fake_copilot(
+        monkeypatch,
+        [[_ev("ASSISTANT_MESSAGE", content="one")], [_ev("ASSISTANT_MESSAGE", content="two")]],
+    )
+    ex = CopilotExecutor(model="databricks-gpt-5-5", gateway=_gateway(tmp_path))
+    _ = [e async for e in ex.run_turn([_user("first")], [], "SYS")]
+    assert state["resume_calls"] == []
+    session_state = ex._session_states["conv1"]
+    original_session_id = session_state.session.session_id
+    assert session_state.token_minted_at is not None
+    # Age the bearer past its refresh interval.
+    session_state.token_minted_at -= 901
+    events = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
+    assert not [e for e in events if isinstance(e, ExecutorError)]
+    assert [e.response for e in events if isinstance(e, TurnComplete)] == ["two"]
+    assert len(state["create_kwargs"]) == 1
+    [(resumed_id, resume_kwargs)] = state["resume_calls"]
+    assert resumed_id == original_session_id
+    assert resume_kwargs["provider"]["bearer_token"] == "fixture-bearer-2"
+    assert resume_kwargs["provider"]["wire_api"] == "responses"
+    assert resume_kwargs["model"] == "databricks-gpt-5-5"
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_token_refresh_failure_fails_the_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="one")]])
+    marker = tmp_path / "minted"
+    gateway = CopilotGatewayConfig(
+        host=_GATEWAY_HOST,
+        auth_command=f"test ! -e {marker} && touch {marker} && printf fixture-bearer",
+    )
+    ex = CopilotExecutor(model="databricks-gpt-5-5", gateway=gateway)
+    _ = [e async for e in ex.run_turn([_user("first")], [], "SYS")]
+    ex._session_states["conv1"].token_minted_at -= 901
+    events = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and "fixture-bearer" not in errors[0].message
+    assert state["resume_calls"] == []
+    await ex.close()
+
+
+def test_gateway_session_options_match_the_installed_sdk() -> None:
+    """The fake client accepts anything, so check the real SDK's signatures."""
+    client_module = pytest.importorskip("copilot.client")
+    session_module = pytest.importorskip("copilot.session")
+    provider_keys = (
+        session_module.ProviderConfig.__required_keys__
+        | session_module.ProviderConfig.__optional_keys__
+    )
+    gateway = CopilotGatewayConfig(host=_GATEWAY_HOST, auth_command="true")
+    for model in ("databricks-claude-sonnet-4-6", "databricks-gpt-5-5", "databricks-llama-4"):
+        assert set(gateway_provider_config(gateway, model, "bearer")) <= provider_keys
+    session_keys = {
+        "model",
+        "streaming",
+        "system_message",
+        "tools",
+        "on_permission_request",
+        "working_directory",
+        "reasoning_effort",
+        "provider",
+    }
+    for method in (
+        client_module.CopilotClient.create_session,
+        client_module.CopilotClient.resume_session,
+    ):
+        assert session_keys <= set(inspect.signature(method).parameters)
+    client_keys = {"working_directory", "log_level", "use_logged_in_user"}
+    assert client_keys <= set(inspect.signature(client_module.CopilotClient).parameters)
+
+
+@pytest.mark.asyncio
+async def test_gateway_without_model_fails_with_guidance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    state = _install_fake_copilot(monkeypatch)
+    ex = CopilotExecutor(gateway=_gateway(tmp_path))
+    events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and "needs a model" in errors[0].message
+    assert state["create_kwargs"] == []
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_gateway_token_command_failure_is_reported_without_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _install_fake_copilot(monkeypatch)
+    gateway = CopilotGatewayConfig(
+        host=_GATEWAY_HOST, auth_command="echo partial-secret-output; exit 1"
+    )
+    ex = CopilotExecutor(model="databricks-gpt-5-5", gateway=gateway)
+    events = [e async for e in ex.run_turn([_user("hi")], [], "SYS")]
+    errors = [e for e in events if isinstance(e, ExecutorError)]
+    assert errors and "databricks auth login" in errors[0].message
+    assert "partial-secret-output" not in errors[0].message
+    assert state["create_kwargs"] == []
     await ex.close()

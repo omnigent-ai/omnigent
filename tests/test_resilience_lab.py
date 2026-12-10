@@ -1,27 +1,90 @@
-"""Mocked readiness and failure-evidence checks for native resilience labs."""
+"""Readiness, failure evidence, and process freezing for native resilience labs."""
 
 from __future__ import annotations
 
 import json
-from contextlib import ExitStack
+import os
+import signal
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
+import psutil
 import pytest
 import yaml
 
+from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import ServerRunner
+from tests._helpers.stdio_jsonrpc import read_json_line
 from tests.e2e.resilience import conftest as resilience_fixtures
 from tests.e2e.resilience.lab import lab as lab_module
 from tests.e2e.resilience.lab import report as report_module
 from tests.e2e.resilience.lab.events import EventLog
 from tests.e2e.resilience.lab.lab import Lab, LabConfig
 from tests.e2e.resilience.lab.observe import Observation, SessionWatcher
+from tests.e2e.resilience.lab.processes import frozen
 from tests.e2e.resilience.lab.report import ScenarioReport
 from tests.e2e.resilience.scenarios import _contract
+
+
+def test_frozen_skips_unreaped_child_and_resumes_parent() -> None:
+    """An exited child must not stall freezing while its stopped parent cannot reap it."""
+    program = """
+import json
+import os
+
+child = os.fork()
+if child == 0:
+    os.read(0, 1)
+    os._exit(0)
+print(json.dumps({"child": child}), flush=True)
+os.waitpid(child, 0)
+print(json.dumps({"reaped": True}), flush=True)
+os.read(0, 1)
+"""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", program],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert parent.stdin is not None and parent.stdout is not None
+    try:
+        child = psutil.Process(int(read_json_line(parent.stdout, timeout_s=5)["child"]))
+        parent_process = psutil.Process(parent.pid)
+        events = EventLog()
+        with frozen([parent_process], events):
+            parent.stdin.write("x")
+            parent.stdin.flush()
+            poll_until(
+                lambda: child.status() == psutil.STATUS_ZOMBIE,
+                timeout_s=2,
+                interval_s=0.01,
+            )
+            started = time.monotonic()
+            with frozen([parent_process, child], events):
+                assert time.monotonic() - started < 2
+                assert parent_process.status() == psutil.STATUS_STOPPED
+                assert child.status() == psutil.STATUS_ZOMBIE
+        assert read_json_line(parent.stdout, timeout_s=2) == {"reaped": True}
+        assert parent_process.status() != psutil.STATUS_STOPPED
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(parent.pid, signal.SIGCONT)
+        parent.stdin.close()
+        try:
+            parent.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(parent.pid, signal.SIGKILL)
+            parent.wait(timeout=5)
+        parent.stdout.close()
 
 
 @pytest.mark.parametrize(
@@ -124,7 +187,6 @@ def test_host_startup_waits_for_rpc_when_online_row_precedes_tunnel(
                 monkeypatch.setattr("tests.e2e.resilience.lab.lab._STARTUP_TIMEOUT_S", 1.0)
             start_host = lab._start_host
         else:
-            monkeypatch.setattr("tests._helpers.server_runner.find_free_port", lambda: 1)
             stack = ServerRunner(
                 tmp_path / "stack",
                 resources,

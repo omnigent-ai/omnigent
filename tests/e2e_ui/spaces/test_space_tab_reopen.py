@@ -158,3 +158,62 @@ def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
             expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
     expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
     expect(page).to_have_url(url, timeout=_UI_MS)
+
+
+def test_space_full_screen_mode_memory_and_sidebar_rules(page: Page, spaces_server: str) -> None:
+    """Verifies (a) new-tab URL collapses sidebar, (b) left-nav open remembers full-screen mode
+    while keeping sidebar unchanged, and (c) right-sidebar Full screen keeps sidebar unchanged."""
+    base = spaces_server
+    name = _unique_name()
+    space_id, session_id = space_with_session(base, name)
+    page.set_viewport_size(_DESKTOP)
+    sidebar = page.locator('aside[aria-label="Conversations"]')
+    spaces_nav = page.get_by_test_id("spaces-nav")
+    rail = page.get_by_role("complementary", name="Workspace")
+
+    def open_from_spaces_list() -> None:
+        spaces_nav.click()
+        page.get_by_test_id("spaces-list").get_by_test_id("space-row").filter(
+            has_text=name
+        ).get_by_role("button", name=f"Open {name}").click()
+
+    # (a) Opening a space URL in a fresh browser tab opens full screen with sidebar collapsed.
+    page.goto(f"{base}/space/{space_id}")
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(_workspace_toolbar_open_sidebar(page)).to_be_visible(timeout=_UI_MS)
+    expect(sidebar).to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # Expand the left navigation sidebar, switch to Spaces, and reopen from left navigation:
+    # (b) opens in remembered full-screen mode and keeps the left sidebar expanded.
+    _workspace_toolbar_open_sidebar(page).click()
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+    open_from_spaces_list()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # Exit full screen (docked beside the session); sidebar stays expanded.
+    rail.get_by_role("button", name="Open session").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # Switch to Spaces and open the space again from left navigation:
+    # (b) remembers docked mode and keeps the left sidebar expanded.
+    open_from_spaces_list()
+    expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
+    expect(_tab(page, name)).to_be_visible(timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # (c) Clicking Full screen from the right sidebar enters full screen, keeping sidebar expanded.
+    rail.get_by_role("button", name="Full screen").click()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)
+
+    # Switch to Spaces and return: (b) remembers full-screen mode and keeps sidebar expanded.
+    open_from_spaces_list()
+    expect(page).to_have_url(f"{base}/c/{session_id}?space={space_id}", timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(sidebar).not_to_have_attribute("inert", "", timeout=_UI_MS)

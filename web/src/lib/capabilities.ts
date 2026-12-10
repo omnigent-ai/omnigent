@@ -1,7 +1,7 @@
 /**
  * Runtime capabilities probe.
  *
- * Hits ``GET /v1/info`` once at app boot to learn what the server
+ * Hits ``GET /v1/info`` at boot and stale visible show/reconnect triggers to learn what the server
  * supports — currently just whether the accounts auth provider is
  * active. The SPA uses the result to decide whether to register
  * ``/login`` / ``/register`` / ``/members`` routes and whether to
@@ -17,6 +17,7 @@
 
 import { parseBrandTheme, type BrandTheme } from "./brandTheme";
 import { hostFetch } from "./host";
+import { observeServerResponse } from "./serverRestart";
 import {
   effectiveQuickPickEnabled,
   followedUiFeatureOverride,
@@ -89,11 +90,13 @@ export type FeatureKey =
   | "floating_composer"
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
+  | "chrome_browser"
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
+  | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload";
@@ -305,6 +308,8 @@ export interface ServerInfo {
    * the client offers Mute project only when this is set. Fails to ``false``.
    */
   project_mute?: boolean;
+  /** Project create accepts Factory intent and validates its runtime target. */
+  factory_project_runtime_validation?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -427,9 +432,9 @@ export interface ServerInfo {
   space_sharing?: boolean;
   /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
   space_copy?: boolean;
-  /** Spaces can be shared as templates (``/v1/spaces/templates``); absent on older servers (off). */
+  /** The viewer's own templates and those shared with them, under New space (``/v1/spaces/templates``); absent on older servers (off). */
   space_templates?: boolean;
-  /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
+  /** Template links (`/v1/spaces/templates/<id>`); off while space sharing is off. Absent on older servers. */
   space_template_links?: boolean;
   /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
   space_template_sample_data?: boolean;
@@ -481,6 +486,11 @@ export interface ServerInfo {
    * absent on older servers (off), including ones that store session PRs.
    */
   scheduled_task_run_pull_requests?: boolean;
+  /**
+   * True when the Chrome browser tab's profile setup and reset routes are served;
+   * absent on older servers (off).
+   */
+  chrome_browser_profile_setup?: boolean;
   /**
    * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
    * absent on older servers (off).
@@ -650,6 +660,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_search_scope: false,
   session_mute: false,
   project_mute: false,
+  factory_project_runtime_validation: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -710,6 +721,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   return info.features?.[feature] === true;
 }
 
+/** Read the server's polling policy without adding another capability request. */
+export function reducedUiPollingEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "sandbox_profiles") &&
@@ -732,6 +748,36 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let serverInfoUpdatedAt = 0;
+const serverInfoListeners = new Set<() => void>();
+
+/** Refresh only at visible natural triggers, sharing concurrent requests. */
+export function refreshServerInfoIfStale(): void {
+  if (
+    cachedServerInfo !== null &&
+    typeof document !== "undefined" &&
+    document.visibilityState !== "hidden"
+  )
+    void resolveServerInfo(true);
+}
+
+/** Observe cache updates without starting a request or a periodic poll. */
+export function subscribeServerInfo(listener: () => void): () => void {
+  serverInfoListeners.add(listener);
+  if (serverInfoListeners.size === 1)
+    document.addEventListener("visibilitychange", refreshServerInfoIfStale);
+  return () => {
+    serverInfoListeners.delete(listener);
+    if (serverInfoListeners.size === 0)
+      document.removeEventListener("visibilitychange", refreshServerInfoIfStale);
+  };
+}
+
+let completeInitialServerInfo!: (info: ServerInfo) => void;
+/** The boot probe's result; observing it never starts a capability request. */
+export const initialServerInfo = new Promise<ServerInfo>((resolve) => {
+  completeInitialServerInfo = resolve;
+});
 
 function parseSandboxProviderCapabilities(
   value: unknown,
@@ -781,27 +827,28 @@ function parseProviderAutomationNotices(value: unknown): Record<string, string> 
 }
 
 /**
- * Fetch ``/v1/info`` once and cache the result.
+ * Fetch ``/v1/info`` at boot, or refresh a copy older than five minutes when asked.
  *
- * Resolves to ``FALLBACK_SERVER_INFO`` on any failure (network error, non-JSON,
- * 5xx). The frontend treats "no probe result" as "accounts is
- * off" — failing closed prevents the accounts UI from rendering
- * against a server that doesn't actually support it.
+ * Failed refreshes keep the previous result. A failed boot uses the fallback,
+ * with reduced polling on by default and the other release features off.
  */
-export async function resolveServerInfo(): Promise<ServerInfo> {
-  if (cachedServerInfo !== null) return cachedServerInfo;
+export async function resolveServerInfo(refreshIfStale = false): Promise<ServerInfo> {
+  if (cachedServerInfo !== null && (!refreshIfStale || Date.now() - serverInfoUpdatedAt < 300_000))
+    return cachedServerInfo;
   if (pendingServerInfo !== null) return pendingServerInfo;
-  pendingServerInfo = (async () => {
+  pendingServerInfo = (async (): Promise<ServerInfo> => {
     try {
       // Route through the host transport (`hostFetch`) so the embed hits the
       // proxied omnigent API; standalone `hostFetch` falls back to plain
       // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await hostFetch("/v1/info", undefined, { hostless: true });
+      const res = await observeServerResponse(() =>
+        hostFetch("/v1/info", undefined, { hostless: true }),
+      );
       if (res.ok) {
         const data = (await res.json()) as Partial<ServerInfo>;
         const smartRoutingEnabled = data.smart_routing_enabled === true;
         const harnessInstallEnabled = data.harness_install_enabled === true;
-        cachedServerInfo = {
+        return {
           factory_available: data.factory_available === true,
           sibling_sessions: data.sibling_sessions === true,
           session_nest_moves: data.session_nest_moves === true,
@@ -857,6 +904,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_search_scope: data.session_search_scope === true,
           session_mute: data.session_mute === true,
           project_mute: data.project_mute === true,
+          factory_project_runtime_validation: data.factory_project_runtime_validation === true,
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,
@@ -917,6 +965,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+          chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
           scheduled_task_clone: data.scheduled_task_clone === true,
           scheduled_task_retries: data.scheduled_task_retries === true,
           scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
@@ -931,14 +980,24 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           branding: parseBranding(data.branding),
           picker: parsePicker(data.picker),
         };
-        return cachedServerInfo;
       }
     } catch {
-      // Network failure — fall through to the off sentinel.
+      // Keep a previous result, or use the boot defaults below.
     }
-    cachedServerInfo = FALLBACK_SERVER_INFO;
-    return cachedServerInfo;
-  })();
+    return (
+      cachedServerInfo ?? {
+        ...FALLBACK_SERVER_INFO,
+        features: { reduced_ui_polling: true },
+      }
+    );
+  })().then((info) => {
+    cachedServerInfo = info;
+    serverInfoUpdatedAt = Date.now();
+    pendingServerInfo = null;
+    completeInitialServerInfo(info);
+    for (const listener of serverInfoListeners) listener();
+    return info;
+  });
   return pendingServerInfo;
 }
 

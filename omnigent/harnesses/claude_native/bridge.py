@@ -2997,6 +2997,8 @@ def build_hook_settings(
     # before reading them. Deny/ask rules and Omnigent policy hooks still apply.
     attachment_read_rule = _claude_read_rule(attachment_cache_dir(bridge_dir))
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
+    # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
+    allow_rules.append("mcp__omnigent__sys_session_compact")
     # Omnigent reviews the full change and requires human approval server-side.
     # Don't let a second native prompt or classifier prevent that review.
     allow_rules.extend(

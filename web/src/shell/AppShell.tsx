@@ -77,7 +77,6 @@ import { useHistoryNavigation } from "@/hooks/useHistoryNavigation";
 import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
 import { useNewShellHotkey } from "@/hooks/useNewShellHotkey";
 import { useSettingsHotkey } from "@/hooks/useSettingsHotkey";
-import { useIsEmbedded } from "@/lib/embedded";
 import { AgentInfoContent, agentHasInfo } from "@/components/AgentInfo";
 import { useIdleNotifications } from "@/hooks/useIdleNotifications";
 import { useSeedReadState } from "@/hooks/useUnseenConversations";
@@ -175,7 +174,7 @@ import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/ca
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import { holdsInitialDraft, isTempConvId, useChatStore } from "@/store/chatStore";
-import { useSessionTasksActions } from "@/store/sessionTasksActions";
+import { tasksRequestSelectsTab, useSessionTasksActions } from "@/store/sessionTasksActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
 import { subagentTabId } from "@/lib/subagentTabs";
@@ -188,7 +187,8 @@ import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
-import { projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
+import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import type {
   FilePosition,
@@ -243,6 +243,7 @@ import { requestSpaceRailTab, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { spaceRailKey } from "@/spaces/host/spaceSession";
 import { SpaceNewSessionPanel } from "@/spaces/ui/SpaceRailTabs";
 import { SpaceOpeningScreen } from "@/spaces/ui/SpaceOpeningScreen";
+import { SpaceFrameCacheHost } from "@/spaces/host/CachedSpaceFrame";
 import { useSessionSpaces } from "@/spaces/ui/spaceQueries";
 import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSession";
 
@@ -812,13 +813,13 @@ function AppShellImpl() {
     setSearchParams(next, { replace: true });
   }, [searchParams, setSearchParams, setSidebarOpen]);
   // Live open fraction (0→1) while the iOS edge-swipe drags the sidebar; null
-  // when not dragging. Drives the mobile overlay's finger-tracking transform.
+  // when not dragging. Drives the mobile sidebar's finger-tracking motion.
   const [sidebarDragProgress, setSidebarDragProgress] = useState<number | null>(null);
   // The iOS shell repurposes the left-edge swipe (normally back-navigation) to
   // drive the sidebar as an interactive drawer, streaming it over the native
-  // bridge. begin/move track the finger (mobile overlay only — the desktop
-  // width-based sidebar can't be partially slid, so it just settles); open/close
-  // are the settle decision on release. No-op outside the iOS shell.
+  // bridge. begin/move track the finger in both overlay and side-by-side mobile
+  // layouts; open/close are the settle decision on release. No-op outside the
+  // iOS shell.
   useEffect(
     () =>
       onNativeSidebarDrag((phase, progress) => {
@@ -1151,7 +1152,12 @@ function AppShellImpl() {
   const forkHostConv = useLoadedConversation(forkHostSessionId) ?? null;
   const projectKanban = useProjectKanbanEnabled();
   const projectHomeName =
-    extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+    extensionId === undefined &&
+    (projectKanban || new URLSearchParams(location.search).has(PROJECT_ID_PARAM))
+      ? projectNameFromHomePath(location.pathname)
+      : null;
+  // A Factory board's full-height tools column takes room beside the header, like an inline rail.
+  const projectToolsWidth = useProjectToolsColumnStore((state) => state.width);
   // Beside a docked tablet sidebar the header is empty on plain pages, so they skip its clearance.
   const headerClearanceHidden =
     sideBySideSidebar && sidebarOpen && !conversationId && projectHomeName === null && !canvasMode;
@@ -1383,6 +1389,7 @@ function AppShellImpl() {
         // WebContentsView. Plain web and older desktop builds hide the "+"
         // option entirely so they never surface a dead tab whose calls no-op.
         browser: supportsBrowser(),
+        "chrome-browser": isFeatureEnabled(serverInfo, "chrome_browser"),
         // Agents tab is unconditional: the panel always lists at least
         // the main agent (its "main" row), so there's never a dead end.
         subagents: true,
@@ -1859,6 +1866,7 @@ function AppShellImpl() {
       // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
       if (tab === "sidechat" || tab === "space") return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
+      if (tab === "chrome-browser" && serverInfo === "loading") return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
     });
@@ -2362,14 +2370,21 @@ function AppShellImpl() {
     }
     setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
   }, [setSidebarOpen]);
-  // A space opened from inside Omnigent fills the screen and leaves the sidebar as it was, open
-  // or closed, and leaving full screen leaves it as the viewer then has it. A space tab never
-  // has a file selected, so the file URL is left alone.
+  // A space opened from inside Omnigent or maximized from its right-sidebar tab fills the screen
+  // and leaves the sidebar as it was, open or closed, and leaving full screen leaves it as the
+  // viewer then has it. A space tab never has a file selected, so the file URL is left alone.
   const maximizeRightPanelKeepingSidebar = useCallback(() => {
     if (rightPanelMaximized) return;
     maximizeKeptSidebarRef.current = true;
     setRightPanelMaximized(true);
   }, [rightPanelMaximized]);
+  // A space link opened fresh in a new tab fills the screen and collapses the sidebar, without
+  // reopening the sidebar when the viewer later exits full screen.
+  const maximizeRightPanelCollapsingSidebar = useCallback(() => {
+    maximizeKeptSidebarRef.current = true;
+    setSidebarOpen(false);
+    if (!rightPanelMaximized) setRightPanelMaximized(true);
+  }, [rightPanelMaximized, setSidebarOpen]);
   const toggleRightPanelMaximized = useCallback(() => {
     if (!rightPanelMaximized) {
       maximizeKeptSidebarRef.current = false;
@@ -2442,7 +2457,6 @@ function AppShellImpl() {
   }, []);
   // ⌘K's Go to Session…: the open palette continues as the session switcher.
   const handleGoToSession = useCallback(() => setSessionSearch(true), []);
-  const isEmbedded = useIsEmbedded();
   useCommandPaletteHotkey(
     () => {
       setSessionSearch(false);
@@ -2713,7 +2727,8 @@ function AppShellImpl() {
     if (tasksTabToOpen === null || tasksTabToOpen !== conversationId) return;
     const requestedBy = useSessionTasksActions.getState().tasksTabRequestedBy;
     useSessionTasksActions.setState({ tasksTabToOpen: null, tasksTabRequestedBy: "click" });
-    if (!railTabsAvailable.tasks) return;
+    if (!railTabsAvailable.tasks || !tasksRequestSelectsTab(requestedBy, tabsModeRef.current))
+      return;
     if (isMobileViewport()) {
       // Only a click opens the phone drawer; automatic requests would cover the chat.
       if (requestedBy !== "click") return;
@@ -3523,6 +3538,13 @@ function AppShellImpl() {
     !executionLogsOpen &&
     !filesPanelOpen,
   );
+  // Only an inline rail, or a Factory board's tools column, takes room beside the header;
+  // below md the rail is a drawer.
+  let headerRightOffset = "0px";
+  if (workspacePanelVisible && !mobileViewport) headerRightOffset = `${inlinePanelWidth}px`;
+  else if (projectHomeName !== null && projectToolsWidth !== null) {
+    headerRightOffset = projectToolsWidth;
+  }
   // ⇧⌘F and its ⌘K row: a hidden workspace opens straight into full screen.
   const toggleWorkspaceFullScreen = useCallback(() => {
     if (!workspacePanelVisible) {
@@ -3588,6 +3610,8 @@ function AppShellImpl() {
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page while a space opened from a link in this tab comes up beside its session. */}
       <SpaceOpeningScreen />
+      {/* Runs the frames of spaces the viewer left, so coming back to one shows it at once. */}
+      <SpaceFrameCacheHost />
       {/* Covers the page until the user chooses to stay in the browser. */}
       {handedOverConversation && <DesktopAppHandoffPage conversationId={handedOverConversation} />}
       {/* One for the whole window, so a grid of sidebars runs each request once. */}
@@ -3747,9 +3771,7 @@ function AppShellImpl() {
                 )}
                 style={
                   {
-                    // Only an inline rail takes room beside the header; below md it's a drawer.
-                    "--workspace-panel-offset":
-                      workspacePanelVisible && !mobileViewport ? `${inlinePanelWidth}px` : "0px",
+                    "--workspace-panel-offset": headerRightOffset,
                     "--omnigent-header-height": headerClearanceHidden ? "0px" : undefined,
                   } as CSSProperties
                 }
@@ -3999,6 +4021,9 @@ function AppShellImpl() {
                         openTerminalTab={openTerminalTab}
                         maximized={rightPanelMaximized}
                         onToggleMaximized={toggleRightPanelMaximized}
+                        onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
+                        sidebarOpen={sidebarOpen}
+                        onOpenSidebar={handleSidebarOpen}
                         permissionLevel={permissionLevel}
                         filesPanelSort={filesPanelSort}
                         onSortChange={handleFilesSortChange}
@@ -4034,6 +4059,8 @@ function AppShellImpl() {
                     showTasksTab={railTabsAvailable.tasks}
                     showContentSearch={railTabsAvailable["content-search"]}
                     showBrowserTab={railTabsAvailable.browser}
+                    showChromeBrowser={railTabsAvailable["chrome-browser"]}
+                    chromeBrowserPending={serverInfo === "loading"}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
                     changedCount={changedCount}
@@ -4065,6 +4092,7 @@ function AppShellImpl() {
                     maximized={rightPanelMaximized}
                     onToggleMaximized={toggleRightPanelMaximized}
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
+                    onMaximizeCollapsingSidebar={maximizeRightPanelCollapsingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
                     permissionLevel={permissionLevel}
@@ -4236,7 +4264,6 @@ function AppShellImpl() {
             </Dialog>
           )}
           <AppShellOverlays
-            isEmbedded={isEmbedded}
             serverInfo={serverInfo}
             sessionSearch={sessionSearch}
             commandPaletteOpen={commandPaletteOpen}
