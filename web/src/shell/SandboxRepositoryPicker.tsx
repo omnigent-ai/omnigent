@@ -15,6 +15,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { fetchGithubBranches, fetchGithubRepos, type GithubRepo } from "@/lib/githubIntegration";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
+import { useComposerPresentation } from "./composerPresentation";
 import {
   SANDBOX_WORKSPACE_LENGTH_MESSAGE,
   deriveRepoName,
@@ -266,6 +267,7 @@ export function SandboxRepositoryPicker({
     setLocalPendingUrl(url);
     onPendingUrlChange?.(url);
   };
+  const presentation = useComposerPresentation();
   const githubEnabled =
     enabled && info !== "loading" && (info.enabled_connections ?? []).includes("github");
   const { data, isError } = useQuery({
@@ -426,6 +428,12 @@ export function SandboxRepositoryPicker({
               <a
                 href={withBasePath("/settings/integrations")}
                 className="underline underline-offset-2 hover:no-underline"
+                onClick={(event) => {
+                  // The floating panel closes if it navigates, so Settings opens in a main window.
+                  if (presentation.kind !== "floating") return;
+                  event.preventDefault();
+                  presentation.openAppPage("/settings/integrations");
+                }}
               >
                 Connect GitHub
               </a>{" "}
