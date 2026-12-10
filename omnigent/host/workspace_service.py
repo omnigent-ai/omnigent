@@ -46,6 +46,9 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CONTENT_ENCODING_UTF8,
     ENTRY_TYPE_DIRECTORY,
     ENTRY_TYPE_FILE,
+    CaptureProblem,
+    CaptureWorkingCopyRequest,
+    CaptureWorkingCopyResponse,
     Entry,
     FileMetadata,
     GetCapabilitiesRequest,
@@ -82,10 +85,17 @@ from omnigent.entities.pagination import PagedList
 from omnigent.host import workspace_fuzzy
 from omnigent.host.frames import HostWorkspaceCallFrame, HostWorkspaceReplyFrame
 from omnigent.host.workspace_binding import WorkspaceSocketBinding, bind_workspace_socket
-from omnigent.host.workspace_git import comparison, context, snapshots, working_copy
+from omnigent.host.workspace_git import (
+    comparison,
+    context,
+    snapshots,
+    working_copy,
+    working_copy_capture,
+)
 from omnigent.host.workspace_git.ignored import DirectoryIgnores
 from omnigent.host.workspace_git.repository_folder import repository_folder
 from omnigent.host.workspace_git.runner import Deadline, GitError, runs_on_this_host
+from omnigent.host.workspace_git.snapshot_subscriptions import SessionStreams
 from omnigent.host.workspace_methods import WORKSPACE_METHODS
 from omnigent.host.workspace_payloads import payload_struct
 from omnigent.host.workspace_pull_request_input import refuse_unserved_request
@@ -98,7 +108,7 @@ from omnigent.host.workspace_pull_requests import (
     run_pull_request_stream_op,
 )
 from omnigent.host.workspace_search import search_files, search_text
-from omnigent.host.workspace_tokens import verify_token
+from omnigent.host.workspace_tokens import WorkspaceGrant, verify_token
 from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.util.uvicorn_server import NoSignalServer
 from omnigent.workspace_fs import ListedEntry, WorkspaceReader, WorkspaceReaderError
@@ -131,11 +141,13 @@ class _Served:
     :param tool: A program it needs on ``PATH``; without it, the method isn't listed.
     :param optional_features: Returns the features this host can offer only when
         what they need is there, such as a library that loads or a program on ``PATH``.
+    :param listed: Whether GetCapabilities lists the method; a call is still answered.
     """
 
     features: tuple[str, ...] = ()
     tool: str | None = None
     optional_features: Callable[[], tuple[str, ...]] | None = None
+    listed: Callable[[], bool] | None = None
 
 
 # A PR's info names the account its writes use: a client may then offer changes as that account.
@@ -172,6 +184,7 @@ _SERVED: dict[str, _Served] = {
     ),
     "ListWorkingCopyChanges": _Served(tool="git", optional_features=_snapshot_features),
     "ReadBaseFile": _Served(tool="git"),
+    "CaptureWorkingCopy": _Served(tool="git", listed=lambda: snapshots.available()),
     "ListRepositoryRefs": _Served(tool="git"),
     "ListBranchCommits": _Served(features=("branch_commits", "branch_commits.head"), tool="git"),
     "ResolveRepositoryContext": _Served(tool="git"),
@@ -197,11 +210,16 @@ def capabilities(*, pull_requests: bool = False) -> list[str]:
     for name, served in _SERVED.items():
         if name in PULL_REQUEST_METHODS and not pull_requests:
             continue
+        if served.listed is not None and not served.listed():
+            continue
         if served.tool is None or shutil.which(served.tool):
             optional = served.optional_features() if served.optional_features else ()
             names += [name, *served.features, *optional]
     return names
 
+
+# The direct socket's capture streams, per session its tokens name.
+_SOCKET_CAPTURE_STREAMS = SessionStreams()
 
 # The context is ``None`` for calls that arrive over the host tunnel.
 ReaderForCall = Callable[[RequestContext | None], WorkspaceReader]
@@ -227,13 +245,20 @@ class WorkspaceService(WorkspaceServiceMethods):
         It must raise :class:`ConnectError` when the call isn't authorized.
     :param pull_request_call: The session and vouch the server sent with a tunnel call,
         or ``None``, e.g. on the direct socket, where pull requests aren't served.
+    :param session_for: The session a call's grant names, where this host counts each
+        session's capture streams; ``None`` where the server counts them, as on the tunnel.
     """
 
     def __init__(
-        self, reader_for: ReaderForCall, pull_request_call: PullRequestCall | None = None
+        self,
+        reader_for: ReaderForCall,
+        pull_request_call: PullRequestCall | None = None,
+        *,
+        session_for: Callable[[RequestContext | None], str] | None = None,
     ) -> None:
         self._reader_for = reader_for
         self._pull_request_call = pull_request_call
+        self._session_for = session_for
 
     async def get_capabilities(
         self,
@@ -406,6 +431,26 @@ class WorkspaceService(WorkspaceServiceMethods):
         ) as responses:
             async for response in responses:
                 yield response
+
+    async def capture_working_copy(
+        self,
+        request: CaptureWorkingCopyRequest,
+        ctx: RequestContext[CaptureWorkingCopyRequest, CaptureWorkingCopyResponse] | None,
+    ) -> AsyncIterator[CaptureWorkingCopyResponse]:
+        reader = await _read(self._reader_for, ctx)
+        folder = await repository_folder(reader, request.repository)
+        session = self._session_for(ctx) if self._session_for is not None else None
+        with _SOCKET_CAPTURE_STREAMS.hold(session) as allowed:
+            if not allowed:
+                yield working_copy_capture.failed(CaptureProblem.CAPTURE_PROBLEM_BUSY)
+                return
+            async with aclosing(
+                working_copy_capture.capture_working_copy(
+                    folder.path, folder.repository, reader.root
+                )
+            ) as responses:
+                async for response in responses:
+                    yield response
 
     async def list_repository_refs(
         self,
@@ -691,7 +736,7 @@ async def start_workspace_socket(
     path = binding.path
     sock = binding.sock
 
-    def reader_for(ctx: RequestContext | None) -> WorkspaceReader:
+    def grant_for(ctx: RequestContext | None) -> WorkspaceGrant:
         authorization = (ctx.request_headers.get("authorization") if ctx else None) or ""
         scheme, _, token = authorization.partition(" ")
         grant = (
@@ -701,9 +746,15 @@ async def start_workspace_socket(
         )
         if grant is None:
             raise ConnectError(Code.UNAUTHENTICATED, "A valid workspace token is required")
-        return _reader_at(reader_for_workspace, grant.workspace)
+        return grant
 
-    app = WorkspaceServiceASGIApplication(WorkspaceService(reader_for))
+    def reader_for(ctx: RequestContext | None) -> WorkspaceReader:
+        return _reader_at(reader_for_workspace, grant_for(ctx).workspace)
+
+    def session_for(ctx: RequestContext | None) -> str:
+        return grant_for(ctx).session_id
+
+    app = WorkspaceServiceASGIApplication(WorkspaceService(reader_for, session_for=session_for))
     config = uvicorn.Config(
         app, ws="none", lifespan="off", log_level="warning", access_log=False, log_config=None
     )

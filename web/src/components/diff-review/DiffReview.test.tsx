@@ -383,6 +383,39 @@ describe("DiffReview placement", () => {
   });
 });
 
+describe("DiffReview rendered files", () => {
+  it("reports the files it renders as the reader scrolls, once per change", async () => {
+    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const onRenderedFilesChange = vi.fn();
+    const shown = (...shownPaths: string[]) => (
+      <DiffReview
+        {...props(ready, {
+          files: paths.map((path) => reviewFile(path, "modified", { additions: 1, deletions: 1 })),
+          contents: new Map(shownPaths.map((path) => [path, contentFor(path)])),
+          revealPath: paths[0]!,
+          onRenderedFilesChange,
+        })}
+      />
+    );
+    const view = render(shown("src/a.ts", "src/b.ts"));
+    await settle();
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    expect(onRenderedFilesChange.mock.calls).toEqual([[["src/a.ts", "src/b.ts"]]]);
+
+    // The same files on screen report nothing new; another one does.
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    view.rerender(shown("src/b.ts", "src/c.ts"));
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    expect(onRenderedFilesChange.mock.calls).toEqual([
+      [["src/a.ts", "src/b.ts"]],
+      [["src/b.ts", "src/c.ts"]],
+    ]);
+  });
+});
+
 describe("DiffReview layout", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -1156,6 +1189,25 @@ describe("DiffReview rich Markdown diff", () => {
     releasePresentation();
     await settle();
     expect(item().type).toBe("file");
+  });
+
+  it("keeps an added or deleted Markdown file's mark beside its chevron in the rich diff", () => {
+    const prefix = () =>
+      within(render(<div>{codeView.props!.renderHeaderPrefix!(item())}</div>).container);
+    for (const [change, label] of [
+      ["added", "Added"],
+      ["deleted", "Deleted"],
+    ] as const) {
+      render(<DiffReview {...markdownProps({ files: [reviewFile(MARKDOWN, change)] })} />);
+      // The source diff's own header icon shows the change, so the prefix adds none.
+      expect(prefix().queryByRole("img")).toBeNull();
+      clickRichToggle();
+      expect(item().type).toBe("file");
+      expect(prefix().getByRole("img", { name: label })).toBeInTheDocument();
+      expect(prefix().getByRole("button", { name: `Collapse ${MARKDOWN}` })).toBeInTheDocument();
+      cleanup();
+      window.localStorage.clear();
+    }
   });
 
   it("switches a Markdown file to its rendered diff from the header and back", async () => {
@@ -2097,21 +2149,36 @@ describe("an opt-in presentation", () => {
     expect(given.setFiltersOpen).toBeTypeOf("function");
   });
 
-  it("marks added and deleted files by icon only with fileBadges icons", () => {
-    const added = props(ready, {
-      files: [reviewFile(PATH, "added", { additions: 1, deletions: 0 })],
-    });
+  it("marks added and deleted files by their icon alone, with no label beside the counts", () => {
     const header = () =>
       render(
         <TooltipProvider>
           {codeView.props?.renderHeaderMetadata?.(codeView.items[0])}
         </TooltipProvider>,
       ).container;
-    render(<DiffReview {...added} />);
-    expect(header()).toHaveTextContent("Added");
-    cleanup();
-    render(<DiffReview {...added} presentation={{ fileBadges: "icons" }} />);
-    expect(header()).not.toHaveTextContent("Added");
+    for (const change of ["added", "deleted"] as const) {
+      render(<DiffReview {...props(ready, { files: [reviewFile(PATH, change)] })} />);
+      expect(header()).not.toHaveTextContent(/Added|Deleted/);
+      cleanup();
+    }
+  });
+
+  it("keeps an added or deleted file's mark in a header with no diff to draw", () => {
+    const prefix = () =>
+      render(<div>{codeView.props?.renderHeaderPrefix?.(codeView.items[0])}</div>).container;
+    // An added binary file, and a deleted one whose diff is still loading.
+    const cases = [
+      { file: reviewFile(PATH, "added", { isBinary: true }), content: ready, label: "Added" },
+      { file: reviewFile(PATH, "deleted"), content: loading, label: "Deleted" },
+    ];
+    for (const { file, content, label } of cases) {
+      render(<DiffReview {...props(content, { files: [file] })} />);
+      expect(within(prefix()).getByRole("img", { name: label })).toBeInTheDocument();
+      cleanup();
+    }
+    // A modified file's placeholder keeps the plain spacer.
+    render(<DiffReview {...props(loading, { files: [reviewFile(PATH, "modified")] })} />);
+    expect(within(prefix()).queryByRole("img")).toBeNull();
   });
 
   it("uses its code size and line height, and the Appearance font's without", () => {

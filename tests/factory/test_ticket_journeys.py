@@ -18,6 +18,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.project_store.access import Grant, Page
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -484,6 +485,96 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     assert (await call("GET", human_path + "/pull-requests"))["data"] == [{"url": url.lower()}]
 
 
+async def test_activity_resolves_visible_person_mentions_without_changing_stored_comments(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    ticket = await call("POST", title="Mention presentation")
+    text = f"Thanks @Bob. Keep `@Alice`, @{BOB}, and @unknown as written."
+
+    posted = await call("POST", f"/{ticket['id']}/comments", text=text)
+    expected = [
+        {"form": "bob", "label": "Bob"},
+        {"form": BOB, "label": "Bob"},
+    ]
+    assert posted["comment"]["payload"]["person_mentions"] == expected
+
+    stored = board.factory.tickets.list_events(board.project, ticket["id"]).items[-1]
+    assert stored.payload == {"text": text, "audience": "human"}
+    activity = (await call("GET", f"/{ticket['id']}/events"))["data"][-1]
+    assert activity["payload"]["person_mentions"] == expected
+
+    project = board.factory.project(board.project)
+    assert project is not None
+    hidden = "charlie@example.test"
+    board.factory.grant_project(project, hidden, LEVEL_READ, actor=ALICE)
+    hidden_comment = await call("POST", f"/{ticket['id']}/comments", text="Ask @Charlie.")
+    assert hidden_comment["comment"]["payload"]["person_mentions"] == [
+        {"form": "charlie", "label": "Charlie"}
+    ]
+    reader_activity = await call("GET", f"/{ticket['id']}/events", user=AS_BOB)
+    assert "person_mentions" not in reader_activity["data"][-1]["payload"]
+
+    reader_ticket = await call("POST", user=AS_BOB, title="Reader-owned ticket")
+    reader_comment = await call(
+        "POST", f"/{reader_ticket['id']}/comments", user=AS_BOB, text="Ask @Alice."
+    )
+    assert "person_mentions" not in reader_comment["comment"]["payload"]
+
+    control_ticket = await call("POST", title="No mention")
+    control_path = f"/{control_ticket['id']}"
+    with recorded_statements(db_uri) as baseline:
+        await call("POST", control_path + "/comments", text="No person mentioned")
+        await call("GET", control_path + "/events")
+
+    code_ticket = await call("POST", title="Code mention")
+    code_path = f"/{code_ticket['id']}"
+    with recorded_statements(db_uri) as code_statements:
+        await call("POST", code_path + "/comments", text="~~~\n@Bob\n~~~ and ``@Bob``")
+        await call("GET", code_path + "/events")
+    assert sum("project_shares" in statement for statement in code_statements) == sum(
+        "project_shares" in statement for statement in baseline
+    )
+
+    provider = board.factory._access_provider
+
+    def incomplete_grants(_project: Any, *, after: str | None, limit: int) -> Page[Grant]:
+        start = int(after or 0)
+        return Page(
+            [
+                Grant(user_id=f"member{index:03d}@example.test", level=LEVEL_READ)
+                for index in range(start, start + limit)
+            ],
+            str(start + limit),
+        )
+
+    truncated_ticket = await call("POST", title="Large membership")
+    truncated_path = f"/{truncated_ticket['id']}"
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", incomplete_grants)
+        truncated_comment = await call(
+            "POST", truncated_path + "/comments", text="Ask @member000."
+        )
+        assert "person_mentions" not in truncated_comment["comment"]["payload"]
+        truncated_activity = (await call("GET", truncated_path + "/events"))["data"][-1]
+        assert truncated_activity["payload"] == {
+            "text": "Ask @member000.",
+            "audience": "human",
+        }
+
+    def fail_grants(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("lookup unavailable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", fail_grants)
+        fallback = await call("GET", f"/{ticket['id']}/events")
+        assert fallback["data"][-1]["payload"] == {
+            "text": "Ask @Charlie.",
+            "audience": "human",
+        }
+
+
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:
     """Guards public search and paging; request parsing and database continuation interact."""
     call = board.request
@@ -868,6 +959,18 @@ async def test_kind_grouping_pages_counts_and_gates(
     if scenario == "tenant":
         for workspace, project in ((17, board.project), (0, uuid.uuid4().hex)):
             with workspace_scope(workspace):
+                with store._engine.begin() as connection:
+                    connection.execute(
+                        sa.insert(SqlProject).values(
+                            workspace_id=workspace,
+                            id=project,
+                            name=f"Tenant project {workspace}",
+                            user_id=ALICE,
+                            created_at=0,
+                            updated_at=None,
+                            config=None,
+                        )
+                    )
                 store.create_ticket(
                     project,
                     title="Other tenant or project",
@@ -1074,10 +1177,11 @@ async def test_list_card_status_preserves_session_privacy(
     expect_respond: bool,
 ) -> None:
     """Guards four-session truncation, independent access and Respond against the panel rules."""
-    from omnigent.db.db_models import SqlProjectTicketSession
-    from omnigent.db.utils import now_epoch
+    from omnigent.db.db_models import SqlConversation, SqlProjectTicketSession
+    from omnigent.db.utils import get_or_create_engine, now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import SharingMode
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests.server.test_project_access_provider import _seed_session
 
@@ -1104,10 +1208,20 @@ async def test_list_card_status_preserves_session_privacy(
                 .values(created_at=now + index)
             )
     sessions.touch_runner_liveness(["roster-runner"], now)
+    # A session the caller can read but that has no title, agent or role name isn't redacted.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.workspace_id == 0, SqlConversation.id == linked[1])
+            .values(title="", agent_id=None)
+        )
     role = board.factory.identities.create_identity(
         board.project, actor_user_id=ALICE, name="Builder"
     )
     board.factory.identities.set_active_session(board.project, role.id, linked[3])
+    # The role's earlier session keeps its label but no longer carries the role's name.
+    for session_id in (linked[1], linked[3]):
+        sessions.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     await board.request("PATCH", f"/{ticket['id']}", add_labels=[{"key": "needs-human"}])
     # Keep the existing routed ask's origin on the linked session.
     board.factory.tickets.append_event(
@@ -1130,16 +1244,32 @@ async def test_list_card_status_preserves_session_privacy(
         "running",
     ]
     assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
+    assert agents[0]["identity_id"] == role.id and agents[0]["redacted"] is False
     assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
     assert agents[1] == {
         "session_id": linked[2],
         "name": None,
+        "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
         "can_respond": False,
     }
-    assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
+    assert agents[2]["name"] is None and agents[2]["redacted"] is False
+    assert agents[2]["identity_id"] is None and agents[2]["raised_ask"] is False
+    # The card's tooltip reads every link's name later, under the same session access.
+    named = (await board.request("GET", f"/{ticket['id']}/sessions?names=true"))["data"]
+    assert {
+        row["session_id"]: (row["name"], row["identity_id"], row["redacted"]) for row in named
+    } == {
+        linked[3]: ("Builder", role.id, False),
+        linked[2]: (None, None, True),
+        linked[1]: (None, None, False),
+        linked[0]: ("test-agent", None, False),
+    }
+    plain = (await board.request("GET", f"/{ticket['id']}/sessions"))["data"]
+    assert all("name" not in row for row in plain)
     assert agents[2]["can_respond"] is False
     await board.request("PATCH", f"/{ticket['id']}", remove_labels=["needs-human"])
     answered = (await board.request("GET"))["data"][0]["card_status"]["agents"]
@@ -1290,7 +1420,7 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
+    assert extra == {"direct": 8, "project": 12, "restricted": 15}[access_mode], selects(observed)
     assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
@@ -1363,6 +1493,8 @@ async def test_list_card_session_facts_follow_live_read_access(
     unknown = {
         "session_id": session.id,
         "name": None,
+        "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -1900,6 +2032,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "created_at": candidates - index if candidates == 601 else index + 1,
                 "title": "Needle" if index < matches else "Other",
                 "requested_by": ALICE if index < matches else BOB,
@@ -1914,6 +2047,7 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             {
                 **template,
                 "id": uuid.uuid4().hex,
+                "number": None,
                 "owner_id": BOB,
                 "requested_by": BOB,
             }

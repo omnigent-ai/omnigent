@@ -25,7 +25,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
@@ -70,6 +70,11 @@ from omnigent.factory.identity_store import (
     retired_identities,
     reviewer_identities,
 )
+from omnigent.factory.mentions import (
+    outside_markdown_code,
+    person_mention_resolver,
+    resolved_person_mentions,
+)
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.signoffs import (
@@ -108,6 +113,10 @@ from omnigent.factory.ticket_store import (
     TicketEvent,
     TicketEventCapError,
     TicketFilter,
+    TicketNumberConflictError,
+    TicketNumberCorruptionError,
+    TicketNumberExhaustedError,
+    TicketProjectNotFoundError,
     TicketSession,
     TicketStoreError,
     parse_id,
@@ -163,6 +172,7 @@ _Hit = TypeVar("_Hit")
 _CODE_OR_LINK = re.compile(r"`[^`]*`|https?://\S+|\S*/\S+")
 _IDENTIFIER = re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{7,}\b", re.IGNORECASE)
 _PROSE_WORD = re.compile(r"[A-Za-z][A-Za-z'’-]+")
+_MENTION_AT = re.compile(r"(?<![\w@])@(?=[^\s@])")
 #: What an agent's text becomes when the secret scan fails, and the rule its audit names.
 _REDACTED_ALL = redaction.REDACTED_TEXT
 SCAN_FAILED_RULE = redaction.SCAN_FAILED_RULE
@@ -197,6 +207,14 @@ def _store_errors(cap_hint: str = "") -> Iterator[None]:
         yield
     except TicketEventCapError as exc:
         raise OmnigentError(f"{exc}{cap_hint}", code=ErrorCode.CONFLICT) from exc
+    except (TicketNumberConflictError, TicketNumberExhaustedError) as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+    except TicketNumberCorruptionError as exc:
+        raise OmnigentError(
+            "Ticket numbering is unavailable", code=ErrorCode.INTERNAL_ERROR
+        ) from exc
+    except TicketProjectNotFoundError as exc:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND) from exc
     except TicketStoreError as exc:
         raise _invalid(str(exc)) from exc
 
@@ -480,6 +498,7 @@ def ticket_view(ticket: Ticket, roles: Roles) -> dict[str, Any]:
     return {
         "id": ticket.id,
         "project_id": ticket.project_id,
+        "number": ticket.number,
         "title": ticket.title,
         "description": ticket.description,
         "stage_id": ticket.stage_id,
@@ -501,14 +520,45 @@ def _event_labels(event: TicketEvent) -> list[Mapping[str, Any]]:
     return labels if isinstance(labels, list) else []
 
 
-def event_view(event: TicketEvent, roles: Roles) -> dict[str, Any]:
+def _event_body(event: TicketEvent) -> str | None:
+    """The text the activity feed presents for an event."""
+    field = "question" if event.kind == ASK_EVENT else "text"
+    body = event.payload.get(field)
+    return (
+        body
+        if event.kind in ("comment", "execution", ASK_EVENT) and isinstance(body, str)
+        else None
+    )
+
+
+def event_view(
+    event: TicketEvent,
+    roles: Roles,
+    *,
+    people: Iterable[str] = (),
+    mention_roles: Iterable[str] = (),
+    visible_people: Iterable[str] | None = None,
+    resolve_person_mentions: Callable[[str], list[dict[str, str]]] | None = None,
+) -> dict[str, Any]:
     """An activity entry as plain data; labels it records show roles by current name."""
     payload = public_event_payload(event)
+    payload.pop("person_mentions", None)
     changes = payload.get("changes")
     if isinstance(changes, dict) and isinstance(changes.get("labels"), list):
         payload["changes"] = {**changes, "labels": shown_labels(changes["labels"], roles)}
     elif isinstance(payload.get("labels"), list):
         payload["labels"] = shown_labels(payload["labels"], roles)
+    body = _event_body(event)
+    if body is not None:
+        person_mentions = (
+            resolve_person_mentions(body)
+            if resolve_person_mentions is not None
+            else resolved_person_mentions(
+                body, people, roles=mention_roles, visible=visible_people
+            )
+        )
+        if person_mentions:
+            payload["person_mentions"] = person_mentions
     return {
         "id": event.id,
         "ticket_id": event.ticket_id,
@@ -519,6 +569,60 @@ def event_view(event: TicketEvent, roles: Roles) -> dict[str, Any]:
         "payload": payload,
         "created_at": event.created_at,
     }
+
+
+def _event_views(
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    ticket: Ticket,
+    events: Sequence[TicketEvent],
+) -> list[dict[str, Any]]:
+    """Public event views, enriching only pages that contain a possible person mention."""
+    bodies = [_event_body(event) for event in events]
+    roles = _roles_for(factory, caller.project, [_event_labels(event) for event in events])
+    resolve_people = any(
+        body is not None and _MENTION_AT.search(outside_markdown_code(body)) for body in bodies
+    )
+    if not resolve_people:
+        return [event_view(event, roles) for event in events]
+    try:
+        mention_roles = roles if roles.names else project_roles(factory.identities, caller.project)
+        people, complete = factory.project_members_with_completeness(
+            caller.project, limit=ASK_MEMBERS_MAX
+        )
+    except Exception:
+        logger.warning("Could not resolve ticket person mentions", exc_info=True)
+        return [event_view(event, roles) for event in events]
+    if not complete:
+        return [event_view(event, roles) for event in events]
+    visible_people = None
+    if caller.level < LEVEL_MANAGE:
+        visible_people = {
+            person
+            for person in (
+                caller.user_id,
+                ticket.owner_id,
+                ticket.requested_by,
+                *(event.actor.user_id for event in events),
+            )
+            if person is not None
+        }
+    resolve_person_mentions = person_mention_resolver(
+        people,
+        roles=mention_roles.names.values(),
+        visible=visible_people,
+    )
+    return [
+        event_view(
+            event,
+            roles,
+            people=people,
+            mention_roles=mention_roles.names.values(),
+            visible_people=visible_people,
+            resolve_person_mentions=resolve_person_mentions,
+        )
+        for event in events
+    ]
 
 
 def _session_view(link: TicketSession) -> dict[str, Any]:
@@ -1030,8 +1134,10 @@ def comment_on_ticket(
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
     factory.ticket_events_written(ticket)
-    roles = _roles_for(factory, caller.project, [ticket.labels])
-    return {"ticket": _with_ask(factory, caller, ticket), "comment": event_view(event, roles)}
+    return {
+        "ticket": _with_ask(factory, caller, ticket),
+        "comment": _event_views(factory, caller, ticket, [event])[0],
+    }
 
 
 def _settles_handoffs(
@@ -1373,6 +1479,24 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
         "ask": ask.view() if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
+
+
+_TICKET_NUMBER_REFERENCE = re.compile(r"T-([1-9][0-9]{0,14})", re.IGNORECASE)
+
+
+def get_ticket_by_number(
+    factory: FactoryRuntime, caller: FactoryCaller, reference: str
+) -> dict[str, Any]:
+    """Resolve a project-qualified short reference without exposing other projects."""
+    require_level(caller, LEVEL_READ)
+    matched = _TICKET_NUMBER_REFERENCE.fullmatch(reference)
+    if matched is None:
+        raise _ticket_not_found()
+    number = int(matched.group(1))
+    ticket = factory.tickets.get_ticket_by_number(caller.project.id, number)
+    if ticket is None:
+        raise _ticket_not_found()
+    return {"id": ticket.id, "project_id": ticket.project_id, "number": ticket.number}
 
 
 def _require_exact(factory: FactoryRuntime, field: str) -> None:
@@ -1729,9 +1853,8 @@ def list_events(
             limit=_page(limit),
             newest_first=newest_first,
         )
-    roles = _roles_for(factory, caller.project, [_event_labels(event) for event in page.items])
     return {
-        "data": [event_view(event, roles) for event in page.items],
+        "data": _event_views(factory, caller, ticket, page.items),
         "next_cursor": page.next_cursor,
     }
 

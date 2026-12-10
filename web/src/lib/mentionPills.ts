@@ -5,6 +5,12 @@ const MENTION_TITLE_PREFIX = "omnigent-mention:";
 
 const MARKDOWN_SPECIAL_RE = /[\\`*_[\]<>~|#]/g;
 
+/** A server-resolved person form and the safe name its chip displays. */
+export interface PersonMentionForm {
+  form: string;
+  label: string;
+}
+
 /** Inline markdown for a sent mention, rendered as a pill by ``MentionPill``. */
 export function mentionPillMarkdown(mention: SentMention): string {
   if (mention.kind === "session") {

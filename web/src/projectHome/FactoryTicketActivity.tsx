@@ -32,6 +32,7 @@ import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
 import { rolesBySession, useFactoryIdentities } from "./FactoryTicketRoles";
 import {
   agentNoteFoldKeys,
+  askingComments,
   eventBody,
   eventSummary,
   eventTag,
@@ -43,6 +44,7 @@ import { useFactoryTicketActivity } from "./useFactoryTicketActivity";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
 import { useKeepPlaceWhenEarlierLoads } from "./useKeepPlaceWhenEarlierLoads";
 import { FactoryTicketUnreadDivider } from "./FactoryTicketUnreadDivider";
+import { payloadPersonMentions } from "./factoryPersonMentions";
 
 interface ProgrammaticScroll {
   scroller: HTMLElement | Window;
@@ -124,9 +126,28 @@ export function FactoryTicketActivity({
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
   const entries = query.events;
+  // A question shows once: its comment, worded as the ask it raised.
+  const askFor = useMemo(() => askingComments(entries), [entries]);
+  const [shownEntries, commentAt] = useMemo(() => {
+    const folded = new Set<string>();
+    const at = new Map<number, number>();
+    for (const entry of entries) {
+      const ask = askFor.get(entry.id);
+      if (ask === undefined) continue;
+      folded.add(ask.id);
+      at.set(ask.position, entry.position);
+    }
+    return [entries.filter((entry) => !folded.has(entry.id)), at] as const;
+  }, [entries, askFor]);
+  // A link or the unread boundary at a folded ask lands on the comment that shows it.
+  const shownTarget = target === null ? null : (commentAt.get(target) ?? target);
+  const shownUnread =
+    firstUnreadPosition === null
+      ? null
+      : (commentAt.get(firstUnreadPosition) ?? firstUnreadPosition);
   const grouped = useMemo(
-    () => groupAgentNotes(entries, firstUnreadPosition),
-    [entries, firstUnreadPosition],
+    () => groupAgentNotes(shownEntries, shownUnread),
+    [shownEntries, shownUnread],
   );
   const labelsBefore = useMemo(() => labelsBeforeChanges(entries), [entries]);
   // Folds keep their keys as pages and updates extend them, so each stays one element.
@@ -149,11 +170,11 @@ export function FactoryTicketActivity({
   // still close it after.
   const [followed, setFollowed] = useState({ ticketId, target, opened: false });
   const targetFold =
-    target === null
+    shownTarget === null
       ? undefined
       : grouped.find(
           (group): group is TicketEvent[] =>
-            Array.isArray(group) && group.some((note) => note.position === target),
+            Array.isArray(group) && group.some((note) => note.position === shownTarget),
         );
   if (followed.ticketId !== ticketId || followed.target !== target) {
     setFollowed({ ticketId, target, opened: false });
@@ -193,21 +214,21 @@ export function FactoryTicketActivity({
     if (seeking && !query.isFetching && !query.isError) void fetchNextPage();
   }, [seeking, query.isFetching, query.isError, fetchNextPage]);
   useEffect(() => {
-    if (target === null) {
+    if (shownTarget === null) {
       lastScrolled.current = null;
       return;
     }
-    if (lastScrolled.current === target) return;
-    const item = listRef.current?.querySelector(`[data-ticket-event-position="${target}"]`);
+    if (lastScrolled.current === shownTarget) return;
+    const item = listRef.current?.querySelector(`[data-ticket-event-position="${shownTarget}"]`);
     if (!item) return;
-    lastScrolled.current = target;
+    lastScrolled.current = shownTarget;
     const scroller = nearestScrollParent(item) ?? window;
     const previousTop = scrollTop(scroller);
     item.scrollIntoView({ block: "center" });
     if (scrollTop(scroller) !== previousTop) {
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
-  }, [target, entries]);
+  }, [shownTarget, entries]);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
@@ -236,7 +257,10 @@ export function FactoryTicketActivity({
             This activity item is unavailable.
           </p>
         )}
-      <ol ref={listRef} className="flex flex-col gap-3 text-sm">
+      <ol
+        ref={listRef}
+        className="relative flex flex-col gap-3 text-sm before:absolute before:inset-y-3 before:left-3 before:border-l before:border-border"
+      >
         {grouped.map((group) => {
           const renderEntry = (entry: TicketEvent) => (
             <ActivityEntry
@@ -244,10 +268,11 @@ export function FactoryTicketActivity({
               key={entry.id}
               event={entry}
               labelsBefore={labelsBefore.get(entry.id)}
+              ask={askFor.get(entry.id)}
               roles={roles}
               viewerId={viewerId}
               fileSessionId={fileSessionId}
-              current={entry.position === target}
+              current={entry.position === shownTarget}
             />
           );
           const firstEvent = Array.isArray(group) ? group[0] : group;
@@ -257,7 +282,7 @@ export function FactoryTicketActivity({
           return (
             <Fragment key={groupKey}>
               <FactoryTicketUnreadDivider
-                firstUnreadPosition={firstUnreadPosition}
+                firstUnreadPosition={shownUnread}
                 eventPosition={firstEvent.position}
               />
               {Array.isArray(group) ? (
@@ -289,6 +314,7 @@ function ActivityEntry({
   projectId,
   event,
   labelsBefore,
+  ask,
   roles,
   viewerId,
   fileSessionId,
@@ -297,6 +323,8 @@ function ActivityEntry({
   projectId: string;
   event: TicketEvent;
   labelsBefore: readonly TicketLabel[] | undefined;
+  /** The ask a question comment raised, which words its entry. */
+  ask?: TicketEvent;
   roles: ReadonlyMap<string, ProjectIdentity>;
   viewerId: string | null;
   fileSessionId: string | null;
@@ -305,39 +333,60 @@ function ActivityEntry({
   const body = eventBody(event);
   const tag = eventTag(event);
   const actor = entryActor(event, roles, viewerId);
+  const personMentions = useMemo(() => payloadPersonMentions(event.payload), [event.payload]);
   return (
     <li
       data-testid="factory-ticket-event"
       data-ticket-event-position={event.position}
-      className="flex scroll-mt-4 flex-col gap-1"
+      className="relative flex scroll-mt-4 items-start gap-3"
       aria-current={current ? "true" : undefined}
     >
-      <span className="flex items-start gap-1.5 text-muted-foreground">
+      <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-background [&>[data-slot=avatar]]:size-6">
         {actor.avatar}
-        <span className="min-w-0 flex-1 wrap-anywhere">
-          <span className="text-foreground" title={actor.title}>
-            {actor.name}
-          </span>{" "}
-          {eventSummary(event, labelsBefore)}
-          {tag && (
-            <>
-              {" "}
-              <Badge variant="secondary" className="align-middle">
-                {tag}
-              </Badge>
-            </>
-          )}{" "}
-          · <SessionUpdatedLabel updatedAt={event.created_at} />
-        </span>
+        {event.session_id && (
+          <span
+            role="img"
+            aria-label="Agent"
+            className="absolute -right-1 -bottom-1 rounded-full border bg-background p-0.5"
+          >
+            <BotIcon aria-hidden className="size-2" />
+          </span>
+        )}
       </span>
-      {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
-      {body !== null && (
-        <div className="rounded-md bg-muted/40 p-2">
-          <FoldedTicketMarkdown sessionId={fileSessionId} projectId={projectId}>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex items-start justify-between gap-3 text-muted-foreground">
+          <span className="min-w-0 wrap-anywhere">
+            <span className="text-foreground" title={actor.title}>
+              {actor.name}
+            </span>
+            {event.session_id && event.user_id && (
+              <span title={event.user_id}>, for {personLabel(event.user_id, viewerId)}</span>
+            )}{" "}
+            {ask ? eventSummary(ask) : eventSummary(event, labelsBefore)}
+            {tag && (
+              <>
+                {" "}
+                <Badge variant="secondary" className="align-middle">
+                  {tag}
+                </Badge>
+              </>
+            )}
+          </span>
+          <span className="shrink-0 whitespace-nowrap text-right text-xs">
+            <SessionUpdatedLabel updatedAt={event.created_at} />
+          </span>
+        </div>
+        {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
+        {body !== null && (
+          <FoldedTicketMarkdown
+            sessionId={fileSessionId}
+            projectId={projectId}
+            personMentions={personMentions}
+          >
             {body}
           </FoldedTicketMarkdown>
-        </div>
-      )}
+        )}
+      </div>
     </li>
   );
 }
@@ -357,8 +406,10 @@ function AgentNotesFold({
   const label = `${notes.length} agent ${notes.length === 1 ? "note" : "notes"}`;
   return (
     <>
-      <li className="flex items-center gap-1.5 text-muted-foreground">
-        <BotIcon aria-hidden className="size-3.5" />
+      <li className="relative flex items-center gap-3 text-muted-foreground">
+        <span className="z-10 flex size-6 shrink-0 items-center justify-center bg-background">
+          <BotIcon aria-hidden className="size-3.5" />
+        </span>
         <Button
           type="button"
           variant="link"
