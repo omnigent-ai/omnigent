@@ -60,6 +60,7 @@ CODEX_GATEWAY_TOKEN_ENV = "OMNIGENT_CODEX_GATEWAY_TOKEN"
 _COMMAND_SOURCE_TIMEOUT_SECONDS = 30
 _BROKER_SOURCE_TIMEOUT_SECONDS = 5
 _MAX_BROKER_TOKEN_BYTES = 65536
+# SDK auth fields plus selectors read by the CLIs and libraries the SDK delegates to.
 _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
     {
         "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
@@ -69,6 +70,8 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
         "ARM_ENVIRONMENT",
         "ARM_TENANT_ID",
         "ARM_USE_MSI",
+        "AZURE_CONFIG_DIR",
+        "CLOUDSDK_CONFIG",
         "DATABRICKS_ACCOUNT_ID",
         "DATABRICKS_AUTH_TYPE",
         "DATABRICKS_AZURE_RESOURCE_ID",
@@ -84,6 +87,8 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
         "DATABRICKS_GROUP_ID",
         "DATABRICKS_HOST",
         "DATABRICKS_METADATA_SERVICE_URL",
+        "DATABRICKS_MODEL_SERVING_HOST_URL",
+        "DB_MODEL_SERVING_HOST_URL",
         "DATABRICKS_OIDC_TOKEN",
         "DATABRICKS_OIDC_TOKEN_ENV",
         "DATABRICKS_OIDC_TOKEN_FILE",
@@ -93,7 +98,11 @@ _DATABRICKS_AMBIENT_AUTH_ENV = frozenset(
         "DATABRICKS_TOKEN_AUDIENCE",
         "DATABRICKS_USERNAME",
         "DATABRICKS_WORKSPACE_ID",
+        "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_CREDENTIALS",
+        "IS_IN_DATABRICKS_MODEL_SERVING_ENV",
+        "IS_IN_DB_MODEL_SERVING_ENV",
+        "SERVING_CREDENTIALS_DIR",
         "SYSTEM_ACCESSTOKEN",
     }
 )
@@ -160,21 +169,44 @@ def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Cal
             + ", ".join(overrides)
         )
 
+    configured_workspace = workspace_host.rstrip("/")
+    try:
+        expected_origin = _https_origin_key(configured_workspace)
+    except ValueError as error:
+        raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
+
+    def verify_workspace() -> None:
+        # CLI-backed refresh selects by profile name, so a profile edited to
+        # target another workspace would otherwise mint that workspace's token.
+        from omnigent.inner.databricks_executor import _read_databrickscfg_host
+
+        current = _read_databrickscfg_host(profile)
+        try:
+            matches = current is not None and _https_origin_key(current) == expected_origin
+        except ValueError:
+            matches = False
+        if not matches:
+            raise CredentialSourceUnavailable(
+                "Credential source unavailable",
+                operator_hint=(
+                    f"Databricks profile {profile!r} no longer targets configured workspace "
+                    f"{configured_workspace!r}; restore the profile or update the provider "
+                    "and retry."
+                ),
+            )
+
     if (message := ambient_override_message()) is not None:
         raise OmnigentError(message, code=ErrorCode.INVALID_INPUT)
     try:
-        provider = DatabricksProfileTokenProvider(profile)
+        provider = DatabricksProfileTokenProvider(profile, verify_refresh=verify_workspace)
     except OmnigentError:
         raise OmnigentError(
             f"Cannot load Databricks profile {profile!r}. Check that the Databricks SDK is "
             f"installed and the profile file is valid, or {login_hint}",
             code=ErrorCode.INVALID_INPUT,
         ) from None
-    configured_workspace = workspace_host.rstrip("/")
     try:
-        workspace_matches = _https_origin_key(provider.workspace_url) == _https_origin_key(
-            configured_workspace
-        )
+        workspace_matches = _https_origin_key(provider.workspace_url) == expected_origin
     except ValueError as error:
         raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from error
     if not workspace_matches:
@@ -191,6 +223,8 @@ def _managed_databricks_profile_secret(profile: str, workspace_host: str) -> Cal
             )
         try:
             return provider.resolve()
+        except CredentialSourceUnavailable:
+            raise
         except Exception as error:
             raise CredentialSourceUnavailable(
                 "Credential source unavailable",
@@ -619,6 +653,7 @@ class DatabricksProfileTokenProvider:
         config_factory: Callable[[str], object] | None = None,
         authenticate: Callable[[object], str] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        verify_refresh: Callable[[], None] | None = None,
     ) -> None:
         """
         Build a provider for *profile*, resolving its workspace host now.
@@ -630,11 +665,14 @@ class DatabricksProfileTokenProvider:
         :param authenticate: Test seam minting a bearer from the config
             object (defaults to ``Config.authenticate()`` unpacking).
         :param clock: Monotonic clock, injectable for tests.
+        :param verify_refresh: Called after each mint and before caching; raising
+            discards the new token.
         :raises OmnigentError: If the SDK is unavailable or the profile has
             no ``host``.
         """
         self.profile = profile
         self._refresh_interval = refresh_interval
+        self._verify_refresh = verify_refresh
         self._authenticate = authenticate or _databricks_authenticate
         self._clock = clock
         self._lock = threading.Lock()
@@ -680,6 +718,8 @@ class DatabricksProfileTokenProvider:
                     f"Databricks profile {self.profile!r} produced an empty token.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            if self._verify_refresh is not None:
+                self._verify_refresh()
             self._token = token
             self._next_refresh = now + self._refresh_interval
             return token

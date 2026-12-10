@@ -16,7 +16,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -455,7 +455,7 @@ def test_gateway_databricks_source_refreshes_without_token_file(
     assert rule.real_secret is None
     assert rule.resolve_secret() == "token-1"
     assert rule.resolve_secret() == "token-2"
-    factory.assert_called_once_with("security-profile")
+    factory.assert_called_once_with("security-profile", verify_refresh=ANY)
 
 
 def test_gateway_databricks_source_rejects_profile_workspace_mismatch(
@@ -479,7 +479,16 @@ def test_gateway_databricks_source_rejects_profile_workspace_mismatch(
 # Named selectors fail here even if they drop out of the production blocklist.
 @pytest.mark.parametrize(
     "ambient_name",
-    sorted(_DATABRICKS_AMBIENT_AUTH_ENV | {"DATABRICKS_GROUP_ID", "DATABRICKS_OIDC_TOKEN"}),
+    sorted(
+        _DATABRICKS_AMBIENT_AUTH_ENV
+        | {
+            "AZURE_CONFIG_DIR",
+            "DATABRICKS_GROUP_ID",
+            "DATABRICKS_OIDC_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "SERVING_CREDENTIALS_DIR",
+        }
+    ),
 )
 def test_gateway_databricks_source_rejects_ambient_credentials(
     monkeypatch: pytest.MonkeyPatch, ambient_name: str
@@ -497,7 +506,8 @@ def test_gateway_databricks_source_rejects_ambient_credentials(
 
 
 def test_gateway_databricks_ambient_blocklist_tracks_sdk_auth_fields() -> None:
-    from databricks.sdk.config import Config, ConfigAttribute
+    sdk_config = pytest.importorskip("databricks.sdk.config")
+    Config, ConfigAttribute = sdk_config.Config, sdk_config.ConfigAttribute
 
     # Every other environment-backed SDK field must be classified as ambient
     # auth, so a new SDK selector fails here until it is reviewed.
@@ -521,6 +531,31 @@ def test_gateway_databricks_ambient_blocklist_tracks_sdk_auth_fields() -> None:
 
     assert "DATABRICKS_GROUP_ID" in sdk_auth_env
     assert sdk_auth_env <= _DATABRICKS_AMBIENT_AUTH_ENV
+
+
+def test_gateway_databricks_ambient_blocklist_tracks_sdk_strategy_environment() -> None:
+    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
+    import inspect
+    import re
+
+    from databricks.sdk import oidc_token_supplier
+
+    # Strategies also read environment directly; only these names are not
+    # authority selectors (search path, or Azure DevOps metadata that is
+    # ignored without SYSTEM_ACCESSTOKEN).
+    non_selectors = {
+        "PATH",
+        "SYSTEM_HOSTTYPE",
+        "SYSTEM_JOBID",
+        "SYSTEM_PLANID",
+        "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
+        "SYSTEM_TEAMPROJECTID",
+    }
+    source = inspect.getsource(credentials_provider) + inspect.getsource(oidc_token_supplier)
+    strategy_env = set(re.findall(r"(?:environ(?:\.get\(|\[)|getenv\()[\"']([A-Z0-9_]+)", source))
+
+    assert "SERVING_CREDENTIALS_DIR" in strategy_env
+    assert strategy_env - non_selectors <= _DATABRICKS_AMBIENT_AUTH_ENV
 
 
 def test_gateway_databricks_source_allows_matching_selected_profile(
@@ -547,16 +582,24 @@ def test_gateway_databricks_source_allows_matching_selected_profile(
 def test_databricks_provider_keeps_supported_ambient_config_selectors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Shared consumers (databricks_cli bindings, native Antigravity) select
-    # config files and profiles independently of the managed gateway.
-    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "databrickscfg"))
-    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "other-profile")
-    provider = DatabricksProfileTokenProvider(
-        "security-profile",
-        config_factory=lambda _profile: _FakeConfig("https://workspace.example.com", ["token"]),
+    sdk_config = pytest.importorskip("databricks.sdk.config")
+    _clear_databricks_auth_env(monkeypatch)
+    # Host metadata discovery is network I/O unrelated to profile selection.
+    monkeypatch.setattr(sdk_config.Config, "_resolve_host_metadata", lambda _self: None)
+    config_file = tmp_path / "databrickscfg"
+    config_file.write_text(
+        "[security-profile]\nhost = https://workspace.example.com\ntoken = security-token\n"
+        "[other-profile]\nhost = https://other.example.com\ntoken = other-token\n"
     )
+    # Shared consumers (databricks_cli bindings, native Antigravity) select a
+    # config file and an explicit profile independently of the ambient profile.
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
+    monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "other-profile")
 
-    assert provider.resolve() == "token"
+    provider = DatabricksProfileTokenProvider("security-profile")
+
+    assert provider.workspace_url == "https://workspace.example.com"
+    assert provider.resolve() == "security-token"
 
 
 def test_databricks_provider_coalesces_concurrent_refresh() -> None:
@@ -608,9 +651,40 @@ def test_gateway_databricks_source_rejects_ambient_override_after_cached_token(
     assert fake.authenticate_calls == 1
 
 
+def test_gateway_databricks_source_rejects_profile_rebound_to_another_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clear_databricks_auth_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config_file = tmp_path / ".databrickscfg"
+    config_file.write_text("[security-profile]\nhost = https://workspace.example.com\n")
+    fake = _FakeConfig("https://workspace.example.com", ["workspace-token", "other-token"])
+    real_provider = DatabricksProfileTokenProvider
+    monkeypatch.setattr(
+        "omnigent.inner.credential_proxy.DatabricksProfileTokenProvider",
+        lambda profile, **kwargs: real_provider(
+            profile, refresh_interval=0.0, config_factory=lambda _profile: fake, **kwargs
+        ),
+    )
+    rule = prepare_credential_proxy_runtime(
+        _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
+    ).rewrites[0]
+    assert rule.resolve_secret() == "workspace-token"
+
+    # CLI-backed refresh selects by profile name, so the next mint targets the
+    # rebound workspace even though the SDK config still holds the old host.
+    config_file.write_text("[security-profile]\nhost = https://other.example.com\n")
+    with pytest.raises(CredentialSourceUnavailable) as failure:
+        rule.resolve_secret()
+    assert failure.value.operator_hint is not None
+    assert "no longer targets configured workspace" in failure.value.operator_hint
+    assert fake.authenticate_calls == 2
+
+
 def test_gateway_databricks_profile_load_failure_hides_credential_file_contents(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    pytest.importorskip("databricks.sdk.config")
     _clear_databricks_auth_env(monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path))
     # configparser reports the whole malformed line, which here holds a secret.
