@@ -945,20 +945,20 @@ function FileViewerBody({
         const configured = extensions.createMarkdownDocumentExtensions("", "");
         const manager = new markdown.MarkdownManager({ extensions: configured });
         const doc = core.getSchema(configured).nodeFromJSON(manager.parse(fileContent));
+        const remap = (comment: Comment) =>
+          sourceAnchor(comment) ??
+          (helpers.findPmRangeForComment(doc, comment, fileContent, manager)
+            ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
+            : null);
         if (!cancelled)
           setProjectAnchorMatch({
             content: fileContent,
             match: (comment) =>
               helpers.findPmRangeForComment(doc, comment, fileContent, manager) !== null ||
               sourceAnchor(comment) !== null,
-            remap: (comment) =>
-              helpers.findPmRangeForComment(doc, comment, fileContent, manager)
-                ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
-                : sourceAnchor(comment),
+            remap,
             originalRangeMatches: (comment) => {
-              const moved = helpers.findPmRangeForComment(doc, comment, fileContent, manager)
-                ? helpers.remapMarkdownComment(doc, comment, fileContent, manager)
-                : sourceAnchor(comment);
+              const moved = remap(comment);
               return (
                 moved?.start_index === comment.start_index && moved.end_index === comment.end_index
               );
