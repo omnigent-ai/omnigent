@@ -4470,9 +4470,16 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     solo_role = await _filed_session(on, project_id, project_identity_id=identity_id)
     hidden_role = await _filed_session(on, project_id, project_identity_id=second.id)
     conversations = SqlAlchemyConversationStore(db_uri)
+    # A move checked against a family snapshot is refused under the family lock once a
+    # role session has joined since, as when a concurrent nest lands between the two.
+    checked = [m.id for m in conversations.get_session_family(plain)]
     # The plain session was created first, so it represents the family the role joins.
     conversations.add_new_sibling(plain, hidden_role, user_id=ALICE, move_existing=True)
     assert [m.id for m in conversations.get_session_family(plain)] == [plain, hidden_role]
+    with pytest.raises(OmnigentError) as raced:
+        conversations.set_conversation_project(plain, other_id, expected_member_ids=checked)
+    assert raced.value.code == ErrorCode.CONFLICT
+    assert {m.project_id for m in conversations.get_session_family(plain)} == {project_id}
 
     async def move(client: httpx.AsyncClient, session_id: str, target: str) -> httpx.Response:
         return await client.patch(
@@ -4487,6 +4494,14 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
             assert "Factory role's session stays in its project" in refused.text
     kept = await move(on, solo_role, project_id)
     assert kept.status_code == 200, kept.text
+    # The destination is still checked: another owner's project or an unknown id is a 404.
+    foreign = await on.post("/v1/projects", json={"name": "Not yours"}, headers=AS_BOB)
+    assert foreign.status_code == 200, foreign.text
+    for destination in (foreign.json()["id"], uuid.uuid4().hex):
+        missing = await move(on, solo_plain, destination)
+        assert missing.status_code == 404, missing.text
+        unchanged = conversations.get_conversation(solo_plain)
+        assert unchanged is not None and unchanged.project_id == project_id
     # Joining a nest copies the source's project, so it can't pull a role session out.
     outside = await _filed_session(on, other_id, agent_id=PROJECT_AGENT_ID)
     nested = await on.patch(
@@ -4513,7 +4528,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     stored = {s: conversations.get_conversation(s) for s in (plain, solo_role, hidden_role)}
     assert all(row is not None and row.project_id == project_id for row in stored.values())
 
-    # With Factory off, the same moves behave as on main, at main's exact statement cost.
+    # With Factory off, the same moves succeed within the route's statement budget.
     off = client_for(Feature.SIBLING_SESSIONS.value)
     with recorded_statements(db_uri) as statements:
         moved = await move(off, solo_role, other_id)

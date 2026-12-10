@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -1877,6 +1877,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        expected_member_ids: Collection[str] | None = None,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -1887,8 +1889,11 @@ class ConversationStore(ABC):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
+        :param expected_member_ids: When given, the family members the caller checked.
+            The move is refused if the family differs once its lock is held.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no metadata row.
+        :raises OmnigentError: ``CONFLICT`` if the family changed since that check.
         """
 
     @abstractmethod

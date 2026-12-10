@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -2793,6 +2793,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        expected_member_ids: Collection[str] | None = None,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2803,8 +2805,11 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
+        :param expected_member_ids: When given, the family members the caller checked.
+            The move is refused if the family differs once its lock is held.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no metadata row.
+        :raises OmnigentError: ``CONFLICT`` if the family changed since that check.
         """
 
         source = self.get_conversation(conversation_id)
@@ -2865,6 +2870,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         clear_legacy_labels(labels_session, ids)
                 else:
                     ids = [conversation_id]
+            if expected_member_ids is not None and set(ids) != set(expected_member_ids):
+                raise OmnigentError(
+                    "Session family changed; retry the move", code=ErrorCode.CONFLICT
+                )
             result = session.execute(
                 update(SqlConversationMetadata)
                 .where(

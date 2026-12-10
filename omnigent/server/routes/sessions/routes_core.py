@@ -459,26 +459,34 @@ async def _validate_factory_role_edit(
 
 
 async def _require_role_sessions_stay(
-    factory: Any, members: list[Conversation], target_project_id: str | None
+    factory: Any,
+    project_store: ProjectStore | None,
+    members: list[Conversation],
+    target_project_id: str | None,
 ) -> None:
     """Refuse taking a Factory role session out of its project while its owner has Factory on.
 
+    The role's owner is its project's owner, read by primary key for the projects that
+    role sessions would leave, so the lookup is bounded and runs only when one would.
+
     :raises OmnigentError: ``CONFLICT`` when a role member would leave its project.
     """
-    for member in members:
-        if (
-            PROJECT_IDENTITY_LABEL_KEY not in (member.labels or {})
-            or member.project_id is None
-            or member.project_id == target_project_id
-        ):
-            continue
-        owner = await asyncio.to_thread(factory.owner_of_session, member)
-        if factory.enabled_for(owner):
-            raise OmnigentError(
-                "A Factory role's session stays in its project. "
-                "Its session family can't be moved to another project or unfiled.",
-                code=ErrorCode.CONFLICT,
-            )
+    leaving = {
+        member.project_id
+        for member in members
+        if PROJECT_IDENTITY_LABEL_KEY in (member.labels or {})
+        and member.project_id is not None
+        and member.project_id != target_project_id
+    }
+    if not leaving or project_store is None:
+        return
+    projects = await asyncio.to_thread(project_store.get_for_access, sorted(leaving))
+    if any(factory.enabled_for(project.user_id) for project in projects.values()):
+        raise OmnigentError(
+            "A Factory role's session stays in its project. "
+            "Its session family can't be moved to another project or unfiled.",
+            code=ErrorCode.CONFLICT,
+        )
 
 
 async def _refuse_role_project_move(
@@ -489,6 +497,7 @@ async def _refuse_role_project_move(
     user_id: str | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    project_store: ProjectStore | None,
 ) -> list[Conversation] | None:
     """Refuse a move or nest that would take a role session out of its project, before writes.
 
@@ -520,7 +529,7 @@ async def _refuse_role_project_move(
         source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
         moving = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if source is not None and moving is not None:
-            await _require_role_sessions_stay(factory, [moving], source.project_id)
+            await _require_role_sessions_stay(factory, project_store, [moving], source.project_id)
         return None
     if body.project_id is None:
         return None
@@ -529,7 +538,7 @@ async def _refuse_role_project_move(
         await _require_access(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
-    await _require_role_sessions_stay(factory, members, body.project_id or None)
+    await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
     return members
 
 
@@ -4663,6 +4672,7 @@ def register_core_routes(
                 user_id=user_id,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                project_store=project_store,
             )
             if set_project or set_nest
             else None
@@ -5365,8 +5375,9 @@ def register_core_routes(
                     "Only the family representative can move or pin the family",
                     code=ErrorCode.CONFLICT,
                 )
-            if set_project and role_checked_family is None:
-                for member in members:
+            if set_project:
+                # The role check already confirmed the caller owns every member it read.
+                for member in members if role_checked_family is None else []:
                     await _require_access(
                         user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
                     )
@@ -5704,8 +5715,15 @@ def register_core_routes(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
             )
         if set_project:
+            # Refuse under the family lock if a role session joined since the check.
+            expected_members = (
+                None if role_checked_family is None else [m.id for m in role_checked_family]
+            )
             filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project, session_id, body.project_id or None
+                conversation_store.set_conversation_project,
+                session_id,
+                body.project_id or None,
+                expected_member_ids=expected_members,
             )
             if not filed:
                 raise _session_not_found()
