@@ -1543,7 +1543,7 @@ it.each(["", "login"])(
     expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
     server.permissionLevel = LEVEL_READ;
     await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
-    expect(header.queryByRole("button", { name: "New ticket" })).toBeNull();
+    await waitFor(() => expect(header.queryByRole("button", { name: "New ticket" })).toBeNull());
     expect(controls.queryByRole("button", { name: "Edit stages" })).toBeNull();
     expect(controls.getByRole("searchbox", { name: "Search tickets" })).toHaveValue("login");
     view.unmount();

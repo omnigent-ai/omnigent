@@ -1,7 +1,14 @@
 // A Factory project's team beside its board: the Lead and the active roles, each opening
 // its session. Editing the team opens the Team dialog, which keeps its own permissions.
 
-import { useCallback, useEffect, useId, useRef, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useSyncExternalStore,
+  type MouseEvent,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -88,6 +95,7 @@ export function FactoryTeamPanel({
   focusOnOpen,
   onClose,
   onEditTeam,
+  onOpenSession,
 }: {
   projectId: string;
   /** Whether tickets enter review with no reviewer set, which the panel points to fixing. */
@@ -97,6 +105,8 @@ export function FactoryTeamPanel({
   onClose: () => void;
   /** Opens the Team dialog, on *memberId* or `TEAM_ROUTING` when given. */
   onEditTeam: (memberId?: string) => void;
+  /** Opens an active member's session beside the board. */
+  onOpenSession: (identity: ProjectIdentity) => void;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
@@ -162,7 +172,11 @@ export function FactoryTeamPanel({
           <ul aria-label="Team members" className="flex flex-col gap-1">
             {members.map((identity) => (
               <li key={identity.id}>
-                <TeamMemberRow identity={identity} onOpenInTeam={() => onEditTeam(identity.id)} />
+                <TeamMemberRow
+                  identity={identity}
+                  onOpenInTeam={() => onEditTeam(identity.id)}
+                  onOpenSession={() => onOpenSession(identity)}
+                />
               </li>
             ))}
           </ul>
@@ -175,9 +189,11 @@ export function FactoryTeamPanel({
 function TeamMemberRow({
   identity,
   onOpenInTeam,
+  onOpenSession,
 }: {
   identity: ProjectIdentity;
   onOpenInTeam: () => void;
+  onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
   const status = useTeamSessionStatus(sessionId);
@@ -201,6 +217,12 @@ function TeamMemberRow({
       </button>
     );
   }
+  function openBesideBoard(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+      return;
+    event.preventDefault();
+    onOpenSession();
+  }
   return (
     <Link
       to={`/c/${encodeURIComponent(sessionId)}`}
@@ -208,6 +230,7 @@ function TeamMemberRow({
       aria-label={identity.name}
       aria-describedby={statusId}
       title="Open session"
+      onClick={openBesideBoard}
     >
       {name}
       {status === "Needs response" ? (
