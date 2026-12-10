@@ -2,7 +2,7 @@
 
 import json
 from contextvars import ContextVar
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -55,14 +55,20 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.mark.parametrize(
-    ("author", "delivery", "direction"),
+    ("author", "delivery", "direction", "harness"),
     [
-        ("editor", "direct", "lead-to-role"),
-        ("editor", "immediate", "lead-to-role"),
-        ("editor", "queued", "lead-to-role"),
-        ("owner", "immediate", "lead-to-role"),
-        ("manager", "queued", "lead-to-role"),
-        ("editor", "queued", "role-to-lead"),
+        ("editor", "direct", "lead-to-role", "claude-sdk"),
+        ("editor", "immediate", "lead-to-role", "claude-sdk"),
+        ("editor", "queued", "lead-to-role", "claude-sdk"),
+        ("owner", "immediate", "lead-to-role", "claude-sdk"),
+        ("manager", "queued", "lead-to-role", "claude-sdk"),
+        ("editor", "queued", "role-to-lead", "claude-sdk"),
+        ("editor", "immediate", "lead-to-role", "claude-native"),
+        ("owner", "queued", "lead-to-role", "claude-native"),
+        ("editor", "queued", "role-to-lead", "claude-native"),
+        ("owner", "immediate", "lead-to-role", "codex-native"),
+        ("editor", "queued", "lead-to-role", "codex-native"),
+        ("manager", "queued", "role-to-lead", "codex-native"),
     ],
 )
 async def test_shared_factory_project_messages_keep_the_turn_author(
@@ -72,6 +78,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     author,
     delivery,
     direction,
+    harness,
 ):
     """A relay must not let an Editor obtain the reviewer's owner-only sign-off."""
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
@@ -103,6 +110,15 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     )
     assert ticket.status_code == 200, ticket.text
     captured = _stub_late_runner_bind(monkeypatch)
+    if harness != "claude-sdk":
+        from omnigent.server.routes import sessions as sessions_mod
+        from omnigent.server.routes.sessions import routes_events
+
+        for session_id in (source_id, target_id):
+            store.update_conversation(session_id, harness_override=harness)
+        monkeypatch.setattr(
+            routes_events, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+        )
     try:
         store.set_labels(source_id, {"omnigent.startup": "ready"})
         initial = await client.post(
@@ -111,7 +127,20 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             json=_message("Please ask the reviewer to approve this change"),
         )
         assert initial.status_code == 202, initial.text
-        assert store.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == actor
+        if harness != "claude-sdk":
+            from tests._helpers.statements import is_write_statement, recorded_statements
+
+            with recorded_statements(db_uri) as statements:
+                repeated = await client.post(
+                    f"/v1/sessions/{source_id}/events",
+                    headers={"X-Forwarded-Email": actor},
+                    json=_message("Please include the test results"),
+                )
+            assert repeated.status_code == 202, repeated.text
+            assert not any(
+                "conversation_labels" in statement and is_write_statement(statement)
+                for statement in statements
+            )
         if delivery != "queued":
             store.set_labels(target_id, {"omnigent.startup": "ready"})
             _bind_runner(db_uri, target_id)
@@ -129,6 +158,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             ),
         )
         assert response.status_code == 202, response.text
+        assert store.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == actor
         assert response.json()["queued"] is True
         if delivery == "queued":
             pending = store.list_pending_inputs(target_id)
@@ -139,7 +169,16 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             _bind_runner(db_uri, target_id)
             await session_inputs(app)._deliver(app, target_id, pending[0])
         assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
-        assert captured["body"]["caller_user_id"] == actor
+        if harness == "claude-sdk":
+            assert captured["body"]["caller_user_id"] == actor
+        else:
+            from omnigent.runner.tool_dispatch import _session_turn_actor
+
+            client.headers.update(HEADERS)
+            assert (
+                await _session_turn_actor(server_client=client, conversation_id=target_id) == actor
+            )
+            assert captured["body"]["type"] == "message"
         target_headers = {
             **headers,
             ORCHESTRATION_SOURCE_HEADER: target_id,
@@ -154,6 +193,22 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
         assert failed is (author != "owner"), result
         if failed:
             assert "Only the project owner or its reviewer" in result
+        if harness != "claude-sdk":
+            from omnigent.server.schemas import SessionEventInput
+
+            await sessions_mod._dispatch_session_event_to_runner(
+                target_id,
+                store.get_conversation(target_id),
+                SessionEventInput(**_message("[System: sub-agent done]")),
+                store,
+                await sessions_mod._get_runner_client(target_id, None),
+                agent_name=None,
+                file_store=None,
+                artifact_store=None,
+                created_by=None,
+                native_terminal_ready=True,
+            )
+            assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
     finally:
         await session_inputs(app).shutdown()
 

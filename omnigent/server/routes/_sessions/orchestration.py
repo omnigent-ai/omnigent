@@ -10036,6 +10036,14 @@ async def _dispatch_session_event_to_runner_impl(
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
+            # Native delivery bypasses the ordinary forwarder's actor recording.
+            # Keep the trusted author available to tools; system forwards leave it alone.
+            if created_by is not None and conv.labels.get(_TURN_ACTOR_LABEL) != created_by:
+                await asyncio.to_thread(
+                    conversation_store.set_labels,
+                    session_id,
+                    {_TURN_ACTOR_LABEL: created_by},
+                )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
             accepted_attempt = await _forward_native_terminal_message(
