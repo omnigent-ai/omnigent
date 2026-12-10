@@ -91,6 +91,29 @@ def test_both_texts_keep_role_sessions_out_of_approval_skipping_modes(text: str)
     assert "ask the owner instead of working around approvals" in flat
 
 
+@pytest.mark.parametrize("text", [COORDINATION_SECTION, TICKET_WORK_INSTRUCTIONS])
+def test_handoffs_require_explicit_delivery_and_ticket_specific_uptake(text: str) -> None:
+    """Mention-only assignments and unrelated running turns must not count as uptake."""
+    flat = _flat(text)
+    for required in (
+        "sys_session_message",
+        "omnigent_factory__identity_session",
+        "omnigent_factory__ticket_link_session",
+        "first concrete command or change",
+        "receipt",
+        "uncertain delivery",
+        "unsuccessful or unconfirmed delivery",
+        "receipt timeout after submission",
+        "does not prove non-delivery",
+        "Require acknowledgement or history to establish uptake.",
+    ):
+        assert required in flat
+    assert "does not dispatch work" in flat or "does not prove work started" in flat
+    assert "acknowledge" in flat or "acknowledgement" in flat
+    assert "never automatically resend" in flat.lower()
+    assert "a failed id means delivery failed" not in flat
+
+
 def _project(db_uri: str, runtime: FactoryRuntime, *, opted_in: bool = True) -> str:
     """A single-user project; opting in creates its Lead and mandate."""
     project_id = uuid.uuid4().hex
@@ -281,3 +304,9 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert f"That value is current and wins over the {limit} here" in text
     assert f"If the read fails, keep to {limit}." in text
     assert "including your harness's own subagents" in text
+    assert "edit-shared session cannot create independent helper sessions" in text
+    assert "including with `same_host`" in text
+    assert "use supported native subagents within existing authority" in text
+    assert "keep authorized implementation in the accountable role's session" in text
+    assert "The Lead hands substantial work to that role and continues coordinating" in text
+    assert "proxying it through another session" in text
