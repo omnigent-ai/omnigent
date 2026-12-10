@@ -258,7 +258,7 @@ async function ticketUpdateJourney(
     return;
   }
   expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1);
-  expect(screen.getByText("1 ticket updated · needs your answer")).toBeVisible();
+  expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible();
   const backgroundUpdates = screen.getByRole("button", {
     name: "4 background updates · 3 tickets",
   });
@@ -348,6 +348,28 @@ async function ticketUpdateJourney(
     client.clear();
     return;
   }
+  act(() => {
+    client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
+      ...ticket,
+      ask: { question: "", responders: [viewer], raised_at: 100 },
+    }));
+  });
+  view.rerender(renderMessages(raw.replaceAll("Approve x > > > 1?", "")));
+  await waitFor(() => expect(screen.queryByText(/needs your answer/i)).toBeNull());
+  fireEvent.click(backgroundUpdates);
+  expect(screen.getByText("3 tickets updated")).toBeVisible();
+  expect(screen.queryByText(/needs your answer/i)).toBeNull();
+  fireEvent.click(backgroundUpdates);
+  act(() => {
+    client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
+      ...ticket,
+      ask: { question: "Approve x >>> 1?", responders: [viewer], raised_at: 100 },
+    }));
+  });
+  view.rerender(renderMessages());
+  await waitFor(() =>
+    expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible(),
+  );
   expect(screen.getByRole("link", { name: /Prepare release/ })).toHaveAttribute(
     "href",
     `/projects/Example%20project?projectId=${projectId}&ticket=${ticketIds[0]}`,
@@ -358,7 +380,7 @@ async function ticketUpdateJourney(
   expect(screen.getAllByText("Making progress")).toHaveLength(3);
   expect(screen.getByText("Checks are complete.")).toBeInTheDocument();
   fireEvent.click(backgroundUpdates);
-  expect(screen.getByText("1 ticket updated · needs your answer")).toBeVisible();
+  expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible();
   expect(screen.queryByRole("link", { name: /Review migration/ })).toBeNull();
   fireEvent.click(backgroundUpdates);
   expect(screen.getByText("An ordinary question.")).toBeInTheDocument();
@@ -416,6 +438,13 @@ async function ticketUpdateJourney(
   });
   view.rerender(renderMessages());
   await waitFor(() => expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1));
+  const liveBackgroundUpdates = screen.getByRole("button", {
+    name: "4 background updates · 3 tickets",
+  });
+  expect(liveBackgroundUpdates).toHaveAttribute("aria-expanded", "false");
+  const systemDetails = screen.getByText("System details");
+  act(() => systemDetails.focus());
+  expect(systemDetails).toHaveFocus();
   act(() => {
     client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
       ...ticket,
@@ -423,6 +452,7 @@ async function ticketUpdateJourney(
     }));
   });
   await waitFor(() => expect(screen.queryByText(/Needs your answer/)).toBeNull());
+  expect(liveBackgroundUpdates).toHaveFocus();
   fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
   await act(() =>
     client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),

@@ -1,7 +1,7 @@
 // Compact router snapshots, routed comments and review handoffs keep their original prompt behind
 // System details.
 
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
 import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRightIcon,
@@ -161,6 +161,8 @@ export function TicketUpdateCards({
 }) {
   const [expanded, setExpanded] = useState(false);
   const activityId = useId();
+  const disclosureRef = useRef<HTMLButtonElement>(null);
+  const activityRef = useRef<HTMLDivElement>(null);
   const viewer = useViewerId();
   const client = useQueryClient();
   const receipt = useQuery({
@@ -225,7 +227,13 @@ export function TicketUpdateCards({
     return { ticketId, ticket, stage, currentAsk, snippet: ticketUpdateSnippet(latest) };
   });
   const visibleRows = rows.filter((row) => expanded || row.currentAsk);
-  const attention = rows.some((row) => row.currentAsk !== null);
+  const attention = rows.some((row) => Boolean(row.currentAsk));
+  const activityHidden = visibleRows.length === 0;
+  useLayoutEffect(() => {
+    if (activityHidden && activityRef.current?.contains(document.activeElement)) {
+      disclosureRef.current?.focus();
+    }
+  }, [activityHidden]);
   const ticketLink = (ticketId: string) =>
     `${projectHomePath(project.projectName)}${projectTicketPanelSearch(
       ticketId,
@@ -304,6 +312,7 @@ export function TicketUpdateCards({
       className="flex w-full max-w-[640px] flex-col gap-2 text-sm"
     >
       <button
+        ref={disclosureRef}
         type="button"
         aria-expanded={expanded}
         aria-controls={activityId}
@@ -318,8 +327,9 @@ export function TicketUpdateCards({
         {rows.length} {rows.length === 1 ? "ticket" : "tickets"}
       </button>
       <div
+        ref={activityRef}
         id={activityId}
-        hidden={visibleRows.length === 0}
+        hidden={activityHidden}
         className={cn(
           "overflow-hidden rounded-xl border bg-background shadow-xs dark:bg-white/[0.025]",
           attention && "border-warning/50",
@@ -332,7 +342,7 @@ export function TicketUpdateCards({
           )}
         >
           {attention && <CircleAlertIcon aria-hidden className="size-3.5 shrink-0" />}
-          {visibleRows.length} {visibleRows.length === 1 ? "ticket" : "tickets"} updated
+          {rows.length} {rows.length === 1 ? "ticket" : "tickets"} updated
           {attention ? " · needs your answer" : ""}
         </div>
         {visibleRows.map((row) => (
