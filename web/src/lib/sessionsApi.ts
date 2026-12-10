@@ -1429,8 +1429,21 @@ export async function updateSession(
   if (updates.silent) {
     body.silent = true;
   }
+  // What this PATCH sets: a newer one setting the same fields (a later `/effort`) supersedes
+  // its rate-limited retry, which would restore the older value. Labels merge one by one.
+  const fields = Object.keys(body)
+    .filter((field) => field !== "silent")
+    .map((field) =>
+      field === "labels"
+        ? `labels:${Object.keys(updates.labels ?? {})
+            .sort()
+            .join("+")}`
+        : field,
+    )
+    .sort();
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`, {
     method: "PATCH",
+    replaces: `session:${sessionId}:${fields.join(",")}`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -1977,7 +1990,8 @@ export function interrupt(sessionId: string, responseId?: string): Promise<PostE
  * of exiting from inside tmux, but driven from the web UI.
  */
 export function stopSession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "stop_session", data: {} });
+  // Names no process: replayed after a rate limit, it could stop one started since.
+  return postEvent(sessionId, { type: "stop_session", data: {} }, { retryRateLimited: false });
 }
 
 /** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */
@@ -1995,7 +2009,8 @@ export function sendUserMessage(
 
 /** Reconnect or relaunch the existing runner without replaying user input. */
 export function retrySession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "retry_session", data: {} });
+  // Replayed after a rate limit, it could restart work the user has moved past.
+  return postEvent(sessionId, { type: "retry_session", data: {} }, { retryRateLimited: false });
 }
 
 // Multiple error cards can describe the same failed turn.

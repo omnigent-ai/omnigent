@@ -4339,6 +4339,62 @@ describe("useArchiveConversation", () => {
     has_more: true,
   };
 
+  it("keeps an Undo when the archive it undid was refused with 429 and would retry after it", async () => {
+    // Short real waits: no Retry-After and no jitter make the refused archive's retry due in 0.5 s.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(mockResponse(staleListPage));
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      return Promise.resolve(
+        writes.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 20,
+              labels: {},
+              archived,
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+
+    result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(writes).toEqual([true]));
+    // Undo: unarchive while the refused archive waits to retry.
+    result.current.mutate({ id: "conv_a", archived: false });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Past the refused archive's retry time: it must not go out and archive the session again.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(writes).toEqual([true, false]);
+    expect(result.current.data?.archived).toBe(false);
+    expect(toasts).toEqual([]);
+  });
+
   it("PATCHes archived, overlays the flag optimistically, and doesn't race the reindex", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse({

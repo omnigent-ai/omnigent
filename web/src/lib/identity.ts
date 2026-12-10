@@ -779,14 +779,16 @@ async function waitToRetry(
   if (write === null) return waitOutRateLimitWindow(since, retry, [signal]);
   const waiting = new AbortController();
   waitingReplacements.set(write.key, waiting);
+  let more: boolean;
   try {
-    if (!(await waitOutRateLimitWindow(since, retry, [signal, waiting.signal]))) return false;
+    more = await waitOutRateLimitWindow(since, retry, [signal, waiting.signal]);
   } finally {
     if (waitingReplacements.get(write.key) === waiting) waitingReplacements.delete(write.key);
   }
-  // One that went out while this one's last try was in flight replaces it too.
+  // One that went out while this one's last try was in flight replaces it too, even when
+  // the budget would end the retries: giving up with a 429 would roll back the newer write.
   if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
-  return true;
+  return more;
 }
 
 /**

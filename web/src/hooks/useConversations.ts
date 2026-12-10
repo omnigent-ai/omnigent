@@ -1056,6 +1056,9 @@ export async function archiveConversation(
 ): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
+    // which would otherwise archive the session again after it.
+    replaces: `session:${id}:archived`,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(
       archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
@@ -1304,13 +1307,15 @@ export function useArchiveConversation() {
       deleteWorktree?: boolean;
     }) => archiveConversation(id, archived, deleteWorktree),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
-    onError: (_err, { id, archived }, context) => {
+    onError: (err, { id, archived }, context) => {
       if (archived && context?.marked !== undefined) {
         const marked = context.marked.get(id);
         const live = archivingSessions.get(id);
         if (live !== undefined && live !== marked) return;
         unmarkSessionsArchiving([id], context.marked);
       }
+      // Superseded by a newer archive or unarchive (Undo), which has painted its own state.
+      if (isSupersededWrite(err)) return;
       // Roll back to exactly the pre-archive caches, synchronously — so the
       // row (and any dropped pin) returns at once, rather than waiting on a
       // search-indexed refetch that lags the write.

@@ -260,6 +260,76 @@ describe("authenticatedFetch rate-limited writes", () => {
       ]);
     });
 
+    it("reports a write superseded while in flight as superseded, though its budget is spent", async () => {
+      // A's retry is in flight when B goes out; it comes back refused with a wait past the minute.
+      const sent: string[] = [];
+      let releaseRetry: (res: Response) => void = () => {};
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push(String(init?.body));
+        if (sent.length === 2) {
+          return new Promise<Response>((resolve) => {
+            releaseRetry = resolve;
+          });
+        }
+        return Promise.resolve(sent.length === 1 ? refused() : new Response("{}", { status: 200 }));
+      });
+      const { authenticatedFetch } = await import("./identity");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      const older = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        replaces: "session:s1:title",
+        body: '{"title":"A"}',
+      }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_200);
+      await authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        replaces: "session:s1:title",
+        body: '{"title":"B"}',
+      });
+      releaseRetry(refused("60"));
+      await vi.runAllTimersAsync();
+
+      // Not an ordinary 429, which would make the caller roll back B.
+      expect(isSupersededWrite(await older)).toBe(true);
+      expect(sent).toEqual(['{"title":"A"}', '{"title":"A"}', '{"title":"B"}']);
+    });
+
+    it("keys session settings by field: a later /effort supersedes, a model change doesn't", async () => {
+      const sent: string[] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        sent.push(String(init?.body));
+        return Promise.resolve(
+          [1, 3].includes(sent.length)
+            ? refused()
+            : new Response(JSON.stringify({ id: "s1", object: "conversation", items: [] }), {
+                status: 200,
+              }),
+        );
+      });
+      const { updateSession } = await import("./sessionsApi");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      // `/effort low` is refused; `/effort high` lands while it waits.
+      const low = updateSession("s1", { reasoningEffort: "low" }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(500);
+      await updateSession("s1", { reasoningEffort: "high" });
+      await vi.runAllTimersAsync();
+      expect(isSupersededWrite(await low)).toBe(true);
+      // A refused model change isn't superseded by an effort change: it retries and lands.
+      const model = updateSession("s1", { modelOverride: "gpt-5" });
+      await vi.advanceTimersByTimeAsync(500);
+      await updateSession("s1", { reasoningEffort: "low" });
+      await vi.runAllTimersAsync();
+      await model;
+
+      expect(sent).toEqual([
+        '{"reasoning_effort":"low"}',
+        '{"reasoning_effort":"high"}',
+        '{"model_override":"gpt-5"}',
+        '{"reasoning_effort":"low"}',
+        '{"model_override":"gpt-5"}',
+      ]);
+    });
+
     it("doesn't pass the key to fetch", async () => {
       answers(ok);
 

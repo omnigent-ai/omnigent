@@ -4525,12 +4525,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   compact: async () => {
     const { conversationId } = get();
     if (!conversationId) return;
-    await postEvent(conversationId, { type: "compact", data: {} });
+    // A control event names no turn: replayed after a rate limit, it could act on newer work.
+    await postEvent(conversationId, { type: "compact", data: {} }, { retryRateLimited: false });
   },
   clearContext: async () => {
     const { conversationId } = get();
     if (!conversationId) return;
-    const { sessionId } = await postEvent(conversationId, { type: "clear", data: {} });
+    // Replayed after a rate limit, a clear could wipe context the user has added since.
+    const { sessionId } = await postEvent(
+      conversationId,
+      { type: "clear", data: {} },
+      { retryRateLimited: false },
+    );
     // A claude-sdk clear names its new session; follow it if the live
     // `session.superseded` redirect was missed, unless the user moved on or a
     // redirect is already pending. A native clear names none.
