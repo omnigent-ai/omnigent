@@ -1099,6 +1099,16 @@ describe("deriveHomeDir", () => {
 // A failed POST /v1/sessions must surface a reason, not silently
 // reset the button. These pin the message the screen shows.
 describe("describeCreateError", () => {
+  it("says a rate-limited create wasn't made, from its status and Retry-After", async () => {
+    const res = new Response(JSON.stringify({ message: "Too many requests." }), {
+      status: 429,
+      headers: { "Retry-After": "3" },
+    });
+    expect(await describeCreateError(res)).toBe(
+      "Rate limited: session not created. Try again in 3s.",
+    );
+  });
+
   it("uses FastAPI's detail string", async () => {
     const res = fakeResponse(400, async () => ({ detail: "host is offline" }));
     expect(await describeCreateError(res)).toBe("host is offline");
