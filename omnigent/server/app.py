@@ -2176,8 +2176,9 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
-    :param websocket_limits: Per-connection inbound frame limits for WebSocket
-        endpoints (see :mod:`omnigent.server.traffic_limits`). A static value or a
+    :param websocket_limits: Inbound frame limits per connection, and connection
+        limits per user, for WebSocket endpoints (see
+        :mod:`omnigent.server.traffic_limits`). A static value or a
         zero-arg callable read once per new connection; ``None`` reads
         ``traffic_limits.websocket`` from the server config, which is empty
         (nothing limited) unless configured.

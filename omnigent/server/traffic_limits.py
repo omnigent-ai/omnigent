@@ -1,4 +1,4 @@
-"""Per-connection message limits for the server's WebSocket endpoints.
+"""Message and per-user connection limits for the server's WebSocket endpoints.
 
 A WebSocket is one HTTP upgrade followed by an unbounded stream of frames, so
 an upstream request limiter sees only the upgrade. Each inbound frame can still
@@ -13,6 +13,20 @@ watched session row. These limits bound that work per connection:
   ``retry_after_s`` hint, e.g.
   ``{"code":"rate_limited","limit":"ws_messages","retry_after_s":4}``.
 
+A client can also open many connections, or reconnect for a fresh message
+budget. ``per_user`` limits bound that per user and endpoint:
+
+- ``max_connections``: connections a user may hold open at once.
+- ``connects_per_second`` and ``connect_burst``: a token bucket for a user's
+  new connections.
+
+They're checked when the endpoint accepts a connection, against the user the
+endpoint authenticated, so they add no authentication work. Endpoints that
+don't bind a user aren't limited per user. A refused connection is accepted
+and then closed with ``1013``, naming ``ws_connections`` or ``ws_connects``.
+Counts are kept per server process, and connections opened before a limit
+was set don't count toward it.
+
 Nothing is limited unless configured. Limits are set per endpoint under
 ``traffic_limits.websocket`` in the server config, for example::
 
@@ -22,6 +36,10 @@ Nothing is limited unless configured. Limits are set per endpoint under
           max_message_bytes: 65536
           messages_per_second: 5
           burst: 20
+          per_user:
+            max_connections: 20
+            connects_per_second: 1
+            connect_burst: 20
 
 Embedders may instead pass ``create_app(websocket_limits=...)`` a
 :class:`WebSocketLimits` or a callable returning one. A callable is read once
@@ -35,6 +53,7 @@ import logging
 import math
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -42,8 +61,9 @@ from typing import Any
 
 from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.websockets import WebSocketDisconnect
 
-from omnigent.debug_logging import debug_event
+from omnigent.debug_logging import debug_event, request_user_id
 
 _logger = logging.getLogger(__name__)
 
@@ -56,6 +76,11 @@ WS_CLOSE_TRY_AGAIN_LATER = 1013
 _monotonic = time.monotonic
 # Longest reconnect hint a rate-limit close suggests.
 _MAX_RETRY_AFTER_S = 60
+# Reconnect hint for a user at their connection cap; no refill time applies.
+_CONNECTION_CAP_RETRY_AFTER_S = 30
+# Per-user connect buckets kept per process; the least recently used are dropped past this.
+MAX_TRACKED_CONNECT_BUCKETS = 50_000
+_LOG_INTERVAL_S = 10.0
 
 # Canonical WebSocket routes by endpoint name. Matched against the route path
 # (base path and mount prefix already stripped).
@@ -85,8 +110,42 @@ def websocket_endpoint_name(route_path: str) -> str | None:
 
 
 @dataclass(frozen=True)
+class WebSocketUserLimit:
+    """Connection limits for each user of one endpoint.
+
+    :param max_connections: Connections a user may hold open at once, e.g.
+        ``20``; ``None`` leaves the count unlimited.
+    :param connects_per_second: Sustained new connections per second per user,
+        e.g. ``1.0``; ``None`` leaves the rate unlimited.
+    :param connect_burst: New connections a user may open at once before the
+        rate applies, e.g. ``20``. Defaults to one second's worth (at least 1).
+    """
+
+    max_connections: int | None = None
+    connects_per_second: float | None = None
+    connect_burst: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_connections is not None and self.max_connections < 1:
+            raise ValueError("max_connections must be at least 1")
+        if self.connects_per_second is not None and not (
+            math.isfinite(self.connects_per_second) and self.connects_per_second > 0
+        ):
+            raise ValueError("connects_per_second must be a finite number greater than 0")
+        if self.connect_burst is not None and self.connect_burst < 1:
+            raise ValueError("connect_burst must be at least 1")
+
+    @property
+    def connect_bucket_size(self) -> int:
+        """Token bucket capacity for the connect rate."""
+        if self.connect_burst is not None:
+            return self.connect_burst
+        return max(1, math.ceil(self.connects_per_second or 1))
+
+
+@dataclass(frozen=True)
 class WebSocketMessageLimit:
-    """Inbound frame limits for every connection to one endpoint.
+    """Limits for one endpoint: inbound frames per connection, and connections per user.
 
     :param max_message_bytes: Largest accepted frame, e.g. ``65536``; ``None``
         leaves size to the server-wide frame cap.
@@ -94,11 +153,13 @@ class WebSocketMessageLimit:
         e.g. ``5.0``; ``None`` leaves the rate unlimited.
     :param burst: Frames a connection may send at once before the rate
         applies, e.g. ``20``. Defaults to one second's worth (at least 1).
+    :param per_user: Connection limits per user, or ``None`` for none.
     """
 
     max_message_bytes: int | None = None
     messages_per_second: float | None = None
     burst: int | None = None
+    per_user: WebSocketUserLimit | None = None
 
     def __post_init__(self) -> None:
         if self.max_message_bytes is not None and self.max_message_bytes < 1:
@@ -142,7 +203,8 @@ class WebSocketLimits:
 
 NO_WEBSOCKET_LIMITS = WebSocketLimits()
 _SECTION_KEYS = frozenset({"websocket"})
-_ENDPOINT_KEYS = frozenset({"max_message_bytes", "messages_per_second", "burst"})
+_ENDPOINT_KEYS = frozenset({"max_message_bytes", "messages_per_second", "burst", "per_user"})
+_USER_KEYS = frozenset({"max_connections", "connects_per_second", "connect_burst"})
 
 
 def _optional_number(raw: Mapping[str, Any], key: str, cast: type) -> Any:
@@ -163,6 +225,25 @@ def _reject_unknown_keys(raw: Mapping[str, Any], allowed: frozenset[str], where:
         raise ValueError(f"unknown key(s) {unknown} in {where}; expected {sorted(allowed)}")
 
 
+def _user_limit_from_config(endpoint: Mapping[str, Any], where: str) -> WebSocketUserLimit | None:
+    """Parse an endpoint's ``per_user`` block; ``None`` when absent or empty."""
+    if "per_user" not in endpoint:
+        return None
+    raw = endpoint["per_user"]
+    where = f"{where}.per_user"
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{where} must be a mapping")
+    _reject_unknown_keys(raw, _USER_KEYS, where)
+    if raw.get("connect_burst") is not None and raw.get("connects_per_second") is None:
+        raise ValueError(f"{where}.connect_burst needs connects_per_second")
+    limit = WebSocketUserLimit(
+        max_connections=_optional_number(raw, "max_connections", int),
+        connects_per_second=_optional_number(raw, "connects_per_second", float),
+        connect_burst=_optional_number(raw, "connect_burst", int),
+    )
+    return None if limit == WebSocketUserLimit() else limit
+
+
 def websocket_limits_from_config(config: Mapping[str, Any]) -> WebSocketLimits:
     """Parse ``traffic_limits.websocket`` from a server config.
 
@@ -170,7 +251,8 @@ def websocket_limits_from_config(config: Mapping[str, Any]) -> WebSocketLimits:
     :returns: The configured limits, or :data:`NO_WEBSOCKET_LIMITS` when the
         block is absent.
     :raises ValueError: If the block is malformed, names an unknown endpoint or
-        key, or sets ``burst`` without ``messages_per_second``.
+        key, or sets ``burst`` without ``messages_per_second`` (or
+        ``connect_burst`` without ``connects_per_second``).
     """
     section = config.get(TRAFFIC_LIMITS_CONFIG_KEY)
     if section is None:
@@ -195,6 +277,7 @@ def websocket_limits_from_config(config: Mapping[str, Any]) -> WebSocketLimits:
             max_message_bytes=_optional_number(raw, "max_message_bytes", int),
             messages_per_second=_optional_number(raw, "messages_per_second", float),
             burst=_optional_number(raw, "burst", int),
+            per_user=_user_limit_from_config(raw, where),
         )
     if not endpoints:
         return NO_WEBSOCKET_LIMITS
@@ -254,16 +337,63 @@ class _ConnectionBudget:
         return None
 
 
+class _UserConnections:
+    """Open connections and connect budgets per (endpoint, user) in this process."""
+
+    def __init__(self) -> None:
+        self._open: dict[tuple[str, str], int] = {}
+        self._buckets: OrderedDict[tuple[str, str], tuple[float, float]] = OrderedDict()
+
+    def admit(self, key: tuple[str, str], limit: WebSocketUserLimit) -> tuple[str, int] | None:
+        """Count a new connection for *key*, or return ``(limit name, retry_after_s)``."""
+        if limit.max_connections is not None and self._open.get(key, 0) >= limit.max_connections:
+            return "ws_connections", _CONNECTION_CAP_RETRY_AFTER_S
+        rate = limit.connects_per_second
+        if rate is not None:
+            now = _monotonic()
+            size = float(limit.connect_bucket_size)
+            tokens, last = self._buckets.pop(key, (size, now))
+            tokens = min(size, tokens + (now - last) * rate)
+            if tokens < 1.0:
+                self._keep(key, tokens, now)
+                # A tiny rate makes this division overflow to inf, so cap before ceil.
+                wait_s = (1.0 - tokens) / rate
+                retry_after = (
+                    _MAX_RETRY_AFTER_S
+                    if wait_s >= _MAX_RETRY_AFTER_S
+                    else max(1, math.ceil(wait_s))
+                )
+                return "ws_connects", retry_after
+            self._keep(key, tokens - 1.0, now)
+        self._open[key] = self._open.get(key, 0) + 1
+        return None
+
+    def release(self, key: tuple[str, str]) -> None:
+        """Forget one connection that :meth:`admit` counted for *key*."""
+        remaining = self._open.get(key, 0) - 1
+        if remaining > 0:
+            self._open[key] = remaining
+        else:
+            self._open.pop(key, None)
+
+    def _keep(self, key: tuple[str, str], tokens: float, now: float) -> None:
+        self._buckets[key] = (tokens, now)
+        if len(self._buckets) > MAX_TRACKED_CONNECT_BUCKETS:
+            self._buckets.popitem(last=False)
+
+
 WebSocketLimitsSource = WebSocketLimits | Callable[[], WebSocketLimits]
 
 
 class WebSocketMessageLimitsMiddleware:
-    """Close WebSocket connections whose inbound frames break their endpoint's limits.
+    """Close WebSocket connections that break their endpoint's limits.
 
     Pure ASGI, so it costs nothing on HTTP requests or on endpoints without a
     limit. When it closes a connection it sends the close frame itself, hands
     the endpoint a ``websocket.disconnect`` so the handler unwinds as if the
-    client had left, and drops anything the handler sends afterwards.
+    client had left, and drops anything the handler sends afterwards. A
+    connection over a per-user limit is closed as soon as the endpoint accepts
+    it, and the endpoint's accept raises :class:`WebSocketDisconnect`.
 
     :param app: Downstream ASGI app.
     :param limits: The limits, or a callable read once per new connection.
@@ -272,6 +402,26 @@ class WebSocketMessageLimitsMiddleware:
     def __init__(self, app: ASGIApp, limits: WebSocketLimitsSource) -> None:
         self._app = app
         self._limits = limits
+        self._users = _UserConnections()
+        self._refused_since_log = 0
+        self._last_log = -_LOG_INTERVAL_S
+
+    def _note_refused(self, endpoint: str, limit_name: str) -> None:
+        self._refused_since_log += 1
+        now = _monotonic()
+        if now - self._last_log < _LOG_INTERVAL_S:
+            return
+        count, self._refused_since_log, self._last_log = self._refused_since_log, 0, now
+        _logger.warning(
+            "Refused %d WebSocket connection(s) over per-user limits since the last report "
+            "(latest: endpoint=%s limit=%s)",
+            count,
+            endpoint,
+            limit_name,
+            extra=debug_event(
+                "websocket_connection_refused", endpoint=endpoint, limit=limit_name, count=count
+            ),
+        )
 
     def _resolve(self) -> WebSocketLimits:
         if not callable(self._limits):
@@ -289,16 +439,48 @@ class WebSocketMessageLimitsMiddleware:
         endpoints = self._resolve().endpoints
         endpoint = websocket_endpoint_name(get_route_path(scope)) if endpoints else None
         limit = endpoints.get(endpoint) if endpoint is not None else None
-        if limit is None:
+        if endpoint is None or limit is None:
             await self._app(scope, receive, send)
             return
 
         budget = _ConnectionBudget(limit)
         closed_code: int | None = None
+        user_limit = limit.per_user
+        counted: tuple[str, str] | None = None
+        refused = False
+
+        async def close(reason: str) -> None:
+            try:
+                await send({"type": "websocket.close", "code": closed_code, "reason": reason})
+            except OSError:
+                # The transport is already gone; the endpoint still gets its disconnect.
+                _logger.debug("WebSocket closed before the limiter's close frame", exc_info=True)
 
         async def limited_send(message: Message) -> None:
+            nonlocal closed_code, counted, refused
             if closed_code is not None:
                 return
+            if user_limit is not None and message["type"] == "websocket.accept":
+                # Endpoints bind the user they authenticated before accepting.
+                user = request_user_id()
+                if user is not None:
+                    key = (endpoint, user)
+                    refusal = self._users.admit(key, user_limit)
+                    if refusal is None:
+                        counted = key
+                    else:
+                        # Accept first so the client can read the close code and reason.
+                        await send(message)
+                        closed_code = WS_CLOSE_TRY_AGAIN_LATER
+                        limit_name, retry_after = refusal
+                        self._note_refused(endpoint, limit_name)
+                        await close(
+                            _close_reason("rate_limited", limit_name, retry_after_s=retry_after)
+                        )
+                        # Stop the endpoint before it starts per-connection work, as if
+                        # the client had left during the accept.
+                        refused = True
+                        raise WebSocketDisconnect(code=closed_code)
             await send(message)
 
         async def limited_receive() -> Message:
@@ -320,11 +502,14 @@ class WebSocketMessageLimitsMiddleware:
                     "websocket_limit_close", endpoint=endpoint, close_code=closed_code
                 ),
             )
-            try:
-                await send({"type": "websocket.close", "code": closed_code, "reason": reason})
-            except OSError:
-                # The transport is already gone; the endpoint still gets its disconnect.
-                _logger.debug("WebSocket closed before the limiter's close frame", exc_info=True)
+            await close(reason)
             return {"type": "websocket.disconnect", "code": closed_code}
 
-        await self._app(scope, limited_receive, limited_send)
+        try:
+            await self._app(scope, limited_receive, limited_send)
+        except WebSocketDisconnect:
+            if not refused:
+                raise
+        finally:
+            if counted is not None:
+                self._users.release(counted)

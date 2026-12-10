@@ -14,6 +14,7 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import omnigent.server.traffic_limits as traffic_limits
+from omnigent.debug_logging import set_current_user_id
 from omnigent.server.traffic_limits import (
     NO_WEBSOCKET_LIMITS,
     WS_CLOSE_MESSAGE_TOO_BIG,
@@ -21,6 +22,7 @@ from omnigent.server.traffic_limits import (
     WebSocketLimits,
     WebSocketMessageLimit,
     WebSocketMessageLimitsMiddleware,
+    WebSocketUserLimit,
     websocket_endpoint_name,
     websocket_limits_from_config,
 )
@@ -91,6 +93,15 @@ def test_config_parses_endpoint_limits() -> None:
         {"messages_per_second": float("inf")},
         {"messages_per_second": float("nan")},
         {"max_message_bytes": float("inf")},
+        {"per_user": None},
+        {"per_user": []},
+        {"per_user": {"max_conns": 5}},
+        {"per_user": {"connect_burst": 5}},
+        {"per_user": {"max_connections": 0}},
+        {"per_user": {"max_connections": 2.5}},
+        {"per_user": {"connects_per_second": 0}},
+        {"per_user": {"connects_per_second": float("inf")}},
+        {"per_user": {"connects_per_second": 1, "connect_burst": 0}},
     ],
 )
 def test_config_rejects_invalid_values(endpoint_config: dict[str, object]) -> None:
@@ -113,6 +124,35 @@ def test_config_rejects_invalid_values(endpoint_config: dict[str, object]) -> No
 def test_config_rejects_malformed_sections(config: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="must be a mapping"):
         websocket_limits_from_config(config)
+
+
+def test_config_parses_per_user_limits() -> None:
+    limits = websocket_limits_from_config(
+        {
+            "traffic_limits": {
+                "websocket": {
+                    "sessions_updates": {
+                        "per_user": {
+                            "max_connections": 20,
+                            "connects_per_second": 1,
+                            "connect_burst": 20,
+                        }
+                    },
+                    "runner_tunnel": {"per_user": {"max_connections": 200}},
+                    "terminal_attach": {"max_message_bytes": 1048576, "per_user": {}},
+                }
+            }
+        }
+    )
+    assert limits.endpoints == {
+        "sessions_updates": WebSocketMessageLimit(
+            per_user=WebSocketUserLimit(
+                max_connections=20, connects_per_second=1.0, connect_burst=20
+            )
+        ),
+        "runner_tunnel": WebSocketMessageLimit(per_user=WebSocketUserLimit(max_connections=200)),
+        "terminal_attach": WebSocketMessageLimit(max_message_bytes=1048576),
+    }
 
 
 def test_config_rejects_unknown_section_key() -> None:
@@ -364,3 +404,148 @@ def test_failing_source_limits_nothing(clock: _Clock) -> None:
         for _ in range(5):
             ws.send_text("still open")
             assert ws.receive_text() == "still open"
+
+
+_ALICE = ("sessions_updates", "alice@example.com")
+
+
+def test_user_connections_cap_and_release() -> None:
+    users = traffic_limits._UserConnections()
+    limit = WebSocketUserLimit(max_connections=2)
+    assert users.admit(_ALICE, limit) is None
+    assert users.admit(_ALICE, limit) is None
+    assert users.admit(_ALICE, limit) == ("ws_connections", 30)
+    # Other users and other endpoints have their own counts.
+    assert users.admit(("sessions_updates", "bob@example.com"), limit) is None
+    assert users.admit(("terminal_attach", "alice@example.com"), limit) is None
+    users.release(_ALICE)
+    assert users.admit(_ALICE, limit) is None
+
+
+def test_user_connect_rate_spends_burst_then_refills(clock: _Clock) -> None:
+    users = traffic_limits._UserConnections()
+    limit = WebSocketUserLimit(connects_per_second=0.5, connect_burst=2)
+    assert [users.admit(_ALICE, limit) for _ in range(3)] == [None, None, ("ws_connects", 2)]
+    clock.now += 1.0  # half a token: one more second to wait
+    assert users.admit(_ALICE, limit) == ("ws_connects", 1)
+    clock.now += 1.0
+    assert users.admit(_ALICE, limit) is None
+    clock.now += 100.0  # refill stops at the burst
+    assert [users.admit(_ALICE, limit) for _ in range(3)] == [None, None, ("ws_connects", 2)]
+
+
+def test_tiny_connect_rate_caps_the_retry_hint(clock: _Clock) -> None:
+    users = traffic_limits._UserConnections()
+    limit = WebSocketUserLimit(connects_per_second=1e-310, connect_burst=1)
+    assert users.admit(_ALICE, limit) is None
+    assert users.admit(_ALICE, limit) == ("ws_connects", 60)
+
+
+def test_connect_buckets_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(traffic_limits, "MAX_TRACKED_CONNECT_BUCKETS", 3)
+    users = traffic_limits._UserConnections()
+    limit = WebSocketUserLimit(connects_per_second=1)
+    for index in range(10):
+        users.admit(("sessions_updates", f"user{index}@example.com"), limit)
+    assert len(users._buckets) == 3
+
+
+def _user_app(limits: object, handler_events: list[str]) -> TestClient:
+    """An app whose endpoint binds the caller's user before accepting, as real endpoints do."""
+
+    async def updates(websocket: WebSocket) -> None:
+        set_current_user_id(websocket.headers.get("x-user"))
+        await websocket.accept()
+        handler_events.append("started")
+        if websocket.headers.get("x-fail"):
+            raise RuntimeError("endpoint failed")
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                return
+            await websocket.send_text(message.get("text") or "")
+
+    app = Starlette(routes=[WebSocketRoute("/v1/sessions/updates", updates)])
+    app.add_middleware(WebSocketMessageLimitsMiddleware, limits=limits)
+    return TestClient(app)
+
+
+def _connect(client: TestClient, user: str | None = None, **headers: str) -> object:
+    if user is not None:
+        headers["x-user"] = user
+    return client.websocket_connect("/v1/sessions/updates", headers=headers)
+
+
+def _echoes(ws: object, text: str) -> bool:
+    ws.send_text(text)  # type: ignore[attr-defined]
+    return ws.receive_text() == text  # type: ignore[attr-defined]
+
+
+def _refusal(ws: object) -> tuple[int, dict[str, object]]:
+    with pytest.raises(WebSocketDisconnect) as closed:
+        ws.receive_text()  # type: ignore[attr-defined]
+    return closed.value.code, json.loads(closed.value.reason)
+
+
+def test_connection_over_a_users_cap_is_accepted_then_closed() -> None:
+    events: list[str] = []
+    limits = _limits(
+        sessions_updates=WebSocketMessageLimit(per_user=WebSocketUserLimit(max_connections=1))
+    )
+    client = _user_app(limits, events)
+    with _connect(client, "alice@example.com") as first:
+        assert _echoes(first, "hi")
+        with _connect(client, "alice@example.com") as second:
+            code, reason = _refusal(second)
+        assert code == WS_CLOSE_TRY_AGAIN_LATER
+        assert reason == {"code": "rate_limited", "limit": "ws_connections", "retry_after_s": 30}
+        # The refused connection's endpoint stopped at its accept.
+        assert events == ["started"]
+        with _connect(client, "bob@example.com") as other_user:
+            assert _echoes(other_user, "hello")
+        assert _echoes(first, "still open")
+    # Closing Alice's connection freed her slot.
+    with _connect(client, "alice@example.com") as again:
+        assert _echoes(again, "back")
+
+
+def test_reconnects_beyond_the_connect_burst_are_refused(clock: _Clock) -> None:
+    limits = _limits(
+        sessions_updates=WebSocketMessageLimit(
+            per_user=WebSocketUserLimit(connects_per_second=0.5, connect_burst=2)
+        )
+    )
+    client = _user_app(limits, [])
+    for _ in range(2):
+        with _connect(client, "alice@example.com") as ws:
+            assert _echoes(ws, "hi")
+    with _connect(client, "alice@example.com") as ws:
+        assert _refusal(ws) == (
+            WS_CLOSE_TRY_AGAIN_LATER,
+            {"code": "rate_limited", "limit": "ws_connects", "retry_after_s": 2},
+        )
+    clock.now += 2.0
+    with _connect(client, "alice@example.com") as ws:
+        assert _echoes(ws, "back")
+
+
+def test_connections_without_a_bound_user_are_not_limited() -> None:
+    limits = _limits(
+        sessions_updates=WebSocketMessageLimit(per_user=WebSocketUserLimit(max_connections=1))
+    )
+    client = _user_app(limits, [])
+    with _connect(client) as first, _connect(client) as second:
+        assert _echoes(first, "one")
+        assert _echoes(second, "two")
+
+
+def test_a_failed_endpoint_releases_its_slot() -> None:
+    limits = _limits(
+        sessions_updates=WebSocketMessageLimit(per_user=WebSocketUserLimit(max_connections=1))
+    )
+    client = _user_app(limits, [])
+    with pytest.raises(RuntimeError, match="endpoint failed"):
+        with _connect(client, "alice@example.com", **{"x-fail": "1"}) as ws:
+            ws.receive_text()  # type: ignore[attr-defined]
+    with _connect(client, "alice@example.com") as ws:
+        assert _echoes(ws, "slot is free")
