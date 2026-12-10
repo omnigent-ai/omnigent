@@ -12539,6 +12539,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         "response_item",
         "response_item",
         "event_msg",
+        "event_msg",
     ]
     assert records[0]["payload"]["id"] == thread_id
     assert records[0]["payload"]["cwd"] == str(workspace.resolve())
