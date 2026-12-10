@@ -19,13 +19,16 @@ the way the e2e suite patches ``_LEAVE_GRACE_S``, so the page clock can advance 
 reaches the server through a small TCP proxy that can drop or freeze one stream's
 connection.
 
-The budget is the median, over rounds, of the server instructions one round of
-recycles costs (60 s of page time holding both conversations' recycles, net of
-what the server retires idle over the same wall time) divided by the instructions of
-one plain stream open, measured in the same run. Instructions, not CPU time, carry
-the assertion; ``/proc`` CPU time, latency and throughput are printed alongside.
-The budget is a constant, identical on every branch, and runs only with
-``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's threads:
+The budget is the median, over rounds, of the instructions every server thread
+retires over one round (60 s of page time holding both conversations' recycles and
+everything else the page and server do meanwhile) divided by the instructions of one
+bare ``GET /health``, measured in the same run. The control runs the server's
+middleware and app but no store and nothing this change touches, so the ratio
+cancels the interpreter build and machine. Instructions, not CPU time, carry the
+assertion; ``/proc`` CPU time, the server's idle rate and each round's request mix
+are printed alongside. The budget is a constant, identical on every branch, and runs
+only with ``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's
+threads:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest --ui-skip-build -s \\
         tests/e2e_ui/chat/test_planned_stream_recycle_server_cpu.py
@@ -39,6 +42,7 @@ limited keeps the old stream and opens no new one until the window passes.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import statistics
@@ -61,10 +65,14 @@ from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle, seed_committed_items
 
-pytestmark = pytest.mark.skipif(
-    not sys.platform.startswith("linux"),
-    reason="counts the server's instructions and reads /proc for CPU time",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not sys.platform.startswith("linux"),
+        reason="counts the server's instructions and reads /proc for CPU time",
+    ),
+    # The measured rounds step page time through nine 270 s stream lifetimes.
+    pytest.mark.timeout(1500),
+]
 
 # Server heartbeat, patched from 15 s so each 25 s clock step sees fresh bytes.
 _HEARTBEAT_S = 1.0
@@ -86,11 +94,11 @@ _REAL_STEP_WAIT_S = 1.5
 _ITEMS_PER_SESSION = 40
 
 WARMUP_ROUNDS = 1
-ROUNDS = 6
-CONTROL_OPENS = 4
+ROUNDS = 8
+CONTROL_REQUESTS = 40
 
-# Median over rounds of the server instructions one recycle round costs, net of idle,
-# over the instructions of one plain stream open, measured in the same run.
+# Median over rounds of the server instructions one recycle round retires, over the
+# instructions of one bare `GET /health` measured in the same run.
 INSTRUCTION_RATIO_BUDGET = 4.5
 
 
@@ -318,21 +326,45 @@ def recycle_stack(built_spa: None, tmp_path_factory: pytest.TempPathFactory) -> 
 # ── Driving the page ─────────────────────────────────────────────────────────
 
 
-# Records, in the page, the page time of every stream request it makes.
+# Records, in the page, the page time of every request it makes, and of every stream open.
 _RECORD_STREAM_OPENS = """
 (() => {
   const originalFetch = window.fetch.bind(window);
   window.__streamOpens = [];
+  window.__requests = [];
   window.fetch = (input, init) => {
-    const url = typeof input === "string" ? input : input.url;
-    const match = /\\/v1\\/sessions\\/([^/?]+)\\/stream$/.exec(
-      new URL(url, window.location.origin).pathname,
-    );
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const url = new URL(raw, window.location.origin);
+    const match = /\\/v1\\/sessions\\/([^/?]+)\\/stream$/.exec(url.pathname);
     if (match) window.__streamOpens.push([match[1], Date.now()]);
+    window.__requests.push([url.pathname + url.search, Date.now()]);
     return originalFetch(input, init);
   };
 })()
 """
+
+
+def _request_kind(path: str) -> str:
+    """The kind of server read a page request is, for the per-round request mix."""
+    base, _, query = path.partition("?")
+    if re.fullmatch(r"/v1/sessions/[^/]+/stream", base):
+        return "stream"
+    if re.fullmatch(r"/v1/sessions/[^/]+/items", base):
+        return "items"
+    if re.fullmatch(r"/v1/sessions/[^/]+", base):
+        return "usage" if "include_usage=true" in query else "session"
+    if base in ("/health", "/v1/sessions"):
+        return base
+    return re.sub(r"/v1/sessions/[^/]+/", "/v1/sessions/{id}/", base)
+
+
+def _requests_between(page: Page, start: float, end: float) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for path, at in page.evaluate("window.__requests"):
+        if start <= float(at) < end:
+            kind = _request_kind(path)
+            counts[kind] = counts.get(kind, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 @dataclass
@@ -385,9 +417,9 @@ class _Tab:
         self, total_ms: float, step_ms: int = _STEP_MS, wait_s: float = _REAL_STEP_WAIT_S
     ) -> None:
         """Move page time forward in steps; between steps a real heartbeat reaches every stream."""
-        remaining = total_ms
+        remaining = round(total_ms)
         while remaining > 0:
-            step = int(min(step_ms, remaining))
+            step = min(step_ms, remaining)
             self.page.clock.run_for(step)
             remaining -= step
             time.sleep(wait_s)
@@ -398,18 +430,28 @@ class _Tab:
         self.advance(min(self.due.values()) - before_ms - self.now())
 
     def settle(self, timeout_s: float = 30.0) -> None:
-        """Wait in real time until each session has exactly one live stream connection.
+        """Wait in real time until no session holds two stream connections at once.
 
         Page time stands still meanwhile, so a replacement that is slow to answer under
-        load is never judged by a deadline that page time ran past.
+        load is never judged by a deadline that page time ran past. A session between
+        an abort and its reopen holds none, and the next clock step moves it on.
         """
         _wait_until(
             lambda: all(
-                self.proxy.live_streams(f"/v1/sessions/{session_id}/stream") == 1
+                self.proxy.live_streams(f"/v1/sessions/{session_id}/stream") <= 1
                 for session_id in self.sessions
             ),
             timeout_s,
         )
+
+    def run_until(self, done: Callable[[], bool], timeout_s: float = 30.0) -> None:
+        """Wait in real time while stepping page time, so page timers such as a
+        reconnect's backoff fire."""
+        deadline = time.monotonic() + timeout_s
+        while not done():
+            assert time.monotonic() < deadline, "timed out waiting for the page"
+            self.page.clock.run_for(250)
+            time.sleep(0.1)
 
     def step_through_recycles(self, timeout_ms: int = 30_000) -> None:
         """Step page time a second at a time until every stream has reopened and settled."""
@@ -424,11 +466,6 @@ class _Tab:
             self.settle()
 
 
-def _sidebar_link(page: Page, title: str):  # type: ignore[no-untyped-def]
-    sidebar = page.get_by_role("complementary", name="Conversations", exact=True)
-    return sidebar.get_by_role("link", name=title, exact=True)
-
-
 def _open_two_live_streams(browser: Browser, stack: _Stack) -> tuple[_Tab, Callable[[], None]]:
     """Show the warm conversation, then switch to the viewed one; both streams stay live."""
     context = browser.new_context(viewport={"width": 1280, "height": 900})
@@ -437,19 +474,22 @@ def _open_two_live_streams(browser: Browser, stack: _Stack) -> tuple[_Tab, Calla
     opens = _StreamOpens(page)
     page.clock.install()
     page.goto(f"{stack.page_url}/c/{stack.warm}")
-    expect(page.get_by_text(f"Seeded {stack.warm_title} message 1:").first).to_be_visible(
-        timeout=60_000
-    )
-    _sidebar_link(page, stack.viewed_title).click()
+    expect(
+        page.get_by_text(f"Seeded {stack.warm_title} message {_ITEMS_PER_SESSION - 1}:").first
+    ).to_be_visible(timeout=60_000)
+    sidebar_row = page.locator(f'li[data-sidebar-session-id="{stack.viewed}"] a').first
+    expect(sidebar_row).to_be_visible(timeout=30_000)
+    sidebar_row.click()
     page.wait_for_url(f"{stack.page_url}/c/{stack.viewed}")
-    expect(page.get_by_text(f"Seeded {stack.viewed_title} message 1:").first).to_be_visible(
-        timeout=60_000
-    )
+    expect(
+        page.get_by_text(f"Seeded {stack.viewed_title} message {_ITEMS_PER_SESSION - 1}:").first
+    ).to_be_visible(timeout=60_000)
     _wait_until(lambda: opens.count(stack.viewed) >= 1 and opens.count(stack.warm) >= 1, 30)
     tab = _Tab(page, opens, (stack.warm, stack.viewed), stack.proxy)
     tab.note_opens()
-    # Freeze page time: from here only the tab's steps move it.
-    page.clock.pause_at(tab.now() + 1_000)
+    # Freeze page time on the next whole second (pause_at takes seconds): from here only
+    # the tab's steps move it.
+    page.clock.pause_at(math.ceil(tab.now() / 1_000) + 1)
     time.sleep(_REAL_STEP_WAIT_S)
     return tab, context.close
 
@@ -512,10 +552,7 @@ class _Round:
     server_cpu_ms: float
     runner_cpu_ms: float
     opens: int
-
-    @property
-    def net_instructions(self) -> float:
-        return self.instructions - self.idle_instructions_per_s * self.wall_s
+    requests: dict[str, int]
 
 
 @dataclass
@@ -526,17 +563,6 @@ class _Measured:
     loadavg: tuple[float, float, float]
 
 
-def _stream_open_once(base_url: str, session_id: str) -> None:
-    """Open the session stream, read through its snapshot-on-connect, and close it."""
-    with httpx.Client(base_url=base_url, timeout=30, trust_env=False) as client:
-        with client.stream("GET", f"/v1/sessions/{session_id}/stream") as response:
-            response.raise_for_status()
-            for line in response.iter_lines():
-                # The presence frame ends the snapshot-on-connect.
-                if line.startswith("event: session.presence"):
-                    return
-
-
 def _idle_instructions_per_s(pid: int, window_s: float = 3.0) -> float:
     started = time.monotonic()
     counts, _ = count_process(pid, lambda: time.sleep(window_s))
@@ -544,17 +570,26 @@ def _idle_instructions_per_s(pid: int, window_s: float = 3.0) -> float:
 
 
 def _measure_round(tab: _Tab, stack: _Stack, counting: bool) -> _Round:
-    """Both streams' age-cap recycles in a fixed span of page time, net of idle."""
+    """Both streams' age-cap recycles in a fixed span of page time.
+
+    The count is every server instruction over the span. The server's idle rate just
+    before it is reported, not subtracted: idle work is the same on every branch, and
+    a short idle sample is noisier than the work it would remove.
+    """
     pid = stack.server_pid
     tab.advance_to_cap(before_ms=2_000)
     before = tab.opens.count()
     idle_rate = _idle_instructions_per_s(pid) if counting else 0.0
     runner_pid = stack.server.runner.pid if stack.server.runner is not None else None
 
+    span: list[float] = []
+
     def window() -> None:
         start = tab.now()
+        span.append(start)
         tab.step_through_recycles()
         tab.advance(start + _ROUND_MS - tab.now(), step_ms=5_000, wait_s=0.3)
+        span.append(tab.now())
         # Let the last reads land.
         time.sleep(1.5)
 
@@ -576,19 +611,23 @@ def _measure_round(tab: _Tab, stack: _Stack, counting: bool) -> _Round:
         if runner_pid
         else 0.0,
         opens=tab.opens.count() - before,
+        requests=_requests_between(tab.page, span[0], span[1]),
     )
 
 
 def _measure_control(stack: _Stack, counting: bool) -> float:
+    """Server instructions per bare ``GET /health``: the server's middleware and app, no store."""
     if not counting:
         return 0.0
+    with httpx.Client(base_url=stack.base_url, timeout=30, trust_env=False) as client:
+        client.get("/health").raise_for_status()
 
-    def opens() -> None:
-        for _ in range(CONTROL_OPENS):
-            _stream_open_once(stack.base_url, stack.warm)
+        def requests() -> None:
+            for _ in range(CONTROL_REQUESTS):
+                client.get("/health").raise_for_status()
 
-    counts, _ = count_process(stack.server_pid, opens)
-    return counts.instructions / CONTROL_OPENS
+        counts, _ = count_process(stack.server_pid, requests)
+    return counts.instructions / CONTROL_REQUESTS
 
 
 @pytest.fixture(scope="module")
@@ -600,32 +639,47 @@ def measured(browser: Browser, recycle_stack: _Stack) -> Iterator[_Measured]:
     rounds: list[_Round] = []
     controls: list[float] = []
     try:
-        for _ in range(WARMUP_ROUNDS):
-            _measure_round(tab, stack, counting=False)
-        for _ in range(ROUNDS):
-            controls.append(_measure_control(stack, counting))
-            rounds.append(_measure_round(tab, stack, counting))
+        for index in range(WARMUP_ROUNDS + ROUNDS):
+            started = time.monotonic()
+            if index < WARMUP_ROUNDS:
+                _measure_round(tab, stack, counting=False)
+            else:
+                controls.append(_measure_control(stack, counting))
+                rounds.append(_measure_round(tab, stack, counting))
+            print(
+                f"[planned-recycle-cpu] round {index + 1 - WARMUP_ROUNDS} done in"
+                f" {time.monotonic() - started:.1f}s real",
+                flush=True,
+            )
         controls.append(_measure_control(stack, counting))
     finally:
         close()
     loadavg = os.getloadavg()
+    measured = _Measured(rounds, controls, unavailable, loadavg)
     for index, result in enumerate(rounds):
-        control = statistics.mean(controls[index : index + 2])
-        ratio = f" ratio={result.net_instructions / control:.3f}" if counting and control else ""
+        ratio = f" ratio={_ratios(measured)[index]:.2f}" if counting else ""
         print(
             f"[planned-recycle-cpu] round {index + 1}:{ratio}"
-            f" net_Minstr={result.net_instructions / 1e6:.1f}"
-            f" (raw {result.instructions / 1e6:.1f},"
-            f" idle {result.idle_instructions_per_s / 1e6:.2f}/s"
-            f" x {result.wall_s:.1f}s) server_cpu={result.server_cpu_ms:.0f}ms"
+            f" Minstr={result.instructions / 1e6:.1f}"
+            f" control_Minstr={statistics.mean(controls[index : index + 2]) / 1e6:.3f}"
+            f" idle_Minstr_per_s={result.idle_instructions_per_s / 1e6:.2f}"
+            f" wall={result.wall_s:.1f}s server_cpu={result.server_cpu_ms:.0f}ms"
             f" runner_cpu={result.runner_cpu_ms:.0f}ms opens={result.opens}"
-            f" control_Minstr={control / 1e6:.2f}"
         )
+        print(f"[planned-recycle-cpu]   requests {result.requests}")
     print(
         f"[planned-recycle-cpu] counting={unavailable or 'perf_event_open'}"
         f" loadavg={loadavg[0]:.1f}/{loadavg[1]:.1f}/{loadavg[2]:.1f}"
     )
-    yield _Measured(rounds, controls, unavailable, loadavg)
+    yield measured
+
+
+def _ratios(measured: _Measured) -> list[float]:
+    """Each round's instructions over the mean of the controls measured either side of it."""
+    return [
+        result.instructions / statistics.mean(measured.control_instructions[index : index + 2])
+        for index, result in enumerate(measured.rounds)
+    ]
 
 
 def test_every_round_recycles_both_streams(measured: _Measured) -> None:
@@ -635,17 +689,14 @@ def test_every_round_recycles_both_streams(measured: _Measured) -> None:
 
 @requires_cpu_budgets
 def test_planned_recycle_server_instructions_within_budget(measured: _Measured) -> None:
-    """A recycle round stays under its instruction budget relative to one stream open."""
+    """A recycle round stays under its instruction budget relative to one bare /health."""
     if measured.unavailable is not None:
         pytest.skip(f"cannot count server instructions: {measured.unavailable}")
-    ratios = [
-        result.net_instructions / statistics.mean(measured.control_instructions[index : index + 2])
-        for index, result in enumerate(measured.rounds)
-    ]
+    ratios = _ratios(measured)
     ratio = statistics.median(ratios)
     assert ratio <= INSTRUCTION_RATIO_BUDGET, (
-        f"median server instructions per recycle round / per stream open = {ratio:.3f}"
-        f" > budget {INSTRUCTION_RATIO_BUDGET}; per round: {[round(r, 3) for r in ratios]}"
+        f"median server instructions per recycle round / per bare /health = {ratio:.2f}"
+        f" > budget {INSTRUCTION_RATIO_BUDGET}; per round: {[round(r, 2) for r in ratios]}"
     )
 
 
@@ -700,7 +751,7 @@ def test_a_dropped_stream_backfills_what_it_missed(recycle_stack: _Stack, tab: _
     assert stack.proxy.drop(f"/v1/sessions/{stack.viewed}/stream", hold_s=2.0) == 1
     text = f"Committed while the stream was down {uuid.uuid4().hex[:6]}"
     _publish_item(stack.base_url, stack.viewed, text)
-    _wait_until(lambda: tab.opens.count(stack.viewed) > before, 30)
+    tab.run_until(lambda: tab.opens.count(stack.viewed) > before)
     _expect_once(tab.page, text)
 
 
@@ -718,7 +769,7 @@ def test_a_stream_that_stops_delivering_is_backfilled_at_its_recycle(
     before = tab.opens.count(stack.viewed)
     # Past the viewed stream's cap, then past a replacement's 5 s proof deadline.
     tab.advance(10_000, step_ms=1_000, wait_s=0.25)
-    _wait_until(lambda: tab.opens.count(stack.viewed) > before, 30)
+    tab.run_until(lambda: tab.opens.count(stack.viewed) > before)
     _expect_once(tab.page, text)
 
 
@@ -756,7 +807,7 @@ def test_a_rate_limited_recycle_opens_no_stream_until_the_window_passes(
     assert tab.opens.count(stack.viewed) == refused_at
     # Past it, with the window's jitter: the stream opens again.
     tab.advance(4_000, step_ms=1_000, wait_s=0.25)
-    _wait_until(lambda: tab.opens.count(stack.viewed) > refused_at, 30)
+    tab.run_until(lambda: tab.opens.count(stack.viewed) > refused_at)
 
 
 def test_the_old_stream_keeps_delivering_while_a_refused_recycle_waits(
