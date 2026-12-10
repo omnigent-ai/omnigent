@@ -970,6 +970,36 @@ def _publish_and_persist_resource_event(
     :param conversation_store: Store for persisting the item.
     :param resource: Full resource dict for created events.
     """
+    item = _publish_resource_event(session_id, event_type, resource_id, resource_type, resource)
+    _persist_resource_event(session_id, item, conversation_store)
+
+
+async def _publish_and_persist_resource_event_off_loop(
+    session_id: str,
+    event_type: str,
+    resource_id: str,
+    resource_type: str,
+    conversation_store: ConversationStore,
+    resource: dict[str, Any] | None = None,
+) -> None:
+    """:func:`_publish_and_persist_resource_event` with the append in a worker thread.
+
+    The event is still published first, on the loop. The append is a synchronous
+    database write, so it runs in a thread that a cancelled caller waits for.
+    Parameters are those of :func:`_publish_and_persist_resource_event`.
+    """
+    item = _publish_resource_event(session_id, event_type, resource_id, resource_type, resource)
+    await to_thread_joined(_persist_resource_event, session_id, item, conversation_store)
+
+
+def _publish_resource_event(
+    session_id: str,
+    event_type: str,
+    resource_id: str,
+    resource_type: str,
+    resource: dict[str, Any] | None,
+) -> NewConversationItem:
+    """Publish a resource SSE event; return the conversation item that records it."""
     from omnigent.entities.conversation import ResourceEventData
 
     sse_payload: dict[str, Any] = {"type": event_type}
@@ -982,7 +1012,7 @@ def _publish_and_persist_resource_event(
 
     session_stream.publish(session_id, sse_payload)
 
-    item = NewConversationItem(
+    return NewConversationItem(
         type="resource_event",
         response_id=session_id,
         data=ResourceEventData(
@@ -992,6 +1022,12 @@ def _publish_and_persist_resource_event(
             resource=resource,
         ),
     )
+
+
+def _persist_resource_event(
+    session_id: str, item: NewConversationItem, conversation_store: ConversationStore
+) -> None:
+    """Append a resource event's conversation item; a failure is logged, not raised."""
     try:
         conversation_store.append(session_id, [item])
     except (AttributeError, TypeError, ValueError, RuntimeError):
@@ -13939,6 +13975,7 @@ __all__ = [
     "_prune_pre_resolved_harness_elicitations",
     "_prune_session_read_state",
     "_publish_and_persist_resource_event",
+    "_publish_and_persist_resource_event_off_loop",
     "_publish_btw_sidechat",
     "_publish_changed_files_invalidated",
     "_publish_codex_approval_mode",
