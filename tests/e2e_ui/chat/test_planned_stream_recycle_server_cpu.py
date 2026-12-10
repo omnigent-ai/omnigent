@@ -29,9 +29,9 @@ last, so one batch that catches a background burst can't skew the rounds beside 
 The control runs the server's middleware and app but no store and nothing this change
 touches, so the ratio cancels the interpreter build and machine. Instructions, not
 CPU time, carry the assertion; ``/proc`` CPU time, the server's idle rate and each
-round's request mix are printed alongside. The budget is a constant, identical on
-every branch, and runs only with ``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open``
-may count the server's threads:
+round's request mix are printed alongside, as is how many of its recycles were proven
+handoffs. The budget is a constant, identical on every branch, and runs only with
+``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's threads:
 
     OMNIGENT_CPU_BUDGETS=1 .venv/bin/python -m pytest --ui-skip-build -s \\
         tests/e2e_ui/chat/test_planned_stream_recycle_server_cpu.py
@@ -376,6 +376,19 @@ def _request_kind(path: str) -> str:
     return re.sub(r"/v1/sessions/[^/]+/", "/v1/sessions/{id}/", base)
 
 
+def _recycle_outcomes(tab: _Tab, start: float, end: float) -> tuple[int, int]:
+    """Of the conversations whose stream recycled in ``[start, end)`` of page time: how many
+    re-read none of their transcript (a handoff proved nothing was missed), and how many
+    re-read it (the catch-up of a handoff that fell back, or of a recycle that reopens)."""
+    recycled = {session_id for session_id, at in tab.opens.all() if start <= at < end}
+    caught_up: set[str] = set()
+    for path, at in tab.page.evaluate("window.__requests"):
+        match = re.fullmatch(r"/v1/sessions/([^/]+)/items", path.partition("?")[0])
+        if match and start <= float(at) < end:
+            caught_up.add(match.group(1))
+    return len(recycled - caught_up), len(recycled & caught_up)
+
+
 def _requests_between(page: Page, start: float, end: float) -> dict[str, int]:
     counts: dict[str, int] = {}
     for path, at in page.evaluate("window.__requests"):
@@ -580,6 +593,8 @@ class _Round:
     runner_cpu_ms: float
     opens: int
     requests: dict[str, int]
+    proven: int
+    caught_up: int
 
 
 @dataclass
@@ -630,6 +645,7 @@ def _measure_round(tab: _Tab, stack: _Stack, counting: bool) -> _Round:
     else:
         window()
         instructions = 0.0
+    proven, caught_up = _recycle_outcomes(tab, span[0], span[1])
     return _Round(
         instructions=instructions,
         idle_instructions_per_s=idle_rate,
@@ -640,6 +656,8 @@ def _measure_round(tab: _Tab, stack: _Stack, counting: bool) -> _Round:
         else 0.0,
         opens=tab.opens.count() - before,
         requests=_requests_between(tab.page, span[0], span[1]),
+        proven=proven,
+        caught_up=caught_up,
     )
 
 
@@ -695,6 +713,14 @@ def measured(browser: Browser, recycle_stack: _Stack) -> Iterator[_Measured]:
             f" runner_cpu={result.runner_cpu_ms:.0f}ms opens={result.opens}"
         )
         print(f"[planned-recycle-cpu]   requests {result.requests}")
+        print(
+            f"[planned-recycle-cpu]   recycles proven={result.proven} caught_up={result.caught_up}"
+        )
+    print(
+        "[planned-recycle-cpu] recycles over the rounds:"
+        f" proven={sum(result.proven for result in rounds)}"
+        f" caught_up={sum(result.caught_up for result in rounds)}"
+    )
     print(
         "[planned-recycle-cpu] control batches (M instr per bare /health):"
         f" {[round(value / 1e6, 3) for value in controls]}"
