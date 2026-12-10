@@ -215,8 +215,8 @@ def register_items_routes(
             default) or ``"desc"``.
         :param type: Only items of this type, e.g. ``"message"``; ``None``
             lists every type. An unknown type is a 422.
-        :returns: A JSON :class:`PaginatedList` page of flattened
-            conversation items, documented as :class:`SessionItemList`.
+        :returns: A page of flattened conversation items, documented as
+            :class:`SessionItemList`.
         :raises OmnigentError: 404 if no session exists.
         """
         # An empty cursor (``?after=``) means the same as omitting it.
