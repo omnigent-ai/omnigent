@@ -3024,6 +3024,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Reuse prior successful uploads so cooldown-paced retries do not
         // orphan blobs that already landed.
         const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? []);
+        // The uploads may have outlasted that budget too.
+        if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         const content: ContentBlock[] = [
           ...fileBlocks,
           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
@@ -3486,6 +3488,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       opts?.signal?.throwIfAborted();
       if (uploads.cancelled) throw new DOMException(UPLOAD_CANCELLED_MESSAGE, "AbortError");
       if (heldBack !== null) throw new Error(heldBack);
+      // The uploads may have outlasted an automatic resend's budget too.
+      if (!opts?.external && rateLimitBudgetSpent(opts?.rateLimitRetries)) {
+        throw new RateLimitBudgetSpentError();
+      }
 
       // Promote "pending:<filename>" to real file_ids. Claude-native's
       // session.input.consumed is text-only (transcript round-trip

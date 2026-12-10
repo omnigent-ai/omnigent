@@ -1596,6 +1596,59 @@ describe("chatStore — send (first-send ordering)", () => {
       await vi.waitFor(() => expect(posts).toHaveLength(1));
     });
 
+    it("doesn't resend on its own once its uploads outlasted the retry budget", async () => {
+      const file = new File(["x"], "a.png", { type: "image/png" });
+      idleSession([
+        {
+          ...released("q_a", "A", 1),
+          files: [file],
+          rateLimit: { retries: 1, since: Date.now() - 59_000, resendAt: null, order: 1 },
+        },
+      ]);
+      let releaseUpload = () => {};
+      const uploadReleased = new Promise<void>((resolve) => {
+        releaseUpload = resolve;
+      });
+      let uploads = 0;
+      const posts: unknown[] = [];
+      fetchMock.mockImplementation((input, init) => {
+        const url = String(input);
+        if (url.endsWith("/v1/sessions/conv_existing/resources/files")) {
+          uploads += 1;
+          return uploadReleased.then(() =>
+            mockResponse({
+              id: "file_slow",
+              name: "a.png",
+              metadata: { filename: "a.png", bytes: 1, created_at: 0 },
+            }),
+          );
+        }
+        if (url.endsWith("/v1/sessions/conv_existing/events")) {
+          posts.push(JSON.parse(String(init?.body)));
+          return Promise.resolve(mockResponse({ queued: true, item_id: "item_a" }));
+        }
+        return defaultFetchHandler(input, init);
+      });
+
+      useChatStore.getState().maybeFlushQueuedHead();
+      await vi.waitFor(() => expect(uploads).toBe(1));
+      // The upload finishes once the first refusal is past 60 s old.
+      const realNow = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2_000);
+      onTestFinished(() => clock.mockRestore());
+      releaseUpload();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      expect(posts).toEqual([]);
+      expect(useChatStore.getState().queuedMessages[0]).toMatchObject({
+        text: "A",
+        files: [file],
+        rateLimit: { order: 1, resendAt: null },
+      });
+    });
+
     it("keeps a send waiting its turn behind a refused message about to resend", async () => {
       // A's wait is over (released) but its resend hasn't taken its turn yet.
       idleSession([released("q_a", "A", 1)]);

@@ -15209,6 +15209,66 @@ describe("chatStore — background cross-session flush", () => {
     expect(useChatStore.getState().queuedMessages[0]).toMatchObject({ text: "released late" });
   });
 
+  it("doesn't resend a background message whose uploads outlasted the retry budget", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    const file = new File(["x"], "a.png", { type: "image/png" });
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "slow upload",
+          conversationId: "conv_bg",
+          files: [file],
+          rateLimit: { retries: 1, since: Date.now() - 59_000, resendAt: null, order: 1 },
+        },
+      ],
+    });
+    let releaseUpload = () => {};
+    const uploadReleased = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    let uploads = 0;
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/sessions/conv_bg/resources/files") && init?.method === "POST") {
+        uploads += 1;
+        return uploadReleased.then(() =>
+          mockResponse({
+            id: "file_slow",
+            name: "a.png",
+            metadata: { filename: "a.png", bytes: 1, created_at: 0 },
+          }),
+        );
+      }
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return mockResponse({ queued: true, item_id: "item" });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() => expect(uploads).toBe(1));
+    // The upload finishes once the first refusal is past 60 s old.
+    const realNow = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2_000);
+    try {
+      releaseUpload();
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+    } finally {
+      clock.mockRestore();
+    }
+    expect(posts).toBe(0);
+    expect(useChatStore.getState().queuedMessages[0]).toMatchObject({
+      text: "slow upload",
+      files: [file],
+    });
+  });
+
   it("re-queues a failed head ahead of its own successors (FIFO preserved)", async () => {
     // conv_bg has two queued messages; only the head fails. It must land back
     // in front of its successor, not behind it.
