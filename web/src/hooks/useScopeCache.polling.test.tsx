@@ -16,7 +16,7 @@ class BrowserSocket {
   static latest: BrowserSocket;
   readyState = 0;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   constructor() {
@@ -25,7 +25,7 @@ class BrowserSocket {
   send() {}
   close() {
     this.readyState = 3;
-    this.onclose?.();
+    this.onclose?.(new CloseEvent("close", { code: 1000, wasClean: true }));
   }
   open() {
     this.readyState = BrowserSocket.OPEN;
