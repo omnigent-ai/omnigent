@@ -1366,6 +1366,39 @@ def test_git_list_changed_files_shows_visible_side_of_renames_across_skip_dirs(
     assert records == expected, records
 
 
+def test_git_list_changed_files_keeps_renames_when_skip_dirs_crowd_rename_detection(
+    tmp_path: Path,
+) -> None:
+    """Staged files in a root skip dir don't change how a visible rename is reported.
+
+    Git skips inexact rename detection past its rename limit. Counting a skip
+    directory's staged files toward that limit would turn a visible rename into a
+    deletion plus a creation. A limit of one stands in for thousands of files.
+    """
+    env = _git_env()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, env=env)
+
+    body = "".join(f"line {i} of a reasonably long file body\n" for i in range(40))
+    git("init")
+    (tmp_path / "visible.txt").write_text(body)
+    git("add", "visible.txt")
+    git("commit", "-m", "init")
+    for key in ("status.renameLimit", "diff.renameLimit"):
+        git("config", key, "1")
+    git("mv", "visible.txt", "renamed.txt")
+    (tmp_path / "renamed.txt").write_text(body + "inexact edit\n")
+    (tmp_path / "node_modules").mkdir()
+    for name in ("p1.js", "p2.js"):
+        (tmp_path / "node_modules" / name).write_text(f"unrelated {name}\n")
+    git("add", "-f", "renamed.txt", "node_modules")
+
+    changes = GitFilesystemRegistry(tmp_path, tmp_path).list_changed_files("any-conv", limit=100)
+
+    assert [(r["path"], r["status"]) for r in changes] == [("renamed.txt", "modified")]
+
+
 @pytest.mark.parametrize(
     ("fault", "message"),
     [("timeout", "git ls-files timed out"), ("exit", "git ls-files exited 1")],
