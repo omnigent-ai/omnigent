@@ -30,6 +30,7 @@ vi.mock("@/shell/resumeSandboxCommand", async (importOriginal) => {
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 vi.mock("@/pages/CanvasPage", () => ({ CanvasPage: () => <div>canvas board</div> }));
+vi.mock("@/lib/cellRunsApi", () => ({ runSessionCell: vi.fn() }));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type * as MarkAllReadPaletteCommandModule from "@/shell/markAllReadPaletteCommand";
 import type * as ResumeSandboxCommandModule from "@/shell/resumeSandboxCommand";
@@ -75,6 +76,8 @@ import { EmbeddedProvider } from "@/lib/embedded";
 import { RoutingProvider, reactRouterRouting, type RoutingApi } from "@/lib/routing";
 import { FileViewerContext, useFileViewer } from "./FileViewerContext";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
+import { CellRunContext } from "./CellRunContext";
+import { runSessionCell } from "@/lib/cellRunsApi";
 import { resetDesktopCommandsForTests } from "@/lib/desktopCommands";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ServerInfo } from "@/lib/capabilities";
@@ -8116,6 +8119,96 @@ describe("shell command drafts", () => {
         expect(screen.getByTestId("command-drafts")).toHaveTextContent(`terminal_${terminal}_u-1`),
       );
       expect(createShell).toHaveBeenCalledTimes(2);
+    },
+  );
+});
+
+describe("code cell runs", () => {
+  function CellRunProbe() {
+    const action = useContext(CellRunContext);
+    return action ? (
+      <button type="button" onClick={() => void action.run("print(1)")}>
+        Run probe
+      </button>
+    ) : null;
+  }
+
+  // `direct` opens a session the sidebar list omits, at its own URL, so only its
+  // snapshot (or "loading", none yet) can say whether it is a side chat.
+  const forkedSideChat = {
+    labels: { "omnigent.side_chat": "1" },
+    sideChatParentId: "conv_parent",
+  };
+  const codexSideChat = {
+    kind: "sub_agent",
+    parentSessionId: "conv_parent",
+    sideChatParentId: "conv_parent",
+  } as Partial<Session>;
+  it.each<{
+    name: string;
+    enabled: boolean;
+    permission: number;
+    direct?: Partial<Session> | "loading";
+    offered: boolean;
+  }>([
+    { name: "editor", enabled: true, permission: 2, offered: true },
+    { name: "viewer", enabled: true, permission: 1, offered: false },
+    { name: "flag off", enabled: false, permission: 4, offered: false },
+    { name: "direct session", enabled: true, permission: 4, direct: {}, offered: true },
+    {
+      name: "direct side chat",
+      enabled: true,
+      permission: 4,
+      direct: forkedSideChat,
+      offered: false,
+    },
+    {
+      name: "direct /side child",
+      enabled: true,
+      permission: 4,
+      direct: codexSideChat,
+      offered: false,
+    },
+    { name: "direct, loading", enabled: true, permission: 4, direct: "loading", offered: false },
+  ])(
+    "binds runs to the open session for editors ($name)",
+    ({ enabled, permission, direct, offered }) => {
+      vi.mocked(runSessionCell).mockClear().mockResolvedValue({
+        status: "completed",
+        exitCode: 0,
+        stdout: "",
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        durationMs: 1,
+        error: null,
+      });
+      if (direct === undefined) {
+        mockConversations([{ id: "conv_cells", permission_level: permission }]);
+      } else {
+        mockConversations([]);
+        useSessionMock.mockImplementation((sessionId) => ({
+          session:
+            sessionId === "conv_cells" && direct !== "loading"
+              ? sessionSnapshot({ id: "conv_cells", permissionLevel: permission, ...direct })
+              : null,
+          isLoading: direct === "loading",
+          error: null,
+        }));
+      }
+      render(
+        <CapabilitiesProvider info={serverInfo({ features: { code_cell_runs: enabled } })}>
+          {sessionShellTree(new QueryClient(), "/c/conv_cells", <CellRunProbe />)}
+        </CapabilitiesProvider>,
+      );
+      const button = screen.queryByRole("button", { name: "Run probe" });
+      if (!offered) {
+        expect(button).toBeNull();
+        return;
+      }
+      expect(runSessionCell).not.toHaveBeenCalled();
+      fireEvent.click(button!);
+      expect(runSessionCell).toHaveBeenCalledExactlyOnceWith("conv_cells", "print(1)");
     },
   );
 });

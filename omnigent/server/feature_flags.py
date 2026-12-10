@@ -92,6 +92,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    CODE_CELL_RUNS = "code_cell_runs"
 
 
 class FeatureIntent(StrEnum):
@@ -636,6 +637,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CODE_CELL_RUNS,
+        description=(
+            "Run Python code blocks from chat in the session's workspace, "
+            "through the agent's shell tool and its policies"
+        ),
+        owner="server",
+        review_by_release="0.28.0",
     ),
 )
 
