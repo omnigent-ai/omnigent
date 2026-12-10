@@ -8,6 +8,7 @@ from uuid import uuid4
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
@@ -32,6 +33,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
@@ -1729,6 +1731,54 @@ async def _launch_worker(auth_client, agent_id, launcher_id, placement="managed"
 def _session_levels(db_uri, session_id):
     grants, _ = SqlAlchemyPermissionStore(db_uri).list_for_session(session_id)
     return {grant.user_id: grant.level for grant in grants}
+
+
+_ASK_POLICY = ScheduledTaskPolicy("ask", "omnigent.policies.builtins.safety.ask_on_os_tools")
+
+
+async def test_launches_from_a_run_tree_get_the_automations_policies(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    source, _target, _captured = peers
+    task = _shared_automation(
+        auth_app, db_uri, monkeypatch, source["agent_id"], [], policies=(_ASK_POLICY,)
+    )
+    _as_run_session(db_uri, source["id"], task, [])
+    policies = SqlAlchemyPolicyStore(db_uri)
+    monkeypatch.setattr(auth_app.state, "policy_store", policies)
+
+    launcher = source["id"]
+    # From the run's session, then from a session it launched.
+    for _depth in range(2):
+        result = await _launch_worker(auth_client, source["agent_id"], launcher)
+        assert result.get("conversation_id"), result
+        worker_id = result["conversation_id"]
+        assert [
+            (policy.name, policy.handler, policy.enabled)
+            for policy in policies.list_for_session(worker_id)
+        ] == [(_ASK_POLICY.name, _ASK_POLICY.handler, True)]
+        auth_client.headers.update(_bind_runner(db_uri, worker_id))
+        launcher = worker_id
+
+
+async def test_a_launch_that_cannot_get_the_automations_policies_starts_no_session(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    source, _target, _captured = peers
+    task = _shared_automation(
+        auth_app, db_uri, monkeypatch, source["agent_id"], [], policies=(_ASK_POLICY,)
+    )
+    _as_run_session(db_uri, source["id"], task, [])
+    monkeypatch.setattr(auth_app.state, "policy_store", None)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    before = {session.id for session in conversations.list_conversations().data}
+
+    result = await _launch_worker(auth_client, source["agent_id"], source["id"])
+
+    assert not result.get("conversation_id"), result
+    assert "policies of the automation" in json.dumps(result)
+    after = {session.id for session in conversations.list_conversations().data}
+    assert after == before
 
 
 @pytest.mark.parametrize("siblings_enabled", [True, False], ids=["sibling", "independent"])

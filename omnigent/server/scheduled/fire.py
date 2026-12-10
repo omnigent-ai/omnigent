@@ -167,6 +167,12 @@ from omnigent.server.scheduled.source_session import (
     run_copy_dropped_label_keys,
     run_prompt_text,
 )
+from omnigent.server.scheduled.task_policies import (
+    COST_BUDGET_POLICY_NAME,
+    TaskPoliciesNotSet,
+    TaskPolicyConflict,
+    set_task_policies,
+)
 from omnigent.server.scheduled.telemetry import (
     current_fire_stage,
     fire_stage,
@@ -1186,6 +1192,21 @@ async def _run_fire_for_task(
             error_code="owner_grant_failed",
         )
         return
+    try:
+        start_fire_stage("session_policies", session_id=conv.id)
+        await set_task_policies(deps.policy_store, task, conv.id, continued=False)
+    except (TaskPoliciesNotSet, TaskPolicyConflict):
+        _logger.exception(
+            "scheduled fire: could not set task %s's policies on session %s", task.id, conv.id
+        )
+        # A session without the automation's policies must not run or be continued.
+        await _discard_session(deps, conv)
+        await recorder.finish(
+            "failed",
+            error="could not set the automation's policies on the session",
+            error_code="session_policies_failed",
+        )
+        return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
     # Compared as stored: ``effective`` carries this fire's resolved host.
     stored = replace(task, agent_id=effective.agent_id, updated_at=effective.updated_at)
@@ -1547,6 +1568,35 @@ async def _continue_session(
             error="the session already has a cost cap this automation did not set; remove it "
             f"from the session's policies, or {_recovery_hint(task)}",
             error_code="continued_session_budget_conflict",
+        )
+        return
+    start_fire_stage("session_policies", session_id=session_id)
+    try:
+        await set_task_policies(deps.policy_store, task, session_id, continued=True)
+    except TaskPolicyConflict as exc:
+        _logger.warning(
+            "scheduled fire: task %s session %s already has a policy named %r it did not set",
+            task.id,
+            session_id,
+            exc.name,
+        )
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error=f"the session already has a policy named {exc.name!r} this automation did "
+            f"not set; remove it from the session's policies, or {_recovery_hint(task)}",
+            error_code="continued_session_policy_conflict",
+        )
+        return
+    except TaskPoliciesNotSet:
+        _logger.exception(
+            "scheduled fire: could not set task %s's policies on session %s", task.id, session_id
+        )
+        await recorder.finish(
+            "failed",
+            conversation_id=session_id,
+            error="could not set the automation's policies on the session",
+            error_code="session_policies_failed",
         )
         return
     start_fire_stage("session_sharing", session_id=session_id)
@@ -2780,7 +2830,7 @@ async def _copy_source_session_for_run(
 
 
 _COST_BUDGET_HANDLER = "omnigent.policies.builtins.cost.cost_budget"
-_COST_BUDGET_POLICY_NAME = "__scheduled_task_cost_budget"
+_COST_BUDGET_POLICY_NAME = COST_BUDGET_POLICY_NAME
 
 
 def _cost_budget_policy_id(task_id: str, conversation_id: str) -> str:

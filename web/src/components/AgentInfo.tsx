@@ -246,23 +246,43 @@ function ModelUsageBreakdown({ usageByModel }: { usageByModel: Record<string, Mo
 // Add-policy dialog
 // ---------------------------------------------------------------------------
 
-function AddPolicyDialog({
-  sessionId,
+/** The policy the Add Policy dialog hands back: a registry handler and its arguments. */
+export interface NewPolicy {
+  name: string;
+  type: "python";
+  handler: string;
+  factory_params?: Record<string, unknown>;
+}
+
+/**
+ * Picks a policy from the registry and fills in its arguments. The caller decides
+ * what it is added to: `onAdd` gets the policy and calls `done` once it is added,
+ * which closes the dialog.
+ */
+export function AddPolicyDialog({
   registry,
   open,
   onOpenChange,
+  description,
+  onAdd,
+  pending = false,
+  error = null,
 }: {
-  sessionId: string;
   registry: PolicyRegistryEntry[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** What the policy is added to, e.g. "Choose a policy to apply to this session." */
+  description: string;
+  onAdd: (policy: NewPolicy, done: () => void) => void;
+  pending?: boolean;
+  /** Why the last add failed, shown under the form. */
+  error?: string | null;
 }) {
   const [selected, setSelected] = useState<string>("");
   const [filter, setFilter] = useState("");
   const [policyName, setPolicyName] = useState<string>("");
   const [factoryParams, setFactoryParams] = useState<Record<string, string>>({});
   const [paramError, setParamError] = useState<string | null>(null);
-  const addPolicy = useAddPolicy(sessionId);
   const codexModelOptions = useChatStore((s) => s.codexModelOptions);
 
   const entry = registry.find((r) => r.handler === selected);
@@ -335,20 +355,18 @@ function AddPolicyDialog({
     // ``factory(event)`` instead of ``factory()(event)``.
     const includeFactoryParams =
       entry.kind === "factory" ? { factory_params: parsedParams ?? {} } : {};
-    addPolicy.mutate(
+    onAdd(
       {
         name: policyName || entry.name.toLowerCase().replace(/\s+/g, "_"),
         type: "python",
         handler: entry.handler,
         ...includeFactoryParams,
       },
-      {
-        onSuccess: () => {
-          setSelected("");
-          setPolicyName("");
-          setFactoryParams({});
-          onOpenChange(false);
-        },
+      () => {
+        setSelected("");
+        setPolicyName("");
+        setFactoryParams({});
+        onOpenChange(false);
       },
     );
   }
@@ -370,7 +388,7 @@ function AddPolicyDialog({
       <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Add Policy</DialogTitle>
-          <DialogDescription>Choose a policy to apply to this session.</DialogDescription>
+          <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <div className="min-w-0 space-y-3 pt-1">
           {!selected &&
@@ -596,12 +614,12 @@ function AddPolicyDialog({
               })}
             </div>
           )}
-          {(paramError || addPolicy.isError) && (
+          {(paramError || error) && (
             <div
               role="alert"
               className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-ui text-destructive"
             >
-              {paramError ?? addPolicy.error?.message}
+              {paramError ?? error}
             </div>
           )}
           <div className="flex justify-end gap-2 pt-1">
@@ -622,12 +640,7 @@ function AddPolicyDialog({
             >
               Cancel
             </Button>
-            <Button
-              type="button"
-              onClick={handleAdd}
-              loading={addPolicy.isPending}
-              disabled={!selected}
-            >
+            <Button type="button" onClick={handleAdd} loading={pending} disabled={!selected}>
               Add
             </Button>
           </div>
@@ -1212,6 +1225,7 @@ function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
   const { data: sessionPolicies = [] } = usePolicies(sessionId);
   const { data: registry = [] } = usePolicyRegistry();
   const deletePolicy = useDeletePolicy(sessionId);
+  const addPolicy = useAddPolicy(sessionId);
   const [addOpen, setAddOpen] = useState(false);
 
   const userPolicies = sessionPolicies.filter((p) => p.source === "session");
@@ -1280,10 +1294,13 @@ function SessionPoliciesSection({ sessionId }: { sessionId: string }) {
         <p className="text-sm text-muted-foreground">No policies added</p>
       )}
       <AddPolicyDialog
-        sessionId={sessionId}
         registry={registry}
         open={addOpen}
         onOpenChange={setAddOpen}
+        description="Choose a policy to apply to this session."
+        onAdd={(policy, done) => addPolicy.mutate(policy, { onSuccess: done })}
+        pending={addPolicy.isPending}
+        error={addPolicy.isError ? addPolicy.error.message : null}
       />
     </div>
   );

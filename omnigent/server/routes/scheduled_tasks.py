@@ -38,8 +38,11 @@ from omnigent.db.account_authority import account_generation, current_account_us
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_SCHEDULED_TASK_POLICIES,
     MAX_SCHEDULED_TASK_RETRIES,
+    SCHEDULED_TASK_POLICY_NAME_MAX_CHARS,
     ScheduledTaskOverlapMode,
+    ScheduledTaskPolicy,
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
@@ -88,6 +91,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
     scheduled_task_viewer_role,
     without_legacy_sandbox_workspace,
 )
+from omnigent.server.routes.session_policies import require_registered_policy_handler
 from omnigent.server.scheduled.harness_settings import (
     role_source_launch_options,
     scheduled_agent_harness,
@@ -122,6 +126,10 @@ from omnigent.server.scheduled.schedule import (
     timer_origin,
     timer_rule,
 )
+from omnigent.server.scheduled.task_policies import (
+    COST_BUDGET_POLICY_NAME,
+    remove_task_policies,
+)
 from omnigent.server.scheduled.telemetry import log_task_created
 from omnigent.server.scheduled.workflow_automations import (
     CONTINUED_SESSION_MESSAGE,
@@ -135,6 +143,7 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_session_reuse_error,
     workflow_skill_prefix,
 )
+from omnigent.server.schemas import _DOTTED_PATH_RE
 from omnigent.server.session_mcp_selection import (
     MAX_SESSION_MCP_SERVICES,
     SessionMcpSelection,
@@ -152,12 +161,14 @@ from omnigent.stores.conversation_store import (
     LoopSessionSupersededError,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
+from omnigent.stores.policy_store import PolicyStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import (
     AutomationFailure,
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
     encode_mcp_services,
+    encode_task_policies,
 )
 from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
@@ -252,6 +263,18 @@ class ScheduledTaskRunStats(BaseModel):
     )
 
 
+class ScheduledTaskPolicyInput(BaseModel):
+    """One policy a task gives the sessions its runs start."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=SCHEDULED_TASK_POLICY_NAME_MAX_CHARS)
+    # The dotted path of a handler in ``GET /v1/policy-registry``.
+    handler: str = Field(pattern=_DOTTED_PATH_RE, max_length=512)
+    # Arguments for a handler that is a factory; left out for one called as it is.
+    factory_params: dict[str, Any] | None = None
+
+
 # 9999-12-31T23:59:59Z, the last second ``datetime`` can format.
 _MAX_FIRST_RUN_AT = 253402300799
 
@@ -277,6 +300,11 @@ class CreateScheduledTaskRequest(BaseModel):
     # deployment's service names; validated against the owner's connections.
     mcp_services: list[str] = Field(default_factory=list, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)
+    # Policies every session a run starts is given before its prompt is sent. Any
+    # needs ``scheduled_task_policies`` in ``/v1/info``.
+    policies: list[ScheduledTaskPolicyInput] = Field(
+        default_factory=list, max_length=MAX_SCHEDULED_TASK_POLICIES
+    )
     # False mutes, for the owner, the sessions its runs start and any sessions those launch.
     notifications: bool = True
     # Retries of a run whose startup failed before its prompt reached the agent. Above 0
@@ -369,6 +397,10 @@ class UpdateScheduledTaskRequest(BaseModel):
     # Replaces the task's MCP services; [] clears them.
     mcp_services: list[str] | None = Field(default=None, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
+    # Replaces the task's policies; [] clears them.
+    policies: list[ScheduledTaskPolicyInput] | None = Field(
+        default=None, max_length=MAX_SCHEDULED_TASK_POLICIES
+    )
     # Applies to sessions started afterward; existing sessions keep their mute.
     notifications: bool | None = None
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
@@ -467,6 +499,17 @@ def _require_overlap_mode_support(request: Request, overlap_mode: str) -> None:
         )
 
 
+def policies_supported(request: Request) -> bool:
+    """Whether tasks may save policies.
+
+    Gated by the ``automation_policies`` release feature, read on each request,
+    because an older scheduler sharing the database starts a run's session
+    without them.
+    """
+    flags = getattr(request.app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_POLICIES)
+
+
 def _validate_worktree_target(
     base_branch: str | None, execution_target: str, host_id: str | None, workspace: str | None
 ) -> None:
@@ -551,6 +594,15 @@ def _to_response(
         "permission_mode": task.permission_mode,
         "mcp_services": list(task.mcp_services),
         "max_cost_usd": task.max_cost_usd,
+        "policies": [
+            {"name": policy.name, "handler": policy.handler}
+            | (
+                {}
+                if policy.factory_params is None
+                else {"factory_params": dict(policy.factory_params)}
+            )
+            for policy in task.policies
+        ],
         "notifications": task.notifications,
         "max_retries": task.max_retries,
         "overlap_mode": task.overlap_mode,
@@ -796,6 +848,16 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         permission_mode=task.permission_mode,
         mcp_services=list(task.mcp_services),
         max_cost_usd=task.max_cost_usd,
+        policies=[
+            ScheduledTaskPolicyInput(
+                name=policy.name,
+                handler=policy.handler,
+                factory_params=(
+                    None if policy.factory_params is None else dict(policy.factory_params)
+                ),
+            )
+            for policy in task.policies
+        ],
         notifications=task.notifications,
         max_retries=task.max_retries,
         # The request model rejects a mode this release doesn't accept.
@@ -821,6 +883,7 @@ def create_scheduled_tasks_router(
     artifact_store: ArtifactStore | None = None,
     file_store: Any | None = None,
     project_store: ProjectStore | None = None,
+    policy_store: PolicyStore | None = None,
     automations: DeploymentGate = True,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
 ) -> APIRouter:
@@ -834,6 +897,8 @@ def create_scheduled_tasks_router(
         session its runs start from. ``None`` copies none.
     :param project_store: Checks the project fired sessions are filed into.
         ``None`` rejects tasks that set a project.
+    :param policy_store: Holds the session policies a task's runs set. ``None``
+        rejects tasks that set policies.
     :param automations: Per-request gate; every route returns 404 while it is off.
     :param liveness_lookup: Shared bulk session liveness; masks stale approval counts.
     :param auth_provider: Auth provider used to identify the requesting user.
@@ -1081,6 +1146,42 @@ def create_scheduled_tasks_router(
             host_id,
         )
         return mcp_selection_for(sandbox)
+
+    async def _validated_policies(
+        request: Request, policies: list[ScheduledTaskPolicyInput]
+    ) -> tuple[ScheduledTaskPolicy, ...]:
+        """Check the policies a task is saved with; none need no support."""
+        if not policies:
+            return ()
+        if policy_store is None or not policies_supported(request):
+            raise OmnigentError(
+                "policies needs automation policies, which this server does not enable",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        names: set[str] = set()
+        for policy in policies:
+            if policy.name in names:
+                raise OmnigentError(
+                    f"Two policies are named '{policy.name}'; give each its own name",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if policy.name == COST_BUDGET_POLICY_NAME:
+                raise OmnigentError(
+                    f"The policy name '{policy.name}' is reserved for the automation's "
+                    "cost budget; choose another",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            names.add(policy.name)
+            await require_registered_policy_handler(policy.handler, policy.factory_params)
+        validated = tuple(
+            ScheduledTaskPolicy(
+                name=policy.name, handler=policy.handler, factory_params=policy.factory_params
+            )
+            for policy in policies
+        )
+        # Rejects a list too large for the column before anything is written.
+        encode_task_policies(validated)
+        return validated
 
     async def _validated_mcp_services(
         request: Request,
@@ -1688,6 +1789,8 @@ def create_scheduled_tasks_router(
             create.overlap_mode == "queue" and not queue_mode_supported(request)
         ):
             create = create.model_copy(update={"overlap_mode": "allow"})
+        # Policies are kept: a copy without them would run unguarded, so while their
+        # feature is off the create below refuses it instead.
         return await _create_task(request, create, cloned_from=task)
 
     async def _create_task(
@@ -1776,6 +1879,7 @@ def create_scheduled_tasks_router(
                 mcp_services = await _validated_mcp_services(
                     request, body.mcp_services, agent, owner, execution_target, joined_sandbox
                 )
+                policies = await _validated_policies(request, body.policies)
                 if body.session_id is not None:
                     # A picked session keeps the agent it runs, so the task takes no copy.
                     bound = agent
@@ -1855,6 +1959,7 @@ def create_scheduled_tasks_router(
                         permission_mode=permission_mode,
                         mcp_services=mcp_services,
                         max_cost_usd=body.max_cost_usd,
+                        policies=policies,
                         notifications=body.notifications,
                         max_retries=max_retries,
                         overlap_mode=body.overlap_mode,
@@ -2560,9 +2665,11 @@ def create_scheduled_tasks_router(
         if body.timezone is not None:
             _validate_timezone_or_400(body.timezone)
         fields = body.model_dump(exclude_unset=True)
-        for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
+        for name in ("session_mode", "mcp_services", "policies", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
+        if "policies" in fields:
+            fields["policies"] = await _validated_policies(request, body.policies or [])
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
@@ -2915,6 +3022,29 @@ def create_scheduled_tasks_router(
                 request.app.state, "scheduled_task_dispatch_enabled", False
             ):
                 scheduler.update(updated)
+            if (
+                "policies" in fields
+                and policy_store is not None
+                and updated.session_id is not None
+                and updated.session_id == existing.session_id
+            ):
+                # The session the task continues holds what earlier runs set, so
+                # the policies this update dropped come off it now.
+                kept = {policy.name for policy in updated.policies}
+                try:
+                    await remove_task_policies(
+                        policy_store,
+                        updated.id,
+                        updated.session_id,
+                        [policy.name for policy in existing.policies if policy.name not in kept],
+                    )
+                except Exception:
+                    # The saved task is right; the session only keeps a policy too many.
+                    _logger.exception(
+                        "scheduled task %s: could not remove dropped policies from session %s",
+                        updated.id,
+                        updated.session_id,
+                    )
             if cancellation is not None:
                 raise cancellation
             latest_status = await asyncio.to_thread(

@@ -271,6 +271,10 @@ const RUN_FAILURES: Readonly<Record<string, RunFailure>> = {
     stage: "Session",
     reason: "Couldn't give the owner access to the session.",
   },
+  session_policies_failed: {
+    stage: "Session",
+    reason: "Couldn't give the session the automation's policies, so it didn't run.",
+  },
   sandbox_create_failed: { stage: "Sandbox", reason: "Couldn't create the sandbox." },
   sandbox_registration_timeout: { stage: "Sandbox", reason: "The sandbox didn't connect in time." },
   runner_start_failed: { stage: "Runner", reason: "The agent didn't start." },

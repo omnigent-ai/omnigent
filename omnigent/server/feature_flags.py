@@ -52,6 +52,7 @@ class Feature(StrEnum):
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
@@ -272,6 +273,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_POLICIES,
+        description=(
+            "Save policies on automations, which every session a run starts is given "
+            "before its prompt is sent. Enable it only once every scheduler sharing the "
+            "database runs a release with automation policies; an older one starts a "
+            "run's session without them. Turning it off stops new settings, not saved "
+            "ones, which runs keep applying"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

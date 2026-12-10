@@ -44,6 +44,7 @@ from omnigent.entities import (
     SessionPermission,
     StoredFile,
 )
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -68,6 +69,7 @@ from omnigent.server.scheduled.source_session import (
     run_copy_dropped_label_keys,
     run_prompt_text,
 )
+from omnigent.server.scheduled.task_policies import task_policy_id
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.workflows import open_store as open_workflow_store
@@ -629,7 +631,13 @@ class FakePolicyStore:
 
     def _live(self, session_id: str) -> list[Any]:
         return [
-            SimpleNamespace(id=p["policy_id"], name=p["name"])
+            SimpleNamespace(
+                id=p["policy_id"],
+                name=p["name"],
+                handler=p["handler"],
+                factory_params=p["factory_params"],
+                enabled=p["enabled"],
+            )
             for p in self.created
             if p["session_id"] == session_id and p["policy_id"] not in self.deleted
         ]
@@ -2835,6 +2843,98 @@ async def test_run_now_skips_when_already_in_flight() -> None:
 
 
 # ── Cost budget policy attachment ─────────────────────────────────────────
+
+
+_TASK_POLICIES = (
+    ScheduledTaskPolicy("ask", "omnigent.policies.builtins.safety.ask_on_os_tools"),
+    ScheduledTaskPolicy(
+        "no_deploy", "omnigent.policies.builtins.safety.block_skills", {"blocked": ["deploy"]}
+    ),
+)
+
+
+def _task_policy_ids(session_id: str) -> set[str]:
+    return {task_policy_id("task_1", session_id, policy.name) for policy in _TASK_POLICIES}
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_has_the_tasks_policies_before_it_is_launched() -> None:
+    policy_store = FakePolicyStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _task(policies=_TASK_POLICIES)})
+    seen_at_launch: list[list[str]] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        seen_at_launch.append([policy.name for policy in policy_store.list_for_session(conv.id)])
+
+    on_fire = build_on_fire(_deps(store, policy_store=policy_store), launch_dispatch=_launch)
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert seen_at_launch == [["ask", "no_deploy"]]
+    assert [(p["type"], p["handler"], p["factory_params"]) for p in policy_store.created] == [
+        ("python", policy.handler, policy.factory_params) for policy in _TASK_POLICIES
+    ]
+    assert store.runs[0]["status"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_store", [None, FakePolicyStore(fail_create=True)])
+async def test_a_new_session_that_cannot_get_the_tasks_policies_never_runs(
+    policy_store: FakePolicyStore | None,
+) -> None:
+    conv_store = FakeConversationStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _task(policies=_TASK_POLICIES)})
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
+
+    assert launched == []
+    assert conv_store.deleted == ["conv_1"]
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "session_policies_failed")
+    assert run["conversation_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_continued_session_gets_the_tasks_policies_on_each_run() -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    policy_store = FakePolicyStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(policies=_TASK_POLICIES)})
+    deps = _deps(store, conversation_store=conv_store, policy_store=policy_store)
+
+    assert len(await _fire_once(deps)) == 1
+    assert len(await _fire_once(deps)) == 1
+
+    # The second run found what the first set and wrote nothing.
+    assert [p["name"] for p in policy_store.created] == ["ask", "no_deploy"]
+    assert {p["session_id"] for p in policy_store.created} == {"conv_prev"}
+    assert not _task_policy_ids("conv_prev") & set(policy_store.deleted)
+
+
+@pytest.mark.asyncio
+async def test_a_continued_session_with_its_own_policy_of_that_name_fails_the_run() -> None:
+    conv_store = _ExistingConversationStore(_continued_session())
+    policy_store = FakePolicyStore()
+    policy_store.create(
+        policy_id="pol_owner",
+        session_id="conv_prev",
+        name="ask",
+        type="python",
+        handler="omnigent.policies.builtins.safety.block_skills",
+    )
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(policies=_TASK_POLICIES)})
+
+    launched = await _fire_once(
+        _deps(store, conversation_store=conv_store, policy_store=policy_store)
+    )
+
+    assert launched == []
+    [run] = store.runs
+    assert (run["status"], run["error_code"]) == ("failed", "continued_session_policy_conflict")
+    assert "'ask'" in run["error"]
+    # The owner's policy stays.
+    assert "pol_owner" not in policy_store.deleted
 
 
 @pytest.mark.asyncio

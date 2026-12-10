@@ -56,6 +56,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
 import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
+import { AutomationPoliciesField } from "@/components/scheduled/AutomationPoliciesField";
 import { AutomationRetryField } from "@/components/scheduled/AutomationRetryField";
 import {
   TriggerTemplateFields,
@@ -159,6 +160,7 @@ import {
   type AutomationTemplateId,
   type ScheduledTaskExecutionTarget,
   type ScheduledTaskOverlapMode,
+  type ScheduledTaskPolicy,
   type ScheduledTaskSessionMode,
 } from "@/lib/scheduledTasksApi";
 import {
@@ -358,6 +360,7 @@ function ScheduledTaskDialogContent({
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
   const retriesSupported = info !== "loading" && info.scheduled_task_retries === true;
+  const policiesSupported = info !== "loading" && info.scheduled_task_policies === true;
   const overlapModes = OVERLAP_MODES.filter(
     (mode) => info !== "loading" && info.scheduled_task_overlap_modes?.includes(mode),
   );
@@ -600,6 +603,7 @@ function ScheduledTaskDialogContent({
   const [notifications, setNotifications] = useState(true);
   const [maxRetries, setMaxRetries] = useState(DEFAULT_SCHEDULED_TASK_RETRIES);
   const [overlapMode, setOverlapMode] = useState<ScheduledTaskOverlapMode>("allow");
+  const [policies, setPolicies] = useState<ScheduledTaskPolicy[]>([]);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -733,6 +737,7 @@ function ScheduledTaskDialogContent({
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
+      setPolicies(editingTask?.policies ?? []);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1889,6 +1894,11 @@ function ScheduledTaskDialogContent({
         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
           ? { overlapMode }
           : {}),
+        // Sent only when the row changed them, so a server without them takes the save.
+        ...(policiesSupported &&
+        JSON.stringify(policies) !== JSON.stringify(editingTask?.policies ?? [])
+          ? { policies }
+          : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2779,6 +2789,13 @@ function ScheduledTaskDialogContent({
                               modes={overlapModes}
                               onChange={setOverlapMode}
                               triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                            />
+                          )}
+
+                          {policiesSupported && (
+                            <AutomationPoliciesField
+                              policies={policies}
+                              onPoliciesChange={setPolicies}
                             />
                           )}
 

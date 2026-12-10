@@ -7,6 +7,7 @@ import { testAgent } from "@/test/agentFixtures";
 // The agent/host hooks and the create mutation are mocked; WorkspacePicker is
 // stubbed (its filesystem browsing is out of scope here).
 
+import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
 
 import React from "react";
@@ -73,6 +74,15 @@ vi.mock("@/hooks/useHostWorktrees", () => ({
   },
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
+// The Policies row's picker lists this registry; nothing here adds to a session.
+vi.mock("@/hooks/usePolicies", () => ({
+  usePolicies: () => ({ data: [] }),
+  usePolicyRegistry: () => ({
+    data: [{ handler: "h.ask", kind: "callable", name: "Ask Guard", description: "asks first" }],
+  }),
+  useAddPolicy: () => ({ mutate: vi.fn(), isPending: false, isError: false, error: null }),
+  useDeletePolicy: () => ({ mutate: vi.fn() }),
+}));
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
   authorizeRegistryService: vi.fn(),
@@ -105,7 +115,11 @@ const savedWorkflowsList = vi.hoisted(() => ({
 vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: savedWorkflowsList.current, refresh: () => {} }),
 }));
-vi.mock("@/lib/agentLabels", () => ({ useBrainHarnessLabels: () => ({}) }));
+// Partial: the policy picker's module graph reads the rest of this module.
+vi.mock("@/lib/agentLabels", async (original) => ({
+  ...(await original<typeof AgentLabelsModule>()),
+  useBrainHarnessLabels: () => ({}),
+}));
 // The project field (and the shared ProjectPicker inside it) lists projects
 // from this hook.
 const PROJECTS = [
@@ -8771,6 +8785,85 @@ describe("CreateScheduledTaskDialog MCP services", () => {
     view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
     expect(await screen.findByTestId("task-mcp-services-trigger")).toBeInTheDocument();
     expect(screen.queryByTestId("task-mcp-services-menu")).not.toBeInTheDocument();
+  });
+});
+
+describe("CreateScheduledTaskDialog policies", () => {
+  const savedPolicies = [
+    { name: "ask_guard", handler: "h.ask" },
+    { name: "call_limit", handler: "h.limit", factoryParams: { limit: 5 } },
+  ];
+
+  it.each([false, true])("offers policies only on a server that has them=%s", async (supported) => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+      { info: { scheduled_task_policies: supported } },
+    );
+    expect(screen.queryByTestId("task-policies-field") !== null).toBe(supported);
+
+    // An unrelated edit leaves the saved policies alone, shown or not.
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    expect(input).toMatchObject({ name: "Renamed" });
+    expect(input).not.toHaveProperty("policies");
+  });
+
+  it("saves the policies left after one is removed", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ policies: savedPolicies })}
+      />,
+      { info: { scheduled_task_policies: true } },
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy ask_guard" }));
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input.policies).toEqual([savedPolicies[1]]);
+  });
+
+  it("creates an automation with the policy picked in the Add Policy dialog", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_policies: true },
+    });
+    closeTopLevelPopovers();
+    fireEvent.click(screen.getByTestId("task-policies-add"));
+    const picker = screen.getByRole("dialog", { name: "Add Policy" });
+    fireEvent.click(within(picker).getByText("Ask Guard"));
+    fireEvent.click(within(picker).getByRole("button", { name: "Add" }));
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([
+      { name: "ask_guard", handler: "h.ask" },
+    ]);
+  });
+
+  it("leaves policies out of a create that adds none", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_policies: true },
+    });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("policies");
   });
 });
 

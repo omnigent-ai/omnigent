@@ -2302,6 +2302,16 @@ def register_core_routes(
                         app_state=request.app.state,
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
+                if launching_task is not None and launching_task.policies:
+                    from omnigent.server.scheduled.task_policies import (
+                        set_launched_session_policies,
+                    )
+
+                    # Before the first input is saved, so the session never runs
+                    # without them. A failure here undoes the create.
+                    await set_launched_session_policies(
+                        getattr(request.app.state, "policy_store", None), launching_task, resp.id
+                    )
                 await _accept_initial_input(request, resp.id, body.initial_input, user_id)
                 if (
                     role_session is None

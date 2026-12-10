@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
 
@@ -42,6 +42,30 @@ def create_uses_default_automation_project(args: Mapping[str, object]) -> bool:
     return (
         "project_name" not in args and "project_id" not in args and args.get("session_id") is None
     )
+
+
+# The most policies a task can give the sessions its runs start.
+MAX_SCHEDULED_TASK_POLICIES = 16
+# The longest name one of them can have.
+SCHEDULED_TASK_POLICY_NAME_MAX_CHARS = 128
+
+
+@dataclass(frozen=True)
+class ScheduledTaskPolicy:
+    """
+    A policy a scheduled task gives every session its runs start.
+
+    :param name: The policy's name in the session, unique within the task,
+        e.g. ``"no_mail_send"``.
+    :param handler: Dotted path of a handler in the policy registry, e.g.
+        ``"omnigent.policies.builtins.safety.block_skills"``.
+    :param factory_params: Arguments for a handler that is a factory, e.g.
+        ``{"blocked": ["deploy"]}``. ``None`` for a handler called as it is.
+    """
+
+    name: str
+    handler: str
+    factory_params: Mapping[str, Any] | None = None
 
 
 # What a due occurrence can do while the task's previous run is still going.
@@ -99,6 +123,10 @@ class ScheduledTask:
         blocks all models once cumulative spend reaches this limit. ``None``
         means no per-firing cost cap (the session runs unconstrained unless the
         agent spec or server-wide defaults impose one).
+    :param policies: Policies every session a run starts is given before its
+        prompt is sent, and a continued session is given again on each run. A
+        session one of them launches with ``sys_session_create`` is given them
+        too, and sub-agents inherit them. Empty means none.
     :param notifications: Whether the sessions its runs start, and the sessions
         those runs launch, notify ``user_id``. ``False`` starts them muted;
         sessions already started keep their own mute.
@@ -159,6 +187,7 @@ class ScheduledTask:
     permission_mode: str | None = None
     mcp_services: tuple[str, ...] = ()
     max_cost_usd: float | None = None
+    policies: tuple[ScheduledTaskPolicy, ...] = ()
     notifications: bool = True
     max_retries: int = 0
     overlap_mode: str = "allow"
