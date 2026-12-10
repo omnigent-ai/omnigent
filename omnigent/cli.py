@@ -8170,7 +8170,11 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
     from omnigent.harness_capabilities import ForkHistory
     from omnigent.harness_plugins import harness_capabilities
     from omnigent.native.native_coding_agents import native_coding_agent_for_harness
-    from omnigent.server_rejection import RateLimitRetryingClient
+    from omnigent.server_rejection import (
+        RateLimitRetryingClient,
+        ServerRejectionError,
+        server_rejection,
+    )
     from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY, ImportSource
     from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
 
@@ -8292,6 +8296,8 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
                 continue
             break
         assert resp is not None
+        if (rejection := server_rejection(resp)) is not None:
+            raise ServerRejectionError(rejection)
         if resp.status_code == 404:
             raise click.ClickException(
                 f"Agent not found on server for import (tried {candidates}). "
@@ -10889,7 +10895,6 @@ def _host_http_json(
     import httpx
 
     from omnigent.chat import _remote_headers
-    from omnigent.server_rejection import RateLimitRetryingClient
 
     try:
         # Cache the resolved headers per (base_url, host_id): the auth resolution
@@ -10903,7 +10908,7 @@ def _host_http_json(
                         server_url=base_url, host_id=host_id
                     )
         headers = _host_http_headers_cache[cache_key]
-        with RateLimitRetryingClient(
+        with httpx.Client(
             base_url=base_url,
             headers=headers,
             timeout=timeout_s,

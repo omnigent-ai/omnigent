@@ -74,7 +74,8 @@ class _RejectingProxy:
     """HTTP proxy in front of the server that answers one route with a rejection."""
 
     def __init__(self, backend_url: str, rejection: _Rejection) -> None:
-        self._backend = httpx.Client(base_url=backend_url, timeout=60.0, trust_env=False)
+        self._backend_url = backend_url.rstrip("/")
+        self._backend = httpx.Client(timeout=60.0, trust_env=False)
         self._rejection = rejection
         self._lock = threading.Lock()
         # Monotonic times of the matching requests the proxy rejected and forwarded.
@@ -112,8 +113,9 @@ class _RejectingProxy:
                 self._respond(handler, rejection.status, rejection.headers, payload)
                 return
         headers = {k: v for k, v in handler.headers.items() if k.lower() not in _HOP_HEADERS}
+        # Always the test's own server: the request path is appended to its fixed origin.
         upstream = self._backend.request(
-            handler.command, handler.path, headers=headers, content=body
+            handler.command, f"{self._backend_url}{handler.path}", headers=headers, content=body
         )
         kept = {k: v for k, v in upstream.headers.items() if k.lower() not in _HOP_HEADERS}
         self._respond(handler, upstream.status_code, kept, upstream.content)
@@ -137,7 +139,7 @@ class _RejectingProxy:
 
 def _rate_limit(method: str, route: str, retry_after_s: int, times: int | None) -> _Rejection:
     """The server's 429 for *route*, in its documented shape."""
-    body = {
+    body: dict[str, object] = {
         "error": {
             "code": "rate_limited",
             "message": f"Too many requests; retry in {retry_after_s} s.",
