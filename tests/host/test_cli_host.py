@@ -24,6 +24,14 @@ from omnigent.cli_diagnostics import suppresses_recovery_hint
 from omnigent.host.local_server import LocalServerStartup
 
 
+@pytest.fixture(autouse=True)
+def _no_real_zygote(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a foreground ``host`` invocation from starting a real runner zygote."""
+    from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+
+    monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "0")
+
+
 @dataclass(frozen=True)
 class _SpawnedDaemon:
     """
@@ -175,6 +183,71 @@ def test_host_reads_server_from_global_config(
         f"Expected success, got {result.exit_code}. Output: {result.output}"
     )
     assert captured_url == ["https://from-config.example.com"]
+
+
+@pytest.mark.parametrize("launch_token", [None, "launch-token"])
+def test_host_checks_sign_in_first_only_without_a_launch_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_token: str | None,
+) -> None:
+    """A server-launched host dials straight away; any other host checks its sign-in first."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
+    if launch_token is None:
+        monkeypatch.delenv("OMNIGENT_HOST_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_HOST_TOKEN", launch_token)
+    probed: list[str] = []
+    runs: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.cli._ensure_databricks_server_auth",
+        lambda server, **_kwargs: probed.append(server),
+    )
+
+    with patch(
+        "omnigent.host.connect.run_host_process",
+        lambda server_url, **_kwargs: runs.append(server_url),
+    ):
+        result = CliRunner().invoke(cli, ["host", "https://from-arg.example.com"])
+
+    assert result.exit_code == 0, result.output
+    assert runs == ["https://from-arg.example.com"]
+    assert probed == ([] if launch_token else ["https://from-arg.example.com"])
+
+
+def test_host_stops_an_early_zygote_no_host_adopted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The zygote begun before the host's imports is stopped when startup ends first."""
+    from omnigent.host import runner_zygote
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
+    events: list[str] = []
+
+    class _Zygote:
+        def start(self) -> None:
+            events.append("start")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+    monkeypatch.setattr(runner_zygote, "_prestarted_zygote", None)
+    monkeypatch.setattr(runner_zygote, "runner_zygote_enabled", lambda: True)
+    monkeypatch.setattr(runner_zygote, "ZygoteManager", _Zygote)
+
+    def _fail_before_adopting(_server_url: str, **_kwargs: object) -> None:
+        assert runner_zygote._prestarted_zygote is not None
+        raise click.ClickException("startup failed")
+
+    with patch("omnigent.host.connect.run_host_process", _fail_before_adopting):
+        result = CliRunner().invoke(cli, ["host", "https://from-arg.example.com"])
+
+    assert result.exit_code != 0
+    assert events[-1] == "stop"
+    assert runner_zygote._prestarted_zygote is None
 
 
 def test_host_accepts_server_as_positional(
