@@ -140,7 +140,6 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentityRevoked,
     RecoveryResult,
     StartupLease,
-    TriggerCheck,
 )
 from omnigent.server.scheduled.harness_settings import (
     forget_unrecorded_legacy_run_session,
@@ -840,11 +839,65 @@ async def enter_owner_identity(
     stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
 
 
+class TriggerCheckRunner:
+    """Runs one trigger check under a single deadline, from identity entry through identity exit.
+
+    A stalled identity hook, on entry or exit, cannot hold the scheduler's pending check past the
+    deadline: the check returns ``timeout`` and the poll is sent. A lifecycle task that does not
+    finish when cancelled is kept until it does, so it is not garbage-collected, and
+    :meth:`cancel_abandoned` cancels it again when the scheduler stops.
+    """
+
+    def __init__(
+        self,
+        deps: FireDeps,
+        settings: TriggerPollResolver,
+        fire_identity: FireIdentity | None,
+    ) -> None:
+        self._deps = deps
+        self._settings = settings
+        self._fire_identity = fire_identity
+        self._abandoned: set[asyncio.Task[bool]] = set()
+
+    async def __call__(self, task: ScheduledTask, now: int) -> bool:
+        lifecycle = asyncio.create_task(self._lifecycle(task, now))
+        try:
+            done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            lifecycle.cancel()
+            raise
+        if lifecycle not in done:
+            lifecycle.cancel()
+            self._abandoned.add(lifecycle)
+            lifecycle.add_done_callback(self._abandoned.discard)
+            return _inconclusive(task, "timeout")
+        try:
+            return lifecycle.result()
+        except Exception:  # noqa: BLE001
+            return _inconclusive(task, "error")
+
+    async def _lifecycle(self, task: ScheduledTask, now: int) -> bool:
+        # Bound here, so the conversation read, runner routing and label writes all act in the
+        # task's workspace. The owner's identity is entered first, as a fire enters it.
+        with workspace_scope(task.workspace_id):
+            async with contextlib.AsyncExitStack() as stack:
+                try:
+                    await enter_owner_identity(stack, task, self._fire_identity)
+                except FireIdentityRevoked:
+                    return _inconclusive(task, "not_authorized")
+                return await _run_trigger_check(self._deps, task, now, self._settings)
+
+    def cancel_abandoned(self) -> None:
+        """Cancel the lifecycle tasks that timed out and have not finished yet."""
+        for lifecycle in list(self._abandoned):
+            lifecycle.cancel()
+
+
 def build_trigger_check(
     deps: FireDeps,
     resolver: TriggerPollResolver | None = None,
     fire_identity: FireIdentity | None = None,
-) -> TriggerCheck:
+) -> TriggerCheckRunner:
     """Build the check that tells the scheduler a trigger's poll can be skipped.
 
     ``resolver`` supplies each trigger's enablement and safety-net window, and is consulted
@@ -855,28 +908,7 @@ def build_trigger_check(
     settings = (
         resolver if resolver is not None else TriggerPollResolver(feature_enabled=lambda: True)
     )
-
-    async def trigger_check(task: ScheduledTask, now: int) -> bool:
-        try:
-            # Bound here, so the conversation read, runner routing and label writes all
-            # act in the task's workspace, whichever workspace the scheduler runs in. The
-            # owner's identity is entered first, as a fire enters it before touching a session.
-            with workspace_scope(task.workspace_id):
-                async with contextlib.AsyncExitStack() as stack:
-                    try:
-                        await enter_owner_identity(stack, task, fire_identity)
-                    except FireIdentityRevoked:
-                        return _inconclusive(task, "not_authorized")
-                    return await asyncio.wait_for(
-                        _run_trigger_check(deps, task, now, settings),
-                        TRIGGER_CHECK_TIMEOUT_SECONDS,
-                    )
-        except TimeoutError:
-            return _inconclusive(task, "timeout")
-        except Exception:  # noqa: BLE001
-            return _inconclusive(task, "error")
-
-    return trigger_check
+    return TriggerCheckRunner(deps, settings, fire_identity)
 
 
 # The conversation labels a check reads, in one projected read with the routing keys.
@@ -1978,11 +2010,8 @@ async def continued_session_problem(
     )
 
 
-# The labels continued-session admission reads: ``check_continued_session`` and the placement
-# and error helpers it calls. A conversation loaded with these keys is admitted exactly as one
-# loaded in full. Repository labels are indexed, so the first
-# CONTINUED_SESSION_MAX_REPOSITORIES are listed; a session with more repositories than that is
-# refused rather than admitted on a partial list.
+# Project admission labels with bounded repository keys; decline the pre-check at the cap
+# rather than admit from a partial list.
 CONTINUED_SESSION_MAX_REPOSITORIES = 64
 CONTINUED_SESSION_LABEL_KEYS: tuple[str, ...] = (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,

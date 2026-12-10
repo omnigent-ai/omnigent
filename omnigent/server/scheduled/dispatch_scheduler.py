@@ -37,7 +37,9 @@ from omnigent.server.scheduled.telemetry import (
     startup_failure_stage,
 )
 from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS,
     TRIGGER_CHECK_MAX_IN_FLIGHT,
+    TRIGGER_CHECK_TIMEOUT_SECONDS,
     TriggerPollHook,
     TriggerPollResolver,
     parse_trigger_config,
@@ -446,6 +448,7 @@ class _TriggerCheckRun:
     session_id: str | None
     check: asyncio.Task[bool]
     task: ScheduledTask
+    started_at: int
 
 
 class FireIdentityRevoked(Exception):
@@ -597,6 +600,10 @@ class PersistentTaskScheduler:
             await asyncio.gather(loop, return_exceptions=True)
         startups: list[asyncio.Task[Any]] = list(self._startups.values())
         startups.extend(run.check for run in self._trigger_checks.values())
+        # Looked up on the type, so a test double's auto-created attributes are not called.
+        cancel_abandoned = getattr(type(self._trigger_check), "cancel_abandoned", None)
+        if cancel_abandoned is not None:
+            cancel_abandoned(self._trigger_check)
         if self._recovery is not None:
             startups.append(self._recovery)
         for task in startups:
@@ -851,10 +858,30 @@ class PersistentTaskScheduler:
                 session_id=task.session_id,
                 check=check,
                 task=task,
+                started_at=now,
             )
             return "defer"
         if not run.check.done():
-            return "defer"
+            if (
+                now - run.started_at
+                < TRIGGER_CHECK_TIMEOUT_SECONDS + TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS
+            ):
+                return "defer"
+            run.check.cancel()
+            self._trigger_checks.pop(key, None)
+            _log_event(
+                _logger.info,
+                "Trigger check for task %s was inconclusive (%s); sending its prompt",
+                task.id,
+                "timeout",
+                extra=debug_event(
+                    "scheduled_trigger_check_inconclusive",
+                    task_id=task.id,
+                    task_workspace_id=task.workspace_id,
+                    reason="timeout",
+                ),
+            )
+            return "send"
         self._trigger_checks.pop(key, None)
         try:
             unchanged = run.check.result()

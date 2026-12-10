@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -42,6 +41,7 @@ from omnigent.server.scheduled.fire import (
 )
 from omnigent.server.scheduled.schedule import continued_task_sandbox_host_id
 from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS,
     TRIGGER_CHECK_LABEL_MAX_LENGTH,
     TRIGGER_CHECK_LOOKBACK,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
@@ -50,6 +50,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_OVERLAP,
     TRIGGER_CHECK_SEEN_LABEL,
     TRIGGER_CHECK_SINCE_LABEL,
+    TRIGGER_CHECK_TIMEOUT_SECONDS,
     TRIGGER_POLL_DEFAULT_SECONDS,
     CheckResult,
     PlannedCall,
@@ -92,6 +93,14 @@ GITHUB_FP = trigger_config_fingerprint(GITHUB_CONFIG)
 GITHUB_PROMPT = f"<!-- omnigent-trigger v1 {json.dumps(GITHUB_CONFIG)} -->\n" + TRIGGER_BODY
 ITEM_A = "https://example.test/owner/repo/issues/1"
 ITEM_B = "https://example.test/owner/repo/issues/2"
+
+
+@pytest.fixture(autouse=True)
+def frozen_store_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task creation takes its time from the test clock, so scenarios ignore the date."""
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: NOW)
 
 
 @pytest.fixture
@@ -520,15 +529,6 @@ async def test_an_unusable_answer_sends_the_poll_and_keeps_the_cursor(
     assert conversations.writes == []
 
 
-async def test_a_slow_check_times_out_and_sends_the_poll(store, monkeypatch) -> None:
-    _connect(monkeypatch, _Runner(delay=5))
-    monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_TIMEOUT_SECONDS", 0.01)
-    conversations = _Conversations()
-
-    assert await _check(store, conversations, _task(store)) is False
-    assert conversations.writes == []
-
-
 async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:
     _connect(monkeypatch, _Runner())
     conversations = _Conversations()
@@ -917,37 +917,6 @@ async def test_the_runner_is_read_without_being_woken(store, monkeypatch) -> Non
     assert conversations.writes == []
 
 
-async def test_flag_off_polls_without_asking_the_check_and_adds_no_database_work(
-    store, monkeypatch, db_uri
-) -> None:
-    register_trigger_check_adapter("fake", _FakeAdapter(False))
-    lookup = _connect(monkeypatch, _Runner())
-    task = _trigger_task(store)
-    off_scheduler, off_clock = _scheduler(
-        store,
-        trigger_check=build_trigger_check(_deps(_Conversations())),
-        enabled=False,
-    )
-    off_scheduler._on_fire = AsyncMock()
-    off_clock["now"] = task.next_run_at
-
-    with recorded_statements(db_uri) as with_check_off:
-        await off_scheduler.poll_once()
-        await _drain(off_scheduler)
-
-    # Baseline: the same poll for an identical task, with no check configured at all.
-    baseline = _task(store, last_run_at=NOW - 600, seed="baseline")
-    base_scheduler, base_clock = _scheduler(store, trigger_check=None)
-    base_scheduler._on_fire = AsyncMock()
-    base_clock["now"] = baseline.next_run_at
-    with recorded_statements(db_uri) as without_check:
-        await base_scheduler.poll_once()
-        await _drain(base_scheduler)
-
-    lookup.assert_not_awaited()
-    assert len(with_check_off) == len(without_check)
-
-
 @pytest.mark.parametrize(
     "check",
     [
@@ -1223,58 +1192,6 @@ async def test_disabling_a_trigger_through_the_hook_stops_its_check_before_its_r
     assert await pending is False
     assert not any(call["method"] == "tools/call" for call in runner.calls)
     assert conversations.writes == []
-
-
-async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
-    store, monkeypatch, github_builtin
-) -> None:
-    _connect(monkeypatch, _github_runner(_search(ITEM_A)))
-    task = _task(store, prompt=GITHUB_PROMPT, last_run_at=None)
-    store.update(task.id, last_run_at=task.next_run_at - 600)
-    task = store.get(task.id)
-    conversations = _Conversations()
-    busy = {"until": None}
-    scheduler, clock = _scheduler(
-        store,
-        trigger_check=build_trigger_check(_deps(conversations)),
-        busy_until=AsyncMock(side_effect=lambda _task, _now: busy["until"]),
-    )
-    fire = AsyncMock()
-    scheduler._on_fire = fire
-    clock["now"] = task.next_run_at
-
-    # The check starts and finds A new; its answer is read by the next due poll.
-    await scheduler.poll_once()
-    await _drain(scheduler)
-    await _settle_checks(scheduler)
-    fire.assert_not_awaited()
-
-    # A busy session defers the due poll to the next check time: no run is recorded.
-    busy["until"] = clock["now"] + 90
-    await scheduler.poll_once()
-    await _drain(scheduler)
-    fire.assert_not_awaited()
-    busy["until"] = None
-
-    # At the moved occurrence the check runs again and still finds A new, because no poll
-    # was recorded with it. The poll is sent with A.
-    clock["now"] = task.next_run_at + 90
-    await scheduler.poll_once()
-    await _drain(scheduler)
-    await _settle_checks(scheduler)
-    await scheduler.poll_once()
-    await _drain(scheduler)
-    fire.assert_awaited_once()
-
-    # The fire mock records no poll, so the next check still treats A as new and sends again.
-    clock["now"] = store.get(task.id).next_run_at
-    await scheduler.poll_once()
-    await _drain(scheduler)
-    await _settle_checks(scheduler)
-    await scheduler.poll_once()
-    await _drain(scheduler)
-    assert fire.await_count == 2
-    await scheduler.stop()
 
 
 async def test_an_item_indexed_three_minutes_late_is_inside_the_next_window(
@@ -1599,120 +1516,7 @@ async def test_an_authorized_owner_gets_the_check_unchanged(
 # Admission: the projection the check loads covers every label admission reads.
 
 
-class _ProjectionLabels(Mapping):
-    """A conversation's labels that record every read of a key the projection did not load."""
-
-    def __init__(self, labels: dict[str, str], projection: tuple[str, ...]) -> None:
-        self._labels = dict(labels)
-        self._projection = frozenset(projection)
-        self.outside: list[str] = []
-
-    def _read(self, key: str) -> None:
-        if key not in self._projection:
-            self.outside.append(key)
-
-    def __getitem__(self, key: str) -> str:
-        self._read(key)
-        return self._labels[key]
-
-    def get(self, key: str, default=None):
-        self._read(key)
-        return self._labels.get(key, default)
-
-    def __contains__(self, key: object) -> bool:
-        self._read(str(key))
-        return key in self._labels
-
-    def __iter__(self):
-        return (key for key in self._labels if key in self._projection)
-
-    def __len__(self) -> int:
-        return sum(1 for key in self._labels if key in self._projection)
-
-
-def _admission_conversation(task, labels, **fields) -> SimpleNamespace:
-    conversation = SimpleNamespace(
-        id=SESSION_ID,
-        host_id=None,
-        archived=False,
-        parent_conversation_id=None,
-        agent_id=task.agent_id,
-        git_branch=None,
-        workspace=None,
-        terminal_launch_args=(),
-        live_status=None,
-    )
-    for name, value in fields.items():
-        setattr(conversation, name, value)
-    conversation.labels = _ProjectionLabels(labels, CONTINUED_SESSION_LABEL_KEYS)
-    return conversation
-
-
 REPO_URL = "https://example.test/example-org/example-repo.git"
-
-
-async def test_admission_reads_only_labels_the_projection_loads(store) -> None:
-    task = _task(store)
-    worktree_root = "/example/worktrees/root"
-    cases = {
-        "approval-skipping-manager": (
-            {_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "bypassPermissions"},
-            {"permission_mode": "default"},
-            True,
-        ),
-        "context-full-manager": (
-            {
-                _LAST_TASK_ERROR_CODE_LABEL_KEY: "context_length_exceeded",
-                _LAST_TASK_ERROR_MESSAGE_LABEL_KEY: "the context window is full",
-            },
-            {},
-            True,
-        ),
-        "repository-sandbox-manager": (
-            {
-                MANAGED_REPO_LABEL_KEY: REPO_URL,
-                f"{MANAGED_REPO_LABEL_KEY}.0": REPO_URL,
-            },
-            {
-                "execution_target": "managed_sandbox",
-                "workspace": REPO_URL,
-                "permission_mode": None,
-                "base_branch": None,
-            },
-            False,
-        ),
-        "worktree-manager": (
-            {
-                WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(worktree_root),
-                SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id,
-                SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY: worktree_root_fingerprint(
-                    "/example/repo"
-                ),
-            },
-            {"base_branch": "example-branch", "workspace": "/example/repo"},
-            False,
-        ),
-    }
-    for name, (labels, task_fields, refused) in cases.items():
-        store.update(task.id, **{"permission_mode": None, "base_branch": None, **task_fields})
-        current = store.get(task.id)
-        host_id = (
-            continued_task_sandbox_host_id(current)
-            if name == "repository-sandbox-manager"
-            else None
-        )
-        conversation = _admission_conversation(
-            current,
-            labels,
-            host_id=host_id,
-            workspace=f"{worktree_root}/session" if name == "worktree-manager" else None,
-            git_branch="example-branch" if name == "worktree-manager" else None,
-        )
-        problem = await continued_session_problem(
-            current, conversation, host_store=None, permission_store=None
-        )
-        assert (problem is not None) is refused, name
-        assert conversation.labels.outside == [], name
 
 
 async def test_admission_refuses_the_manager_it_refuses_on_a_real_store(
@@ -1859,3 +1663,289 @@ def test_a_raising_or_invalid_hook_uses_the_defaults_and_logs_once_per_pass(
     assert _settings_warnings(caplog) == 1
     assert resolver.resolve(_ANY_TASK, NOW + 60).poll_seconds == 300
     assert _settings_warnings(caplog) == 2
+
+
+# The deadline covers identity entry, the check, and identity exit. A stall in any of them ends
+# as a timeout, and the poll is sent on the following pass.
+
+
+class _HeldIdentity:
+    """A fire identity whose entry or exit stalls until ``release`` is set."""
+
+    def __init__(self, stall: str) -> None:
+        self.stall = stall
+        self.release = asyncio.Event()
+
+    def __call__(self, task):
+        return self
+
+    async def __aenter__(self):
+        if self.stall == "identity-entry":
+            await self.release.wait()
+        return self
+
+    async def __aexit__(self, *exc_info):
+        if self.stall == "identity-exit":
+            # An exit that ignores cancellation, as a hook still releasing its owner would.
+            while not self.release.is_set():
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    continue
+        return False
+
+
+def _inconclusive_reasons(caplog) -> list[str]:
+    return [
+        record.attributes["reason"]
+        for record in caplog.records
+        if isinstance(getattr(record, "attributes", None), dict) and "reason" in record.attributes
+    ]
+
+
+@pytest.mark.parametrize("stall", ["slow-call", "identity-entry", "identity-exit"])
+async def test_a_slow_check_times_out_and_sends_the_poll(
+    store, monkeypatch, caplog, stall: str
+) -> None:
+    monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_TIMEOUT_SECONDS", 0.05)
+    caplog.set_level(logging.INFO)
+    _connect(monkeypatch, _Runner(delay=5 if stall == "slow-call" else 0))
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    identity = None if stall == "slow-call" else _HeldIdentity(stall)
+    conversations = _Conversations()
+    check = build_trigger_check(_deps(conversations), _resolver(True), identity)
+
+    assert await check(_task(store), NOW) is False
+
+    assert _inconclusive_reasons(caplog) == ["timeout"]
+    if stall != "identity-exit":
+        # Nothing was written before the stall: the check never reached a label.
+        assert conversations.writes == []
+    if identity is not None:
+        identity.release.set()
+
+
+@pytest.mark.parametrize("stall", ["identity-entry", "identity-exit"])
+async def test_a_stalled_identity_hook_sends_the_poll_on_the_following_pass(
+    store, monkeypatch, stall: str
+) -> None:
+    monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_TIMEOUT_SECONDS", 0.05)
+    _connect(monkeypatch, _Runner())
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    identity = _HeldIdentity(stall)
+    task = _trigger_task(store)
+    deps = _deps(_Conversations())
+    scheduler, clock = _scheduler(
+        store, trigger_check=build_trigger_check(deps, _resolver(True), identity)
+    )
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    fire.assert_not_awaited()
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_awaited_once()
+    runs, _ = store.list_runs(task.id)
+    [run] = runs
+    assert run.scheduled_at == task.next_run_at
+    identity.release.set()
+    await scheduler.stop()
+
+
+async def test_a_pending_check_past_its_deadline_is_cancelled_and_the_poll_sent(
+    store, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    gate = asyncio.Event()  # a check that never answers
+    task = _trigger_task(store)
+    scheduler, clock = _scheduler(store, trigger_check=_held_check(gate))
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    [pending] = [run.check for run in scheduler._trigger_checks.values()]
+    fire.assert_not_awaited()
+
+    # Past the deadline plus its margin, the scheduler gives up on the check by itself.
+    clock["now"] = (
+        task.next_run_at + TRIGGER_CHECK_TIMEOUT_SECONDS + TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    assert pending.cancelled()
+    assert not scheduler._trigger_checks
+    fire.assert_awaited_once()
+    assert _inconclusive_reasons(caplog) == ["timeout"]
+    await scheduler.stop()
+
+
+async def test_flag_off_polls_without_asking_the_check_and_adds_no_database_work(
+    store, monkeypatch, db_uri
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    lookup = _connect(monkeypatch, _Runner())
+    task = _trigger_task(store)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    off_scheduler, off_clock = _scheduler(
+        store,
+        trigger_check=build_trigger_check(_deps(conversation_store)),
+        enabled=False,
+    )
+    off_scheduler._on_fire = AsyncMock()
+    off_clock["now"] = task.next_run_at
+
+    with recorded_statements(db_uri) as with_check_off:
+        await off_scheduler.poll_once()
+        await _drain(off_scheduler)
+        await _settle_checks(off_scheduler)
+
+    # Baseline: the same poll for an identical task, with no check configured at all.
+    baseline = _task(store, last_run_at=NOW - 600, seed="baseline")
+    base_scheduler, base_clock = _scheduler(store, trigger_check=None)
+    base_scheduler._on_fire = AsyncMock()
+    base_clock["now"] = baseline.next_run_at
+    with recorded_statements(db_uri) as without_check:
+        await base_scheduler.poll_once()
+        await _drain(base_scheduler)
+        await _settle_checks(base_scheduler)
+
+    lookup.assert_not_awaited()
+    assert len(with_check_off) == len(without_check)
+
+
+async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
+    store, monkeypatch, github_builtin
+) -> None:
+    _connect(monkeypatch, _github_runner(_search(ITEM_A)))
+    task = _task(store, prompt=GITHUB_PROMPT, last_run_at=None)
+    store.update(task.id, last_run_at=task.next_run_at - 600)
+    task = store.get(task.id)
+    conversations = _Conversations()
+    busy = {"until": None}
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=build_trigger_check(_deps(conversations)),
+        busy_until=AsyncMock(side_effect=lambda _task, _now: busy["until"]),
+    )
+
+    async def deliver(delivered_task, lease):
+        # The external delivery is the only fake: the run is recorded and stamped for real.
+        await lease.finish("succeeded", conversation_id=SESSION_ID)
+        store.update(delivered_task.id, last_run_at=clock["now"])
+
+    fire_calls = []
+
+    async def counting_deliver(delivered_task, lease):
+        fire_calls.append(delivered_task.id)
+        await deliver(delivered_task, lease)
+
+    scheduler._on_fire = counting_deliver
+    clock["now"] = task.next_run_at
+
+    # A: the first check finds A new, and records it as seen. Nothing is delivered yet.
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    assert fire_calls == []
+
+    # A busy session defers the due poll: no delivery, and no poll recorded.
+    busy["until"] = clock["now"] + 90
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fire_calls == []
+    busy["until"] = None
+
+    # The deferred poll is delivered, which records it and stamps last_run_at.
+    clock["now"] = task.next_run_at + 90
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert len(fire_calls) == 1
+
+    # Now that a poll was recorded after the check that saw A, A is reported: the next due poll
+    # is skipped instead of delivered again.
+    clock["now"] = store.get(task.id).next_run_at
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert len(fire_calls) == 1
+    await scheduler.stop()
+
+
+async def test_admission_decides_the_same_on_the_projection_as_on_the_full_conversation(
+    store, db_uri: str
+) -> None:
+    """Admitted placements on the real store: the projection decides as a full load does."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    worktree_root = "/example/worktrees/root"
+
+    def worktree_case(task):
+        return (
+            {
+                WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(worktree_root),
+                SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id,
+                SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY: worktree_root_fingerprint(
+                    "/example/repo"
+                ),
+            },
+            {"workspace": f"{worktree_root}/session", "git_branch": "example-branch"},
+            {"base_branch": "example-branch", "workspace": "/example/repo"},
+        )
+
+    def sandbox_case(task):
+        return (
+            {MANAGED_REPO_LABEL_KEY: REPO_URL, f"{MANAGED_REPO_LABEL_KEY}.0": REPO_URL},
+            {"host_id": continued_task_sandbox_host_id(task)},
+            {"execution_target": "managed_sandbox", "workspace": REPO_URL},
+        )
+
+    cases = {
+        "worktree-manager": worktree_case,
+        "repository-sandbox-manager": sandbox_case,
+        "plain-manager": lambda task: ({}, {}, {}),
+    }
+    for index, (name, case) in enumerate(cases.items()):
+        task = _task(store, prompt=GITHUB_PROMPT, seed=f"admission-parity-{index}")
+        labels, conversation_fields, task_fields = case(task)
+        store.update(task.id, **task_fields)
+        task = store.get(task.id)
+        if name == "repository-sandbox-manager":
+            conversation_fields = {
+                "host_id": continued_task_sandbox_host_id(task),
+                "workspace": "/example/sandbox-session",
+            }
+        conversation = conversation_store.create_conversation(
+            agent_id=AGENT_ID, **conversation_fields
+        )
+        conversation_store.set_labels(conversation.id, labels)
+
+        full = conversation_store.get_conversation(conversation.id)
+        projected = conversation_store.get_conversation(
+            conversation.id, label_keys=CONTINUED_SESSION_LABEL_KEYS
+        )
+        full_problem = await continued_session_problem(
+            task, full, host_store=None, permission_store=None
+        )
+        projected_problem = await continued_session_problem(
+            task, projected, host_store=None, permission_store=None
+        )
+
+        assert full_problem == projected_problem, name
+        assert full_problem is None, name

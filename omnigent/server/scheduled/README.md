@@ -474,6 +474,11 @@ vendor MCP server's published tool name, `searchJiraIssuesUsingJql`. It has not 
 against a live server. It declines whenever the listed schema has a required argument it cannot
 fill, or the result is not the expected shape.
 
+The check has one 20-second deadline that covers identity entry, the check itself, and identity exit. A
+stall at any of those ends as `timeout` and the poll is sent on that pass. An identity exit that
+ignores cancellation is abandoned, cancelled again when the scheduler stops. As a backstop, a
+scheduler cancels any check still pending 30 seconds after it started, and sends the poll.
+
 Each check that ends without a definite answer logs `scheduled_trigger_check_inconclusive` with a
 `reason`: `disabled`, `no_runner`, `tools_unavailable`, `adapter_declined`, `call_failed`,
 `result_unknown`, `timeout`, `error`, `not_authorized` or `concurrency_limit`. The poll is sent in each case. A

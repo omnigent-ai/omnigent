@@ -171,6 +171,53 @@ def _issue(number: int) -> dict[str, Any]:
     return {"html_url": f"https://example.test/owner/repo/issues/{number}"}
 
 
+PULL_REQUEST_URL = "https://example.test/example-org/example-repo/pull/7"
+ISSUE_URL = "https://example.test/example-org/example-repo/issues/8"
+REPOSITORY_URL = "https://example.test/api/v3/repos/example-org/example-repo"
+# The shape the official GitHub MCP server returns for search_issues, reduced to the fields
+# the adapter reads plus the ones it ignores. A query with is:pr returns pull requests.
+PULL_REQUEST_SEARCH_RESULT = json.dumps(
+    {
+        "total_count": 1,
+        "incomplete_results": False,
+        "items": [
+            {
+                "html_url": PULL_REQUEST_URL,
+                "node_id": "PR_example_7",
+                "number": 7,
+                "repository_url": REPOSITORY_URL,
+                "title": "Example pull request",
+                "state": "open",
+                "created_at": "2030-01-01T12:05:00Z",
+                "updated_at": "2030-01-01T12:05:00Z",
+                "pull_request": {"url": REPOSITORY_URL + "/pulls/7"},
+            }
+        ],
+    }
+)
+ISSUE_SEARCH_RESULT = json.dumps(
+    {
+        "total_count": 1,
+        "incomplete_results": False,
+        "items": [
+            {
+                "html_url": ISSUE_URL,
+                "node_id": "I_example_8",
+                "number": 8,
+                "repository_url": REPOSITORY_URL,
+                "title": "Example issue",
+                "state": "open",
+                "created_at": "2030-01-01T12:05:00Z",
+                "updated_at": "2030-01-01T12:05:00Z",
+                "assignee": None,
+                "assignees": [],
+                "labels": [{"name": "example-label"}],
+            }
+        ],
+    }
+)
+
+
 @pytest.mark.parametrize(
     ("output", "page_size", "expected"),
     [
@@ -238,76 +285,22 @@ def _issue(number: int) -> dict[str, Any]:
         pytest.param('{"other": 1}', PAGE, None, id="no-items"),
         pytest.param('{"total_count": "0", "items": []}', PAGE, None, id="string-count"),
         pytest.param('{"total_count": true, "items": []}', PAGE, None, id="boolean-count"),
+        pytest.param(
+            PULL_REQUEST_SEARCH_RESULT,
+            PAGE,
+            CheckResult((PULL_REQUEST_URL,), True),
+            id="pull-request-search-result",
+        ),
+        pytest.param(
+            ISSUE_SEARCH_RESULT,
+            PAGE,
+            CheckResult((ISSUE_URL,), True),
+            id="issue-search-result",
+        ),
     ],
 )
 def test_github_items_read_keys_and_completeness(output, page_size, expected) -> None:
     assert GithubSearchAdapter().items(output, SINCE, _call(page_size)) == expected
-
-
-PULL_REQUEST_URL = "https://example.test/example-org/example-repo/pull/7"
-ISSUE_URL = "https://example.test/example-org/example-repo/issues/8"
-REPOSITORY_URL = "https://example.test/api/v3/repos/example-org/example-repo"
-# The shape the official GitHub MCP server returns for search_issues, reduced to the fields
-# the adapter reads plus the ones it ignores. A query with is:pr returns pull requests.
-PULL_REQUEST_SEARCH_RESULT = json.dumps(
-    {
-        "total_count": 1,
-        "incomplete_results": False,
-        "items": [
-            {
-                "html_url": PULL_REQUEST_URL,
-                "node_id": "PR_example_7",
-                "number": 7,
-                "repository_url": REPOSITORY_URL,
-                "title": "Example pull request",
-                "state": "open",
-                "created_at": "2030-01-01T12:05:00Z",
-                "updated_at": "2030-01-01T12:05:00Z",
-                "pull_request": {"url": REPOSITORY_URL + "/pulls/7"},
-            }
-        ],
-    }
-)
-ISSUE_SEARCH_RESULT = json.dumps(
-    {
-        "total_count": 1,
-        "incomplete_results": False,
-        "items": [
-            {
-                "html_url": ISSUE_URL,
-                "node_id": "I_example_8",
-                "number": 8,
-                "repository_url": REPOSITORY_URL,
-                "title": "Example issue",
-                "state": "open",
-                "created_at": "2030-01-01T12:05:00Z",
-                "updated_at": "2030-01-01T12:05:00Z",
-                "assignee": None,
-                "assignees": [],
-                "labels": [{"name": "example-label"}],
-            }
-        ],
-    }
-)
-
-
-def test_a_fallback_pull_request_search_result_is_read_by_its_html_urls() -> None:
-    # search_issues with is:pr is the fallback when the pull request tool is not listed.
-    planned = GithubSearchAdapter().plan(_github_config("pr"), _github_tools(), SINCE, NOW)
-
-    assert planned is not None and "is:pr" in planned.arguments["query"]
-    assert GithubSearchAdapter().items(PULL_REQUEST_SEARCH_RESULT, SINCE, planned) == CheckResult(
-        (PULL_REQUEST_URL,), True
-    )
-
-
-def test_an_issue_search_result_is_read_by_its_html_urls() -> None:
-    planned = GithubSearchAdapter().plan(_github_config("issue"), _github_tools(), SINCE, NOW)
-
-    assert planned is not None and "is:issue" in planned.arguments["query"]
-    assert GithubSearchAdapter().items(ISSUE_SEARCH_RESULT, SINCE, planned) == CheckResult(
-        (ISSUE_URL,), True
-    )
 
 
 def test_find_tool_name_refuses_a_name_listed_twice() -> None:

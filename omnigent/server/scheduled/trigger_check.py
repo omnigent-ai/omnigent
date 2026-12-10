@@ -47,8 +47,10 @@ TRIGGER_POLL_MIN_SECONDS = 30
 TRIGGER_POLL_MAX_SECONDS = 3600
 TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS = 300
 TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
-# Bounds the whole check: its runner calls and the adapter.
+# Bounds the whole check: identity entry, its runner calls and the adapter, and identity exit.
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
+# Slack past that deadline before the scheduler gives up a pending check on its own.
+TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS = 10
 # Checks that may run at once in one server process. A poll beyond that is sent without a check.
 TRIGGER_CHECK_MAX_IN_FLIGHT = 8
 # Fields of a trigger header that decide what is searched; a change to any restarts the check.
