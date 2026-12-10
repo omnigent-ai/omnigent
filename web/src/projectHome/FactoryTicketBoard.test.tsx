@@ -5216,6 +5216,14 @@ describe("Factory Lead panel", () => {
       "aria-expanded",
       "true",
     );
+
+    fireEvent.click(within(panel).getByRole("link", { name: "Open full session" }));
+    expect(await screen.findByText("Full session page")).toBeVisible();
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+
+    expect(await screen.findByRole("complementary", { name: "Lead chat" })).toHaveFocus();
   });
 
   it("removes the Lead action when the identities API reports no Lead", async () => {

@@ -242,7 +242,7 @@ function FactoryProjectHome({
   const panelRef = useRef<HTMLElement>(null);
   const leadPanelRef = useRef<HTMLElement>(null);
   const previousTicket = useRef(ticketId);
-  const previousLeadSession = useRef(leadSessionId);
+  const previousLeadSession = useRef<string | null>(null);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =

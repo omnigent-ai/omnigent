@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { toast } from "sonner";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
@@ -37,10 +37,16 @@ export function ProjectLeadButton({
   const identities = useFactoryLead(projectId);
   const { lead } = identities;
   const sessionId = lead?.active_session_id;
-  const latest = useRef({ projectId, search });
-  latest.current = { projectId, search };
   const mounted = useRef(true);
   const opening = useRef<{ projectId: string; request: symbol } | null>(null);
+  const surface = useRef({ projectId, search });
+  useLayoutEffect(() => {
+    const previous = surface.current;
+    const changed =
+      previous.projectId !== projectId || leadPanelSurfaceChanged(previous.search, search);
+    surface.current = { projectId, search };
+    if (changed) opening.current = null;
+  }, [projectId, search]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -78,7 +84,7 @@ export function ProjectLeadButton({
             const initialSearch = new URLSearchParams(search);
             try {
               const result = await identities.refetch();
-              const current = latest.current;
+              const current = surface.current;
               if (
                 opening.current?.request !== request ||
                 !mounted.current ||

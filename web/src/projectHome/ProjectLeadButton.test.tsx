@@ -1,6 +1,6 @@
 // Lead actions stay responsive and isolated while project-scoped identity reads overlap.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ProjectLeadButton } from "./ProjectLeadButton";
@@ -36,32 +36,32 @@ function LocationProbe() {
   return <output data-testid="location">{location.pathname + location.search}</output>;
 }
 
-function Harness({ projectId }: { projectId: "alpha" | "beta" }) {
+function Harness() {
+  const { projectId } = useParams();
+  if (projectId !== "alpha" && projectId !== "beta") return null;
   return (
     <TooltipProvider>
+      <Link to="/projects/alpha">Alpha</Link>
+      <Link to="/projects/beta">Beta</Link>
       <ProjectLeadButton projectId={projectId} />
       <LocationProbe />
     </TooltipProvider>
   );
 }
 
-let resolveAlpha: (result: {
+interface RefetchResult {
   isError: boolean;
   data: { data: (typeof mocks.leads)[keyof typeof mocks.leads][] };
-}) => void;
-let resolveBeta: typeof resolveAlpha;
+}
+
+let resolveAlpha: ((result: RefetchResult) => void)[];
 
 beforeEach(() => {
+  resolveAlpha = [];
   mocks.refetchAlpha.mockImplementation(
     () =>
       new Promise((resolve) => {
-        resolveAlpha = resolve;
-      }),
-  );
-  mocks.refetchBeta.mockImplementation(
-    () =>
-      new Promise((resolve) => {
-        resolveBeta = resolve;
+        resolveAlpha.push(resolve);
       }),
   );
 });
@@ -71,43 +71,32 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-it("opens a cached project's Lead without waiting for the previous project's refresh", async () => {
-  const view = render(
-    <MemoryRouter initialEntries={["/projects/Alpha"]}>
-      <Harness projectId="alpha" />
+it("abandons a pending Lead open after leaving and returning to its project", async () => {
+  render(
+    <MemoryRouter initialEntries={["/projects/alpha"]}>
+      <Routes>
+        <Route path="/projects/:projectId" element={<Harness />} />
+      </Routes>
     </MemoryRouter>,
   );
   fireEvent.click(screen.getByRole("button", { name: "Lead Alpha" }));
   expect(mocks.refetchAlpha).toHaveBeenCalledOnce();
 
-  view.rerender(
-    <MemoryRouter initialEntries={["/projects/Beta"]}>
-      <Harness projectId="beta" />
-    </MemoryRouter>,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Lead Beta" }));
-  expect(mocks.refetchBeta).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("link", { name: "Beta" }));
+  fireEvent.click(screen.getByRole("link", { name: "Alpha" }));
+  fireEvent.click(screen.getByRole("button", { name: "Lead Alpha" }));
+  expect(mocks.refetchAlpha).toHaveBeenCalledTimes(2);
 
-  view.rerender(
-    <MemoryRouter initialEntries={["/projects/Alpha"]}>
-      <Harness projectId="alpha" />
-    </MemoryRouter>,
-  );
   await act(async () => {
-    resolveAlpha({ isError: false, data: { data: [mocks.leads.alpha] } });
+    resolveAlpha[0]({ isError: false, data: { data: [mocks.leads.alpha] } });
   });
   expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
-  view.rerender(
-    <MemoryRouter initialEntries={["/projects/Beta"]}>
-      <Harness projectId="beta" />
-    </MemoryRouter>,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Lead Beta" }));
-  expect(mocks.refetchBeta).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Lead Alpha" }));
+  expect(mocks.refetchAlpha).toHaveBeenCalledTimes(2);
 
   await act(async () => {
-    resolveBeta({ isError: false, data: { data: [mocks.leads.beta] } });
+    resolveAlpha[1]({ isError: false, data: { data: [mocks.leads.alpha] } });
   });
-  expect(screen.getByTestId("location")).toHaveTextContent("?session=session-beta");
+  expect(screen.getByTestId("location")).toHaveTextContent("?session=session-alpha");
 });
