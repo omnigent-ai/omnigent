@@ -2487,7 +2487,7 @@ class SqlAlchemyProjectTicketStore:
         ids = list(dict.fromkeys(_require_id(value, "ticket") for value in ticket_ids))
         if len(ids) > TICKET_PAGE_MAX:
             raise ValueError("Too many ticket cards")
-        if skip < 0 or not 1 <= limit <= CARD_AGENTS_TOTAL_MAX:
+        if not 0 <= skip <= CARD_AGENTS_TOTAL_MAX or not 1 <= limit <= CARD_AGENTS_TOTAL_MAX:
             raise ValueError("Card link range out of bounds")
         if not ids:
             return {}

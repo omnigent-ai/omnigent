@@ -243,11 +243,12 @@ def _promote_working(
     more = factory.tickets.card_session_ids(
         caller.project.id, stalled, skip=CARD_SESSIONS_MAX, limit=CARD_LOOKAHEAD_MAX
     )
-    room = CARD_CANDIDATES_MAX - len(_candidates(links))
+    # Load only the sessions the first pass didn't, within the page's cap; a session another
+    # card already sent can be promoted without another read.
+    room = max(0, CARD_CANDIDATES_MAX - len(_candidates(links)))
     extra = [session_id for session_id in _candidates(more) if session_id not in named.sessions]
-    if room < 1 or not extra:
-        return links, named
-    named = named.merged(_named_sessions(factory, caller, access, extra[:room]))
+    if extra[:room]:
+        named = named.merged(_named_sessions(factory, caller, access, extra[:room]))
     promoted = dict(links)
     for ticket_id in stalled:
         active = [

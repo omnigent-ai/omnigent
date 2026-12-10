@@ -1257,7 +1257,10 @@ async def test_list_card_status_sends_a_working_session_past_the_newest_links(
                 )
 
     async def sent() -> list[tuple[str, str]]:
-        agents = (await board.request("GET"))["data"][0]["card_status"]["agents"]
+        cards = (await board.request("GET"))["data"]
+        agents = next(card for card in cards if card["id"] == ticket["id"])["card_status"][
+            "agents"
+        ]
         return [(agent["session_id"], agent["state"]) for agent in agents]
 
     quiet = CARD_STALL_S + 60
@@ -1286,6 +1289,11 @@ async def test_list_card_status_sends_a_working_session_past_the_newest_links(
         (linked[2], "waiting for approval"),
         (linked[1], "running"),
     ]
+    # Another card sending both older sessions loads them first; the working one still moves.
+    other = await board.request("POST", title="Shares two agents")
+    for session_id in linked[:2]:
+        await board.request("PUT", f"/{other['id']}/sessions/{session_id}")
+    assert [session_id for session_id, _ in await sent()] == [linked[4], linked[2], linked[1]]
 
 
 @pytest.mark.parametrize(
