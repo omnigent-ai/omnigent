@@ -304,7 +304,7 @@ describe("QueuedMessagesStrip", () => {
             messages={[
               {
                 ...msg("q_1", "held"),
-                rateLimit: { retries: 1, since: 1_000_000, resendAt: 1_002_500 },
+                rateLimit: { retries: 1, since: 1_000_000, resendAt: 1_002_500, order: 1 },
               },
               msg("q_2", "after"),
             ]}
@@ -358,7 +358,7 @@ describe("QueuedMessagesStrip", () => {
             {
               ...msg("q_limited", "Keep this message"),
               requiresRetry: true,
-              rateLimit: { retries: 4, since: 1, resendAt: null },
+              rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
             },
           ]}
           onDelete={vi.fn()}

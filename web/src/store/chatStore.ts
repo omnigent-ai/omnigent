@@ -319,7 +319,7 @@ export interface SendOptions {
    * A queued message's resends after 429s. With `onError` set, a 429 still holds
    * the send for an automatic resend only when this is given.
    */
-  rateLimitRetries?: RateLimitedRetries;
+  rateLimitRetries?: RateLimitedRetries & { order?: number };
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
   /**
@@ -801,8 +801,9 @@ export interface QueuedMessage {
   /**
    * The server rate limited this message's send (429). Held until `resendAt`
    * (epoch ms; `null` once released), then sent again like any queued message.
+   * `order` is when it was first refused, which keeps refused messages in order.
    */
-  rateLimit?: RateLimitedRetries & { resendAt: number | null };
+  rateLimit?: RateLimitedRetries & { resendAt: number | null; order: number };
   /**
    * Queued beside the session on screen (a side chat), whose composer takes no
    * text back after a reload.
@@ -1706,6 +1707,8 @@ export function releaseConversation(id: string): void {
 const racedNativeModelOptions = new Map<string, NativeModelOption[]>();
 let pendingSeq = 0;
 let queueSeq = 0;
+// Orders the messages a rate limit refused, by first refusal.
+let rateLimitOrderSeq = 0;
 // When a send last latched local `status` to "streaming". Stamped on the way in
 // and never cleared on the way out: after a normal turn `status` settles to
 // "idle" on its own, so a leftover value is inert — only a `status` still
@@ -4881,24 +4884,27 @@ function holdSendForHost(
 function requeueRateLimited(
   message: QueuedMessage,
   err: ApiError,
-  prior: RateLimitedRetries | undefined,
+  prior: (RateLimitedRetries & { order?: number }) | undefined,
 ): void {
   const next = rateLimitedRetryAt(err, prior);
+  const order = prior?.order ?? (rateLimitOrderSeq += 1);
   const requeued: QueuedMessage =
     next === null
       ? {
           ...message,
           requiresRetry: true,
-          rateLimit: { retries: prior?.retries ?? 0, since: prior?.since, resendAt: null },
+          rateLimit: { retries: prior?.retries ?? 0, since: prior?.since, resendAt: null, order },
         }
       : {
           ...message,
           requiresRetry: undefined,
-          rateLimit: { retries: next.retries, since: next.since, resendAt: next.at },
+          rateLimit: { retries: next.retries, since: next.since, resendAt: next.at, order },
         };
   setActive((s) => {
     const at = s.queuedMessages.findIndex(
-      (m) => m.conversationId === message.conversationId && m.rateLimit === undefined,
+      (m) =>
+        m.conversationId === message.conversationId &&
+        (m.rateLimit === undefined || m.rateLimit.order > order),
     );
     const index = at === -1 ? s.queuedMessages.length : at;
     return {
@@ -4942,9 +4948,9 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
-    // A manual Retry, after the budget ran out, starts a fresh one.
+    // A manual Retry, after the budget ran out, starts a fresh one in the same place.
     rateLimitRetries: message.requiresRetry
-      ? { retries: 0 }
+      ? { retries: 0, order: message.rateLimit?.order }
       : (message.rateLimit ?? { retries: 0 }),
     onError: (error) => {
       setActive((s) => {
@@ -4960,7 +4966,8 @@ function queuedSendOptions(
         return {
           queuedMessages: [
             ...s.queuedMessages.slice(0, at),
-            { ...message, stableId, requiresRetry: true },
+            // Failed for another reason than a rate limit, so it no longer reads as one.
+            { ...message, stableId, requiresRetry: true, rateLimit: undefined },
             ...s.queuedMessages.slice(at),
           ],
         };

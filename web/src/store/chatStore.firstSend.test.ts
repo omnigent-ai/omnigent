@@ -1378,6 +1378,46 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(state.status).toBe("idle");
     });
 
+    const released = (queueId: string, text: string, order: number): QueuedMessage => ({
+      queueId,
+      text,
+      conversationId: "conv_existing",
+      agentId: "agent_xyz",
+      stableId: queueId.padEnd(32, "0"),
+      rateLimit: { retries: 1, since: Date.now(), resendAt: null, order },
+    });
+
+    it("keeps refused messages in order when the first is refused again", async () => {
+      idleSession([released("q_a", "first", 1), released("q_b", "second", 2)]);
+      answerPosts([rateLimited]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
+          "first",
+          "second",
+        ]),
+      );
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+        retries: 2,
+        resendAt: expect.any(Number),
+      });
+    });
+
+    it("reads as an ordinary failure when a resend fails for another reason", async () => {
+      idleSession([released("q_a", "hi", 1)]);
+      answerPosts([() => mockResponse({}, { ok: false, status: 503 })]);
+
+      useChatStore.getState().maybeFlushQueuedHead();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+      expect(useChatStore.getState().queuedMessages[0]).toMatchObject({ text: "hi" });
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toBeUndefined();
+    });
+
     it("keeps a queued message for the user's Retry once its retries run out", async () => {
       const stableId = "a".repeat(32);
       idleSession([
@@ -1387,7 +1427,12 @@ describe("chatStore — send (first-send ordering)", () => {
           conversationId: "conv_existing",
           agentId: "agent_xyz",
           stableId,
-          rateLimit: { retries: RATE_LIMITED_RETRIES_MAX, since: Date.now(), resendAt: null },
+          rateLimit: {
+            retries: RATE_LIMITED_RETRIES_MAX,
+            since: Date.now(),
+            resendAt: null,
+            order: 1,
+          },
         },
       ]);
       const posts = answerPosts([rateLimited, rateLimited]);

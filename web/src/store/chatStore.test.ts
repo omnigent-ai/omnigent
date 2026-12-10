@@ -15045,7 +15045,12 @@ describe("chatStore — background cross-session flush", () => {
     useChatStore.setState((s) => ({
       queuedMessages: s.queuedMessages.map((m) => ({
         ...m,
-        rateLimit: { retries: RATE_LIMITED_RETRIES_MAX, since: Date.now(), resendAt: null },
+        rateLimit: {
+          retries: RATE_LIMITED_RETRIES_MAX,
+          since: Date.now(),
+          resendAt: null,
+          order: 1,
+        },
       })),
     }));
     useChatStore.getState().flushBackgroundQueues();
