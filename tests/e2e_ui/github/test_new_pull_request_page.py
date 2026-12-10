@@ -811,6 +811,33 @@ def test_a_label_added_once_shows_first_while_the_label_list_loads(
         page.screenshot(path=str(tmp_path / f"recent-labels-{color_scheme}.png"))
 
 
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_comment_completes_an_emoji_name_and_reopens_on_control_space(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """Typing ``:`` and an emoji's name lists GitHub's emoji; Control+Space lists them again."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        overview.get_by_role("button", name="Add a comment…").click()
+        box = overview.get_by_role("textbox", name="New PR comment")
+        expect(box).to_be_focused(timeout=60_000)
+        page.keyboard.type("Looks a bit odd here :thinkin")
+        emoji = page.get_by_role("listbox", name="Emoji")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.screenshot(path=str(tmp_path / f"emoji-completion-{color_scheme}.png"))
+        # Escape closes it; Control+Space at the same place lists it again.
+        page.keyboard.press("Escape")
+        expect(emoji).to_have_count(0)
+        page.keyboard.press("Control+Space")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("Looks a bit odd here :thinking: ")
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:
