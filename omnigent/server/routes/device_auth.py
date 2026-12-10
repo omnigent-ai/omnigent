@@ -416,9 +416,6 @@ def create_oauth_token_router(
     # in worker threads, so the check-and-set is locked.
     _last_purge = {"at": 0.0}
     _purge_lock = threading.Lock()
-    # The client-credentials handler keeps per-IP throttle state that isn't
-    # thread-safe, so its exchanges run one at a time, as they did on the loop.
-    _client_credentials_lock = asyncio.Lock()
 
     def _maybe_purge() -> None:
         """Purge expired/aged grants at most once per interval.
@@ -471,9 +468,10 @@ def create_oauth_token_router(
         ``slow_down``, ``expired_token``, ``access_denied``,
         ``invalid_grant``, ``invalid_client``, ``unsupported_grant_type``.
 
-        Each grant's store reads and writes run in a worker thread, so a slow
-        database doesn't stall the server. A cancelled request still waits for
-        them, so a rotation or redemption is never left half done.
+        The device-code and refresh grants run their store reads and writes in
+        a worker thread, so a slow database doesn't stall the server. A
+        cancelled request still waits for them, so a rotation or redemption is
+        never left half done.
         """
         form = await request.form()
         grant_type = str(form.get("grant_type") or "")
@@ -507,8 +505,7 @@ def create_oauth_token_router(
             # client-secret gate. Its handler carries the throttle.
             if handle_client_credentials is None:
                 return _oauth_error("unsupported_grant_type")
-            async with _client_credentials_lock:
-                return await to_thread_joined(handle_client_credentials, request, form)
+            return handle_client_credentials(request, form)
         return _oauth_error("unsupported_grant_type")
 
     def _handle_refresh_grant(refresh_token: str) -> Response:
