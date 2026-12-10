@@ -137,7 +137,7 @@ def _harnesses_installed(monkeypatch, tmp_path):
         "omnigent.onboarding.harness_install.harness_cli_logged_in",
         lambda family: True,
     )
-    # Genie leads the overview, so a misnumbered pick opens it. Never reach a real
+    # Genie is in the overview, so a misnumbered pick can open it. Never reach a real
     # genie binary or Genie home from here; the Genie tests stub what they need.
     real_binary = harness_install.harness_cli_binary
     monkeypatch.setattr(
@@ -274,7 +274,7 @@ def test_configure_models_add_key_provider_writes_entry_and_secret(isolated_conf
     # L1: 2=Claude → L2 (no credentials): 1=+Add → scoped anthropic add menu
     # 1="Anthropic — API key" → paste key → default model blank (= catalog
     # default) → L2: q=back → L1: q=exit.
-    stdin = "\n".join(["2", "1", "1", "sk-ant-test-key", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "1", "sk-ant-test-key", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -313,10 +313,10 @@ def test_configure_models_add_key_persists_catalog_default_when_declined(
     """
     from omnigent.onboarding.providers import default_chat_model
 
-    # L1 2=Claude → L2 1=+Add → anthropic menu 1=Anthropic key → key →
+    # L1 1=Claude → L2 1=+Add → anthropic menu 1=Anthropic key → key →
     # default model blank (declined) → L2 q=back → L1 q=exit. Blank model
     # must still persist the catalog default rather than no pin.
-    stdin = "\n".join(["2", "1", "1", "sk-ant-test-key", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "1", "sk-ant-test-key", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -358,9 +358,9 @@ def test_configure_models_readd_key_does_not_drop_default(isolated_config) -> No
             f,
         )
 
-    # L1 2=Claude → L2 (1=anthropic 2=+Add): re-add via 2=+Add → anthropic
+    # L1 1=Claude → L2 (1=anthropic 2=+Add): re-add via 2=+Add → anthropic
     # menu 1=Anthropic key → key → blank model → L2 q=back → L1 q=exit.
-    stdin = "\n".join(["2", "2", "1", "sk-ant-new-key", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "2", "1", "sk-ant-new-key", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -381,14 +381,14 @@ def test_configure_models_add_gateway_openrouter_chat_wire(isolated_config) -> N
     OpenRouter actually work (the default Responses API 404s on it). Here the
     user serves only the Codex surface.
     """
-    # L1 3=Codex → L2 1=+Add → scoped openai menu 3="Gateway — custom base
+    # L1 2=Codex → L2 1=+Add → scoped openai menu 3="Gateway — custom base
     # URL + key" (order: OpenAI key, ChatGPT sub, Gateway, OpenRouter,
     # Databricks, Other) → name; base_url; key; surfaces select 2="Codex /
     # OpenAI only"; wire 2=Chat; default model "qwen/q" → L2 q=back → L1 q=exit.
     stdin = (
         "\n".join(
             [
-                "3",
+                "2",
                 "1",
                 "3",
                 "openrouter",
@@ -459,9 +459,9 @@ def test_configure_models_set_default_preserves_other_family(isolated_config) ->
             f,
         )
 
-    # L1 3=Codex → L2 (1=openai 2=+Add): select openai (1) → L3 1=Make default
+    # L1 2=Codex → L2 (1=openai 2=+Add): select openai (1) → L3 1=Make default
     # → back to L2 q=back → L1 q=exit.
-    stdin = "\n".join(["3", "1", "1", "q", "q"]) + "\n"
+    stdin = "\n".join(["2", "1", "1", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -506,10 +506,10 @@ def test_configure_models_set_default_replaces_same_family_default(isolated_conf
             f,
         )
 
-    # Both serve openai. L1 3=Codex → L2 (1=openai 2=openrouter 3=+Add):
+    # Both serve openai. L1 2=Codex → L2 (1=openai 2=openrouter 3=+Add):
     # select openrouter (2) → L3 1=Make default → it replaces openai as the
     # Codex default → back to L2 q=back → L1 q=exit.
-    stdin = "\n".join(["3", "2", "1", "q", "q"]) + "\n"
+    stdin = "\n".join(["2", "2", "1", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -548,9 +548,9 @@ def test_configure_models_remove_drops_entry(isolated_config) -> None:
             f,
         )
 
-    # L1 2=Claude → L2 (1=anthropic 2=+Add): select anthropic (1) → L3
+    # L1 1=Claude → L2 (1=anthropic 2=+Add): select anthropic (1) → L3
     # (1=Make default 2=Remove): 2=Remove → back to L2 q=back → L1 q=exit.
-    stdin = "\n".join(["2", "1", "2", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -724,7 +724,7 @@ def test_configure_models_add_databricks_aborts_without_extra(
     # L2: q=back → L1: q=exit. If the gate were broken, the next stdin line
     # ("q") would be consumed as the workspace URL and the login stub would
     # raise, failing the invoke with a non-zero exit code.
-    stdin = "\n".join(["2", "1", "4", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "4", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -822,10 +822,10 @@ def test_configure_models_add_subscription_via_flat_menu(isolated_config) -> Non
     one intuitive choice. A failure means the subscription option didn't
     preset the CLI or wrote the wrong entry.
     """
-    # L1 2=Claude → L2 1=+Add → scoped anthropic menu 2="Claude —
+    # L1 1=Claude → L2 1=+Add → scoped anthropic menu 2="Claude —
     # subscription (Pro/Max)" → harness login (stubbed True by the autouse
     # fixture) → name derived "<cli>-subscription", auto-default → L2 q → L1 q.
-    stdin = "\n".join(["2", "1", "2", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -854,7 +854,7 @@ def test_add_subscription_invokes_harness_login(isolated_config, monkeypatch) ->
     (isolated_config / "config.yaml").write_text(
         yaml.safe_dump({"dismissed_detections": ["claude", "ollama"]})
     )
-    stdin = "\n".join(["2", "1", "2", "q", "q"]) + "\n"  # Claude → +Add → subscription
+    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"  # Claude → +Add → subscription
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     # Logged into Claude (anthropic) exactly once, before recording the entry.
@@ -873,7 +873,7 @@ def test_add_subscription_aborts_when_login_fails(isolated_config, monkeypatch) 
     the user at the harness's own login screen, exactly what we're fixing.
     """
     monkeypatch.setattr("omnigent.onboarding.harness_install.harness_login", lambda family: False)
-    stdin = "\n".join(["2", "1", "2", "q", "q"]) + "\n"  # Claude → +Add → subscription
+    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"  # Claude → +Add → subscription
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     cfg = _config_yaml(isolated_config)
@@ -898,9 +898,9 @@ def test_remove_subscription_signs_out_and_removes(isolated_config, monkeypatch)
         "omnigent.onboarding.harness_install.harness_logout",
         lambda family: calls.append(family) or True,
     )
-    # L1 2=Claude → L2 1=select the subscription → L3 2=Remove → confirm 1=Yes
+    # L1 1=Claude → L2 1=select the subscription → L3 2=Remove → confirm 1=Yes
     # (sign out + remove) → L2 q → L1 q.
-    stdin = "\n".join(["2", "1", "2", "1", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "2", "1", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     # Signed out of Claude (anthropic) …
@@ -926,8 +926,8 @@ def test_remove_subscription_declined_keeps_it_and_login(isolated_config, monkey
         raise AssertionError("harness_logout called despite the user declining removal")
 
     monkeypatch.setattr("omnigent.onboarding.harness_install.harness_logout", _no_logout)
-    # L1 2=Claude → L2 1=select → L3 2=Remove → confirm 2=No → L2 q → L1 q.
-    stdin = "\n".join(["2", "1", "2", "2", "q", "q"]) + "\n"
+    # L1 1=Claude → L2 1=select → L3 2=Remove → confirm 2=No → L2 q → L1 q.
+    stdin = "\n".join(["1", "1", "2", "2", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     cfg = _config_yaml(isolated_config)
@@ -977,9 +977,9 @@ def test_remove_databricks_cleans_ucode_wiring_without_asking(isolated_config) -
     (codex_dir / "ucode.config.toml").write_text(
         'model_provider = "ucode-databricks"\n', encoding="utf-8"
     )
-    # L1 2=Claude → L2 1=select databricks → L3 2=Remove (acts immediately)
+    # L1 1=Claude → L2 1=select databricks → L3 2=Remove (acts immediately)
     # → L2 q → L1 q.
-    stdin = "\n".join(["2", "1", "2", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     cfg = _config_yaml(isolated_config)
@@ -1029,8 +1029,8 @@ def test_remove_databricks_without_ucode_wiring_still_removes(isolated_config) -
     entry removal.
     """
     _write_databricks_provider(isolated_config)
-    # L1 2=Claude → L2 1=select databricks → L3 2=Remove → L2 q → L1 q.
-    stdin = "\n".join(["2", "1", "2", "q", "q"]) + "\n"
+    # L1 1=Claude → L2 1=select databricks → L3 2=Remove → L2 q → L1 q.
+    stdin = "\n".join(["1", "1", "2", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     cfg = _config_yaml(isolated_config)
@@ -1147,9 +1147,9 @@ def test_add_subscription_replaces_existing_for_same_cli(isolated_config) -> Non
         isolated_config,
         {"claude": {"kind": "subscription", "default": True, "cli": "claude"}},
     )
-    # L1 2=Claude → L2 2=+Add → anthropic menu 2=Claude subscription → replace
+    # L1 1=Claude → L2 2=+Add → anthropic menu 2=Claude subscription → replace
     # prompt 1=Replace it → L2 q=back → L1 q=exit.
-    stdin = "\n".join(["2", "2", "2", "1", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "2", "2", "1", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1173,9 +1173,9 @@ def test_add_subscription_keep_current_aborts(isolated_config) -> None:
         isolated_config,
         {"claude": {"kind": "subscription", "default": True, "cli": "claude"}},
     )
-    # L1 2=Claude → L2 2=+Add → anthropic menu 2=Claude subscription → replace
+    # L1 1=Claude → L2 2=+Add → anthropic menu 2=Claude subscription → replace
     # prompt 2=Keep the current one (abort) → L2 q=back → L1 q=exit.
-    stdin = "\n".join(["2", "2", "2", "2", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "2", "2", "2", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1209,9 +1209,9 @@ def test_add_second_key_different_source_keeps_both(isolated_config) -> None:
         },
     )
     # ANTHROPIC_API_KEY is cleared by isolated_config, so detection offers no
-    # env reuse — the add takes the paste path. L1 2=Claude → L2 2=+Add →
+    # env reuse — the add takes the paste path. L1 1=Claude → L2 2=+Add →
     # anthropic menu 1=Anthropic key → paste key → blank model → q, q.
-    stdin = "\n".join(["2", "2", "1", "sk-ant-second", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "2", "1", "sk-ant-second", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1247,9 +1247,9 @@ def test_readd_same_source_key_updates_in_place(isolated_config, monkeypatch) ->
         },
     )
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env")  # so detection offers reuse
-    # L1 2=Claude → L2 2=+Add → anthropic menu 1=Anthropic key → "y" reuse the
+    # L1 1=Claude → L2 2=+Add → anthropic menu 1=Anthropic key → "y" reuse the
     # detected env var → blank model → q, q.
-    stdin = "\n".join(["2", "2", "1", "y", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "2", "1", "y", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1288,8 +1288,8 @@ def test_multiple_keys_show_source_bracket(isolated_config) -> None:
             },
         },
     )
-    # L1 2=Claude renders the level-2 credential rows; q=back, q=exit.
-    stdin = "\n".join(["2", "q", "q"]) + "\n"
+    # L1 1=Claude renders the level-2 credential rows; q=back, q=exit.
+    stdin = "\n".join(["1", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1314,12 +1314,12 @@ def test_configure_models_add_other_provider_prompts_for_name(
     # The first "other" provider is xai (an openai-family vendor); clear its
     # env var so detection doesn't add a "use the detected key?" prompt.
     monkeypatch.delenv("XAI_API_KEY", raising=False)
-    # "Other" is openai-family, so it lives in the Codex add menu. L1 3=Codex
+    # "Other" is openai-family, so it lives in the Codex add menu. L1 2=Codex
     # → L2 1=+Add → openai menu 6="Other provider — API key" (order: OpenAI
     # key, ChatGPT sub, Gateway, OpenRouter, Databricks, Other) → which
     # provider → xAI(1) → NAME "my-xai" → key → default model blank → L2
     # q=back → L1 q=exit.
-    stdin = "\n".join(["3", "1", "6", "1", "my-xai", "sk-xai-test", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["2", "1", "6", "1", "my-xai", "sk-xai-test", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1344,9 +1344,9 @@ def test_configure_models_add_key_free_form_model(isolated_config) -> None:
     not know must be written verbatim as `models.default`.
     """
     novel = "claude-sonnet-9-9-21001231"  # deliberately not in the catalog
-    # L1 2=Claude → L2 1=+Add → anthropic menu 1=Anthropic key → key →
+    # L1 1=Claude → L2 1=+Add → anthropic menu 1=Anthropic key → key →
     # default model = <novel> (typed, not from catalog) → L2 q=back → L1 q=exit.
-    stdin = "\n".join(["2", "1", "1", "sk-ant-test-key", novel, "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "1", "sk-ant-test-key", novel, "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1362,14 +1362,14 @@ def test_configure_models_add_gateway_serves_both_harnesses(isolated_config) -> 
     add flow asks for each surface (defaulting to both). Accepting both writes
     an `openai` AND an `anthropic` family block pointing at the same base_url.
     """
-    # Enter via Claude. L1 2=Claude → L2 1=+Add → anthropic menu 3=Gateway →
+    # Enter via Claude. L1 1=Claude → L2 1=+Add → anthropic menu 3=Gateway →
     # name; base_url; key; surfaces 1="Both Claude and Codex"; wire
     # 1=Responses; default model for the OpenAI surface ("gpt-ll") then the
     # Claude surface ("claude-ll") → L2 q=back → L1 q=exit.
     stdin = (
         "\n".join(
             [
-                "2",
+                "1",
                 "1",
                 "3",
                 "litellm",
@@ -1412,11 +1412,11 @@ def test_configure_models_add_openrouter_key_uses_vendor_endpoint_and_chat_wire(
     endpoint (openrouter.ai) and `wire_api: chat`.
     """
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    # OpenRouter key is openai-family → Codex add menu. L1 3=Codex → L2
+    # OpenRouter key is openai-family → Codex add menu. L1 2=Codex → L2
     # 1=+Add → openai menu 4="OpenRouter — API key" (order: OpenAI key,
     # ChatGPT sub, Gateway, OpenRouter, Databricks, Other) → key → default
     # model blank → L2 q=back → L1 q=exit.
-    stdin = "\n".join(["3", "1", "4", "sk-or-test", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["2", "1", "4", "sk-or-test", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1562,9 +1562,9 @@ def test_configure_harnesses_add_databricks_normalizes_url_and_persists(
     monkeypatch.setattr("omnigent.onboarding.ucode_setup.ucode_workspace_exists", _fake_exists)
 
     db = _databricks_add_menu_index()
-    # L1 2=Claude → L2 1=+Add → add menu <db>=Databricks → workspace URL (no
+    # L1 1=Claude → L2 1=+Add → add menu <db>=Databricks → workspace URL (no
     # scheme + trailing slash, to exercise normalization) → L2 q=back → L1 q=exit.
-    stdin = "\n".join(["2", "1", str(db), "workspace.example.com/", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", str(db), "workspace.example.com/", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1619,7 +1619,7 @@ def test_configure_harnesses_add_databricks_fails_loud_when_ucode_records_no_sta
     )
 
     db = _databricks_add_menu_index()
-    stdin = "\n".join(["2", "1", str(db), "https://workspace.example.com", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", str(db), "https://workspace.example.com", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     # The branch raised ClickException → non-zero exit with an explanatory message.
@@ -1657,8 +1657,8 @@ def test_configure_harnesses_add_databricks_under_codex_scopes_to_codex(
     # Databricks position within the Codex (openai) add menu, computed live.
     codex_opts = add_menu_options_for_family(OPENAI_FAMILY)
     db = next(i for i, o in enumerate(codex_opts) if o.kind == DATABRICKS_KIND) + 1
-    # L1 3=Codex → L2 1=+Add → add menu <db>=Databricks → URL → q → q.
-    stdin = "\n".join(["3", "1", str(db), "https://workspace.example.com", "q", "q"]) + "\n"
+    # L1 2=Codex → L2 1=+Add → add menu <db>=Databricks → URL → q → q.
+    stdin = "\n".join(["2", "1", str(db), "https://workspace.example.com", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -1811,9 +1811,9 @@ def test_overview_lists_all_harnesses_in_priority_order(isolated_config, monkeyp
 
     options, selectable, descriptions, compact, max_visible = _capture_setup_overview(monkeypatch)
     expected = [
-        "Genie",
         "Claude",
         "Codex",
+        "Genie",
         "Cursor",
         "OpenCode",
         "Hermes",
@@ -2226,8 +2226,8 @@ def test_overview_truncates_long_status_for_narrow_terminal(isolated_config, mon
 @pytest.mark.parametrize(
     "choice,manager_attr",
     [
-        # 1 is Genie, which leads the list.
-        ("1", "_manage_genie_harness"),
+        # 3 is Genie, after Claude and Codex.
+        ("3", "_manage_genie_harness"),
         ("5", "_manage_opencode_harness"),
         ("6", "_manage_hermes_harness"),
         ("9", "_manage_qwen_harness"),
@@ -2593,9 +2593,9 @@ def test_drill_into_uninstalled_installs_then_proceeds(isolated_config, monkeypa
         "omnigent.onboarding.harness_install.install_harness_cli",
         lambda family: installed.append(family) or True,
     )
-    # L1 2=Claude → install prompt 1=Yes (install) → L2 credential menu q=back
+    # L1 1=Claude → install prompt 1=Yes (install) → L2 credential menu q=back
     # → L1 q=exit.
-    stdin = "\n".join(["2", "1", "q", "q"]) + "\n"
+    stdin = "\n".join(["1", "1", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     assert installed == ["anthropic"]  # installed exactly the drilled-in harness
@@ -2613,8 +2613,8 @@ def test_decline_install_returns_without_installing(isolated_config, monkeypatch
     monkeypatch.setattr(
         "omnigent.onboarding.harness_install.install_harness_cli", _must_not_install
     )
-    # L1 2=Claude → install prompt 2=No → L1 q=exit.
-    stdin = "\n".join(["2", "2", "q"]) + "\n"
+    # L1 1=Claude → install prompt 2=No → L1 q=exit.
+    stdin = "\n".join(["1", "2", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -2836,9 +2836,9 @@ def test_add_key_does_not_steal_pi_from_fallback_default(isolated_config) -> Non
             f,
         )
 
-    # L1 3=Codex → L2 1=+Add → 1=OpenAI key → decline detected env (none set)
+    # L1 2=Codex → L2 1=+Add → 1=OpenAI key → decline detected env (none set)
     # → paste key → accept catalog default model (blank) → L2 q → L1 q.
-    stdin = "\n".join(["3", "1", "1", "sk-test-openai", "", "q", "q"]) + "\n"
+    stdin = "\n".join(["2", "1", "1", "sk-test-openai", "", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -2947,9 +2947,9 @@ def test_remove_cli_config_credential_dismisses_detection(isolated_config) -> No
     # detection itself broke, not the removal under test.
     assert "codex-databricks" in cfg["providers"]
 
-    # Open 2: L1 3=Codex → L2 1=the credential → L3 1=Remove (it is the
+    # Open 2: L1 2=Codex → L2 1=the credential → L3 1=Remove (it is the
     # codex default, so no "Make default" row precedes Remove) → q → q.
-    stdin = "\n".join(["3", "1", "1", "q", "q"]) + "\n"
+    stdin = "\n".join(["2", "1", "1", "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
     cfg = _config_yaml(isolated_config)
@@ -2982,9 +2982,9 @@ def test_add_menu_readds_dismissed_cli_config_credential(isolated_config) -> Non
     # The detected-config row is appended after the base codex-scoped
     # options; select() input is its 1-based index.
     detected_row = str(len(add_menu_options_for_family(OPENAI_FAMILY)) + 1)
-    # L1 3=Codex → L2 1=+Add (no credentials yet) → add menu: the appended
+    # L1 2=Codex → L2 1=+Add (no credentials yet) → add menu: the appended
     # detected-config row → back to L2 q → L1 q.
-    stdin = "\n".join(["3", "1", detected_row, "q", "q"]) + "\n"
+    stdin = "\n".join(["2", "1", detected_row, "q", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
     assert result.exit_code == 0, result.output
 
@@ -3660,13 +3660,13 @@ def test_configure_models_add_bedrock_writes_entry_and_secret(
     """
     # No exported token → the paste→keychain path (deterministic prompts).
     monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
-    # L1 2=Claude → L2 1=+Add → Claude menu 5='AWS Bedrock — API key'
+    # L1 1=Claude → L2 1=+Add → Claude menu 5='AWS Bedrock — API key'
     # (1=Anthropic key, 2=Claude sub, 3=Gateway, 4=Databricks, 5=Bedrock) →
     # name; base_url; pasted key; default model → L2 q=back → L1 q=exit.
     stdin = (
         "\n".join(
             [
-                "2",
+                "1",
                 "1",
                 "5",
                 "mybr",
