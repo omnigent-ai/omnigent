@@ -106,6 +106,7 @@ from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEY,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
@@ -114,12 +115,22 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
+    _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
+    _LAST_TASK_ERROR_TITLE_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
@@ -869,11 +880,6 @@ def build_trigger_check(
 
 
 # The conversation labels a check reads, in one projected read with the routing keys.
-_TRIGGER_CHECK_LABEL_KEYS = (
-    *ROUTING_LABEL_KEYS,
-    TRIGGER_CHECK_SINCE_LABEL,
-    TRIGGER_CHECK_SEEN_LABEL,
-)
 
 
 def _inconclusive(task: ScheduledTask, reason: str) -> bool:
@@ -977,6 +983,9 @@ async def _run_trigger_check(
     )
     if conversation is None:
         return _inconclusive(task, "no_runner")
+    # The projection lists a bounded number of repositories; more than that is not admitted.
+    if f"{MANAGED_REPO_LABEL_KEY}.{CONTINUED_SESSION_MAX_REPOSITORIES - 1}" in conversation.labels:
+        return _inconclusive(task, "not_authorized")
     # The same ownership and session rules a continued fire applies to the session.
     refusal = await continued_session_problem(
         task,
@@ -1030,6 +1039,9 @@ async def _run_trigger_check(
             {TRIGGER_CHECK_SINCE_LABEL: format_since(now, fingerprint)},
         )
         return True
+    if not result.complete:
+        # A partial result may hide older, unreturned items, so it must not move the window.
+        return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
     if len(unseen) > TRIGGER_CHECK_MAX_HANDLED_PER_POLL:
         # The manager handles a bounded number per run, so this poll would leave some unhandled.
@@ -1964,6 +1976,38 @@ async def continued_session_problem(
         host_store=host_store,
         permission_store=permission_store,
     )
+
+
+# The labels continued-session admission reads: ``check_continued_session`` and the placement
+# and error helpers it calls. A conversation loaded with these keys is admitted exactly as one
+# loaded in full. Repository labels are indexed, so the first
+# CONTINUED_SESSION_MAX_REPOSITORIES are listed; a session with more repositories than that is
+# refused rather than admitted on a partial list.
+CONTINUED_SESSION_MAX_REPOSITORIES = 64
+CONTINUED_SESSION_LABEL_KEYS: tuple[str, ...] = (
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    WORKTREE_ROOT_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    MANAGED_REPO_LABEL_KEY,
+    *(f"{MANAGED_REPO_LABEL_KEY}.{index}" for index in range(CONTINUED_SESSION_MAX_REPOSITORIES)),
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
+    _LAST_TASK_ERROR_TITLE_LABEL_KEY,
+    _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
+    _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
+    _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY,
+)
+
+
+_TRIGGER_CHECK_LABEL_KEYS = (
+    *ROUTING_LABEL_KEYS,
+    TRIGGER_CHECK_SINCE_LABEL,
+    TRIGGER_CHECK_SEEN_LABEL,
+    *CONTINUED_SESSION_LABEL_KEYS,
+)
 
 
 def check_continued_session(

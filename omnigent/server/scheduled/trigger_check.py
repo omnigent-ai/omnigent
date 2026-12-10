@@ -363,7 +363,10 @@ class TriggerPollSettings:
     """Polling overrides for one trigger. ``None`` leaves a field to the next source.
 
     The sources, in order, are the deployment's hook, the server configuration, and then the
-    built-in defaults. ``check_enabled`` falls back to the server feature flag.
+    built-in defaults. ``check_enabled`` only restricts: the ``trigger_mcp_check`` feature flag
+    must be on, and then ``False`` opts a trigger out. ``True`` or ``None`` never enables a check
+    while the feature is off. A deployment rolls out per trigger by turning the feature on and
+    answering ``False`` for triggers not yet included.
     """
 
     poll_seconds: int | None = None
@@ -434,10 +437,11 @@ class TriggerPollResolver:
         poll_seconds = clamp_poll_seconds(
             poll if poll is not None else TRIGGER_POLL_DEFAULT_SECONDS
         )
-        enabled = _as_bool(supplied.check_enabled)
-        if enabled is None:
-            enabled = _as_bool(self._defaults.check_enabled)
-        check_enabled = enabled if enabled is not None else self._feature_enabled()
+        # The feature flag is a prerequisite: a setting can opt a trigger out, never in.
+        restriction = _as_bool(supplied.check_enabled)
+        if restriction is None:
+            restriction = _as_bool(self._defaults.check_enabled)
+        check_enabled = self._feature_enabled() and restriction is not False
         max_skip = _as_int(supplied.check_max_skip_seconds)
         if max_skip is None:
             max_skip = _as_int(self._defaults.check_max_skip_seconds)

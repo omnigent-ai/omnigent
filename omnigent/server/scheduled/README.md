@@ -450,12 +450,16 @@ poll never hides an item. `last_run_at` is not a window anchor, since a run stam
 Without a valid time the window starts an hour back. A poll is sent once the safety-net window
 (one hour by default) has passed since `last_run_at`, whatever the check says. A failed send still stamps `last_run_at`, so the items it
 reported count as handled until that hourly safety net sends a poll. This gap is accepted.
-The manager handles at most 10 sessions per run, so a check with more than 10 unseen items sends
-its poll and records nothing; the next check still answers "new", and the manager's own cursor
+An incomplete result writes neither label: the poll is sent and the window does not move, so older
+items the search did not return stay inside the next window. The manager handles at most 10
+sessions per run, so a complete check with more than 10 unseen items sends its poll and records
+nothing; the next check still answers "new", and the manager's own cursor
 carries the rest. A poll that handles fewer items than it was sent (for example, after a refused
 call) is retried at the hourly safety net.
 
-The check acts with the owner's identity, under the same rules a continued fire applies. Before
+The check loads the manager with the labels the continued-session rules read (a fixed set, listed
+beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),
+so it refuses exactly what a fire would refuse. The check acts with the owner's identity, under the same rules a continued fire applies. Before
 any runner or source access, it refuses an owner whose registration is gone, a fire identity that
 has been revoked, a factory-managed trigger (whose gate prepares the manager and so only a fire
 runs), and a manager session the owner may no longer continue. A refusal is inconclusive with
@@ -805,8 +809,10 @@ same mode.
 
 A trigger's poll interval, its trigger check, and the check's safety-net window come from
 three sources, in order: the deployment's `trigger_poll_settings(task)` hook, the server
-configuration, and built-in defaults. The check's enablement falls back to the
-`trigger_mcp_check` feature flag. The server configuration keys are
+configuration, and built-in defaults. The `trigger_mcp_check` feature flag is a prerequisite:
+the check runs only while it is on, and `check_enabled` can only restrict it, so `False` opts a
+trigger out while `True` never enables a check the flag has turned off. A deployment rolls out per
+trigger by turning the feature on and answering `False` for the triggers not yet included. The server configuration keys are
 `automation_trigger_server_poll_seconds` (default 120, clamped to 30 through 3600) and
 `automation_trigger_check_max_skip_seconds` (default 3600, clamped to 300 through 86400, and
 never below the poll interval). Both must be integers; any other value fails at startup. The hook
@@ -816,7 +822,7 @@ source. Its values are clamped the same way.
 The hook runs on every due trigger poll and on each schedule computation, so it must be cheap:
 serve it from a cached snapshot. It must not raise. A raising hook, or one that returns anything
 other than `TriggerPollSettings`, is treated as unset for that call and logged once per poll
-pass. Turning a trigger's check off through the hook stops its pending check at the next poll,
+pass. Turning a trigger's check off through the hook, or turning the feature off, stops its pending check at the next poll,
 and before its next runner call or label write.
 
 A changed poll interval affects triggers whether or not their check is enabled. It does not change
