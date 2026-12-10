@@ -678,7 +678,11 @@ class ComparisonPatch {
   }
 }
 
-/** Recent comparisons' patches, newest last, by session, comparison and whitespace setting. */
+/**
+ * Recent comparisons' patches, newest last, by session, the listing's two commits, its
+ * folder and the whitespace setting. A comparison's id can outlive its head commit, as a
+ * clean working copy's does when HEAD moves, so the commits name the patch.
+ */
 const comparisonPatches = new Map<string, ComparisonPatch>();
 const COMPARISON_PATCH_LIMIT = 4;
 
@@ -700,10 +704,10 @@ export async function fetchComparisonFilePatch(
   const listed = listedComparisons.get(listingKey(sessionId, comparisonId));
   const source = workspaceSidebarSource();
   if (!listed?.patchable || !listed.files.has(path) || !source.readComparisonPatch) return null;
-  const key = JSON.stringify([sessionId, comparisonId, ignoreWhitespace]);
+  const { baseOid, headOid, repository } = listed;
+  const key = JSON.stringify([sessionId, baseOid, headOid, repository, ignoreWhitespace]);
   let patch = comparisonPatches.get(key);
   if (!patch) {
-    const { baseOid, headOid, repository } = listed;
     const read = source.readComparisonPatch;
     patch = new ComparisonPatch((startAfter, patchSignal) =>
       read(

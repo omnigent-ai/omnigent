@@ -8,6 +8,7 @@ import { DiffContentLoader } from "@/components/diff-review/diffContentLoader";
 import { createFileDiffComputer } from "@/components/diff-review/fileDiffComputation";
 import type * as FileDiffModule from "@/hooks/useFileDiff";
 import type * as WorkingCopyComparisonModule from "@/lib/workingCopyComparison";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 import type * as WorkingCopyBaseModule from "./workingCopyBase";
 import type { FileDiffResponse } from "@/hooks/useFileDiff";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
@@ -49,6 +50,12 @@ vi.mock("@/lib/workingCopyComparison", async (importOriginal) => ({
   fetchComparisonFileText,
   fetchComparisonFilePatch: async (...args: unknown[]) =>
     (await fetchComparisonFilePatch(...args)) ?? null,
+}));
+// The `comparison_patch_diffs` flag, read at each file load; on by default, as on the server.
+const patchDiffs = vi.hoisted(() => ({ on: true }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  comparisonPatchDiffsEnabled: () => patchDiffs.on,
 }));
 vi.mock("@/hooks/useFileDiff", async (importOriginal) => ({
   ...(await importOriginal<typeof FileDiffModule>()),
@@ -589,6 +596,35 @@ describe("the working-copy review under the branch point", () => {
     fetchComparisonFilePatch.mockReset();
   });
 
+  it("reads both texts without asking for the patch while comparison_patch_diffs is off", async () => {
+    const { base } = await established();
+    const queryClient = new QueryClient();
+    const signal = new AbortController().signal;
+    fetchComparisonFilePatch.mockResolvedValue(patchOf("src/committed.ts", "patched"));
+    comparisonText("whole\n");
+    patchDiffs.on = false;
+    try {
+      await expect(
+        fetchBranchPointText(queryClient, fake.owner, "conv", "src/committed.ts", base, signal),
+      ).resolves.toEqual({ before: "base\n", after: "whole\n" });
+      expect(fetchComparisonFilePatch).not.toHaveBeenCalled();
+    } finally {
+      patchDiffs.on = true;
+    }
+
+    // Read at the next load, not when the review mounted: turning it back on asks again.
+    const patched = await fetchBranchPointText(
+      new QueryClient(),
+      fake.owner,
+      "conv",
+      "src/committed.ts",
+      base,
+      signal,
+    );
+    expect("fileDiff" in patched && patched.fileDiff.additionLines).toEqual(["patched\n"]);
+    fetchComparisonFilePatch.mockReset();
+  });
+
   it("reads both texts for a patch that isn't exactly the file's, as a type change's", async () => {
     const { base } = await established();
     const queryClient = new QueryClient();
@@ -600,6 +636,25 @@ describe("the working-copy review under the branch point", () => {
     await expect(
       fetchBranchPointText(
         queryClient,
+        fake.owner,
+        "conv",
+        "src/committed.ts",
+        base,
+        new AbortController().signal,
+      ),
+    ).resolves.toEqual({ before: "base\n", after: "whole\n" });
+    fetchComparisonFilePatch.mockReset();
+  });
+
+  it("reads both texts for a patch whose one block names another file", async () => {
+    const { base } = await established();
+    // A host that labels another file's block as this one's.
+    fetchComparisonFilePatch.mockResolvedValue(patchOf("src/other.ts", "someone else's"));
+    comparisonText("whole\n");
+
+    await expect(
+      fetchBranchPointText(
+        new QueryClient(),
         fake.owner,
         "conv",
         "src/committed.ts",

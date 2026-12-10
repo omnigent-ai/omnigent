@@ -46,6 +46,7 @@ import {
 } from "@/lib/workingCopyComparison";
 import type { WorkingCopyComparisonOwner } from "@/lib/workingCopyComparisonOwner";
 import { useComparisonOwner } from "@/hooks/useComparisonOwner";
+import { comparisonPatchDiffsEnabled } from "@/lib/capabilities";
 import { filePatchDiff } from "@/lib/patchFileDiffs";
 import { hasNoTextDiff } from "./codeViewerHelpers";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
@@ -183,13 +184,15 @@ export async function fetchBranchPointText(
   const cached = queryClient.getQueryData<FileDiffResponse>(queryKey);
   if (cached) return { before: cached.before, after: cached.after };
   // The host's patch between the listing's two commits, when it serves one; else both texts.
-  const patch = await fetchComparisonFilePatch(
-    conversationId,
-    base.comparisonId,
-    path,
-    ignoreWhitespace,
-    signal,
-  );
+  const patch = comparisonPatchDiffsEnabled()
+    ? await fetchComparisonFilePatch(
+        conversationId,
+        base.comparisonId,
+        path,
+        ignoreWhitespace,
+        signal,
+      )
+    : null;
   const fileDiff =
     patch === null ? null : filePatchDiff(path, patch, `${base.comparisonId}:${path}`);
   if (patch !== null && fileDiff !== null) {

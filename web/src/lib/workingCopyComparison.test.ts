@@ -1144,6 +1144,31 @@ describe("fetchComparisonFilePatch", () => {
     );
   });
 
+  it("reads a new patch when HEAD moves under a clean working copy's comparison", async () => {
+    const pages = vi.fn(async (_session: string, request: { head: string }) => ({
+      files: [{ path: "a.ts", patch: `diff at ${request.head.slice(0, 1)}\n` }],
+      nextStartAfter: "",
+    }));
+    serving(pages);
+    // Snapshots on, nothing uncommitted: the head side is HEAD's blob, and the id names no commit.
+    const clean = { ...snapshot, commit: "" };
+    const first = listed([committed("a.ts")], { snapshot: clean });
+    await expect(fetchComparisonFilePatch(SESSION, first, "a.ts", false)).resolves.toBe(
+      "diff at h\n",
+    );
+
+    // A commit moves HEAD; the branch point and the comparison's id stay the same.
+    const moved = listed([committed("a.ts")], { snapshot: clean, head: "m".repeat(40) });
+    expect(moved).toBe(first);
+    await expect(fetchComparisonFilePatch(SESSION, moved, "a.ts", false)).resolves.toBe(
+      "diff at m\n",
+    );
+    expect(pages.mock.calls.map(([, request]) => request.head)).toEqual([
+      "h".repeat(40),
+      "m".repeat(40),
+    ]);
+  });
+
   it.each([
     ["a host without the method", undefined],
     ["a host that doesn't serve it, or refused it", async () => null],
