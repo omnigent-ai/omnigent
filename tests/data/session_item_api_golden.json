@@ -1,0 +1,2020 @@
+[
+ {
+  "name": "message/user",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}]}",
+  "api": {
+   "id": "00000000000000000000000000000000",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000000,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/assistant",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}]}",
+  "api": {
+   "id": "00000000000000000000000000000001",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000001,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a"
+  }
+ },
+ {
+  "name": "message/extra_keys_dropped",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"type\": \"message\", \"id\": \"spoof\", \"status\": \"failed\", \"created_by\": \"spoof\", \"unknown\": [1, 2]}",
+  "api": {
+   "id": "00000000000000000000000000000002",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000002,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/user_with_agent",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"agent\": \"agent-a\"}",
+  "api": {
+   "id": "00000000000000000000000000000003",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000003,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "model": "agent-a",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/assistant_missing_agent",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"content\": []}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/assistant_null_agent",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": null, \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/agent_not_str",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"assistant\", \"agent\": 5, \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/model_key_not_agent",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"model\": \"agent-a\", \"content\": []}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/role_system",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"system\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/role_not_str",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": 1, \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/content_dict",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": {\"type\": \"input_text\", \"text\": \"x\"}}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/content_block_str",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [\"text\"]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/content_empty",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": []}",
+  "api": {
+   "id": "0000000000000000000000000000000c",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000012,
+   "role": "user",
+   "content": [],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/content_nested_none",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"x\", \"annotations\": null, \"meta\": {\"k\": null, \"n\": [null, {\"z\": null}]}}]}",
+  "api": {
+   "id": "0000000000000000000000000000000d",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000013,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "x",
+     "annotations": null,
+     "meta": {
+      "k": null,
+      "n": [
+       null,
+       {
+        "z": null
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/content_values",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"nums\", \"big\": 1180591620717411303424, \"f\": 1.5, \"e\": 1e+300, \"neg0\": -0.0, \"t\": true, \"list\": [1, \"2\", [3.25]], \"empty\": {}}]}",
+  "api": {
+   "id": "0000000000000000000000000000000e",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000014,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "nums",
+     "big": 1180591620717411303424,
+     "f": 1.5,
+     "e": 1e+300,
+     "neg0": -0.0,
+     "t": true,
+     "list": [
+      1,
+      "2",
+      [
+       3.25
+      ]
+     ],
+     "empty": {}
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/content_unicode",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"héllo 世界 😀 \\\"quoted\\\" back\\\\slash \\n\\t nul\\u0000 ‮rtl\"}]}",
+  "api": {
+   "id": "0000000000000000000000000000000f",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000015,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "héllo 世界 😀 \"quoted\" back\\slash \n\t nul\u0000 ‮rtl"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/framework_notice",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"_omnigent_framework_notice\", \"source_metadata\": {}}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/nested_framework_notice",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"x\", \"nested\": [{\"type\": \"_omnigent_framework_notice\"}]}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/is_meta_true",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"is_meta\": true}",
+  "api": {
+   "id": "00000000000000000000000000000012",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000018,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "is_meta": true,
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/is_meta_false",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"is_meta\": false}",
+  "api": {
+   "id": "00000000000000000000000000000013",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000019,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/is_meta_int",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"is_meta\": 1}",
+  "api": {
+   "id": "00000000000000000000000000000014",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000020,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "is_meta": true
+  }
+ },
+ {
+  "name": "message/is_meta_str",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"is_meta\": \"true\"}",
+  "api": {
+   "id": "00000000000000000000000000000015",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000021,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "is_meta": true,
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/is_meta_null",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"is_meta\": null}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/user_authored_true",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"user_authored\": true}",
+  "api": {
+   "id": "00000000000000000000000000000017",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000023,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "user_authored": true
+  }
+ },
+ {
+  "name": "message/user_authored_false",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"user_authored\": false}",
+  "api": {
+   "id": "00000000000000000000000000000018",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000024,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/user_authored_str",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"user_authored\": \"yes\"}",
+  "api": {
+   "id": "00000000000000000000000000000019",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000025,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "user_authored": true
+  }
+ },
+ {
+  "name": "message/origin_loop",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"origin\": \"loop\"}",
+  "api": {
+   "id": "0000000000000000000000000000001a",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000026,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "origin": "loop"
+  }
+ },
+ {
+  "name": "message/origin_64",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"origin\": \"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\"}",
+  "api": {
+   "id": "0000000000000000000000000000001b",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000027,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "origin": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/origin_empty",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"origin\": \"\"}",
+  "api": {
+   "id": "0000000000000000000000000000001c",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000028,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/origin_long",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"origin\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+  "api": {
+   "id": "0000000000000000000000000000001d",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000029,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/origin_int",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"origin\": 7}",
+  "api": {
+   "id": "0000000000000000000000000000001e",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000030,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/origin_null",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"origin\": null}",
+  "api": {
+   "id": "0000000000000000000000000000001f",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000031,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/phase_assistant",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"phase\": \"commentary\"}",
+  "api": {
+   "id": "00000000000000000000000000000020",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000032,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a",
+   "phase": "commentary"
+  }
+ },
+ {
+  "name": "message/phase_assistant_long",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"phase\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+  "api": {
+   "id": "00000000000000000000000000000021",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000033,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/phase_assistant_list",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"phase\": [\"final_answer\"]}",
+  "api": {
+   "id": "00000000000000000000000000000022",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000034,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a"
+  }
+ },
+ {
+  "name": "message/phase_user",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"phase\": \"commentary\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/phase_user_long",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"phase\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}",
+  "api": {
+   "id": "00000000000000000000000000000024",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000036,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/phase_user_int",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"phase\": 3}",
+  "api": {
+   "id": "00000000000000000000000000000025",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000037,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/subagent_return_id",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"subagent_return_id\": \"task-7\"}",
+  "api": {
+   "id": "00000000000000000000000000000026",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000038,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "subagent_return_id": "task-7"
+  }
+ },
+ {
+  "name": "message/subagent_return_id_null",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"subagent_return_id\": null}",
+  "api": {
+   "id": "00000000000000000000000000000027",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000039,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/subagent_return_id_int",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"subagent_return_id\": 7}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/interrupted_true",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"interrupted\": true}",
+  "api": {
+   "id": "00000000000000000000000000000029",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000041,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a",
+   "interrupted": true
+  }
+ },
+ {
+  "name": "message/interrupted_false",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"interrupted\": false}",
+  "api": {
+   "id": "0000000000000000000000000000002a",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "incomplete",
+   "created_at": 1700000042,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/interrupted_int",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"interrupted\": 0}",
+  "api": {
+   "id": "0000000000000000000000000000002b",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000043,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a"
+  }
+ },
+ {
+  "name": "message/stream_message_id",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"stream_message_id\": \"stream-1\"}",
+  "api": {
+   "id": "0000000000000000000000000000002c",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000044,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a",
+   "stream_message_id": "stream-1"
+  }
+ },
+ {
+  "name": "message/stream_message_id_null",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"stream_message_id\": null}",
+  "api": {
+   "id": "0000000000000000000000000000002d",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000045,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/stream_message_id_int",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"stream_message_id\": 12}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/startup_options",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"startup_options\": {\"model_override\": \"model-b\", \"tools\": [{\"type\": \"function\", \"name\": \"lookup\"}], \"background_titles_enabled\": true, \"scheduled_run\": {\"task_id\": \"task-1\", \"run_id\": \"run-1\", \"task_workspace_id\": 0, \"scheduled_at\": 1700000000, \"target\": \"session\", \"session_mode\": \"new\"}, \"automatic\": \"ticket_update\", \"factory_level_cap\": 2}}",
+  "api": {
+   "id": "0000000000000000000000000000002f",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000047,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "startup_options": {
+    "model_override": "model-b",
+    "tools": [
+     {
+      "type": "function",
+      "name": "lookup"
+     }
+    ],
+    "background_titles_enabled": true,
+    "scheduled_run": {
+     "task_id": "task-1",
+     "run_id": "run-1",
+     "task_workspace_id": 0,
+     "scheduled_at": 1700000000,
+     "target": "session",
+     "session_mode": "new"
+    },
+    "automatic": "ticket_update",
+    "factory_level_cap": 2
+   }
+  }
+ },
+ {
+  "name": "message/startup_options_empty",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"startup_options\": {}}",
+  "api": {
+   "id": "00000000000000000000000000000030",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000048,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ],
+   "startup_options": {
+    "background_titles_enabled": false
+   },
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/startup_options_null",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"startup_options\": null}",
+  "api": {
+   "id": "00000000000000000000000000000031",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000049,
+   "role": "user",
+   "content": [
+    {
+     "type": "input_text",
+     "text": "hello"
+    }
+   ]
+  }
+ },
+ {
+  "name": "message/startup_options_bad",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"content\": [{\"type\": \"input_text\", \"text\": \"hello\"}], \"startup_options\": {\"tools\": \"nope\"}}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "message/scrambled_key_order",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"phase\": \"final_answer\", \"content\": [{\"text\": \"b\", \"type\": \"output_text\"}], \"is_meta\": true, \"agent\": \"agent-a\", \"role\": \"assistant\"}",
+  "api": {
+   "id": "00000000000000000000000000000033",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "failed",
+   "created_at": 1700000051,
+   "role": "assistant",
+   "content": [
+    {
+     "text": "b",
+     "type": "output_text"
+    }
+   ],
+   "model": "agent-a",
+   "is_meta": true,
+   "phase": "final_answer",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "message/all_optional_fields",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": [{\"type\": \"output_text\", \"text\": \"hi\"}], \"is_meta\": true, \"user_authored\": true, \"origin\": \"loop\", \"subagent_return_id\": \"task-1\", \"interrupted\": true, \"stream_message_id\": \"s1\", \"phase\": \"final_answer\"}",
+  "api": {
+   "id": "00000000000000000000000000000034",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "completed",
+   "created_at": 1700000052,
+   "role": "assistant",
+   "content": [
+    {
+     "type": "output_text",
+     "text": "hi"
+    }
+   ],
+   "model": "agent-a",
+   "is_meta": true,
+   "user_authored": true,
+   "origin": "loop",
+   "subagent_return_id": "task-1",
+   "interrupted": true,
+   "stream_message_id": "s1",
+   "phase": "final_answer"
+  }
+ },
+ {
+  "name": "message/duplicate_keys_last_wins",
+  "item_type": "message",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"role\": \"user\", \"role\": \"assistant\", \"agent\": \"agent-a\", \"content\": []}",
+  "api": {
+   "id": "00000000000000000000000000000035",
+   "response_id": "resp_golden",
+   "type": "message",
+   "status": "in_progress",
+   "created_at": 1700000053,
+   "role": "assistant",
+   "content": [],
+   "model": "agent-a"
+  }
+ },
+ {
+  "name": "message/not_json",
+  "item_type": "message",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"role\": \"user\", \"content\": [",
+  "error": "JSONDecodeError"
+ },
+ {
+  "name": "message/json_array",
+  "item_type": "message",
+  "status": "failed",
+  "created_by": null,
+  "data": "[]",
+  "error": "TypeError"
+ },
+ {
+  "name": "message/json_string",
+  "item_type": "message",
+  "status": "completed",
+  "created_by": null,
+  "data": "\"hello\"",
+  "error": "TypeError"
+ },
+ {
+  "name": "function_call/basic",
+  "item_type": "function_call",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"name\": \"Bash\", \"arguments\": \"{\\\"command\\\": \\\"ls\\\"}\", \"call_id\": \"call_1\"}",
+  "api": {
+   "id": "00000000000000000000000000000039",
+   "response_id": "resp_golden",
+   "type": "function_call",
+   "status": "in_progress",
+   "created_at": 1700000057,
+   "model": "agent-a",
+   "name": "Bash",
+   "arguments": "{\"command\": \"ls\"}",
+   "call_id": "call_1",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "function_call/namespace",
+  "item_type": "function_call",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"name\": \"exec\", \"arguments\": \"{}\", \"call_id\": \"call_2\", \"namespace\": \"container\"}",
+  "api": {
+   "id": "0000000000000000000000000000003a",
+   "response_id": "resp_golden",
+   "type": "function_call",
+   "status": "incomplete",
+   "created_at": 1700000058,
+   "model": "agent-a",
+   "name": "exec",
+   "arguments": "{}",
+   "call_id": "call_2",
+   "namespace": "container"
+  }
+ },
+ {
+  "name": "function_call/namespace_null",
+  "item_type": "function_call",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"name\": \"exec\", \"arguments\": \"{}\", \"call_id\": \"call_3\", \"namespace\": null}",
+  "api": {
+   "id": "0000000000000000000000000000003b",
+   "response_id": "resp_golden",
+   "type": "function_call",
+   "status": "failed",
+   "created_at": 1700000059,
+   "model": "agent-a",
+   "name": "exec",
+   "arguments": "{}",
+   "call_id": "call_3"
+  }
+ },
+ {
+  "name": "function_call/namespace_int",
+  "item_type": "function_call",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"name\": \"exec\", \"arguments\": \"{}\", \"call_id\": \"call_4\", \"namespace\": 1}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call/missing_call_id",
+  "item_type": "function_call",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"name\": \"exec\", \"arguments\": \"{}\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call/arguments_dict",
+  "item_type": "function_call",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"name\": \"exec\", \"arguments\": {}, \"call_id\": \"call_5\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call/agent_missing",
+  "item_type": "function_call",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"name\": \"exec\", \"arguments\": \"{}\", \"call_id\": \"call_6\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call/model_key_not_agent",
+  "item_type": "function_call",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"model\": \"agent-a\", \"name\": \"exec\", \"arguments\": \"{}\", \"call_id\": \"call_7\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call/extra_keys_dropped",
+  "item_type": "function_call",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"type\": \"function_call\", \"agent\": \"agent-a\", \"name\": \"Read\", \"arguments\": \"{}\", \"call_id\": \"call_8\", \"id\": \"spoof\", \"status\": \"failed\", \"output\": \"x\"}",
+  "api": {
+   "id": "00000000000000000000000000000041",
+   "response_id": "resp_golden",
+   "type": "function_call",
+   "status": "in_progress",
+   "created_at": 1700000065,
+   "model": "agent-a",
+   "name": "Read",
+   "arguments": "{}",
+   "call_id": "call_8"
+  }
+ },
+ {
+  "name": "function_call/empty_name",
+  "item_type": "function_call",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"name\": \"\", \"arguments\": \"\", \"call_id\": \"\"}",
+  "api": {
+   "id": "00000000000000000000000000000042",
+   "response_id": "resp_golden",
+   "type": "function_call",
+   "status": "incomplete",
+   "created_at": 1700000066,
+   "model": "agent-a",
+   "name": "",
+   "arguments": "",
+   "call_id": "",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "function_call/scrambled",
+  "item_type": "function_call",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"call_id\": \"call_9\", \"arguments\": \"[]\", \"name\": \"Edit\", \"agent\": \"agent-a\"}",
+  "api": {
+   "id": "00000000000000000000000000000043",
+   "response_id": "resp_golden",
+   "type": "function_call",
+   "status": "failed",
+   "created_at": 1700000067,
+   "model": "agent-a",
+   "name": "Edit",
+   "arguments": "[]",
+   "call_id": "call_9"
+  }
+ },
+ {
+  "name": "function_call_output/basic",
+  "item_type": "function_call_output",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"call_id\": \"call_1\", \"output\": \"ok\"}",
+  "api": {
+   "id": "00000000000000000000000000000044",
+   "response_id": "resp_golden",
+   "type": "function_call_output",
+   "status": "completed",
+   "created_at": 1700000068,
+   "call_id": "call_1",
+   "output": "ok"
+  }
+ },
+ {
+  "name": "function_call_output/subagent",
+  "item_type": "function_call_output",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"call_id\": \"call_1\", \"output\": \"ok\", \"subagent_return_id\": \"task-2\"}",
+  "api": {
+   "id": "00000000000000000000000000000045",
+   "response_id": "resp_golden",
+   "type": "function_call_output",
+   "status": "in_progress",
+   "created_at": 1700000069,
+   "call_id": "call_1",
+   "output": "ok",
+   "subagent_return_id": "task-2",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "function_call_output/subagent_null",
+  "item_type": "function_call_output",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"call_id\": \"call_1\", \"output\": \"ok\", \"subagent_return_id\": null}",
+  "api": {
+   "id": "00000000000000000000000000000046",
+   "response_id": "resp_golden",
+   "type": "function_call_output",
+   "status": "incomplete",
+   "created_at": 1700000070,
+   "call_id": "call_1",
+   "output": "ok"
+  }
+ },
+ {
+  "name": "function_call_output/output_list",
+  "item_type": "function_call_output",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"call_id\": \"call_1\", \"output\": [{\"type\": \"text\"}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call_output/output_int",
+  "item_type": "function_call_output",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"call_id\": \"call_1\", \"output\": 3}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call_output/output_null",
+  "item_type": "function_call_output",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"call_id\": \"call_1\", \"output\": null}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call_output/missing_call_id",
+  "item_type": "function_call_output",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"output\": \"ok\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "function_call_output/extra_keys_dropped",
+  "item_type": "function_call_output",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"type\": \"function_call_output\", \"call_id\": \"c\", \"output\": \"o\", \"agent\": \"a\"}",
+  "api": {
+   "id": "0000000000000000000000000000004b",
+   "response_id": "resp_golden",
+   "type": "function_call_output",
+   "status": "failed",
+   "created_at": 1700000075,
+   "call_id": "c",
+   "output": "o",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "function_call_output/text_escapes",
+  "item_type": "function_call_output",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"call_id\": \"c\", \"output\": \"line1\\nline2\\r\\n\\t\\\"q\\\" \\\\ </script>  \"}",
+  "api": {
+   "id": "0000000000000000000000000000004c",
+   "response_id": "resp_golden",
+   "type": "function_call_output",
+   "status": "completed",
+   "created_at": 1700000076,
+   "call_id": "c",
+   "output": "line1\nline2\r\n\t\"q\" \\ </script>  "
+  }
+ },
+ {
+  "name": "reasoning/basic",
+  "item_type": "reasoning",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"think\"}]}",
+  "api": {
+   "id": "0000000000000000000000000000004d",
+   "response_id": "resp_golden",
+   "type": "reasoning",
+   "status": "in_progress",
+   "created_at": 1700000077,
+   "model": "agent-a",
+   "summary": [
+    {
+     "type": "summary_text",
+     "text": "think"
+    }
+   ]
+  }
+ },
+ {
+  "name": "reasoning/with_content",
+  "item_type": "reasoning",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"summary\": [], \"content\": [{\"type\": \"reasoning_text\", \"text\": \"raw\"}]}",
+  "api": {
+   "id": "0000000000000000000000000000004e",
+   "response_id": "resp_golden",
+   "type": "reasoning",
+   "status": "incomplete",
+   "created_at": 1700000078,
+   "model": "agent-a",
+   "summary": [],
+   "content": [
+    {
+     "type": "reasoning_text",
+     "text": "raw"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "reasoning/content_null",
+  "item_type": "reasoning",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"s\"}], \"content\": null}",
+  "api": {
+   "id": "0000000000000000000000000000004f",
+   "response_id": "resp_golden",
+   "type": "reasoning",
+   "status": "failed",
+   "created_at": 1700000079,
+   "model": "agent-a",
+   "summary": [
+    {
+     "type": "summary_text",
+     "text": "s"
+    }
+   ]
+  }
+ },
+ {
+  "name": "reasoning/encrypted",
+  "item_type": "reasoning",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": [], \"encrypted_content\": \"gAAAA\"}",
+  "api": {
+   "id": "00000000000000000000000000000050",
+   "response_id": "resp_golden",
+   "type": "reasoning",
+   "status": "completed",
+   "created_at": 1700000080,
+   "model": "agent-a",
+   "summary": [],
+   "encrypted_content": "gAAAA"
+  }
+ },
+ {
+  "name": "reasoning/encrypted_null",
+  "item_type": "reasoning",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"summary\": [], \"encrypted_content\": null}",
+  "api": {
+   "id": "00000000000000000000000000000051",
+   "response_id": "resp_golden",
+   "type": "reasoning",
+   "status": "in_progress",
+   "created_at": 1700000081,
+   "model": "agent-a",
+   "summary": [],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "reasoning/encrypted_int",
+  "item_type": "reasoning",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": [], \"encrypted_content\": 1}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "reasoning/summary_text_int",
+  "item_type": "reasoning",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": [{\"type\": \"summary_text\", \"text\": 5}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "reasoning/summary_extra_str_keys",
+  "item_type": "reasoning",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"s\", \"id\": \"rs_1\"}]}",
+  "api": {
+   "id": "00000000000000000000000000000054",
+   "response_id": "resp_golden",
+   "type": "reasoning",
+   "status": "completed",
+   "created_at": 1700000084,
+   "model": "agent-a",
+   "summary": [
+    {
+     "type": "summary_text",
+     "text": "s",
+     "id": "rs_1"
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "reasoning/summary_extra_null",
+  "item_type": "reasoning",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": [{\"type\": \"summary_text\", \"text\": \"s\", \"id\": null}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "reasoning/summary_not_list",
+  "item_type": "reasoning",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": {\"type\": \"summary_text\"}}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "reasoning/summary_block_not_dict",
+  "item_type": "reasoning",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"summary\": [\"s\"]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "reasoning/content_not_list",
+  "item_type": "reasoning",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"summary\": [], \"content\": \"raw\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "reasoning/agent_missing",
+  "item_type": "reasoning",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"summary\": []}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "reasoning/all_fields_scrambled",
+  "item_type": "reasoning",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"encrypted_content\": \"e\", \"content\": [{\"text\": \"c\", \"type\": \"t\"}], \"summary\": [{\"text\": \"s\", \"type\": \"summary_text\"}], \"agent\": \"agent-a\", \"type\": \"reasoning\"}",
+  "api": {
+   "id": "0000000000000000000000000000005a",
+   "response_id": "resp_golden",
+   "type": "reasoning",
+   "status": "incomplete",
+   "created_at": 1700000090,
+   "model": "agent-a",
+   "summary": [
+    {
+     "text": "s",
+     "type": "summary_text"
+    }
+   ],
+   "content": [
+    {
+     "text": "c",
+     "type": "t"
+    }
+   ],
+   "encrypted_content": "e",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "compaction/basic",
+  "item_type": "compaction",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"item-1\", \"model\": \"model-a\", \"token_count\": 3}",
+  "api": {
+   "id": "0000000000000000000000000000005b",
+   "response_id": "resp_golden",
+   "type": "compaction",
+   "status": "failed",
+   "created_at": 1700000091,
+   "summary": "s",
+   "last_item_id": "item-1",
+   "model": "model-a",
+   "token_count": 3
+  }
+ },
+ {
+  "name": "compaction/token_count_float",
+  "item_type": "compaction",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"i\", \"token_count\": 3.0}",
+  "api": {
+   "id": "0000000000000000000000000000005c",
+   "response_id": "resp_golden",
+   "type": "compaction",
+   "status": "completed",
+   "created_at": 1700000092,
+   "summary": "s",
+   "last_item_id": "i",
+   "token_count": 3
+  }
+ },
+ {
+  "name": "compaction/token_count_str",
+  "item_type": "compaction",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"i\", \"token_count\": \"7\"}",
+  "api": {
+   "id": "0000000000000000000000000000005d",
+   "response_id": "resp_golden",
+   "type": "compaction",
+   "status": "in_progress",
+   "created_at": 1700000093,
+   "summary": "s",
+   "last_item_id": "i",
+   "token_count": 7,
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "compaction/window_id_str",
+  "item_type": "compaction",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"i\", \"token_count\": 1, \"window_id\": \"0b7f6c5e-0000-4000-8000-000000000000\"}",
+  "api": {
+   "id": "0000000000000000000000000000005e",
+   "response_id": "resp_golden",
+   "type": "compaction",
+   "status": "incomplete",
+   "created_at": 1700000094,
+   "summary": "s",
+   "last_item_id": "i",
+   "token_count": 1,
+   "window_id": "0b7f6c5e-0000-4000-8000-000000000000"
+  }
+ },
+ {
+  "name": "compaction/window_id_int",
+  "item_type": "compaction",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"i\", \"token_count\": 1, \"window_id\": 4}",
+  "api": {
+   "id": "0000000000000000000000000000005f",
+   "response_id": "resp_golden",
+   "type": "compaction",
+   "status": "failed",
+   "created_at": 1700000095,
+   "summary": "s",
+   "last_item_id": "i",
+   "token_count": 1,
+   "window_id": 4
+  }
+ },
+ {
+  "name": "compaction/binary_payload_redacted",
+  "item_type": "compaction",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"i\", \"token_count\": 1, \"compacted_messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image\", \"source\": {\"type\": \"base64\", \"media_type\": \"image/png\", \"data\": \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\"}}]}]}",
+  "api": {
+   "id": "00000000000000000000000000000060",
+   "response_id": "resp_golden",
+   "type": "compaction",
+   "status": "completed",
+   "created_at": 1700000096,
+   "summary": "s",
+   "last_item_id": "i",
+   "token_count": 1,
+   "compacted_messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image",
+       "source": {
+        "type": "base64",
+        "media_type": "image/png",
+        "data": "[image/png content omitted from the compaction snapshot]"
+       }
+      }
+     ]
+    }
+   ],
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "compaction/framework_notice",
+  "item_type": "compaction",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"i\", \"token_count\": 1, \"compacted_messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"_omnigent_framework_notice\"}]}]}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "compaction/missing_token_count",
+  "item_type": "compaction",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"summary\": \"s\", \"last_item_id\": \"i\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "error/basic",
+  "item_type": "error",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"source\": \"harness\", \"code\": \"turn_failed\", \"message\": \"boom\"}",
+  "api": {
+   "id": "00000000000000000000000000000063",
+   "response_id": "resp_golden",
+   "type": "error",
+   "status": "failed",
+   "created_at": 1700000099,
+   "source": "harness",
+   "code": "turn_failed",
+   "message": "boom",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "error/whitespace_stripped",
+  "item_type": "error",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"source\": \"llm\", \"code\": \"  rate_limited \", \"message\": \"\\n slow down \\t\"}",
+  "api": {
+   "id": "00000000000000000000000000000064",
+   "response_id": "resp_golden",
+   "type": "error",
+   "status": "completed",
+   "created_at": 1700000100,
+   "source": "llm",
+   "code": "rate_limited",
+   "message": "slow down"
+  }
+ },
+ {
+  "name": "error/empty_message",
+  "item_type": "error",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"source\": \"llm\", \"code\": \"c\", \"message\": \"   \"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "error/level_info_all_text",
+  "item_type": "error",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"source\": \"execution\", \"code\": \"c\", \"message\": \"m\", \"level\": \"info\", \"title\": \"T\", \"cause\": \"C\", \"remediation\": \"R\"}",
+  "api": {
+   "id": "00000000000000000000000000000066",
+   "response_id": "resp_golden",
+   "type": "error",
+   "status": "incomplete",
+   "created_at": 1700000102,
+   "source": "execution",
+   "code": "c",
+   "message": "m",
+   "level": "info",
+   "title": "T",
+   "cause": "C",
+   "remediation": "R",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "error/bad_source",
+  "item_type": "error",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"source\": \"network\", \"code\": \"c\", \"message\": \"m\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "native_tool/web_search",
+  "item_type": "native_tool",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"item\": {\"type\": \"web_search_call\", \"id\": \"ws_1\", \"status\": \"completed\", \"action\": {\"query\": \"q\", \"sources\": null}}}",
+  "api": {
+   "id": "00000000000000000000000000000068",
+   "response_id": "resp_golden",
+   "type": "native_tool",
+   "status": "completed",
+   "created_at": 1700000104,
+   "item": {
+    "type": "web_search_call",
+    "id": "ws_1",
+    "status": "completed",
+    "action": {
+     "query": "q",
+     "sources": null
+    }
+   }
+  }
+ },
+ {
+  "name": "resource_event/created",
+  "item_type": "resource_event",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"event_type\": \"session.resource.created\", \"resource_id\": \"term_1\", \"resource_type\": \"terminal\", \"resource\": {\"id\": \"term_1\", \"x\": null}}",
+  "api": {
+   "id": "00000000000000000000000000000069",
+   "response_id": "resp_golden",
+   "type": "resource_event",
+   "status": "in_progress",
+   "created_at": 1700000105,
+   "event_type": "session.resource.created",
+   "resource_id": "term_1",
+   "resource_type": "terminal",
+   "resource": {
+    "id": "term_1",
+    "x": null
+   },
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "resource_event/deleted",
+  "item_type": "resource_event",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"event_type\": \"session.resource.deleted\", \"resource_id\": \"term_1\", \"resource_type\": \"terminal\", \"resource\": null}",
+  "api": {
+   "id": "0000000000000000000000000000006a",
+   "response_id": "resp_golden",
+   "type": "resource_event",
+   "status": "incomplete",
+   "created_at": 1700000106,
+   "event_type": "session.resource.deleted",
+   "resource_id": "term_1",
+   "resource_type": "terminal"
+  }
+ },
+ {
+  "name": "routing_decision/basic",
+  "item_type": "routing_decision",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"model\": \"model-large\", \"applied\": true, \"rationale\": \"r\"}",
+  "api": {
+   "id": "0000000000000000000000000000006b",
+   "response_id": "resp_golden",
+   "type": "routing_decision",
+   "status": "failed",
+   "created_at": 1700000107,
+   "model": "model-large",
+   "applied": true,
+   "rationale": "r",
+   "scope": "turn"
+  }
+ },
+ {
+  "name": "routing_decision/model_whitespace",
+  "item_type": "routing_decision",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"model\": \"  model-large \", \"applied\": false, \"rationale\": \"r\"}",
+  "api": {
+   "id": "0000000000000000000000000000006c",
+   "response_id": "resp_golden",
+   "type": "routing_decision",
+   "status": "completed",
+   "created_at": 1700000108,
+   "model": "model-large",
+   "applied": false,
+   "rationale": "r",
+   "scope": "turn",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "routing_decision/model_empty",
+  "item_type": "routing_decision",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"model\": \" \", \"applied\": true, \"rationale\": \"r\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "routing_decision/all_fields",
+  "item_type": "routing_decision",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"model\": \"m\", \"applied\": false, \"rationale\": \"r\", \"agent\": \"worker\", \"harness\": \"native\", \"scope\": \"child_session\", \"decision_id\": \"d1\", \"raw_model\": \"m-raw\", \"attempted_override\": \"m-other\", \"router_source\": \"builtin\", \"task_description\": \"t\"}",
+  "api": {
+   "id": "0000000000000000000000000000006e",
+   "response_id": "resp_golden",
+   "type": "routing_decision",
+   "status": "incomplete",
+   "created_at": 1700000110,
+   "model": "m",
+   "applied": false,
+   "rationale": "r",
+   "agent": "worker",
+   "harness": "native",
+   "scope": "child_session",
+   "decision_id": "d1",
+   "raw_model": "m-raw",
+   "attempted_override": "m-other",
+   "router_source": "builtin",
+   "task_description": "t"
+  }
+ },
+ {
+  "name": "routing_decision/bad_scope",
+  "item_type": "routing_decision",
+  "status": "failed",
+  "created_by": "alice@example.com",
+  "data": "{\"model\": \"m\", \"applied\": true, \"rationale\": \"r\", \"scope\": \"global\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "slash_command/default_kind",
+  "item_type": "slash_command",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"name\": \"review\", \"arguments\": \"\"}",
+  "api": {
+   "id": "00000000000000000000000000000070",
+   "response_id": "resp_golden",
+   "type": "slash_command",
+   "status": "completed",
+   "created_at": 1700000112,
+   "model": "agent-a",
+   "kind": "skill",
+   "name": "review",
+   "arguments": ""
+  }
+ },
+ {
+  "name": "slash_command/command_output",
+  "item_type": "slash_command",
+  "status": "in_progress",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"kind\": \"command\", \"name\": \"model\", \"arguments\": \"large\", \"output\": \"Set model\"}",
+  "api": {
+   "id": "00000000000000000000000000000071",
+   "response_id": "resp_golden",
+   "type": "slash_command",
+   "status": "in_progress",
+   "created_at": 1700000113,
+   "model": "agent-a",
+   "kind": "command",
+   "name": "model",
+   "arguments": "large",
+   "output": "Set model"
+  }
+ },
+ {
+  "name": "slash_command/startup_options",
+  "item_type": "slash_command",
+  "status": "incomplete",
+  "created_by": "alice@example.com",
+  "data": "{\"agent\": \"agent-a\", \"name\": \"loop\", \"arguments\": \"5m\", \"startup_options\": {\"automatic\": \"loop\"}}",
+  "api": {
+   "id": "00000000000000000000000000000072",
+   "response_id": "resp_golden",
+   "type": "slash_command",
+   "status": "incomplete",
+   "created_at": 1700000114,
+   "model": "agent-a",
+   "kind": "skill",
+   "name": "loop",
+   "arguments": "5m",
+   "startup_options": {
+    "background_titles_enabled": false,
+    "automatic": "loop"
+   },
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "slash_command/bad_kind",
+  "item_type": "slash_command",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"agent\": \"agent-a\", \"kind\": \"macro\", \"name\": \"n\", \"arguments\": \"\"}",
+  "error": "ValidationError"
+ },
+ {
+  "name": "terminal_command/input",
+  "item_type": "terminal_command",
+  "status": "completed",
+  "created_by": null,
+  "data": "{\"kind\": \"input\", \"input\": \"pwd\"}",
+  "api": {
+   "id": "00000000000000000000000000000074",
+   "response_id": "resp_golden",
+   "type": "terminal_command",
+   "status": "completed",
+   "created_at": 1700000116,
+   "kind": "input",
+   "input": "pwd"
+  }
+ },
+ {
+  "name": "terminal_command/output",
+  "item_type": "terminal_command",
+  "status": "in_progress",
+  "created_by": "alice@example.com",
+  "data": "{\"kind\": \"output\", \"stdout\": \"/home\\n\", \"stderr\": \"\"}",
+  "api": {
+   "id": "00000000000000000000000000000075",
+   "response_id": "resp_golden",
+   "type": "terminal_command",
+   "status": "in_progress",
+   "created_at": 1700000117,
+   "kind": "output",
+   "stdout": "/home\n",
+   "stderr": "",
+   "created_by": "alice@example.com"
+  }
+ },
+ {
+  "name": "terminal_command/submission",
+  "item_type": "terminal_command",
+  "status": "incomplete",
+  "created_by": null,
+  "data": "{\"kind\": \"input\", \"input\": \"ls\", \"submission\": {\"pending_id\": \"p1\", \"stable_id\": null}}",
+  "api": {
+   "id": "00000000000000000000000000000076",
+   "response_id": "resp_golden",
+   "type": "terminal_command",
+   "status": "incomplete",
+   "created_at": 1700000118,
+   "submission": {
+    "pending_id": "p1"
+   },
+   "kind": "input",
+   "input": "ls"
+  }
+ },
+ {
+  "name": "terminal_command/submission_empty",
+  "item_type": "terminal_command",
+  "status": "failed",
+  "created_by": null,
+  "data": "{\"kind\": \"input\", \"input\": \"ls\", \"submission\": {}}",
+  "api": {
+   "id": "00000000000000000000000000000077",
+   "response_id": "resp_golden",
+   "type": "terminal_command",
+   "status": "failed",
+   "created_at": 1700000119,
+   "submission": {},
+   "kind": "input",
+   "input": "ls"
+  }
+ },
+ {
+  "name": "terminal_command/bad_kind",
+  "item_type": "terminal_command",
+  "status": "completed",
+  "created_by": "alice@example.com",
+  "data": "{\"kind\": \"both\"}",
+  "error": "ValidationError"
+ }
+]
