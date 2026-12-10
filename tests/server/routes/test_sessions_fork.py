@@ -23,7 +23,9 @@ from omnigent.entities import (
     Conversation,
     ConversationItem,
     MessageData,
+    NewConversationItem,
     PagedList,
+    ResourceEventData,
     StoredFile,
 )
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, OmnigentError
@@ -54,6 +56,7 @@ from omnigent.stores.conversation_store import (
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -678,7 +681,11 @@ def test_side_chat_records_its_source_without_a_persisted_workspace(
 
 def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
     source = _make_conversation(
-        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "original"}
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: "original",
+            SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY: "resp_001",
+        }
     )
     store = _ConversationStore({source.id: source})
     client = TestClient(_build_app(store))
@@ -687,8 +694,177 @@ def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
 
     assert response.status_code == 201, response.text
     assert SIDE_CHAT_SOURCE_LABEL_KEY not in response.json()["labels"]
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in response.json()["labels"]
     assert store.fork_calls[-1]["side_chat_parent_id"] is None
     assert response.json()["side_chat_parent_id"] is None
+
+
+def _turn(
+    item_id: str, text: str, response_id: str, *, assistant: bool = False
+) -> ConversationItem:
+    """A persisted message; a user turn has a ``turn_`` id, an assistant reply a ``resp_`` one."""
+    return ConversationItem(
+        id=item_id,
+        type="message",
+        status="completed",
+        response_id=response_id,
+        created_at=1,
+        data=MessageData(
+            role="assistant" if assistant else "user",
+            agent="assistant" if assistant else None,
+            content=[{"type": "output_text" if assistant else "input_text", "text": text}],
+        ),
+    )
+
+
+def _side_chat_source_store() -> _ConversationStore:
+    """A source with two answered turns: replies ``resp_001`` and ``resp_002``."""
+    source = _make_conversation()
+    items = [
+        _turn("9980c8a9248139f14f4165e5d53088aa", "Q1", "turn_001"),
+        _turn("0fd4e86b2daa009cd9929641dbd7dab6", "A1", "resp_001", assistant=True),
+        _turn("8b30166735242c192258d4974f662a5f", "Q2", "turn_002"),
+        _turn("5d1d3b4e0a7c4c6c9a2f7a3b7e0c1d11", "A2", "resp_002", assistant=True),
+    ]
+    return _ConversationStore({source.id: source}, {source.id: items})
+
+
+def test_side_chat_from_a_response_is_truncated_and_anchored_to_it() -> None:
+    store = _side_chat_source_store()
+    source_id = "e9f8f58523cec9a57d3bdf93be543e8c"
+    client = TestClient(_build_app(store))
+
+    response = client.post(
+        f"/v1/sessions/{source_id}/fork",
+        json={"side_chat": True, "up_to_response_id": "resp_001"},
+    )
+
+    assert response.status_code == 201, response.text
+    labels = response.json()["labels"]
+    assert labels[SIDE_CHAT_LABEL_KEY] == "1"
+    assert labels[SIDE_CHAT_SOURCE_LABEL_KEY] == source_id
+    assert labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_001"
+    assert store.fork_calls[-1]["up_to_response_id"] == "resp_001"
+    assert [item["response_id"] for item in response.json()["items"]] == ["turn_001", "resp_001"]
+
+
+@pytest.mark.asyncio
+async def test_side_chat_without_a_response_is_anchored_to_the_last_assistant_reply(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The default anchor skips user turns and journal markers, which render no reply."""
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="side-chat-default-anchor")
+    parent = store.create_conversation(agent_id=agent["id"])
+
+    def append(response_id: str, role: str | None, text: str = "") -> None:
+        data: Any = (
+            MessageData(
+                role=role,
+                agent="assistant" if role == "assistant" else None,
+                content=[
+                    {"type": "output_text" if role == "assistant" else "input_text", "text": text}
+                ],
+            )
+            if role
+            else ResourceEventData(
+                event_type="session.resource.created",
+                resource_id="journal_marker",
+                resource_type="journal",
+            )
+        )
+        store.append(
+            parent.id,
+            [
+                NewConversationItem(
+                    type="message" if role else "resource_event",
+                    response_id=response_id,
+                    data=data,
+                    status="completed",
+                )
+            ],
+        )
+
+    async def side_chat() -> dict[str, Any]:
+        response = await client.post(f"/v1/sessions/{parent.id}/fork", json={"side_chat": True})
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    # Nothing to link under yet: an empty parent, then one still answering its first question.
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in (await side_chat())["labels"]
+    append("turn_1", "user", "First question")
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in (await side_chat())["labels"]
+
+    append("resp_1", "assistant", "First answer")
+    append("journal_1", None)
+    append("turn_2", "user", "A newer question, still being answered")
+    started = await side_chat()
+
+    assert started["labels"][SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] == "resp_1"
+    # The whole transcript is still copied.
+    copied = [item["response_id"] for item in started["items"]]
+    assert "turn_2" in copied and "resp_1" in copied
+
+
+@pytest.mark.asyncio
+async def test_side_chat_listing_carries_each_anchor_for_the_owner_alone(
+    auth_client: httpx.AsyncClient, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Anchors ride the owner-only side-chat list; a viewer of a shared parent gets no entries."""
+    owner, reader, public = "owner@example.com", "reader@example.com", RESERVED_USER_PUBLIC
+    headers = {user: {"X-Forwarded-Email": user} for user in (owner, reader)}
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    agent = await create_test_agent(client, name="side-chat-anchors")
+    parent = store.create_conversation(agent_id=agent["id"])
+    for user in (owner, reader, public):
+        permissions.ensure_user(user)
+    permissions.grant(owner, parent.id, LEVEL_OWNER)
+    permissions.grant(reader, parent.id, LEVEL_READ)
+    permissions.grant(public, parent.id, LEVEL_READ)
+    for response_id in ("resp_first", "resp_second"):
+        store.append(
+            parent.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=response_id,
+                    data=MessageData(
+                        role="assistant",
+                        agent="assistant",
+                        content=[{"type": "output_text", "text": response_id}],
+                    ),
+                    status="completed",
+                )
+            ],
+        )
+
+    async def side_chat(body: dict[str, Any]) -> str:
+        response = await auth_client.post(
+            f"/v1/sessions/{parent.id}/fork",
+            json={"side_chat": True, **body},
+            headers=headers[owner],
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    earlier = await side_chat({"up_to_response_id": "resp_first"})
+    latest = await side_chat({})
+    # A side chat stored before the anchor existed has no label.
+    legacy = store.create_conversation(
+        agent_id=agent["id"],
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: parent.id},
+        side_chat_parent_id=parent.id,
+    )
+
+    listed = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=headers[owner])
+    assert listed.status_code == 200, listed.text
+    anchors = {row["id"]: row["source_response_id"] for row in listed.json()["data"]}
+    assert anchors == {earlier: "resp_first", latest: "resp_second", legacy.id: None}
+    for viewer in (headers[reader], {}):
+        hidden = await auth_client.get(f"/v1/sessions/{parent.id}/side_chats", headers=viewer)
+        assert hidden.status_code == 200, hidden.text
+        assert hidden.json()["data"] == []
 
 
 async def _side_chat_ids(client: httpx.AsyncClient, parent_id: str, **kwargs: Any) -> set[str]:
@@ -1484,7 +1660,8 @@ async def test_fork_response_is_bounded_to_newest_item_page() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fork_session_400_unknown_up_to_response_id() -> None:
+@pytest.mark.parametrize("side_chat", [False, True])
+async def test_fork_session_400_unknown_up_to_response_id(side_chat: bool) -> None:
     """An ``up_to_response_id`` matching no response returns 400.
 
     The store raises ValueError for an unknown response id (stale
@@ -1504,7 +1681,7 @@ async def test_fork_session_400_unknown_up_to_response_id() -> None:
 
     resp = client.post(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
-        json={"up_to_response_id": "resp_nope"},
+        json={"up_to_response_id": "resp_nope", "side_chat": side_chat},
     )
 
     assert resp.status_code == 400, (

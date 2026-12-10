@@ -15834,6 +15834,18 @@
             "title": "Object",
             "type": "string"
           },
+          "source_response_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The parent response the side chat was forked from, e.g. `\"resp_abc123\"`; the parent's transcript links the side chat under it. `None` for side chats created before the server recorded it.",
+            "title": "Source Response Id"
+          },
           "title": {
             "anyOf": [
               {

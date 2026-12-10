@@ -328,6 +328,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     ConversationNotFoundError,
     muted_label_key,
     pinned_label_key,
@@ -6247,6 +6248,12 @@ def register_core_routes(
         if body.side_chat:
             extra_labels[SIDE_CHAT_LABEL_KEY] = "1"
             extra_labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source_id
+            # The anchor for the parent's "N side chats" link. An unknown
+            # `up_to_response_id` is rejected by the fork itself, so it is
+            # recorded as given. Without one, the store anchors to the last
+            # assistant response in the history it copies.
+            if body.up_to_response_id is not None:
+                extra_labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] = body.up_to_response_id
 
         # A managed fork's chosen sandbox host id is born with the row, as on a
         # create: the caller routes the fork by it until its host binds, so no

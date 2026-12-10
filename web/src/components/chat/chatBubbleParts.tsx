@@ -25,6 +25,7 @@ import {
   FileTextIcon,
   Link2Icon,
   Loader2Icon,
+  MessageSquarePlusIcon,
   PencilIcon,
   RepeatIcon,
   SplitIcon,
@@ -102,6 +103,7 @@ import {
 import { type Bubble, type RenderItem, bubblesEqual } from "@/lib/renderItems";
 import { isCommandListed } from "@/store/paletteCommands";
 import { forkFromResponseAvailability, userMessageLinkId } from "./messageActions";
+import { SideChatAnchorLink, useSideChatAnchors } from "./sideChatAnchors";
 import { getCurrentAuthorId, getCurrentUserId } from "@/lib/identity";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
 import { QueryClientContext } from "@tanstack/react-query";
@@ -1673,6 +1675,16 @@ function AssistantBubble({
   // null outside AppShell's provider (isolated tests) → hide the action.
   const forkDialog = useForkDialog();
   const forkAvailability = forkFromResponseAvailability(forkDialog, bubble.lifecycle);
+  // Side chats hang off the main transcript only; a side chat's own bubbles offer neither.
+  const sideChatAnchors = useSideChatAnchors();
+  const startSideChatFromHere =
+    scopedConversationId === null && bubble.lifecycle !== "streaming"
+      ? sideChatAnchors?.startFromResponse
+      : undefined;
+  const sideChatLinks =
+    scopedConversationId === null
+      ? (sideChatAnchors?.linksByResponse.get(bubble.responseId) ?? [])
+      : [];
   const queryClient = useContext(QueryClientContext);
   const handleRetryError = useCallback(
     async (item: Extract<RenderItem, { kind: "error" }>) => {
@@ -1870,6 +1882,20 @@ function AssistantBubble({
                     </MessageAction>
                   </DisabledActionTooltip>
                 )}
+                {/* Side chat from this response: a private fork whose transcript
+                    ends here, opened in the Workspace rail. */}
+                {startSideChatFromHere && (
+                  <MessageAction
+                    tooltip="Side chat from here"
+                    label="Side chat from here"
+                    size="icon-xxs"
+                    data-testid="side-chat-from-response"
+                    onClick={() => void startSideChatFromHere(bubble.responseId)}
+                    componentId="chat.message.side_chat"
+                  >
+                    <MessageSquarePlusIcon size={14} />
+                  </MessageAction>
+                )}
                 <MessageAction
                   tooltip={isLinkCopied ? "Copied!" : "Copy link"}
                   size="icon-xxs"
@@ -1888,6 +1914,7 @@ function AssistantBubble({
                 </span>
               )}
             </div>
+            <SideChatAnchorLink links={sideChatLinks} />
           </>
         )}
         {trailingNotices.map((notice, index) =>

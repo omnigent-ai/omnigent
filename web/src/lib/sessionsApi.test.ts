@@ -935,6 +935,26 @@ describe("createSideChat", () => {
     },
   );
 
+  it("forks from a chosen response, still as a runner-bound side chat", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockJsonResponse(source))
+      .mockResolvedValueOnce(mockJsonResponse(fork))
+      .mockResolvedValueOnce(mockJsonResponse({ ...fork, runner_id: source.runner_id }));
+
+    await createSideChat(source.id, undefined, { upToResponseId: "resp_anchor" });
+
+    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(url).toBe(`/v1/sessions/${source.id}/fork`);
+    expect(JSON.parse(init.body as string)).toEqual({
+      title: "Side chat",
+      side_chat: true,
+      up_to_response_id: "resp_anchor",
+    });
+    expect(
+      JSON.parse((fetchMock.mock.calls[2] as [string, RequestInit])[1].body as string),
+    ).toEqual({ runner_id: source.runner_id });
+  });
+
   it.each(["worktree-from-another-machine", "main", null])(
     "relaunches a stopped parent and reuses its runner without requiring saved branch %s",
     async (gitBranch) => {

@@ -12107,6 +12107,7 @@ def _reject_server_reserved_label_seed(
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
         SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
         SIDE_CHAT_SOURCE_LABEL_KEY,
+        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     )
 
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
@@ -12171,6 +12172,13 @@ def _reject_server_reserved_label_seed(
     if SIDE_CHAT_SOURCE_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {SIDE_CHAT_SOURCE_LABEL_KEY!r} is server-internal"
+            " and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    if SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY!r} is server-internal"
             " and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )

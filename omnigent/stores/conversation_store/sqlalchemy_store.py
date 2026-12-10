@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -139,6 +139,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
@@ -2104,6 +2105,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             stmt = stmt.where(meta.id >= after if include_after else meta.id > after)
         with self._session("list_project_conversation_ids_page") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
+
+    def _last_assistant_response_id(self, rows: Sequence[SqlConversationItem]) -> str | None:
+        """The response of the newest assistant message among *rows*, or ``None``.
+
+        User turns and journal markers have response ids of their own and render no
+        assistant bubble, so only an assistant message names a response a transcript
+        can show a link under.
+
+        :param rows: Items in position order, e.g. a fork's copied history.
+        :returns: The response id, e.g. ``"resp_abc123"``.
+        """
+        for row in reversed(rows):
+            if decode_item_type(row.type) != "message":
+                continue
+            [data] = self._decode_item_data_batch([row.data])
+            if json.loads(data).get("role") == "assistant":
+                return row.response_id
+        return None
 
     def list_side_chat_ids(
         self,
@@ -8112,6 +8131,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             # only path that sets it, and only from an explicit request field.
             if extra_labels:
                 fork_labels.update(extra_labels)
+            # A side chat records the response it branched from, for the parent's
+            # link. Unless the caller named one, that is the last assistant response
+            # in the history just copied, so it always names a response the fork holds.
+            if (
+                side_chat_parent_id is not None
+                and SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in fork_labels
+            ):
+                anchor = self._last_assistant_response_id(source_items)
+                if anchor is not None:
+                    fork_labels[SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY] = anchor
 
         def insert_ap(session: Session) -> SqlConversation:
             if (
