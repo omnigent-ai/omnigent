@@ -80,18 +80,16 @@ export function SideChatAnchorsProvider({
     queryFn: ({ signal }) => fetchSideChats(conversationId ?? "", signal),
     enabled,
   });
-  const refresh = useCallback(() => {
-    if (conversationId !== null) {
-      void queryClient.invalidateQueries({ queryKey: sideChatsQueryKey(conversationId) });
-    }
-  }, [queryClient, conversationId]);
-
-  // Any path that opens a new child (`/side`, a selection, a draft tab's first send)
-  // lands here, so its link shows without a reload.
+  // Every path that opens a new child (the action, `/side`, a selection, a draft tab's
+  // first send) sets this signal, so this is the one place the list refreshes.
   const opened = useChatStore((s) => s.sideChatToOpen);
   useEffect(() => {
-    if (opened?.parentId === conversationId && !opened.childId.startsWith("pending:")) refresh();
-  }, [opened, conversationId, refresh]);
+    if (conversationId !== null && opened?.parentId === conversationId) {
+      if (!opened.childId.startsWith("pending:")) {
+        void queryClient.invalidateQueries({ queryKey: sideChatsQueryKey(conversationId) });
+      }
+    }
+  }, [opened, conversationId, queryClient]);
 
   const creating = useRef(false);
   const startFromResponse = useCallback(
@@ -102,7 +100,6 @@ export function SideChatAnchorsProvider({
         const { childSessionId } = await createSideChat(conversationId, undefined, {
           upToResponseId: responseId,
         });
-        refresh();
         const store = useChatStore.getState();
         store.requestSideChatFocus(childSessionId);
         store.openSideChatWithDraft(childSessionId, "", conversationId);
@@ -112,7 +109,7 @@ export function SideChatAnchorsProvider({
         creating.current = false;
       }
     },
-    [conversationId, refresh],
+    [conversationId],
   );
   const openSideChat = useCallback(
     (childId: string) => {

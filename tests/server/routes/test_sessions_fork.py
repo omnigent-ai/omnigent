@@ -681,7 +681,11 @@ def test_side_chat_records_its_source_without_a_persisted_workspace(
 
 def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
     source = _make_conversation(
-        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: "original"}
+        labels={
+            SIDE_CHAT_LABEL_KEY: "1",
+            SIDE_CHAT_SOURCE_LABEL_KEY: "original",
+            SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY: "resp_001",
+        }
     )
     store = _ConversationStore({source.id: source})
     client = TestClient(_build_app(store))
@@ -690,6 +694,7 @@ def test_normal_fork_does_not_copy_side_chat_routing_source() -> None:
 
     assert response.status_code == 201, response.text
     assert SIDE_CHAT_SOURCE_LABEL_KEY not in response.json()["labels"]
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in response.json()["labels"]
     assert store.fork_calls[-1]["side_chat_parent_id"] is None
     assert response.json()["side_chat_parent_id"] is None
 
@@ -743,45 +748,6 @@ def test_side_chat_from_a_response_is_truncated_and_anchored_to_it() -> None:
     assert [item["response_id"] for item in response.json()["items"]] == ["turn_001", "resp_001"]
 
 
-def test_side_chat_of_an_empty_session_has_no_anchor() -> None:
-    source = _make_conversation()
-    client = TestClient(_build_app(_ConversationStore({source.id: source})))
-
-    response = client.post(f"/v1/sessions/{source.id}/fork", json={"side_chat": True})
-
-    assert response.status_code == 201, response.text
-    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in response.json()["labels"]
-
-
-def test_side_chat_from_an_unknown_response_is_rejected() -> None:
-    store = _side_chat_source_store()
-    client = TestClient(_build_app(store))
-
-    response = client.post(
-        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
-        json={"side_chat": True, "up_to_response_id": "resp_other_session"},
-    )
-
-    assert response.status_code == 400, response.text
-    assert "resp_other_session" in response.json()["error"]["message"]
-
-
-def test_plain_fork_neither_gets_nor_copies_a_side_chat_anchor() -> None:
-    source = _make_conversation(
-        labels={
-            SIDE_CHAT_LABEL_KEY: "1",
-            SIDE_CHAT_SOURCE_LABEL_KEY: "original",
-            SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY: "resp_001",
-        }
-    )
-    client = TestClient(_build_app(_ConversationStore({source.id: source})))
-
-    response = client.post(f"/v1/sessions/{source.id}/fork", json={})
-
-    assert response.status_code == 201, response.text
-    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in response.json()["labels"]
-
-
 @pytest.mark.asyncio
 async def test_side_chat_without_a_response_is_anchored_to_the_last_assistant_reply(
     client: httpx.AsyncClient, db_uri: str
@@ -824,7 +790,8 @@ async def test_side_chat_without_a_response_is_anchored_to_the_last_assistant_re
         assert response.status_code == 201, response.text
         return response.json()
 
-    # No reply yet: a question is being answered, so there is nothing to link under.
+    # Nothing to link under yet: an empty parent, then one still answering its first question.
+    assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in (await side_chat())["labels"]
     append("turn_1", "user", "First question")
     assert SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY not in (await side_chat())["labels"]
 
@@ -1693,7 +1660,8 @@ async def test_fork_response_is_bounded_to_newest_item_page() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fork_session_400_unknown_up_to_response_id() -> None:
+@pytest.mark.parametrize("side_chat", [False, True])
+async def test_fork_session_400_unknown_up_to_response_id(side_chat: bool) -> None:
     """An ``up_to_response_id`` matching no response returns 400.
 
     The store raises ValueError for an unknown response id (stale
@@ -1713,7 +1681,7 @@ async def test_fork_session_400_unknown_up_to_response_id() -> None:
 
     resp = client.post(
         "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
-        json={"up_to_response_id": "resp_nope"},
+        json={"up_to_response_id": "resp_nope", "side_chat": side_chat},
     )
 
     assert resp.status_code == 400, (

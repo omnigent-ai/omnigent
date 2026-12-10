@@ -1371,7 +1371,12 @@ a separate action that leaves the session connected.
 chat**, type `/side` in the parent composer, or choose **Start a new side chat**
 from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
-see none of these. On mobile,
+see none of these. Hovering an assistant response in the parent also offers **Side
+chat from here**, which starts a side chat whose copied history ends at that
+response. The parent then shows **1 side chat** (or **N side chats**, which opens a
+menu) under the response a side chat branched from; clicking opens its tab, also
+after a reload. Neither appears inside a side chat, while a response streams, or for
+Codex native sessions. On mobile,
 side chats open in a drawer; the header's **Conversation actions → Side
 chats** reopens it. With `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a touch client), side chats open as
 tabs in the workspace sidebar, and **Side chats** shows the session's side chat
@@ -1893,6 +1898,15 @@ feature overrides cannot enable unavailable ticket routes.
   mobile side-chat drawer. Its stale-branch scenarios simulate a stopped parent
   runner and verify parent recovery before binding; the hosted lifecycle test
   above proves live-parent reuse with actual runner processes.
+- **`side-chat-anchors`, Side chat from here and response links:**
+  `tests/e2e_ui/chat/test_side_chat_from_response.py` branches from an earlier response,
+  checks the model sees only history up to it, and reopens the side chat through its
+  link after a reload; `test_side_chat_entrypoints.py::test_side_chat_sends_with_stale_branch_metadata`
+  checks `/side` and the Workspace menu link under the last reply.
+  `web/src/components/chat/sideChatAnchors.test.tsx` covers the action's gating, the
+  singular and plural links and menu, and direct-open side chats.
+  `tests/server/routes/test_sessions_fork.py` covers label stamping, truncation,
+  rejected response ids, the default anchor on a real store, and owner-only listing.
 - **`side-chat-settings`, desktop panel and mobile drawer:**
   `tests/e2e_ui/chat/test_side_chat_entrypoints.py::test_side_chat_sends_with_stale_branch_metadata`
   checks that a legacy harness without advertised picker capabilities hides the
