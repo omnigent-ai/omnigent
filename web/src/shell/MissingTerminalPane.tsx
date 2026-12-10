@@ -1,5 +1,5 @@
 // A split pane with no terminal to show: a shell that didn't start keeps its slot here, saying
-// why, with Try Again and Close Pane; any other missing terminal shows the view's message.
+// why, with Try Again and Close pane; any other missing terminal shows the view's message.
 
 import { type ReactNode, useEffect, useRef } from "react";
 
@@ -106,7 +106,7 @@ function FailedPaneStart({
               onClick={() => actions.closePane(paneKey)}
               componentId="terminal.split.start_failed.close"
             >
-              Close Pane
+              Close pane
             </Button>
           )}
         </div>

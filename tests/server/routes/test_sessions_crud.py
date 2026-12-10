@@ -225,6 +225,7 @@ MAIN_GATEWAY_BY_REQUEST_SHAPE = [
     ("omnigent-client/0.22.0 python-httpx/0.28.1", "omnigent-cli"),
     ("omnigent-slack/0.1.0 python-httpx/0.28.1", "omnigent-cli"),
     ("python-httpx/0.28.1", "omnigent-cli"),
+    ("python-requests/2.32.3", "omnigent-cli"),
     ("Python-urllib/3.12", "omnigent-web"),
     ("curl/7.68.0", "omnigent-web"),
     ("node", "omnigent-web"),
@@ -461,6 +462,111 @@ def test_side_chat_reread_keeps_earlier_read_when_wider_read_overfills() -> None
     assert limits == [2, 3]
     assert [conv.id for conv in page.data] == ["kept"]
     assert (page.first_id, page.last_id, page.has_more) == ("kept", "hidden", True)
+
+
+def test_side_chat_reread_skipped_when_page_hides_no_side_chats() -> None:
+    """A short page with more rows that hid no side chats is read exactly once."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    # A store that stops a search after a fixed budget: one row, a cursor, more behind it.
+    budgeted = PagedList(
+        data=[conversation("only")],
+        first_id="only",
+        last_id="only",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return budgeted
+
+    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=True)
+    assert limits == [2]
+    assert [conv.id for conv in page.data] == ["only"]
+    assert (page.first_id, page.last_id, page.has_more) == ("only", "only", True)
+
+
+def test_side_chat_reread_skipped_when_store_returns_short_page() -> None:
+    """A store-bounded page with a side chat is read exactly once."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    bounded = PagedList(
+        data=[conversation("kept"), conversation("hidden", side_chat=True)],
+        first_id="kept",
+        last_id="hidden",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return bounded
+
+    page = routes_core._list_page_without_side_chats(read_page, 3, allow_reread=True)
+    assert limits == [3]
+    assert [conv.id for conv in page.data] == ["kept"]
+    assert (page.first_id, page.last_id, page.has_more) == ("kept", "hidden", True)
+
+
+def test_side_chat_reread_stops_when_wider_read_hides_no_new_side_chats() -> None:
+    """A wider read that comes back short without new side chats ends the re-reads."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    first = PagedList(
+        data=[conversation("kept"), conversation("hidden", side_chat=True)],
+        first_id="kept",
+        last_id="hidden",
+        has_more=True,
+    )
+    # The wider range finds no side chats beyond the one already seen and still
+    # returns short, so a third read at the same range would learn nothing.
+    wider = PagedList(
+        data=[conversation("newer"), conversation("hidden", side_chat=True)],
+        first_id="newer",
+        last_id="hidden",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return first if len(limits) == 1 else wider
+
+    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=True)
+    assert limits == [2, 3]
+    assert [conv.id for conv in page.data] == ["newer"]
+    assert (page.first_id, page.last_id, page.has_more) == ("newer", "hidden", True)
 
 
 @pytest.mark.usefixtures("distinct_store_clock")

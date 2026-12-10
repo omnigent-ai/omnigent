@@ -1,3 +1,8 @@
+// Guards chat transport and recovery, including request budgets across browser visibility changes.
+import { useRunnerHealth } from "@/hooks/useRunnerHealth";
+import { useSessionJournal } from "@/hooks/useSessionJournal";
+import { journalEntry, journalPage } from "@/test/journalFixtures";
+import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 
@@ -8,6 +13,7 @@ import { useSetConversationMuted } from "@/hooks/useConversations";
 import type { TerminalInfo } from "@/hooks/useTerminals";
 import { terminalsQueryKey } from "@/hooks/useTerminals";
 import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import * as sessionTimersApi from "@/lib/sessionTimersApi";
 import type {
   AnyBlock,
   ElicitationBlock,
@@ -82,7 +88,6 @@ import {
   handleSessionEvent,
   hydrateLocalConversation,
   initChatStore,
-  isListeningForInitialPrompt,
   isTempConvId,
   onPendingInitialPrompt,
   pumpStreamEvents,
@@ -144,6 +149,40 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     getCurrentUserId: vi.fn<() => string | null>(() => null),
     subscribeIdentity: vi.fn(actual.subscribeIdentity),
   };
+});
+
+/** Stub whether the session a viewer was moved on from had a loop to stop. */
+function stubLoopStop(hadLoop: boolean | Error, loopSupport: boolean | null = true) {
+  const serverInfo = vi.spyOn(capabilities, "getCachedServerInfo").mockReturnValue({
+    ...capabilities.FALLBACK_SERVER_INFO,
+    session_loops: loopSupport ?? undefined,
+    session_loop_creation: false,
+  });
+  const stop = vi.spyOn(sessionTimersApi, "stopSupersededSessionLoop");
+  if (hadLoop instanceof Error) stop.mockRejectedValue(hadLoop);
+  else stop.mockResolvedValue(hadLoop);
+  const info = vi.spyOn(toast, "info").mockReturnValue("loop-stopped");
+  onTestFinished(() => {
+    stop.mockRestore();
+    info.mockRestore();
+    serverInfo.mockRestore();
+  });
+  return { stop, info };
+}
+
+let exerciseHiddenPolling: (reducedPolling: boolean, deferred: boolean) => Promise<void>;
+
+// Run the cold-load journey first: the real capability probe caches one boot response.
+describe("chatStore — deferred polling capabilities", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  it("applies hidden-tab policy when initial capabilities resolve after consumers start", async () => {
+    await exerciseHiddenPolling(true, true);
+  });
 });
 
 describe("chatStore — handleSessionEvent (session.* events)", () => {
@@ -250,6 +289,72 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       });
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
+
+    it.each(["clear", "rewind"] as const)(
+      "stops the source session's loop after /%s and says so",
+      async (reason) => {
+        const { stop, info } = stubLoopStop(true);
+        useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason,
+        });
+        await vi.waitFor(() => expect(info).toHaveBeenCalledTimes(1));
+        expect(stop).toHaveBeenCalledExactlyOnceWith("conv_old");
+        expect(info.mock.calls[0]?.[0]).toBe(
+          "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+        );
+      },
+    );
+
+    it.each([
+      ["the session had no loop", false],
+      ["cleanup failed", new Error("Not Found")],
+    ])("says nothing about a loop when %s", async (_, answer) => {
+      const { stop, info } = stubLoopStop(answer);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+      await tick();
+      expect(info).not.toHaveBeenCalled();
+      // The redirect never waits on it.
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it.each([false, null])("redirects without loop cleanup when support is %s", async (support) => {
+      const { stop, info } = stubLoopStop(true, support);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it("leaves a loop alone in a session the viewer is not being moved on from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_current", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_other",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("clearContext", () => {
@@ -330,6 +435,46 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
 
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
+
+    it.each([
+      ["once, from the reply, when the live redirect was missed", false, 1],
+      ["once more, to no effect, when the live redirect lands after the reply", true, 2],
+    ])("reports the session's stopped loop %s", async (_, lateRedirect, asked) => {
+      const { stop, info } = stubLoopStop(true);
+      // A second ask finds the loop already stopped.
+      stop.mockResolvedValueOnce(true).mockResolvedValue(false);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      answerClear({ queued: false, session_id: "conv_new" })();
+
+      await useChatStore.getState().clearContext();
+      if (lateRedirect) {
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason: "clear",
+        });
+      }
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(asked));
+      await tick();
+
+      expect(stop).toHaveBeenCalledWith("conv_old");
+      expect(info).toHaveBeenCalledTimes(1);
+    });
+
+    it("says nothing about a loop for a clear the viewer switched away from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      const acknowledge = answerClear({ queued: false, session_id: "conv_new" });
+
+      const clearing = useChatStore.getState().clearContext();
+      useChatStore.setState({ conversationId: "conv_other" });
+      acknowledge();
+      await clearing;
+      await tick();
+
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("rewindToPrompt", () => {
@@ -380,6 +525,26 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         });
       },
     );
+
+    it.each([
+      ["from its reply", null, 1],
+      ["only once when the live redirect already did", "conv_new", 0],
+    ])("reports the session's stopped loop %s", async (_, pending, asked) => {
+      onTestFinished(() => {
+        clearSessionDrafts();
+        useChatStore.setState({ rewindPrefill: null });
+      });
+      const { stop, info } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: pending });
+      answerRewind(Response.json({ session_id: "conv_new", prompt: "Add parser tests" }));
+
+      await useChatStore.getState().rewindToPrompt("msg_second");
+      await tick();
+
+      expect(stop).toHaveBeenCalledTimes(asked);
+      expect(info).toHaveBeenCalledTimes(asked);
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
 
     it("stays put when the user switched away before the rewind was acknowledged", async () => {
       onTestFinished(() => {
@@ -4704,6 +4869,25 @@ describe("chatStore — submitApproval", () => {
     });
   });
 
+  it("keeps a verdict the server didn't take, with why, so its card can retry it", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_retry")] });
+
+    fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")));
+    await useChatStore.getState().submitApproval("elic_retry", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      response: null,
+      sendFailure: { reason: "offline", action: "accept" },
+    });
+
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 403 }));
+    await useChatStore.getState().submitApproval("elic_retry", "decline");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "forbidden", action: "decline" },
+    });
+  });
+
   it("keeps an AskUserQuestion draft until the server accepts the verdict", async () => {
     useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_ask")] });
     saveRegionDraft("elic_ask");
@@ -6603,6 +6787,119 @@ describe("chatStore — startStreamPump reconnect loop", () => {
   afterEach(() => {
     vi.useRealTimers();
   });
+
+  // A real hook/store journey guards hidden polling and shared catch-up across shell consumers.
+  exerciseHiddenPolling = async (reducedPolling, deferred) => {
+    const id = "conv_visible_polls";
+    let hidden = false;
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>
+      hidden ? "hidden" : "visible",
+    );
+    vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+    const show = async (nextHidden: boolean) => {
+      hidden = nextHidden;
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(1);
+      });
+    };
+    seedSession(id, []);
+    const sinks = routeStreamOpens();
+    const route = fetchMock.getMockImplementation()!;
+    let resolveInfo!: (response: Response) => void;
+    const infoResponse = new Promise<Response>((resolve) => {
+      resolveInfo = resolve;
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/v1/info")
+        return deferred
+          ? infoResponse
+          : mockResponse({ features: { reduced_ui_polling: reducedPolling } });
+      if (url.startsWith("/health?"))
+        return mockResponse({ sessions: { [id]: { runner_online: true } } });
+      if (url.includes("/journal?")) return mockResponse(journalPage([journalEntry(0)]));
+      return route(input, init);
+    });
+    if (deferred) expect(capabilities.getCachedServerInfo()).toBeNull();
+    const initialInfo = capabilities.resolveServerInfo();
+    if (!deferred) {
+      const info = await initialInfo;
+      const previousFeatures = info.features;
+      info.features = { ...info.features, reduced_ui_polling: reducedPolling };
+      onTestFinished(() => {
+        info.features = previousFeatures;
+      });
+    }
+    const controller = new AbortController();
+    const bound = bindConversationForTest(id, { abortController: controller });
+    const loop = startStreamPump(id, controller, bound.set, bound.get);
+    const sessions = [{ id }];
+    const view = renderHook(
+      () => {
+        useRunnerHealth(sessions);
+        // The shell has consumers in the transcript, Tasks tab and tab-opening helper.
+        useSessionJournal("conv_journal_fallback", true);
+        useSessionJournal("conv_journal_fallback", true);
+        return useSessionJournal("conv_journal_fallback", true);
+      },
+      {
+        wrapper: ({ children }: { children: ReactNode }) =>
+          createElement(QueryClientProvider, { client }, children),
+      },
+    );
+    onTestFinished(async () => {
+      view.unmount();
+      controller.abort();
+      for (const sink of sinks) sink.close();
+      await loop;
+      vi.restoreAllMocks();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const counts = () => {
+      const paths = fetchMock.mock.calls.map(
+        ([url]) => new URL(String(url), "http://test").pathname,
+      );
+      return ["/health", `/v1/sessions/${id}`, "/v1/sessions/conv_journal_fallback/journal"].map(
+        (path) => paths.filter((value) => value === path).length,
+      );
+    };
+    expect(counts()).toEqual([1, 0, 1]);
+    // Complete a fallback before hiding, as in a tab whose catch-up query is already cached.
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 30_000);
+    });
+    await show(true);
+    if (deferred) {
+      await act(async () => {
+        resolveInfo(mockResponse({ features: { reduced_ui_polling: true } }));
+        await initialInfo;
+      });
+      expect(fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/info")).toHaveLength(1);
+    }
+    const before = counts();
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
+    });
+    expect(counts().map((count, index) => count - before[index])).toEqual(
+      reducedPolling ? [0, 0, 0] : [7, 1, 6],
+    );
+    await show(false);
+    expect(counts().map((count, index) => count - before[index])).toEqual(
+      reducedPolling ? [1, 1, 1] : [7, 1, 6],
+    );
+    const caughtUp = counts();
+    await act(async () => {
+      await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
+    });
+    expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+  };
+  it.each([true, false])(
+    "uses the hidden-tab polling policy with reduced_ui_polling=%s",
+    (reducedPolling) => exerciseHiddenPolling(reducedPolling, false),
+  );
 
   it("reopens the stream after a transport drop, then stops on [DONE]", async () => {
     seedSession("conv_loop", []);
@@ -11208,12 +11505,9 @@ describe("pending initial prompt transport", () => {
   it("tells a page's listener about prompts stashed for its conversation, until it unsubscribes", () => {
     const heard: string[] = [];
     const stop = onPendingInitialPrompt("conv_listened", () => heard.push("conv_listened"));
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(true);
-    expect(isListeningForInitialPrompt("conv_other")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "first", skill: null });
     setPendingInitialPrompt("conv_other", { text: "elsewhere", skill: null });
     stop();
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "second", skill: null });
     expect(heard).toEqual(["conv_listened"]);
     expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("first");

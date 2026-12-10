@@ -741,6 +741,7 @@ def _make_auth_token_factory(
     _allow_initial_token: bool = True,
     _allow_delegated_mint: bool = True,
     _proxy_bearer: str | None = None,
+    credential_deadline: float | None = None,
 ) -> Callable[[], str | None] | None:
     """Build a callable that mints fresh auth tokens.
 
@@ -773,6 +774,8 @@ def _make_auth_token_factory(
     - ``omnigent/host/connect.py`` for the host tunnel's WS upgrade
       headers.
 
+    :param credential_deadline: Optional monotonic deadline for policy-hook credentials.
+        Other callers retain their existing refresh and lock behavior.
     :returns: A sync callable returning a bearer token string, or
         ``None`` when no refresh mechanism is available.
     """
@@ -787,6 +790,7 @@ def _make_auth_token_factory(
     _runner_url = os.environ.get(_RUNNER_SERVER_URL_ENV_VAR)
     if (
         _runner_auth_factory is not None
+        and credential_deadline is None
         and _allow_initial_token
         and _allow_delegated_mint
         and _proxy_bearer is None
@@ -882,9 +886,17 @@ def _make_auth_token_factory(
             # grant when one exists. This is what keeps an unattended host
             # alive past session-JWT expiry — the tunnel rebuilds headers
             # through this factory on every reconnect.
-            refreshed = refresh_stored_token(resolved_server_url)
+            if credential_deadline is None:
+                refreshed = refresh_stored_token(resolved_server_url)
+            else:
+                remaining = credential_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                refreshed = refresh_stored_token(resolved_server_url, lock_timeout=remaining)
             if refreshed:
                 return refreshed
+            if credential_deadline is not None and time.monotonic() >= credential_deadline:
+                return None
             # Nothing to renew with: a near-expiry token that has NOT
             # actually lapsed still authenticates, so prefer it over
             # falling through to no credential at all.
@@ -905,6 +917,9 @@ def _make_auth_token_factory(
             return _factory
     except (ValueError, OSError, ImportError):
         pass
+
+    if credential_deadline is not None and time.monotonic() >= credential_deadline:
+        return None
 
     # Managed-sandbox fallback: no user credential resolved (no stored
     # OIDC token, no Databricks config), but a managed runner still holds
@@ -1710,13 +1725,15 @@ async def _resolve_agent_spec_from_server(
     :returns: The parsed :class:`AgentSpec` plus its extracted bundle
         directory, or ``None`` when the server returns 404 for the
         requested agent.
-    :raises AgentSpecFetchError: For transport errors, 5xx responses or exhausted throttling.
+    :raises AgentSpecFetchError: For transport errors, credential failures, 5xx
+        responses or exhausted throttling.
     :raises RuntimeError: For other non-200 responses except 404.
     """
     from omnigent.automations_availability import (
         ACCEPTED_TOOL_GROUPS_HEADER,
         NEGOTIATED_TOOL_GROUPS,
     )
+    from omnigent.inner.databricks_executor import DatabricksAuthError
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
     from omnigent.native.native_terminal import request_with_429_retry
 
@@ -1743,7 +1760,7 @@ async def _resolve_agent_spec_from_server(
             delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
             max_retry_after_s=_SPEC_FETCH_MAX_RETRY_AFTER_S,
         )
-    except httpx.TransportError as error:
+    except (httpx.TransportError, DatabricksAuthError) as error:
         raise AgentSpecFetchError(
             f"spec_resolver: GET {path} failed ({type(error).__name__})"
         ) from error
@@ -1781,6 +1798,7 @@ def create_app(
     from omnigent.cli_auth import open_server_client
     from omnigent.runner.app import create_runner_app
     from omnigent.runner.identity import (
+        EXECUTION_SOURCE_ENV_VAR,
         OMNIGENT_INTERNAL_WS_ORIGIN,
         OMNIGENT_SESSION_ENV_VALUE,
         OMNIGENT_SESSION_ENV_VAR,
@@ -1805,6 +1823,9 @@ def create_app(
     # claude-sdk SDK merges os.environ. The deny-by-default env scrubbers
     # (os_env, codex, pi) allowlist it so it survives their scrub.
     os.environ[OMNIGENT_SESSION_ENV_VAR] = OMNIGENT_SESSION_ENV_VALUE
+    # Only the server's per-session value may reach a harness, never one this
+    # runner inherited (for example from a session that launched it).
+    os.environ.pop(EXECUTION_SOURCE_ENV_VAR, None)
 
     # Keep the harness manager on its default /tmp/omnigent root.
     # Nesting harness UDS paths under caller-provided temp dirs can
@@ -1995,6 +2016,14 @@ def create_app(
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.start()
+        # Files staged for terminals: dead terminals' at start, then anything stale hourly.
+        from omnigent.process_logging import data_dir
+        from omnigent.terminals.file_staging import run_terminal_file_sweeper
+
+        app.state.terminal_file_sweeper = asyncio.create_task(
+            run_terminal_file_sweeper(_terminal_registry, data_dir=data_dir()),
+            name="runner-terminal-file-sweeper",
+        )
         if not host_owns_global_cleanup:
             from omnigent.harnesses.codex_native.process_registry import (
                 reconcile_codex_native_process_registry,
@@ -2022,11 +2051,17 @@ def create_app(
 
         :returns: None.
         """
+        await app.state.withdraw_session_compactions()
         _launch_reaper = getattr(app.state, "subagent_launch_reaper", None)
         if _launch_reaper is not None:
             _launch_reaper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await _launch_reaper
+        _file_sweeper = getattr(app.state, "terminal_file_sweeper", None)
+        if _file_sweeper is not None:
+            _file_sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _file_sweeper
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.shutdown()

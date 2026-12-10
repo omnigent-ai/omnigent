@@ -43,8 +43,15 @@ def validate_actions(value: Any, validate_schema) -> list[dict]:
                 "Each action has a name, a description and an optional params schema"
             )
         name, description = item.get("name"), item.get("description")
-        if not isinstance(name, str) or _IDENTIFIER.fullmatch(name) is None or name in names:
-            raise InvalidInput("Each action needs a unique name like run_card")
+        if not isinstance(name, str) or _IDENTIFIER.fullmatch(name) is None:
+            raise InvalidInput(
+                f"Action name {repr(name)[:80]} is not allowed: use up to 64 lowercase letters, "
+                "digits, _ or -, starting with a letter or digit, like run_card"
+            )
+        if name in names:
+            raise InvalidInput(
+                f"Action name {name} is declared twice: each action needs its own name"
+            )
         names.add(name)
         if not isinstance(description, str) or not 0 < len(description) <= MAX_ACTION_DESCRIPTION:
             raise InvalidInput(

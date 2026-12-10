@@ -1,0 +1,422 @@
+"""Access through shared Factory projects: dark while gated off, never cached, bounded."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from omnigent.db.query_context import current_query_name
+from omnigent.db.utils import get_or_create_engine
+from omnigent.debug_logging import current_user_id
+from omnigent.errors import OmnigentError
+from omnigent.factory import runtime as runtime_module
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_PUBLIC,
+)
+from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.permissions import check_session_access, project_session_access_scope
+from omnigent.server.session_orchestration import require_owned_session
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.test_factory_lifecycle import FACTORY_TABLES
+from tests.server.test_project_access_provider import (
+    _PROVIDER_METHODS,
+    AGENT_ID,
+    ALICE,
+    BOB,
+    _build_app,
+    _seed_session,
+)
+
+AS_ALICE = {"X-Forwarded-Email": ALICE}
+AS_BOB = {"X-Forwarded-Email": BOB}
+
+
+class _RecordingShares(SqlProjectShareProvider):
+    """The SQL share provider, recording each call with its arguments."""
+
+    def __init__(self, storage_location: str) -> None:
+        super().__init__(storage_location)
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+
+def _recording(name: str) -> Callable[..., Any]:
+    inner = getattr(SqlProjectShareProvider, name)
+
+    def method(self: _RecordingShares, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append((name, args))
+        return inner(self, *args, **kwargs)
+
+    return method
+
+
+for _name in _PROVIDER_METHODS:
+    setattr(_RecordingShares, _name, _recording(_name))
+
+
+def _app(
+    db_uri: str, tmp_path: Path, features: str | FeatureFlags, *, plane: str | None = None
+) -> tuple[FastAPI, _RecordingShares]:
+    provider = _RecordingShares(db_uri)
+    return _build_app(db_uri, tmp_path, provider, features, plane=plane), provider
+
+
+def _client(app: FastAPI) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+async def _file(client: httpx.AsyncClient, session_id: str, project_id: str) -> None:
+    filed = await client.patch(
+        f"/v1/sessions/{session_id}", json={"project_id": project_id}, headers=AS_ALICE
+    )
+    assert filed.status_code == 200, filed.text
+
+
+async def _seed(
+    db_uri: str, client: httpx.AsyncClient, *, opted_in: bool, level: int | None
+) -> tuple[str, str]:
+    """Alice's session filed in her project, shared with Bob at *level*."""
+    session_id = _seed_session(db_uri, ALICE)
+    created = await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
+    project_id = created.json()["id"]
+    await _file(client, session_id, project_id)
+    if opted_in:
+        _set_opt_in(db_uri, project_id, enabled=True)
+    if level is not None:
+        _shares(db_uri, project_id, level)
+    return session_id, project_id
+
+
+def _set_opt_in(db_uri: str, project_id: str, *, enabled: bool) -> None:
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": enabled}
+    )
+
+
+def _shares(db_uri: str, project_id: str, level: int | None) -> None:
+    """Grant Bob *level* on the project, or revoke his grant for ``None``."""
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    shares = SqlProjectShareProvider(db_uri)
+    if level is None:
+        shares.revoke(project, BOB, actor=ALICE)
+    else:
+        shares.grant(project, BOB, level, actor=ALICE)
+
+
+@contextlib.contextmanager
+def _statements(db_uri: str) -> Iterator[list[tuple[str | None, str]]]:
+    """Capture each statement with its query name."""
+    statements: list[tuple[str | None, str]] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        statements.append((current_query_name(), statement))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield statements
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+
+async def _level(client: httpx.AsyncClient, session_id: str) -> int | None:
+    response = await client.get(f"/v1/sessions/{session_id}", headers=AS_BOB)
+    return response.json()["permission_level"] if response.status_code == 200 else None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "opted_in"),
+    [("", True), ("factory", False)],
+    ids=["flag-off", "flag-on-project-not-opted-in"],
+)
+async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
+    runtime_init: None, db_uri: str, tmp_path: Path, features: str, opted_in: bool
+) -> None:
+    app, provider = _app(db_uri, tmp_path, features)
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=opted_in, level=LEVEL_EDIT)
+        with _statements(db_uri) as statements:
+            alice_sessions = await client.get("/v1/sessions", headers=AS_ALICE)
+            observed = [
+                await _level(client, session_id),
+                (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code,
+                (await client.get("/v1/sessions", headers=AS_BOB)).json()["data"],
+                [item["permission_level"] for item in alice_sessions.json()["data"]],
+            ]
+        assert provider.calls == []
+        assert [
+            (name, statement)
+            for name, statement in statements
+            if any(table in statement for table in FACTORY_TABLES)
+            or (name or "").startswith("omnigent.factory")
+        ] == []
+        # With the flag off, not even the project a session is filed in is read.
+        project_reads = [name for name, _ in statements if name and name.endswith("for_access")]
+        assert bool(project_reads) is bool(features)
+        # Main's owner-only answers: Bob's grant is stored but gives him nothing.
+        assert observed == [None, 404, [], [LEVEL_OWNER]]
+
+        listing = await client.get("/v1/projects", headers=AS_BOB)
+    assert listing.json()["data"] == []
+    # Shared discovery runs unless Factory is globally disabled.
+    assert [name for name, _ in provider.calls] == (["shared_with_me"] if features else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted", "expected"),
+    [
+        (LEVEL_READ, LEVEL_READ),
+        (LEVEL_EDIT, LEVEL_EDIT),
+        (LEVEL_MANAGE, LEVEL_EDIT),
+    ],
+)
+@pytest.mark.parametrize("visitor_enabled", [False, True])
+async def test_a_project_grant_gives_its_session_level_until_the_project_turns_off(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    granted: int,
+    expected: int,
+    visitor_enabled: bool,
+) -> None:
+    enabled_users = {ALICE, BOB} if visitor_enabled else {ALICE}
+
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    app, _ = _app(db_uri, tmp_path, PerUserFlags())
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=granted)
+        child = conversations.create_conversation(
+            kind="sub_agent", parent_conversation_id=session_id, agent_id=AGENT_ID
+        )
+
+        info = await client.get("/v1/info", headers=AS_BOB)
+        assert info.json()["factory_ticket_events_newest_first"] is True
+        assert info.json()["features"]["factory"] is visitor_enabled
+        assert await _level(client, session_id) == expected
+        factory_url = f"/v1/projects/{project_id}/factory"
+        settings = await client.get(factory_url, headers=AS_BOB)
+        assert settings.status_code == 200, settings.text
+        assert settings.json()["permission_level"] == granted
+        assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 200
+        assert (
+            await client.get(f"/v1/projects/{project_id}/identities", headers=AS_BOB)
+        ).status_code == 200
+        listing = (await client.get("/v1/projects", headers=AS_BOB)).json()
+        assert [item["id"] for item in listing["shared_projects"]] == [project_id]
+        shared = (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()
+        assert [item["id"] for item in shared["data"]] == [project_id]
+        edited = await client.put(
+            f"{factory_url}/stages",
+            json={"stages": settings.json()["stages"]["stages"]},
+            headers=AS_BOB,
+        )
+        assert edited.status_code == (403 if granted == LEVEL_READ else 200), edited.text
+        mandate = await client.patch(
+            f"{factory_url}/settings", json={"mandate": "Ship weekly."}, headers=AS_BOB
+        )
+        assert mandate.status_code == (200 if granted == LEVEL_MANAGE else 403), mandate.text
+        assert (
+            await client.put(factory_url, json={"enabled": True}, headers=AS_BOB)
+        ).status_code == 404
+        if not visitor_enabled:
+            own_project = await client.post(
+                "/v1/projects", json={"name": "Personal project"}, headers=AS_BOB
+            )
+            assert own_project.status_code == 200
+            assert (
+                await client.put(
+                    f"/v1/projects/{own_project.json()['id']}/factory",
+                    json={"enabled": True},
+                    headers=AS_BOB,
+                )
+            ).status_code == 404
+        with project_session_access_scope(app.state.factory):
+            allowed = [
+                check_session_access(BOB, target, required, permissions, conversations)
+                for target in (session_id, child.id)
+                for required in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE)
+            ]
+        # A sub-agent delegates to its parent, as on main; a project never confers MANAGE.
+        assert allowed == [True, expected == LEVEL_EDIT, False] * 2
+
+        enabled_users.remove(ALICE)
+        assert await _level(client, session_id) is None
+        assert (await client.get(factory_url, headers=AS_BOB)).status_code == 404
+        assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 404
+        assert (await client.get("/v1/factory/shared-projects", headers=AS_BOB)).json()[
+            "data"
+        ] == []
+        assert (
+            await client.put(factory_url, json={"enabled": True}, headers=AS_ALICE)
+        ).status_code == 404
+        app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
+        assert await _level(client, session_id) == LEVEL_READ
+        app.state.permission_store.revoke(BOB, session_id)
+        enabled_users.add(ALICE)
+        assert await _level(client, session_id) == expected
+
+        _set_opt_in(db_uri, project_id, enabled=False)
+        assert await _level(client, session_id) is None
+        assert (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct_read", [False, True])
+async def test_revoke_and_opt_out_apply_on_the_next_request_despite_the_cache(
+    runtime_init: None, db_uri: str, tmp_path: Path, direct_read: bool
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+        # A direct READ grant is the part the resolve cache keeps.
+        if direct_read:
+            SqlAlchemyPermissionStore(db_uri).grant(BOB, session_id, LEVEL_READ)
+        edited = await client.patch(
+            f"/v1/sessions/{session_id}", json={"title": "Shared edit"}, headers=AS_BOB
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["permission_level"] == LEVEL_EDIT
+
+        def watched_level():
+            with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+                ws.send_json({"type": "watch", "session_ids": [session_id]})
+                frame = ws.receive_json()
+                assert frame["type"] == "snapshot", frame
+                return frame["items"][0]["permission_level"] if frame["items"] else None
+
+        assert watched_level() == LEVEL_EDIT
+        levels = [await _level(client, session_id)]
+        assert app.state.permission_store._resolve_cache
+
+        for change in (
+            lambda: _shares(db_uri, project_id, None),
+            lambda: _shares(db_uri, project_id, LEVEL_EDIT),
+            lambda: _set_opt_in(db_uri, project_id, enabled=False),
+        ):
+            change()
+            levels.append(await _level(client, session_id))
+            assert watched_level() == levels[-1]
+    fallback = LEVEL_READ if direct_read else None
+    assert levels == [LEVEL_EDIT, fallback, LEVEL_EDIT, fallback]
+
+
+@pytest.mark.asyncio
+async def test_session_lists_ask_the_provider_in_bounded_batches(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime_module, "MAX_LEVELS_BATCH", 2)
+    app, provider = _app(db_uri, tmp_path, "factory")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        first, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+        session_ids = [first] + [_seed_session(db_uri, ALICE) for _ in range(4)]
+        for session_id in session_ids:
+            await _file(client, session_id, project_id)
+            permissions.grant(BOB, session_id, LEVEL_READ)
+
+        provider.calls.clear()
+        bob_rows = (await client.get("/v1/sessions", headers=AS_BOB)).json()["data"]
+        asked = [len(args[1]) for name, args in provider.calls if name == "session_levels"]
+        provider.calls.clear()
+        alice_rows = (await client.get("/v1/sessions", headers=AS_ALICE)).json()["data"]
+
+    assert sorted(row["id"] for row in bob_rows) == sorted(session_ids)
+    assert {row["permission_level"] for row in bob_rows} == {LEVEL_EDIT}
+    assert asked == [2, 2, 1]
+    # The owner's rows already hold more than a project confers, so nothing is asked.
+    assert len(alice_rows) == 5 and provider.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
+async def test_a_shared_project_is_readable_without_its_defaults_but_not_writable(
+    runtime_init: None, db_uri: str, tmp_path: Path, level: int
+) -> None:
+    """Project writes check ``projects.user_id``, so even a Manager is refused them."""
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=level)
+        fetched = (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).json()
+        listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["shared_projects"]
+        writes = [
+            (await client.patch(f"/v1/projects/{project_id}", json={"name": "B"}, headers=AS_BOB)),
+            (await client.delete(f"/v1/projects/{project_id}", headers=AS_BOB)),
+        ]
+        renamed = await client.patch(
+            f"/v1/projects/{project_id}", json={"name": "Board"}, headers=AS_ALICE
+        )
+        owned = (await client.get("/v1/projects", headers=AS_ALICE)).json()["data"]
+
+    shared = {"id": project_id, "config": {}, "shared": True, "permission_level": level}
+    assert fetched.items() >= shared.items()
+    assert listed == [fetched]
+    assert [response.status_code for response in writes] == [404, 404]
+    assert renamed.status_code == 200, renamed.text
+    assert [(entry["id"], "shared" in entry, entry["config"]) for entry in owned] == [
+        (project_id, False, {"factory": {"enabled": True}})
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("granted", "refused"), [(LEVEL_READ, False), (LEVEL_EDIT, True)])
+async def test_a_session_a_project_shares_for_editing_counts_as_shared_for_agent_writes(
+    runtime_init: None, db_uri: str, tmp_path: Path, granted: int, refused: bool
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=granted)
+    # Outside a request no project is consulted, as on main.
+    assert require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+    refusal = (
+        pytest.raises(OmnigentError, match="shared with edit access")
+        if refused
+        else contextlib.nullcontext()
+    )
+    with project_session_access_scope(app.state.factory), refusal:
+        require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+
+
+@pytest.mark.asyncio
+async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    app, provider = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert session is not None
+    runtime = app.state.factory
+    provider.calls.clear()
+    for caller in (None, "", RESERVED_USER_PUBLIC):
+        assert runtime.session_levels(caller, [session]) == {}
+        assert runtime.shared_projects(caller) == []
+        assert runtime.shared_projects(caller, [project_id]) == []
+    assert provider.calls == []

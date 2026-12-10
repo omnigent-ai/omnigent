@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { waitFor } from "@testing-library/react";
 
@@ -119,6 +119,66 @@ describe("startSpaceBridge", () => {
       "data.v1.list",
       { collection: "cards", limit: 10, cursor: "cursor-1" },
       expect.any(AbortSignal),
+    );
+  });
+
+  it("sends a change check with its cursor and answers with the moved collections", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.3.0",
+      changed: ["cards"],
+      resync: false,
+      more: true,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", { since: "c1.app-1.2.0" }));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toEqual({
+        v: 1,
+        kind: "response",
+        id: "r1",
+        ok: true,
+        result: { cursor: "c1.app-1.3.0", changed: ["cards"], resync: false, more: true },
+      }),
+    );
+    expect(callRpc).toHaveBeenCalledWith(
+      "data.v1.changes",
+      { since: "c1.app-1.2.0" },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("sends a first change check with no cursor, and refuses unknown parameters", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({
+      cursor: "c1.app-1.0.0",
+      changed: [],
+      resync: true,
+      more: false,
+    });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+    port.fromFrame(request("r2", "data.v1.changes", { collection: "cards" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledWith("data.v1.changes", {}, expect.any(AbortSignal));
+    expect(port.responseFor("r2")).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT" },
+    });
+  });
+
+  it("answers a malformed change check as an internal error rather than passing it on", async () => {
+    const callRpc = vi
+      .fn<CallRpc>()
+      .mockResolvedValue({ cursor: "c1.app-1.0.0", changed: "cards" });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(request("r1", "data.v1.changes", {}));
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "INTERNAL" } }),
     );
   });
 
@@ -344,6 +404,131 @@ describe("startSpaceBridge", () => {
     );
   });
 
+  it.each([
+    ["a lost response", new TypeError("Failed to fetch")],
+    [
+      "a gateway timeout",
+      new SpaceApiError({ status: 504, code: "UNAVAILABLE", message: "timed out" }),
+    ],
+    [
+      "a server failure",
+      new SpaceApiError({ status: 500, code: "INTERNAL", message: "storage hiccup" }),
+    ],
+  ])(
+    "says a change whose outcome is unknown may have been applied after %s",
+    async (_, failure) => {
+      const callRpc = vi.fn<CallRpc>().mockRejectedValue(failure);
+      const { port } = start({ callRpc });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", {
+          collection: "cards",
+          value: { title: "x" },
+          operationId: "add-1",
+        }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { mayHaveApplied: true },
+        }),
+      );
+    },
+  );
+
+  it.each([
+    [
+      "a refused change",
+      new SpaceApiError({ status: 403, code: "PERMISSION_DENIED", message: "no" }),
+      "data.v1.create",
+    ],
+    [
+      "a change the space refused as busy before it wrote",
+      new SpaceApiError({
+        status: 503,
+        code: "UNAVAILABLE",
+        message: "Other changes kept the space busy",
+        details: { reason: "busy", retryable: true },
+      }),
+      "data.v1.create",
+    ],
+    ["a failed read", new TypeError("Failed to fetch"), "data.v1.get"],
+  ])("does not say %s may have been applied", async (_, failure, method) => {
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(failure);
+    const { port } = start({ callRpc });
+
+    port.fromFrame(
+      method === "data.v1.get"
+        ? request("r1", method, { collection: "cards", id: "c1" })
+        : request("r1", method, {
+            collection: "cards",
+            value: { title: "x" },
+            operationId: "add-1",
+          }),
+    );
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+    expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
+  });
+
+  it("says a change the server answered may have been applied, though its result was unreadable", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ unexpected: true });
+    const { port } = start({ callRpc });
+
+    port.fromFrame(
+      request("r1", "data.v1.create", {
+        collection: "cards",
+        value: { title: "x" },
+        operationId: "add-1",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INTERNAL", mayHaveApplied: true },
+      }),
+    );
+  });
+
+  it("says a change that ran past its deadline may have been applied, and a read need not", async () => {
+    vi.useFakeTimers();
+    try {
+      const callRpc = vi.fn<CallRpc>(
+        (_method, _params, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          }),
+      );
+      const { port } = start({ callRpc });
+
+      port.fromFrame(
+        request("r1", "data.v1.create", {
+          collection: "cards",
+          value: { title: "x" },
+          operationId: "add-1",
+        }),
+      );
+      port.fromFrame(request("r2", "data.v1.get", { collection: "cards", id: "c1" }));
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED", mayHaveApplied: true },
+      });
+      expect(port.responseFor("r2")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+      expect(port.responseFor("r2")).not.toHaveProperty("error.mayHaveApplied");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refuses a call to start a session, which no host supports", async () => {
     const callRpc = vi.fn<CallRpc>();
     const { port } = start({ callRpc });
@@ -352,6 +537,103 @@ describe("startSpaceBridge", () => {
 
     await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
     expect(callRpc).not.toHaveBeenCalled();
+  });
+
+  describe("the viewer's decision on letting the space see their sessions", () => {
+    const SESSIONS_READ_CONTEXT = {
+      ...CONTEXT,
+      capabilities: ["data.read" as const, "sessions.read" as const],
+    };
+    // Answers only when the bridge aborts the call, as the viewer's list read would at its deadline.
+    const neverAnswers = (_request: unknown, signal: AbortSignal) =>
+      new Promise<never>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    const sessionRequest = (id: string, method: string, deadlineMs: number) => ({
+      v: 1,
+      kind: "request",
+      id,
+      method,
+      params: method === "sessions.v1.list" ? { limit: 5 } : {},
+      deadlineMs,
+    });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a session call's deadline while the decision is open, then runs it from a full deadline", async () => {
+      const listSessions = vi.fn(neverAnswers);
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, listSessions });
+      port.fromFrame(sessionRequest("r1", "sessions.v1.list", 1_000));
+
+      bridge.setConsentPending(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(port.responseFor("r1")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("holds a session call that starts while the decision is open", async () => {
+      const listSessions = vi.fn(neverAnswers);
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, listSessions });
+      bridge.setConsentPending(true);
+      port.fromFrame(sessionRequest("r1", "sessions.v1.list", 1_000));
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("keeps a data call's deadline running while the decision is open", async () => {
+      const callRpc = vi.fn<CallRpc>((_method, _params, signal) => neverAnswers(undefined, signal));
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, callRpc });
+      bridge.setConsentPending(true);
+      port.fromFrame({
+        ...request("r1", "data.v1.get", { collection: "cards", id: "c1" }),
+        deadlineMs: 1_000,
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("tells the frame when the decision opens and when it is made, once each", () => {
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT });
+      const consentEvents = () =>
+        port.posted.filter(
+          (message) =>
+            typeof message === "object" &&
+            message !== null &&
+            (message as { event?: string }).event === "sessions.consent",
+        );
+
+      bridge.setConsentPending(true);
+      bridge.setConsentPending(true);
+      bridge.setConsentPending(false);
+      expect(consentEvents()).toEqual([
+        { v: 1, kind: "event", event: "sessions.consent", pending: true },
+        { v: 1, kind: "event", event: "sessions.consent", pending: false },
+      ]);
+    });
   });
 
   describe("navigation", () => {
@@ -420,6 +702,62 @@ describe("startSpaceBridge", () => {
         display: "tab",
       });
       expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { opened: true } });
+    });
+
+    it("opens an external https URL", () => {
+      const openPage = vi.fn((_request: SpacePageRequest) => true);
+      const { port } = start({ openPage });
+
+      port.fromFrame(
+        request("r1", "navigation.v1.openUrl", {
+          url: "https://example.com/issues/123?tab=all#top",
+        }),
+      );
+
+      expect(openPage).toHaveBeenCalledWith({
+        kind: "openUrl",
+        url: "https://example.com/issues/123?tab=all#top",
+      });
+      expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { opened: true } });
+    });
+
+    it.each([
+      "http://example.com/plain",
+      "javascript:alert(1)",
+      "data:text/html,hello",
+      "blob:https://example.com/1234",
+      "file:///etc/passwd",
+      "/relative/path",
+      "example.com/no-scheme",
+      "https://user:pass@example.com/secret",
+      "https://user@example.com/secret",
+      "https://example.com/bad\nline",
+      "\nhttps://example.com/leading-newline",
+      "https://example.com/trailing-tab\t",
+      `https://example.com/${"a".repeat(SPACE_LIMITS.maxExternalUrlLength)}`,
+      "",
+    ])("refuses non-https, relative, or credentialed URL %j", (url) => {
+      const openPage = vi.fn((_request: SpacePageRequest) => true);
+      const { port } = start({ openPage });
+
+      port.fromFrame(request("r1", "navigation.v1.openUrl", { url }));
+
+      expect(openPage).not.toHaveBeenCalled();
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      });
+    });
+
+    it("refuses navigation.v1.openUrl when navigation is off (preview mode)", () => {
+      const { port } = start({ openPage: undefined });
+
+      port.fromFrame(request("r1", "navigation.v1.openUrl", { url: "https://example.com/docs" }));
+
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
     });
 
     it.each([
@@ -582,6 +920,43 @@ describe("startSpaceBridge", () => {
         error: { code: "INVALID_ARGUMENT" },
       });
       expect(requestAction).not.toHaveBeenCalled();
+    });
+
+    it("says an action whose delivery failed after it was queued may have been applied", async () => {
+      const uncertain = Object.assign(
+        new BridgeError("UNAVAILABLE", "The session stopped answering"),
+        {
+          notSent: false,
+        },
+      );
+      const requestAction = vi.fn(() => Promise.reject(uncertain));
+      const { port } = start({ requestAction });
+
+      port.fromFrame(
+        request("r1", "agent.v1.request", { action: "run_card", operationId: "req-1" }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "UNAVAILABLE", mayHaveApplied: true },
+        }),
+      );
+    });
+
+    it("does not say an action refused before it was sent may have been applied", async () => {
+      const refused = Object.assign(new BridgeError("UNAVAILABLE", "The session is not running"), {
+        notSent: true,
+      });
+      const requestAction = vi.fn(() => Promise.reject(refused));
+      const { port } = start({ requestAction });
+
+      port.fromFrame(
+        request("r1", "agent.v1.request", { action: "run_card", operationId: "req-1" }),
+      );
+
+      await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: false }));
+      expect(port.responseFor("r1")).not.toHaveProperty("error.mayHaveApplied");
     });
 
     it("passes the frame's idempotency key to the host, and aborts it when the frame cancels", async () => {
@@ -775,6 +1150,188 @@ describe("startSpaceBridge", () => {
     });
   });
 
+  describe("pending input", () => {
+    const READ_CONTEXT = {
+      ...CONTEXT,
+      capabilities: ["data.read" as const, "sessions.read" as const],
+    };
+    const waiting = { sessionId: "s1", kind: "question" as const, count: 1, since: 1700000000 };
+    type PendingInputHost = NonNullable<StartSpaceBridgeOptions["pendingInput"]>;
+    const host = (overrides: Partial<PendingInputHost> = {}): PendingInputHost => ({
+      read: vi.fn<PendingInputHost["read"]>().mockResolvedValue([waiting]),
+      show: vi.fn<PendingInputHost["show"]>().mockResolvedValue({ token: "t1" }),
+      ...overrides,
+    });
+    const events = (port: FakeHostPort, event: string) =>
+      port.posted.filter(
+        (message) =>
+          typeof message === "object" &&
+          message !== null &&
+          (message as { event?: string }).event === event,
+      );
+
+    it("answers which sessions wait, and tells a subscribed frame only when that changes", async () => {
+      const pendingInput = host();
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+
+      // Before subscribing, changes aren't pushed.
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([]);
+
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", { subscribe: true }));
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { items: [waiting] } }),
+      );
+      bridge.setPendingInput([waiting]);
+      expect(events(port, "sessions.pendingInput")).toEqual([]);
+      bridge.setPendingInput([]);
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
+      ]);
+    });
+
+    it("names the sessions the viewer answered, and tells the frame again when only that changes", async () => {
+      const pendingInput = host();
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", { subscribe: true }));
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { items: [waiting] } }),
+      );
+      // Cleared in the session: the report names it as answered, once.
+      bridge.setPendingInput([], [waiting.sessionId]);
+      bridge.setPendingInput([], [waiting.sessionId]);
+      // When items stay identical and only answered metadata changes, the frame is notified again.
+      bridge.setPendingInput([], []);
+      // Pushed out of the loaded rows without an answer: the report names nothing.
+      bridge.setPendingInput([waiting]);
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([
+        {
+          v: 1,
+          kind: "event",
+          event: "sessions.pendingInput",
+          items: [],
+          answered: [waiting.sessionId],
+        },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [waiting], answered: [] },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
+      ]);
+    });
+
+    it("answers PERMISSION_DENIED when the viewer does not allow it", async () => {
+      const pendingInput = host({
+        read: vi.fn<PendingInputHost["read"]>().mockResolvedValue(null),
+      });
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", { subscribe: true }));
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({
+          ok: false,
+          error: { code: "PERMISSION_DENIED" },
+        }),
+      );
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([]);
+    });
+
+    it("asks the host to show a session's answer UI beside the anchor, and says when it closes", async () => {
+      const pendingInput = host();
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+      const rect = { x: 10, y: 20, width: 80, height: 24 };
+
+      port.fromFrame(request("r1", "sessions.v1.showPendingInput", { sessionId: "s1", rect }));
+
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { token: "t1" } }),
+      );
+      expect(pendingInput.show).toHaveBeenCalledWith(
+        { sessionId: "s1", rect },
+        expect.any(AbortSignal),
+      );
+      bridge.pendingInputClosed("t1", true);
+      bridge.returnPendingInputFocus("t1");
+      expect(events(port, "sessions.pendingInputClosed")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t1", answered: true },
+      ]);
+      expect(events(port, "sessions.pendingInputFocus")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInputFocus", token: "t1" },
+      ]);
+    });
+
+    it.each([
+      [
+        "without the sessions.read capability",
+        CONTEXT,
+        "sessions.v1.pendingInput",
+        {},
+        "UNSUPPORTED",
+      ],
+      [
+        "with an unknown parameter, such as an answer",
+        READ_CONTEXT,
+        "sessions.v1.pendingInput",
+        { answer: "yes" },
+        "INVALID_ARGUMENT",
+      ],
+      [
+        "without an anchor box",
+        READ_CONTEXT,
+        "sessions.v1.showPendingInput",
+        { sessionId: "s1" },
+        "INVALID_ARGUMENT",
+      ],
+      [
+        "with an answer alongside the anchor",
+        READ_CONTEXT,
+        "sessions.v1.showPendingInput",
+        { sessionId: "s1", rect: { x: 0, y: 0, width: 1, height: 1 }, action: "accept" },
+        "INVALID_ARGUMENT",
+      ],
+      [
+        "with a malformed session ID",
+        READ_CONTEXT,
+        "sessions.v1.showPendingInput",
+        { sessionId: "../s1", rect: { x: 0, y: 0, width: 1, height: 1 } },
+        "INVALID_ARGUMENT",
+      ],
+    ])(
+      "refuses a call %s without asking the host",
+      async (_case, context, method, params, code) => {
+        const pendingInput = host();
+        const { port } = start({ context, pendingInput });
+
+        port.fromFrame(request("r1", method, params));
+
+        await waitFor(() =>
+          expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code } }),
+        );
+        expect(pendingInput.read).not.toHaveBeenCalled();
+        expect(pendingInput.show).not.toHaveBeenCalled();
+      },
+    );
+
+    it("refuses both calls where the host can't answer them", async () => {
+      const { port } = start({ context: READ_CONTEXT });
+
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", {}));
+      port.fromFrame(
+        request("r2", "sessions.v1.showPendingInput", {
+          sessionId: "s1",
+          rect: { x: 0, y: 0, width: 1, height: 1 },
+        }),
+      );
+
+      await waitFor(() =>
+        expect(port.responseFor("r2")).toMatchObject({ ok: false, error: { code: "UNSUPPORTED" } }),
+      );
+      expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNSUPPORTED" } });
+    });
+  });
+
   it("closes the port after too many malformed messages", () => {
     const onClosed = vi.fn<NonNullable<StartSpaceBridgeOptions["onClosed"]>>();
     const { port } = start({ onClosed });
@@ -809,6 +1366,87 @@ describe("startSpaceBridge", () => {
     expect(
       port.posted.filter((message) => (message as { kind?: string }).kind === "event"),
     ).toHaveLength(2);
+  });
+
+  it("tells the frame when it goes off screen and comes back, once each", () => {
+    const { port, bridge } = start();
+    const visibilityEvents = () =>
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.visibility");
+    bridge.setHidden(false);
+    bridge.setHidden(true);
+    bridge.setHidden(true);
+    bridge.setHidden(false);
+    expect(visibilityEvents()).toEqual([
+      { v: 1, kind: "event", event: "ui.visibility", hidden: true },
+      { v: 1, kind: "event", event: "ui.visibility", hidden: false },
+    ]);
+    bridge.dispose();
+    bridge.setHidden(true);
+    expect(visibilityEvents()).toHaveLength(2);
+  });
+
+  it("refuses a hidden frame's calls without reaching the server, and serves it again once shown", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const { port, bridge } = start({ callRpc });
+
+    bridge.setHidden(true);
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+    expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
+    expect(callRpc).not.toHaveBeenCalled();
+
+    bridge.setHidden(false);
+    port.fromFrame(request("r2", "data.v1.list", { collection: "cards" }));
+    await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets a call the frame made before it was hidden finish", async () => {
+    let finish: (page: { items: never[]; next_cursor: null }) => void = () => {};
+    const callRpc = vi.fn<CallRpc>().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const { port, bridge } = start({ callRpc });
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+
+    bridge.setHidden(true);
+    finish({ items: [], next_cursor: null });
+
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
+  });
+
+  it("sends the app's look once with the context, then only when it changes", () => {
+    const theme = { colorScheme: "dark" as const, tokens: { "--omni-bg": "#0e0b19" } };
+    const { port, bridge } = start({ context: { ...CONTEXT, theme } });
+    const themeEvents = () =>
+      port.posted.filter((message) => (message as { event?: string }).event === "ui.theme");
+    expect(port.posted).toContainEqual(
+      expect.objectContaining({ kind: "init", context: expect.objectContaining({ theme }) }),
+    );
+    // A scheme change is sent once; its duplicate is not.
+    bridge.setTheme(theme);
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    bridge.setTheme({ ...theme, colorScheme: "light" });
+    expect(themeEvents()).toEqual([
+      {
+        v: 1,
+        kind: "event",
+        event: "ui.theme",
+        theme: { colorScheme: "light", tokens: { "--omni-bg": "#0e0b19" } },
+      },
+    ]);
+    // A palette change with the scheme unchanged is a new look, sent once.
+    bridge.setTheme({ colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } });
+    bridge.setTheme({ colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } });
+    expect(themeEvents()).toHaveLength(2);
+    expect(themeEvents()[1]).toMatchObject({
+      theme: { colorScheme: "light", tokens: { "--omni-bg": "#1e1a2b" } },
+    });
+    bridge.dispose();
+    bridge.setTheme(theme);
+    expect(themeEvents()).toHaveLength(2);
   });
 
   describe("watch cache", () => {
@@ -1016,5 +1654,76 @@ describe("startSpaceBridge", () => {
       await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
       expect(cache.readsFor(cacheContext)).toEqual([]);
     });
+  });
+});
+
+describe("bridge reports", () => {
+  it("reports the wire code of a data call the server refused", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const callRpc = vi
+      .fn<CallRpc>()
+      .mockRejectedValue(
+        new SpaceApiError({ status: 404, code: "NOT_FOUND", message: "Not found" }),
+      );
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+    expect(onRpcFailed).toHaveBeenCalledExactlyOnceWith("NOT_FOUND");
+  });
+
+  it("reports a call that never got an answer as UNAVAILABLE", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(new TypeError("Failed to fetch"));
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+    expect(onRpcFailed).toHaveBeenCalledExactlyOnceWith("UNAVAILABLE");
+  });
+
+  it("does not report a call whose deadline ended", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    // Answers only when the bridge aborts it, as a real request does at its deadline.
+    const callRpc = vi.fn<CallRpc>(
+      (_method, _params, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () =>
+            reject(new DOMException("The call was aborted.", "AbortError")),
+          );
+        }),
+    );
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame({
+      ...request("r1", "data.v1.get", { collection: "cards", id: "c1" }),
+      deadlineMs: 100,
+    });
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({ error: { code: "DEADLINE_EXCEEDED" } }),
+    );
+    expect(onRpcFailed).not.toHaveBeenCalled();
+  });
+
+  it("does not report a revision change as a failed call", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const onRevisionChanged = vi.fn<() => void>();
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(
+      new SpaceApiError({
+        status: 409,
+        code: "CONFLICT",
+        message: "The app was republished",
+        details: { reason: "REVISION_CHANGED", published_revision: "rev-2" },
+      }),
+    );
+    const { port } = start({ callRpc, onRpcFailed, onRevisionChanged });
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+
+    expect(onRevisionChanged).toHaveBeenCalledOnce();
+    expect(onRpcFailed).not.toHaveBeenCalled();
   });
 });

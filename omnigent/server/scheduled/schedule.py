@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import uuid
@@ -125,6 +126,20 @@ def scheduled_trigger_key(scheduled_at: int) -> str:
     return f"schedule:{scheduled_at}"
 
 
+def fire_offset_seconds(task_id: str, window_s: float) -> int:
+    """A task's stable fire-stagger delay within *window_s* seconds; 0 when it is 0.
+
+    The sha256 of the task ID keeps one task's offset identical across
+    processes and replicas; ``hash()`` is randomized per process and must not
+    be used. Callers clamp *window_s* so an offset never reaches the task's
+    next occurrence.
+    """
+    window = int(window_s)
+    if window <= 0:
+        return 0
+    return int.from_bytes(hashlib.sha256(task_id.encode("utf-8")).digest()[:8], "big") % window
+
+
 def manual_trigger_key(authorized_session_id: str | None = None) -> str:
     """A fresh key for one Run now request; each request is its own occurrence."""
     key = f"manual:{uuid.uuid4().hex}"
@@ -231,12 +246,31 @@ def continued_sandbox_host_id(task_id: str, workspace_id: int) -> str:
     return uuid.uuid5(_task_id_namespace(task_id), f"{workspace_id}:continue").hex
 
 
+def joins_session_sandbox(task: ScheduledTask) -> bool:
+    """Whether *task* is a reminder for a session that already runs in a sandbox.
+
+    The reminder records that sandbox as its host and wakes it, never starting one.
+    """
+    return (
+        task.kind == "reminder"
+        and task.execution_target == "managed_sandbox"
+        and task.host_id is not None
+    )
+
+
+def continued_task_sandbox_host_id(task: ScheduledTask) -> str:
+    """The sandbox host every run of a sandbox *task* that continues a session goes to."""
+    if task.host_id is not None and joins_session_sandbox(task):
+        return task.host_id
+    return continued_sandbox_host_id(task.id, task.workspace_id)
+
+
 def occurrence_host_id(task: ScheduledTask, trigger_key: str) -> str | None:
     """Pin a host, or derive the occurrence's sandbox identity from tenant and task."""
     if task.execution_target != "managed_sandbox":
         return task.host_id
     if task.session_mode == "continue":
-        return continued_sandbox_host_id(task.id, task.workspace_id)
+        return continued_task_sandbox_host_id(task)
     return sandbox_host_id(task.id, task.workspace_id, trigger_key)
 
 
@@ -246,7 +280,7 @@ def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
 
 
 # The services trigger templates watch, as their prompts name them.
-TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty")
+TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar")
 # A task doesn't record its template, so, like the web form (``isTriggerPrompt`` in
 # web/src/components/scheduled/triggerTemplates.ts), recognize the opening sentence.
 _TRIGGER_PROMPT_OPENINGS = tuple(

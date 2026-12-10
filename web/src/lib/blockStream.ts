@@ -959,6 +959,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         ...(event.journalStep ? { journalStep: event.journalStep } : {}),
         exitPlanMode: event.exitPlanMode,
         fileEdit: event.fileEdit,
+        ...(event.cwd ? { cwd: event.cwd } : {}),
         codexCommand: event.codexCommand,
         allowAllEdits: event.allowAllEdits,
         allowAutoMode: event.allowAutoMode,

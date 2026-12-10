@@ -121,6 +121,7 @@ class _RecordingClaudeRegistry(SessionResourceRegistry):
         spec: Any,
         resource_role: str | None = None,
         parent_os_env: Any = None,
+        prepare_terminal: Any = None,
     ) -> SessionResourceView:
         """Record the spec and return a terminal resource view."""
         del terminal_name, session_key
@@ -2617,6 +2618,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key
             captured["spec"] = spec
@@ -2709,6 +2711,7 @@ async def test_auto_create_claude_terminal_turns_its_own_memory_off_with_omnigen
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key
             captured["spec"] = spec
@@ -3081,6 +3084,7 @@ async def test_auto_create_claude_terminal_inherits_agent_sandbox(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Record the spec + parent_os_env and return a resource view."""
             del terminal_name, session_key
@@ -3461,6 +3465,7 @@ async def test_auto_create_claude_terminal_does_not_cache_transient_resolver_fai
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key, spec, resource_role, parent_os_env
             return SessionResourceView(
@@ -3915,6 +3920,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return a terminal resource view without spawning a TTY."""
             del terminal_name, session_key
@@ -3973,11 +3979,22 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         # A fork's rebuild starts its own count.
         assert synth_costs == [None] * int(fork_carry_history)
 
-    # Startup gets image guidance; session-title metadata stays out of it.
-    assert (
-        launched_args[launched_args.index("--append-system-prompt") + 1]
-        == WORKSPACE_IMAGE_INSTRUCTION
-    )
+    # Startup gets image guidance; session-title metadata stays out of it. A
+    # resumed conversation can replay its recorded system prompt, so a resume
+    # gets the guidance through SessionStart instead of the flag.
+    resumed = snapshot_external_id is not None and resume_transcript_available
+    assert ("--resume" in launched_args) is resumed
+    bridge_dir = Path(launched_args[launched_args.index("--settings") + 1]).parent
+    startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    if resumed:
+        assert "--append-system-prompt" not in launched_args
+        assert startup_context.read_text(encoding="utf-8") == WORKSPACE_IMAGE_INSTRUCTION
+    else:
+        assert (
+            launched_args[launched_args.index("--append-system-prompt") + 1]
+            == WORKSPACE_IMAGE_INSTRUCTION
+        )
+        assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")
     assert launched_args[permission_mode_index + 1] == "auto"
@@ -4776,6 +4793,7 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key, spec
             return SessionResourceView(
@@ -4860,6 +4878,7 @@ async def test_auto_create_claude_terminal_emits_resource_created_event(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return the terminal resource view the runner would launch."""
             del spec
@@ -5142,6 +5161,7 @@ async def test_auto_create_claude_terminal_resets_stale_bridge_id_label(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return a minimal terminal view so the launch doesn't error."""
             del spec
@@ -5266,6 +5286,7 @@ async def test_auto_create_claude_terminal_honours_cleared_bridge_label(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return a minimal terminal view so the launch doesn't error."""
             del spec, resource_role
@@ -5367,6 +5388,7 @@ class _LiveClaudeResourceRegistry(SessionResourceRegistry):
         spec: Any,
         resource_role: str | None = None,
         parent_os_env: Any = None,
+        prepare_terminal: Any = None,
     ) -> SessionResourceView:
         """Return a running terminal view."""
         del spec, resource_role, parent_os_env
@@ -7247,9 +7269,16 @@ async def test_codex_tui_resume_gates_hook_trust_on_wrapper_version(
             id="unknown-wrapper-keeps-existing-fallback",
         ),
         pytest.param(
-            "command: user-codex-wrapper\n    args: [codex, --]",
+            "command: user-codex-wrapper\n    args: [--, codex, --sandbox, wrapper-only]",
+            True,
+            ("user-codex-wrapper", ("--", "codex", "--sandbox", "wrapper-only"), (), (0, 173, 0)),
+            (0, 173, 0),
+            id="wrapper-without-codex-separator",
+        ),
+        pytest.param(
+            "command: user-codex-wrapper\n    args: [codex, --, --sandbox, read-only]",
             False,
-            ("user-codex-wrapper", ("codex", "--"), (), (0, 153, 4)),
+            ("user-codex-wrapper", ("codex", "--", "--sandbox", "read-only"), (), (0, 153, 4)),
             None,
             id="wrapper-fresh",
         ),
@@ -7291,7 +7320,9 @@ async def test_resolve_codex_terminal_cli_probes_wrapper_only_on_resume(
         terminal_cli.codex_cli_version,
     ) == expected
     assert probes == (
-        [("user-codex-wrapper", "codex", "--")] if terminal_cli.command and resume else []
+        [(terminal_cli.command, *terminal_cli.wrapper_args, *terminal_cli.codex_args)]
+        if terminal_cli.command and resume
+        else []
     )
 
 
@@ -7371,6 +7402,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Record the spec and return a terminal resource view."""
             del terminal_name, session_key
@@ -7505,6 +7537,7 @@ async def _run_auto_create_claude_terminal_for_routing_class(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key
             captured["spec"] = spec

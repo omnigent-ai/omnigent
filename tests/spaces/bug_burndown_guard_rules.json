@@ -372,51 +372,6 @@
           "type": "string",
           "maxLength": 4000
         },
-        "options": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "maxLength": 200
-          },
-          "maxItems": 8
-        },
-        "asked_at": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "response": {
-          "type": "object",
-          "required": [
-            "decision"
-          ],
-          "properties": {
-            "decision": {
-              "type": "string",
-              "enum": [
-                "approve",
-                "reject",
-                "answer"
-              ]
-            },
-            "text": {
-              "type": "string",
-              "maxLength": 4000
-            },
-            "answer_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 100
-            },
-            "at": {
-              "type": "string",
-              "maxLength": 40
-            },
-            "by": {
-              "type": "string",
-              "maxLength": 200
-            }
-          }
-        },
         "session_id": {
           "type": "string",
           "maxLength": 100

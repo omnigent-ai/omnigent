@@ -2482,7 +2482,6 @@ def _databricks_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Databricks",'
@@ -2568,7 +2567,6 @@ def _brokered_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Brokered",'
@@ -3220,7 +3218,11 @@ class _CodexAppServerSession:
         self._codex_home_identity = (home_stat.st_dev, home_stat.st_ino)
         os.chmod(self._codex_home_dir, 0o700)
         home_stat = self._codex_home_dir.lstat()
-        if not stat.S_ISDIR(home_stat.st_mode) or stat.S_IMODE(home_stat.st_mode) != 0o700:
+        # Windows chmod cannot set POSIX modes; unsigned homes rely on per-user temp ACLs.
+        require_private_mode = hasattr(os, "getuid") or self._signer is not None
+        if not stat.S_ISDIR(home_stat.st_mode) or (
+            require_private_mode and stat.S_IMODE(home_stat.st_mode) != 0o700
+        ):
             raise OSError("unsafe signer CODEX_HOME")
         # The runner grants only this session's skills directory to its tools.
         # Keep its inode stable so cached sandbox mounts survive worker restarts.

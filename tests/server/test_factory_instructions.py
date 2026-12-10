@@ -1,0 +1,220 @@
+"""The server registers Factory's instructions provider, so session-init messages carry its text.
+
+With Factory present but the flag off, the init carries empty text, which clears what
+the runner kept: no Factory store is read and native launches are what they are on a
+server without any provider. A server without Factory registers no Factory provider.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+
+from omnigent.entities import Conversation
+from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.instructions import (
+    UNTRUSTED_INPUT_NOTICE,
+    FactoryInstructionsProvider,
+    identity_block,
+    mandate_block,
+)
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_guidance import (
+    LEAD_SKILL,
+    TICKET_WORK_INSTRUCTIONS,
+    helper_limit_section,
+)
+from omnigent.runner import session_instructions as runner_instructions
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    parse_runner_session_init_envelope,
+)
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_instructions
+from omnigent.server.app import create_app
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_factory_feature_gate import _AllowlistFlags
+from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
+from tests.server.test_session_instructions import _initializer, _recording_runner
+
+# The helper section that role and Lead guidance ends with at the default limit.
+DEFAULT_HELPERS = helper_limit_section(DEFAULT_MAX_CONCURRENT_HELPERS)
+
+
+def _app_without_factory(db_uri: str, tmp_path: Path) -> FastAPI:
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+    )
+
+
+def _reviewer_session(db_uri: str, *, owner_id: str | None = None) -> Conversation:
+    """A Reviewer session in an opted-in project with a mandate."""
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, f"Board {project_id[:6]}", owner_id)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id,
+        actor_user_id=owner_id,
+        changes={"enabled": True, "mandate": "Ship weekly."},
+    )
+    reviewer = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id, actor_user_id=owner_id, name="Reviewer", instructions="Review every PR."
+    )
+    return Conversation(
+        id="conv_factory_instr",
+        created_at=10,
+        updated_at=11,
+        root_conversation_id="conv_factory_instr",
+        agent_id="agent_instr",
+        runner_id="runner_instr",
+        project_id=project_id,
+        labels={PROJECT_IDENTITY_LABEL_KEY: reviewer.id},
+    )
+
+
+async def _init_body(conversation: Conversation, monkeypatch: pytest.MonkeyPatch) -> str:
+    """The session-init body the server's shared initializer posts to the runner."""
+    bodies: list[dict[str, Any]] = []
+    async with _recording_runner(bodies) as runner:
+        await _initializer(conversation, runner, monkeypatch)
+    [body] = bodies
+    return json.dumps(body, sort_keys=True)
+
+
+async def _launch_text(session_id: str) -> str:
+    """The instructions a native launch of *session_id* composes on this runner."""
+    from omnigent.runner.native.orchestration import _native_startup_instructions
+
+    spec = AgentSpec(
+        spec_version=1, name="claude_code", instructions="Be concise.", executor=ExecutorSpec()
+    )
+    return await _native_startup_instructions(spec, None, session_id)
+
+
+# Last in the file: locally, a server lifespan in a test can stall later thread hand-offs.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server", ["no-factory", "flag-off", "factory", "allowlisted-owner", "factory-empty-lead"]
+)
+async def test_the_server_registers_the_provider_for_its_lifetime(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server: str,
+) -> None:
+    async def no_memory(*_args: object, workspace: object = None) -> str:
+        return ""
+
+    monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)
+    monkeypatch.setattr(runner_instructions, "_latest", {})
+    owner_id = "pilot@example.com" if server == "allowlisted-owner" else None
+    conversation = _reviewer_session(db_uri, owner_id=owner_id)
+    ordinary = conversation
+    empty_lead = server == "factory-empty-lead"
+    dispatch = "Report what you did instead of asking whether you should assign or start it."
+    if empty_lead:
+        # Blank owner settings must not hide dispatch guidance or give it to ordinary roles.
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            conversation.project_id, actor_user_id=owner_id, changes={"mandate": None}
+        )
+        conversation = replace(
+            conversation,
+            id="conv_lead_instr",
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+    if server == "no-factory":
+        app = _app_without_factory(db_uri, tmp_path)
+    else:
+        app = _app(
+            db_uri, tmp_path, "factory" if server in {"factory", "factory-empty-lead"} else ""
+        )
+        if server == "allowlisted-owner":
+            app.state.feature_flags = _AllowlistFlags()
+            assert not app.state.factory_enabled_for(None)
+    assert not session_instructions.has_session_instructions_providers()
+    unregistered = await _init_body(conversation, monkeypatch)
+
+    async with app.router.lifespan_context(app):
+        registered = list(session_instructions._providers)
+        with recorded_statements(db_uri) as statements:
+            body = await _init_body(conversation, monkeypatch)
+        if empty_lead:
+            ordinary_body = await _init_body(ordinary, monkeypatch)
+            ordinary_text = json.loads(ordinary_body)[SESSION_INIT_PAYLOAD_KEY][
+                "session_instructions"
+            ]
+            assert ordinary_text == "\n\n".join(
+                (
+                    UNTRUSTED_INPUT_NOTICE,
+                    identity_block("Reviewer", "Review every PR."),
+                    TICKET_WORK_INSTRUCTIONS,
+                    DEFAULT_HELPERS,
+                )
+            )
+            assert dispatch not in " ".join(ordinary_text.split())
+    assert not session_instructions.has_session_instructions_providers()
+
+    # Every server registers the fork provider, which skips this non-fork session.
+    assert sum(isinstance(p, ForkEnvironmentInstructionsProvider) for p in registered) == 1
+    factory_providers = [p for p in registered if isinstance(p, FactoryInstructionsProvider)]
+    if server == "no-factory":
+        assert app.state.factory is None and factory_providers == []
+    else:
+        [provider] = factory_providers
+        assert provider._runtime is app.state.factory
+    envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
+    text = envelope.pop("session_instructions", None)
+    assert envelope == json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
+    expected = "\n\n".join(
+        (
+            UNTRUSTED_INPUT_NOTICE,
+            mandate_block("Ship weekly."),
+            identity_block("Reviewer", "Review every PR."),
+            TICKET_WORK_INSTRUCTIONS,
+            DEFAULT_HELPERS,
+        )
+    )
+    if empty_lead:
+        expected = "\n\n".join(
+            (UNTRUSTED_INPUT_NOTICE, identity_block("Lead", ""), LEAD_SKILL, DEFAULT_HELPERS)
+        )
+        assert dispatch in " ".join(text.split())
+    enabled = server in {"factory", "allowlisted-owner", "factory-empty-lead"}
+    assert text == (expected if enabled else "")
+    if server == "flag-off":
+        # No Factory or project table is read, and no Factory store is even opened.
+        tables = (*FACTORY_TABLES, "beta_factory", "projects")
+        assert not [s for s in statements if any(table in s for table in tables)]
+        assert app.state.factory._stores == {}
+
+    # The runner keeps the text from each init. A Factory session's earlier text is
+    # replaced, or cleared with the flag off, so that launch matches a provider-less one.
+    runner_instructions.remember_session_instructions(conversation.id, "Earlier text.")
+    parsed = parse_runner_session_init_envelope(json.loads(body))
+    assert parsed is not None
+    runner_instructions.remember_session_instructions(conversation.id, parsed.session_instructions)
+    launch = await _launch_text(conversation.id)
+    provider_less = await _launch_text("conv_never_initialized")
+    assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)

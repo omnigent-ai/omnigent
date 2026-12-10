@@ -1,4 +1,4 @@
-// The label commands a PR offers: Edit Labels…, which opens its picker, and on the open PR an
+// The label commands a PR offers: Edit labels…, which opens its picker, and on the open PR an
 // Add Label row in ⌘K for each label this user added recently in its repository.
 
 import { TagIcon } from "lucide-react";
@@ -26,7 +26,7 @@ import {
 } from "./pullRequestLabelChanges";
 
 export const EDIT_LABELS_ACTION_ID = "edit-labels";
-export const EDIT_LABELS_LABEL = "Edit Labels…";
+export const EDIT_LABELS_LABEL = "Edit labels…";
 export const LABEL_COMMAND_ICON = TagIcon;
 export const LABEL_COMMAND_KEYWORDS: readonly string[] = [
   "label",
@@ -36,12 +36,12 @@ export const LABEL_COMMAND_KEYWORDS: readonly string[] = [
   "pr",
 ];
 
-/** Edit Labels…, naming the PR where ⌘K lists more than one. */
+/** Edit labels…, naming the PR where ⌘K lists more than one. */
 export function editLabelsPaletteLabel(name: string | null): string {
-  return name ? `Edit Labels on ${name}…` : EDIT_LABELS_LABEL;
+  return name ? `Edit labels on ${name}…` : EDIT_LABELS_LABEL;
 }
 
-/** Edit Labels… waits, as the picker's own trigger does, while a label change is still going. */
+/** Edit labels… waits, as the picker's own trigger does, while a label change is still going. */
 export function editLabelsAvailability(waiting: boolean): CommandAvailability {
   return waiting ? unavailableBecause(LABEL_CHANGE_WAITING_REASON) : AVAILABLE;
 }
@@ -74,7 +74,7 @@ export function addRecentLabelCommands({
     .map((label) => ({
       id: `add-label:${labelKey(label)}`,
       label,
-      paletteLabel: `Add Label: ${label.name}`,
+      paletteLabel: `Add label: ${label.name}`,
       keywords: [
         ...LABEL_COMMAND_KEYWORDS,
         "add",
@@ -89,7 +89,7 @@ export function addRecentLabelCommands({
 const NO_COMMANDS: PaletteCommand[] = [];
 
 /**
- * ⌘K's label rows for the open PR at `prUrl`, sent as `conversationId`'s: Edit Labels…, which
+ * ⌘K's label rows for the open PR at `prUrl`, sent as `conversationId`'s: Edit labels…, which
  * `openPicker` opens, and an Add Label row for each recent label. Its Labels section shows how
  * each change went. `prUrl` null offers none; labels not yet read offer no Add Label rows.
  */

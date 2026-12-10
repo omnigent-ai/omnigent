@@ -9,6 +9,7 @@ import {
   type ComponentPropsWithRef,
   type ComponentPropsWithoutRef,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
   type Ref,
   type RefObject,
@@ -227,6 +228,22 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   const leadingRef = useRef<HTMLDivElement>(null);
   const trailingRef = useRef<HTMLDivElement>(null);
   useCollapsedComposerLabels(actionRowRef, actionWidthRef, leadingRef, trailingRef, isMobile);
+  // Kept so a click on the body's empty space can focus whichever engine is rendered.
+  const inputHandle = useRef<ComposerTextTarget | null>(null);
+  const bindInput = useCallback(
+    (element: ComposerTextTarget | null) => {
+      inputHandle.current = element;
+      assignRef(input.ref, element);
+    },
+    [input.ref],
+  );
+  const focusInputOnBodyClick = (event: MouseEvent<HTMLDivElement>) => {
+    // Only the body's own empty space: its text, chips, controls and editor keep their clicks.
+    if (event.target !== event.currentTarget || event.button !== 0) return;
+    // Keeps focus from falling to the page, so the input's own selection stays put.
+    event.preventDefault();
+    inputHandle.current?.focus();
+  };
   return (
     <div
       ref={setRoot}
@@ -259,6 +276,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
       {slots?.beforeInput}
       <ComposerInputArea
         data-composer-input-area
+        onMouseDown={focusInputOnBodyClick}
         className={cn(
           panel && "flex min-h-0 flex-1 flex-col overflow-y-auto",
           // A host can lower these caps with CSS variables, as a space's composer popover does
@@ -279,6 +297,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
               input={{
                 ...input,
                 ...inputLayout,
+                ref: bindInput,
                 onChange: (event) => {
                   trackUncontrolled(event.currentTarget.value);
                   input.onChange?.(event);
@@ -291,6 +310,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
               input={{
                 ...input,
                 ...inputLayout,
+                ref: bindInput,
                 inputId: input.inputId ?? COMPOSER_TAIL_INPUT_ID,
                 ...(panel && { heightMode: "unbounded" as const }),
                 onChange: (event) => {
@@ -758,7 +778,7 @@ export const ComposerSendButton = forwardRef<
       ref={ref}
       type="submit"
       size="icon"
-      variant={interrupt ? "destructive" : "default"}
+      variant={interrupt ? "secondary" : "default"}
       className={cn(
         "size-8 mobile-touch-target shrink-0 rounded-lg transition-opacity md:size-7",
         !interrupt &&
@@ -773,7 +793,7 @@ export const ComposerSendButton = forwardRef<
       {busy ? (
         <Loader2Icon className="size-4 animate-spin" />
       ) : interrupt ? (
-        <SquareIcon className="size-4 fill-current" />
+        <SquareIcon className="size-4 scale-[0.6] fill-current" />
       ) : (
         <ArrowUpIcon className="size-4" viewBox="4 4 16 16" />
       )}

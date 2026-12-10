@@ -21,7 +21,8 @@ export type PlaceIcon =
   | "agent"
   | "chat"
   | "search"
-  | "web";
+  | "web"
+  | "space";
 
 export interface PlaceTitle {
   label: string;
@@ -56,6 +57,8 @@ export interface PlaceTitleFacts {
   terminal?: { label: string; detail?: string };
   agentName?: string | null;
   chatTitle?: string | null;
+  /** The space's name, once the session's spaces have loaded. */
+  spaceName?: string | null;
   page?: { url?: string | null; title?: string | null };
   connecting?: boolean;
 }
@@ -205,10 +208,11 @@ export function placeTitle(place: WorkspacePlace, facts: PlaceTitleFacts = {}): 
         : place.focus === "checks"
           ? "Checks"
           : view;
+      // Once its title is known the tab shows only that, as a browser tab names a PR's page.
       const label = place.path
         ? `${reference} ${baseName(place.path)}`
         : prTitle
-          ? `${reference} ${prTitle}`
+          ? prTitle
           : number === null
             ? reference
             : `Pull request ${reference}`;
@@ -243,5 +247,8 @@ export function placeTitle(place: WorkspacePlace, facts: PlaceTitleFacts = {}): 
         tooltip: url,
       });
     }
+    case "space":
+      if (place.id === undefined) return title("New space", "space");
+      return title(facts.spaceName?.trim() || "Space", "space");
   }
 }

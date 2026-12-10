@@ -379,7 +379,7 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
   exclude: string[];
 
   /**
-   * Also search files Git ignores.
+   * Also search files Git ignores. Only with FILE_SEARCH_SOURCE_WORKING_TREE.
    *
    * @generated from field: bool include_git_ignored = 7;
    */
@@ -400,11 +400,17 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
 
   /**
    * Look for untracked files again now, even if a search just did. Send it
-   * once, for the user's retry, not on follow-up requests.
+   * once, for the user's retry, not on follow-up requests. Only with
+   * FILE_SEARCH_SOURCE_WORKING_TREE.
    *
    * @generated from field: bool retry_untracked = 10;
    */
   retryUntracked: boolean;
+
+  /**
+   * @generated from field: omnigent.api.workspace.v1alpha1.FileSearchSource source = 11;
+   */
+  source: FileSearchSource;
 };
 
 /**
@@ -487,12 +493,21 @@ export declare type SearchFilesResponse = Message<"omnigent.api.workspace.v1alph
   refreshing: boolean;
 
   /**
-   * Untracked files couldn't be listed, so new files not yet in Git may be
-   * missing. Ask again with `retry_untracked`.
+   * Untracked files were left out: FILE_SEARCH_SOURCE_GIT_INDEX was used, or
+   * they couldn't be listed. New files not yet in Git may be missing; ask
+   * again with FILE_SEARCH_SOURCE_WORKING_TREE and `retry_untracked`.
    *
    * @generated from field: bool untracked_unavailable = 6;
    */
   untrackedUnavailable: boolean;
+
+  /**
+   * The list the host searched. FILE_SEARCH_SOURCE_WORKING_TREE outside a
+   * repository, where it walks the disk. Unset from a host that predates it.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.FileSearchSource source = 7;
+   */
+  source: FileSearchSource;
 };
 
 /**
@@ -832,6 +847,16 @@ export declare type WorkingCopyBase = Message<"omnigent.api.workspace.v1alpha1.W
    * @generated from field: bool head_is_working_copy = 10;
    */
   headIsWorkingCopy: boolean;
+
+  /**
+   * For a working-copy comparison on a host with the feature
+   * "comparison.working_copy_snapshot": the snapshot the changes were listed
+   * from. Its files' contents come from `ChangedFile.committed` blobs, read
+   * with ReadBaseFile at `snapshot.commit`; the working tree isn't read.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot snapshot = 11;
+   */
+  snapshot?: WorkingCopySnapshot | undefined;
 };
 
 /**
@@ -839,6 +864,147 @@ export declare type WorkingCopyBase = Message<"omnigent.api.workspace.v1alpha1.W
  * Use `create(WorkingCopyBaseSchema)` to create a new message.
  */
 export declare const WorkingCopyBaseSchema: GenMessage<WorkingCopyBase>;
+
+/**
+ * The working copy captured as a commit in the host's private store: HEAD's
+ * child holding the uncommitted work, untracked files included. Captured in
+ * the background; a request never waits for one.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.WorkingCopySnapshot
+ */
+export declare type WorkingCopySnapshot = Message<"omnigent.api.workspace.v1alpha1.WorkingCopySnapshot"> & {
+  /**
+   * The snapshot commit. Empty when the working copy has no uncommitted
+   * changes, or before the first capture finishes; the changes listed are
+   * then the committed ones alone.
+   *
+   * @generated from field: string commit = 1;
+   */
+  commit: string;
+
+  /**
+   * When the snapshot was captured, as Unix seconds; 0 before the first one.
+   *
+   * @generated from field: int64 captured_at_unix = 2;
+   */
+  capturedAtUnix: bigint;
+
+  /**
+   * A capture is running, so a newer snapshot will follow.
+   *
+   * @generated from field: bool capturing = 3;
+   */
+  capturing: boolean;
+
+  /**
+   * Changed or untracked files left out of the snapshot by its size limits.
+   *
+   * @generated from field: uint32 skipped_files = 4;
+   */
+  skippedFiles: number;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.WorkingCopySnapshot.
+ * Use `create(WorkingCopySnapshotSchema)` to create a new message.
+ */
+export declare const WorkingCopySnapshotSchema: GenMessage<WorkingCopySnapshot>;
+
+/**
+ * @generated from message omnigent.api.workspace.v1alpha1.CaptureWorkingCopyRequest
+ */
+export declare type CaptureWorkingCopyRequest = Message<"omnigent.api.workspace.v1alpha1.CaptureWorkingCopyRequest"> & {
+  /**
+   * The repository whose working copy to capture, as ListWorkingCopyChanges
+   * names it: a directory relative to the workspace root, or empty for the
+   * workspace's own repository.
+   *
+   * @generated from field: string repository = 1;
+   */
+  repository: string;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.CaptureWorkingCopyRequest.
+ * Use `create(CaptureWorkingCopyRequestSchema)` to create a new message.
+ */
+export declare const CaptureWorkingCopyRequestSchema: GenMessage<CaptureWorkingCopyRequest>;
+
+/**
+ * @generated from message omnigent.api.workspace.v1alpha1.CaptureWorkingCopyResponse
+ */
+export declare type CaptureWorkingCopyResponse = Message<"omnigent.api.workspace.v1alpha1.CaptureWorkingCopyResponse"> & {
+  /**
+   * Opaque and per host; changes when the stream follows a newer capture.
+   *
+   * @generated from field: string capture_id = 1;
+   */
+  captureId: string;
+
+  /**
+   * @generated from field: omnigent.api.workspace.v1alpha1.CapturePhase phase = 2;
+   */
+  phase: CapturePhase;
+
+  /**
+   * The capture was already running when this call joined it.
+   *
+   * @generated from field: bool joined = 3;
+   */
+  joined: boolean;
+
+  /**
+   * When the capture began; unset when the answer needed none.
+   *
+   * @generated from field: google.protobuf.Timestamp started_at = 4;
+   */
+  startedAt?: Timestamp | undefined;
+
+  /**
+   * On DONE: the latest snapshot. A `reused` answer gives the one finished
+   * seconds ago without checking it again, so if HEAD moved or its store was
+   * removed since, the next listing reads as pending and captures again.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot snapshot = 5;
+   */
+  snapshot?: WorkingCopySnapshot | undefined;
+
+  /**
+   * On FAILED: why.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.CaptureProblem problem = 6;
+   */
+  problem: CaptureProblem;
+
+  /**
+   * On DONE: no capture of this call's state ran, e.g. the last one finished
+   * seconds ago or HEAD kept moving, so `snapshot` is the latest one.
+   *
+   * @generated from field: bool reused = 7;
+   */
+  reused: boolean;
+
+  /**
+   * The stream reached its time limit while the capture runs on; call again
+   * to keep following it.
+   *
+   * @generated from field: bool still_running = 8;
+   */
+  stillRunning: boolean;
+
+  /**
+   * On TIMED_OUT: the earliest time the next capture may start.
+   *
+   * @generated from field: google.protobuf.Timestamp retry_at = 9;
+   */
+  retryAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.CaptureWorkingCopyResponse.
+ * Use `create(CaptureWorkingCopyResponseSchema)` to create a new message.
+ */
+export declare const CaptureWorkingCopyResponseSchema: GenMessage<CaptureWorkingCopyResponse>;
 
 /**
  * @generated from message omnigent.api.workspace.v1alpha1.ResolveWorkingCopyBaseRequest
@@ -1047,6 +1213,25 @@ export declare type ListWorkingCopyChangesRequest = Message<"omnigent.api.worksp
    * @generated from field: string repository = 2;
    */
   repository: string;
+
+  /**
+   * For a comparison whose head is the working copy, list it from the host's
+   * latest snapshot of the working copy instead of the working tree: the head
+   * side of each file is then a blob of `base.snapshot.commit`, read with
+   * ReadBaseFile. Without it the working tree is listed, as before. Feature
+   * "comparison.working_copy_snapshot"; a host without it ignores the field.
+   *
+   * @generated from field: bool from_snapshot = 3;
+   */
+  fromSnapshot: boolean;
+
+  /**
+   * With `from_snapshot`: how to answer when the snapshot holds an untracked
+   * repository under the folder.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.NestedRepositoryHandling nested_repositories = 4;
+   */
+  nestedRepositories: NestedRepositoryHandling;
 };
 
 /**
@@ -1288,6 +1473,14 @@ export declare type ListBranchCommitsRequest = Message<"omnigent.api.workspace.v
    * @generated from field: string repository = 3;
    */
   repository: string;
+
+  /**
+   * Also describe the working copy's snapshot in `working_copy`, capturing it
+   * when one is due. Feature "comparison.working_copy_snapshot".
+   *
+   * @generated from field: bool include_working_copy = 4;
+   */
+  includeWorkingCopy: boolean;
 };
 
 /**
@@ -1370,6 +1563,15 @@ export declare type ListBranchCommitsResponse = Message<"omnigent.api.workspace.
    * @generated from field: bool truncated = 3;
    */
   truncated: boolean;
+
+  /**
+   * The working copy's uncommitted changes as a commit above HEAD's, on a
+   * host with the feature "comparison.working_copy_snapshot". Listed only
+   * when the request has `include_working_copy` and its head is HEAD.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot working_copy = 4;
+   */
+  workingCopy?: WorkingCopySnapshot | undefined;
 };
 
 /**
@@ -4002,6 +4204,45 @@ export enum FileSearchMode {
 export declare const FileSearchModeSchema: GenEnum<FileSearchMode>;
 
 /**
+ * Which list of files a SearchFiles request searches in a Git repository.
+ * Outside a repository the host walks the disk whichever is asked.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.FileSearchSource
+ */
+export enum FileSearchSource {
+  /**
+   * The default: FILE_SEARCH_SOURCE_GIT_INDEX.
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * Only the files in Git's index, as `git ls-files` lists them, without
+   * walking the disk, so a large checkout answers at once. Untracked and
+   * ignored files are left out and `untracked_unavailable` is set. Feature
+   * "search_files.git_index".
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_GIT_INDEX = 1;
+   */
+  GIT_INDEX = 1,
+
+  /**
+   * Git's index plus the untracked files found by walking the disk, and
+   * ignored files too with `include_git_ignored`. Feature
+   * "search_files.working_tree".
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_WORKING_TREE = 2;
+   */
+  WORKING_TREE = 2,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.FileSearchSource.
+ */
+export declare const FileSearchSourceSchema: GenEnum<FileSearchSource>;
+
+/**
  * @generated from enum omnigent.api.workspace.v1alpha1.SearchOrder
  */
 export enum SearchOrder {
@@ -4208,6 +4449,106 @@ export enum ComparisonField {
 export declare const ComparisonFieldSchema: GenEnum<ComparisonField>;
 
 /**
+ * @generated from enum omnigent.api.workspace.v1alpha1.CapturePhase
+ */
+export enum CapturePhase {
+  /**
+   * @generated from enum value: CAPTURE_PHASE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * Waiting for a background slot or a store.
+   *
+   * @generated from enum value: CAPTURE_PHASE_QUEUED = 1;
+   */
+  QUEUED = 1,
+
+  /**
+   * @generated from enum value: CAPTURE_PHASE_READING_HEAD = 2;
+   */
+  READING_HEAD = 2,
+
+  /**
+   * Asking Git which files differ; on a very large checkout this can take minutes.
+   *
+   * @generated from enum value: CAPTURE_PHASE_SCANNING = 3;
+   */
+  SCANNING = 3,
+
+  /**
+   * @generated from enum value: CAPTURE_PHASE_RECORDING = 4;
+   */
+  RECORDING = 4,
+
+  /**
+   * @generated from enum value: CAPTURE_PHASE_PUBLISHING = 5;
+   */
+  PUBLISHING = 5,
+
+  /**
+   * @generated from enum value: CAPTURE_PHASE_DONE = 6;
+   */
+  DONE = 6,
+
+  /**
+   * @generated from enum value: CAPTURE_PHASE_FAILED = 7;
+   */
+  FAILED = 7,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.CapturePhase.
+ */
+export declare const CapturePhaseSchema: GenEnum<CapturePhase>;
+
+/**
+ * @generated from enum omnigent.api.workspace.v1alpha1.CaptureProblem
+ */
+export enum CaptureProblem {
+  /**
+   * @generated from enum value: CAPTURE_PROBLEM_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * Snapshots are off on this host, or its store can't be kept for this workspace.
+   *
+   * @generated from enum value: CAPTURE_PROBLEM_UNAVAILABLE = 1;
+   */
+  UNAVAILABLE = 1,
+
+  /**
+   * The capture ran out of time; `retry_at` says when the next may start.
+   *
+   * @generated from enum value: CAPTURE_PROBLEM_TIMED_OUT = 2;
+   */
+  TIMED_OUT = 2,
+
+  /**
+   * @generated from enum value: CAPTURE_PROBLEM_GIT_FAILED = 3;
+   */
+  GIT_FAILED = 3,
+
+  /**
+   * @generated from enum value: CAPTURE_PROBLEM_NOT_A_REPOSITORY = 4;
+   */
+  NOT_A_REPOSITORY = 4,
+
+  /**
+   * Too many captures or callers at once; ask again later, or list without one.
+   *
+   * @generated from enum value: CAPTURE_PROBLEM_BUSY = 5;
+   */
+  BUSY = 5,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.CaptureProblem.
+ */
+export declare const CaptureProblemSchema: GenEnum<CaptureProblem>;
+
+/**
  * @generated from enum omnigent.api.workspace.v1alpha1.ChangeStatus
  */
 export enum ChangeStatus {
@@ -4309,6 +4650,40 @@ export enum ChangedFileProblem {
  * Describes the enum omnigent.api.workspace.v1alpha1.ChangedFileProblem.
  */
 export declare const ChangedFileProblemSchema: GenEnum<ChangedFileProblem>;
+
+/**
+ * How a snapshot listing answers for an untracked repository under the folder.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.NestedRepositoryHandling
+ */
+export enum NestedRepositoryHandling {
+  /**
+   * As NESTED_REPOSITORY_HANDLING_AS_GITLINK.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * List the snapshot, with the repository as one changed entry.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_AS_GITLINK = 1;
+   */
+  AS_GITLINK = 1,
+
+  /**
+   * Answer MULTIPLE_REPOSITORIES, as the working-tree listing does, for a
+   * client that lists such a workspace another way.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES = 2;
+   */
+  AS_MULTIPLE_REPOSITORIES = 2,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.NestedRepositoryHandling.
+ */
+export declare const NestedRepositoryHandlingSchema: GenEnum<NestedRepositoryHandling>;
 
 /**
  * @generated from enum omnigent.api.workspace.v1alpha1.RepositoryContextProblem
@@ -4527,6 +4902,20 @@ export declare const WorkspaceService: GenService<{
     methodKind: "server_streaming";
     input: typeof ReadBaseFileRequestSchema;
     output: typeof ReadBaseFileResponseSchema;
+  },
+  /**
+   * Captures the working copy as a snapshot, or joins the capture already
+   * running, and streams its state until it finishes. Closing the stream never
+   * stops the capture, which other callers and the host's own refresh share.
+   * Feature "comparison.working_copy_snapshot"; a host lists the method only
+   * with snapshots on.
+   *
+   * @generated from rpc omnigent.api.workspace.v1alpha1.WorkspaceService.CaptureWorkingCopy
+   */
+  captureWorkingCopy: {
+    methodKind: "server_streaming";
+    input: typeof CaptureWorkingCopyRequestSchema;
+    output: typeof CaptureWorkingCopyResponseSchema;
   },
   /**
    * Reads a symlink's own text, without following it.

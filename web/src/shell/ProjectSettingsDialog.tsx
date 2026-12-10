@@ -3,8 +3,9 @@
 // and effort for native harnesses), shown with the project's last start applied.
 
 import { ChevronDownIcon } from "lucide-react";
-import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
   Dialog,
   DialogContent,
@@ -20,19 +21,25 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { sandboxOptionLabel } from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
 import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+import {
+  factoryRuntimeConfigChanged,
+  factoryRuntimeConfigIssue,
+  type FactoryRuntimeConfigIssue,
+} from "@/lib/factoryRuntimeConfig";
 import {
   isNativeCodingAgent,
   nativeAgentHasCapability,
@@ -131,6 +138,7 @@ export function ProjectSettingsDialog({
   // the fetched config arrives); local until saved.
   const [hostId, setHostId] = useState<string>(NONE);
   const [workspace, setWorkspace] = useState("");
+  const [workspaceHostId, setWorkspaceHostId] = useState<string | null>(null);
   // Worktree default for the project. The toggle seeds from the project's
   // stored value when set, else from the user-global "always use a worktree"
   // default (Settings › Git). On save it stays "inherit" (stores nothing) while
@@ -149,6 +157,25 @@ export function ProjectSettingsDialog({
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const [factoryStatus, setFactoryStatus] = useState<{
+    projectId: string;
+    enabled: boolean;
+  } | null>(null);
+  const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
+  const [factoryPending, setFactoryPending] = useState(false);
+  const [placementChanged, setPlacementChanged] = useState(false);
+  const reportFactoryEnabled = useCallback(
+    (enabled: boolean) => {
+      if (projectId !== null) setFactoryStatus({ projectId, enabled });
+    },
+    [projectId],
+  );
+  const storedFactoryEnabled =
+    (stored as (ProjectConfig & { factory?: { enabled?: unknown } }) | undefined)?.factory
+      ?.enabled === true;
+  const factoryEnabled =
+    isFeatureEnabled(info, "factory") &&
+    (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while
@@ -192,8 +219,9 @@ export function ProjectSettingsDialog({
     // clobbering the fields would risk sending `{}` if the guard ever regressed.
     if (loadFailed) return;
     const c: ProjectConfig = projectConfigWithLaunch(stored ?? {}, launch);
-    setHostId(c.host_id ?? NONE);
+    setHostId(c.host_type === "managed" ? SANDBOX_HOST_CHOICE : (c.host_id ?? NONE));
     setWorkspace(c.workspace ?? "");
+    setWorkspaceHostId(c.workspace ? (c.host_id ?? null) : null);
     setUseWorktree(c.use_worktree ?? readAlwaysUseWorktree());
     setBaseBranch(c.base_branch ?? "");
     setAgentId(c.agent_id ?? null);
@@ -201,6 +229,8 @@ export function ProjectSettingsDialog({
     // The server stores config untyped, so ignore a malformed effort.
     setEffort(typeof c.effort === "string" && c.effort ? c.effort : NONE);
     setWorkspaceOpen(false);
+    setRuntimeIssue(null);
+    setPlacementChanged(false);
   }, [open, stored, loadFailed, launch]);
 
   const onSubmit = (e: FormEvent) => {
@@ -218,15 +248,25 @@ export function ProjectSettingsDialog({
     const config: ProjectConfig = {
       ...(savedAgentId === (seeded.agent_id ?? null) ? seeded : (stored ?? {})),
     };
-    if (hostId !== NONE) config.host_id = hostId;
-    else delete config.host_id;
-    // A workspace is host-relative and only meaningful with a concrete host —
-    // don't persist a stale path from a since-cleared host, and drop it for the
-    // sandbox (a sandbox create provisions its own workspace and ignores this).
-    const ws =
-      hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE ? trimOrUndef(workspace) : undefined;
-    if (ws) config.workspace = ws;
-    else delete config.workspace;
+    if (!placementChanged) {
+      if (seeded.host_type !== undefined) config.host_type = seeded.host_type;
+      else delete config.host_type;
+      if (seeded.host_id !== undefined) config.host_id = seeded.host_id;
+      else delete config.host_id;
+      if (seeded.workspace !== undefined) config.workspace = seeded.workspace;
+      else delete config.workspace;
+    } else {
+      if (hostId !== NONE) config.host_id = hostId;
+      else delete config.host_id;
+      if (hostId !== SANDBOX_HOST_CHOICE) delete config.host_type;
+      // A workspace is host-relative and only meaningful with a concrete host —
+      // don't persist a stale path from a since-cleared host, and drop it for the
+      // sandbox (a sandbox create provisions its own workspace and ignores this).
+      const ws =
+        hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE ? trimOrUndef(workspace) : undefined;
+      if (ws) config.workspace = ws;
+      else delete config.workspace;
+    }
     if (savedAgentId) config.agent_id = savedAgentId;
     else delete config.agent_id;
     // Store the worktree choice only when it overrides the user-global default;
@@ -251,6 +291,22 @@ export function ProjectSettingsDialog({
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;
+
+    const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
+    const workspaceChangedHosts =
+      factoryEnabled &&
+      runtimeChanged &&
+      config.workspace !== undefined &&
+      workspaceHostId !== config.host_id;
+    const runtimeConfig = workspaceChangedHosts ? { ...config, workspace: undefined } : config;
+    const issue =
+      factoryEnabled && runtimeChanged ? factoryRuntimeConfigIssue(runtimeConfig) : null;
+    if (workspaceChangedHosts) {
+      setWorkspace("");
+      setWorkspaceHostId(null);
+    }
+    setRuntimeIssue(issue);
+    if (issue) return;
 
     updateConfig.mutate(
       { id: projectId, name: projectName, config },
@@ -409,7 +465,15 @@ export function ProjectSettingsDialog({
           <Field label="Host" hint="Where new sessions run by default">
             <Select
               value={hostId}
-              onValueChange={setHostId}
+              onValueChange={(nextHostId) => {
+                if (nextHostId !== hostId && factoryEnabled) {
+                  setWorkspace("");
+                  setWorkspaceHostId(null);
+                }
+                setHostId(nextHostId);
+                setPlacementChanged(true);
+                setRuntimeIssue(null);
+              }}
               onOpenChange={onDropdownOpenChange}
               disabled={isLoading}
             >
@@ -435,6 +499,11 @@ export function ProjectSettingsDialog({
                 )}
               </SelectContent>
             </Select>
+            {runtimeIssue?.field === "host" && (
+              <p className="mt-1.5 text-destructive text-sm" role="alert">
+                {runtimeIssue.message}
+              </p>
+            )}
           </Field>
 
           <Field
@@ -486,7 +555,12 @@ export function ProjectSettingsDialog({
                   onOpenChange={setWorkspaceOpen}
                   hostId={browsableHostId}
                   initialPath={workspace}
-                  onConfirm={setWorkspace}
+                  onConfirm={(path) => {
+                    setWorkspace(path);
+                    setWorkspaceHostId(hostId);
+                    setPlacementChanged(true);
+                    setRuntimeIssue(null);
+                  }}
                 />
               </div>
             ) : (
@@ -498,9 +572,19 @@ export function ProjectSettingsDialog({
                 className="w-full rounded-md border bg-transparent px-3 py-2 text-ui outline-none disabled:cursor-not-allowed disabled:opacity-50"
                 placeholder="/path/to/repo"
                 value={workspace}
-                onChange={(e) => setWorkspace(e.target.value)}
+                onChange={(e) => {
+                  setWorkspace(e.target.value);
+                  setWorkspaceHostId(hostId);
+                  setPlacementChanged(true);
+                  setRuntimeIssue(null);
+                }}
                 disabled={isLoading}
               />
+            )}
+            {runtimeIssue?.field === "workspace" && (
+              <p className="mt-1.5 text-destructive text-sm" role="alert">
+                {runtimeIssue.message}
+              </p>
             )}
           </Field>
 
@@ -577,7 +661,17 @@ export function ProjectSettingsDialog({
                 // (full width, bordered, h-8) so the control right-aligns with
                 // the host / effort dropdowns instead of floating mid-row.
                 triggerClassName="h-8 w-full justify-between rounded-md border border-input bg-transparent px-3 text-foreground hover:bg-transparent hover:text-foreground"
-                triggerLabelClassName="max-w-none text-ui"
+                triggerLabelClassName="max-w-none flex-1 text-ui"
+                triggerIcon={
+                  selectedAgent ? (
+                    <span
+                      className="flex size-4 shrink-0 items-center justify-center"
+                      data-testid="project-settings-agent-icon"
+                    >
+                      <ComposerAgentIcon agent={selectedAgent} />
+                    </span>
+                  ) : undefined
+                }
               />
               {agentId && (
                 <Button
@@ -663,6 +757,15 @@ export function ProjectSettingsDialog({
             </Field>
           )}
 
+          {projectId !== null && (
+            <FactoryOptInField
+              projectId={projectId}
+              onEnabledChange={reportFactoryEnabled}
+              onPendingChange={setFactoryPending}
+              disabled={updateConfig.isPending}
+            />
+          )}
+
           {loadFailed && (
             <p
               className="text-destructive text-ui"
@@ -692,7 +795,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={isLoading || loadFailed}
+              disabled={isLoading || loadFailed || factoryPending}
             >
               Save
             </Button>

@@ -184,6 +184,25 @@ describe("⋯ menu actions", () => {
     expect(screen.queryByTestId("task-clone")).toBeNull();
   });
 
+  it.each([
+    ["⋯ menu", () => fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 })],
+    ["right-click menu", () => fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"))],
+  ])("leaves Delete out of the %s when the page passes no onDelete", (_label, open) => {
+    renderRow(task(), { onDelete: undefined });
+    open();
+    expect(screen.getByTestId("task-run-now")).toBeInTheDocument();
+    expect(screen.getByTestId("task-edit")).toBeInTheDocument();
+    expect(screen.getByTestId("task-pause-toggle")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-delete")).toBeNull();
+  });
+
+  it("offers neither menu when the page hides the row's actions", () => {
+    renderRow(task(), { hideActions: true });
+    expect(screen.queryByTestId("task-row-menu")).toBeNull();
+    fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it("disables the menu trigger while the row is busy", () => {
     renderRow(task(), { busy: true });
     expect(screen.getByTestId("task-row-menu")).toBeDisabled();

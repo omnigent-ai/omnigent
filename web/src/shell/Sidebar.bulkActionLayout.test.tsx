@@ -153,7 +153,14 @@ describe("bulk-action bar layout", () => {
     [
       "session-filter",
       "Filter sessions",
-      () => fireEvent.click(screen.getByTestId("session-filter-all")),
+      () => {
+        fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+        fireEvent.click(screen.getByTestId("session-owner-mine"));
+        // Restore the original scope before dismissing the checkbox menu.
+        fireEvent.click(screen.getByTestId("session-owner-mine"));
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      },
     ],
     [
       "bulk-move-to-project",
