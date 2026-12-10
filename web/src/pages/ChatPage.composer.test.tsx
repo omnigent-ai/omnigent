@@ -461,19 +461,36 @@ function tooltipKeys(tooltip: HTMLElement): string[] {
 }
 
 describe("Composer focus handle", () => {
-  it("takes focus for typing, unless disabled or read-only", () => {
+  it("takes focus for typing while the agent resolves, unless read-only", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
-    const { rerender } = render(<Composer {...composerProps()} ref={ref} />);
+    const { rerender } = render(<Composer {...composerProps({ disabled: true })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).toHaveFocus();
 
     textarea().blur();
-    rerender(<Composer {...composerProps({ disabled: true })} ref={ref} />);
-    act(() => ref.current?.focus());
-    expect(textarea()).not.toHaveFocus();
     rerender(<Composer {...composerProps({ permissionLevel: 1 })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).not.toHaveFocus();
+  });
+
+  it("takes focus once the session's agent resolves, unless something else was focused", () => {
+    const panelButton = document.createElement("button");
+    document.body.append(panelButton);
+    try {
+      panelButton.focus();
+      const opened = render(<Composer {...composerProps({ disabled: true })} />);
+      opened.rerender(<Composer {...composerProps()} />);
+      expect(panelButton).toHaveFocus();
+      opened.unmount();
+
+      panelButton.blur();
+      const { rerender } = render(<Composer {...composerProps({ disabled: true })} />);
+      expect(textarea()).not.toHaveFocus();
+      rerender(<Composer {...composerProps()} />);
+      expect(textarea()).toHaveFocus();
+    } finally {
+      panelButton.remove();
+    }
   });
 });
 
@@ -1249,6 +1266,59 @@ describe("Composer send shortcut", () => {
       }
     },
   );
+
+  it("leaves the queue alone with Mod+Enter while the session's agent resolves", () => {
+    writeAlwaysSteer(false);
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const sendQueued = vi.fn().mockResolvedValue(undefined);
+    const queuedMessages = [
+      {
+        queueId: "q_1",
+        text: "queued for its own agent",
+        conversationId: "conv_shortcut",
+        agentId: "agent_queued",
+      },
+    ];
+    const originalState = useChatStore.getState();
+    setComposerState({
+      boundAgentId: null,
+      queuedMessages,
+      sessionStatus: "running",
+      send: sendQueued,
+      status: "streaming",
+    });
+    const onSend = vi.fn();
+
+    try {
+      renderWithTooltips(
+        <Composer
+          {...composerProps({ disabled: true, isWorking: true, onSend, status: "streaming" })}
+        />,
+      );
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+      fireEvent.change(textarea(), { target: { value: "draft" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", metaKey: true });
+
+      expect(onSend).not.toHaveBeenCalled();
+      expect(sendQueued).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(queuedMessages);
+      expect(textarea()).toHaveValue("draft");
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+    } finally {
+      act(() =>
+        useChatStore.setState({
+          boundAgentId: originalState.boundAgentId,
+          queuedMessages: [],
+          send: originalState.send,
+          sessionStatus: originalState.sessionStatus,
+          status: originalState.status,
+        }),
+      );
+    }
+  });
 
   it.each([
     [false, "metaKey"],
@@ -2896,6 +2966,33 @@ describe("Composer slash-command submit routing", () => {
       );
       fireEvent.keyDown(textarea(), { key: "Enter" });
       expect(clearContext).toHaveBeenCalledOnce();
+    } finally {
+      useChatStore.setState({ clearContext: realClearContext });
+    }
+  });
+
+  it("keeps /clear in the composer while the session's agent resolves", () => {
+    const realClearContext = useChatStore.getState().clearContext;
+    const clearContext = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ sessionHarness: "claude-native", clearContext });
+    const error = vi.spyOn(toast, "error");
+    try {
+      const onShowReconnectHelp = vi.fn();
+      const info = { ...FALLBACK_SERVER_INFO, session_event_types: ["clear"] };
+      render(
+        <CapabilitiesProvider info={info}>
+          <Composer {...composerProps({ onShowReconnectHelp, disabled: true })} />
+        </CapabilitiesProvider>,
+      );
+      fireEvent.change(textarea(), { target: { value: "/clear" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(clearContext).not.toHaveBeenCalled();
+      expect(onShowReconnectHelp).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        "Waiting for the session's agent. Try sending again in a moment.",
+      );
+      expect(textarea().value.trim()).toBe("/clear");
     } finally {
       useChatStore.setState({ clearContext: realClearContext });
     }
@@ -4764,18 +4861,18 @@ describe("Composer permission-mode shortcut", () => {
   };
 
   it.each([
-    ["enabled", false, [SHIFT_KEY, "Tab"]],
-    ["disabled", true, []],
+    ["enabled", null, [SHIFT_KEY, "Tab"]],
+    ["read-only", "Read-only session", []],
   ])(
     "lists Shift+Tab on the chip only while the composer is %s",
-    async (_state, disabled, keys) => {
+    async (state, readOnlyReason, keys) => {
       useChatStore.setState({
-        conversationId: `chip-${String(disabled)}`,
+        conversationId: `chip-${state}`,
         sessionHarness: "claude-native",
         claudePermissionMode: "default",
       });
       renderWithTooltips(
-        <Composer {...composerProps({ showClaudePermissionMode: true, disabled })} />,
+        <Composer {...composerProps({ showClaudePermissionMode: true, readOnlyReason })} />,
       );
       fireEvent.pointerMove(chip(), { pointerType: "mouse" });
       expect(tooltipKeys(await screen.findByRole("tooltip"))).toEqual(keys);
@@ -7198,6 +7295,21 @@ describe("Composer placeholder", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
+  it("asks for a reload, not a moment's wait, when the agent list failed to load", () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend, disabled: true, agentsFailed: true })} />);
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("draft");
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      "Agents failed to load. Reload the page to send.",
+    );
+  });
+
   it("keeps an offline draft through every submit path, then sends it once reachable", () => {
     const onSend = vi.fn();
     const onSendSlashCommand = vi.fn();
@@ -7239,7 +7351,7 @@ describe("Composer placeholder", () => {
       render(
         <Composer {...composerProps({ unreachable: true, sendReconnectsArca: true, disabled })} />,
       );
-      expect(textarea().disabled).toBe(disabled);
+      expect(textarea()).toBeEnabled();
       expect(textarea().placeholder).toBe(placeholder);
     },
   );
@@ -7485,8 +7597,8 @@ describe("Composer reply quotes", () => {
     expect(document.activeElement).not.toBe(ta);
   });
 
-  it.each([{ disabled: true }, { permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
-    "does not insert into a disabled composer: %j",
+  it.each([{ permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
+    "does not insert into a read-only composer: %j",
     (overrides) => {
       const ref = createRef<ComponentRef<typeof Composer>>();
       render(<Composer {...composerProps(overrides)} ref={ref} />);
@@ -7523,6 +7635,41 @@ describe("Composer reply quotes", () => {
     act(() => ref.current?.appendReplyQuote("Quoted while offline"));
     expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted while offline");
     expect(hasSessionDraft("conv_test")).toBe(true);
+  });
+
+  it("keeps a quoted draft editable while the session's agent resolves, then sends it", () => {
+    const error = vi.spyOn(toast, "error");
+    const onSend = vi.fn();
+    const props = composerProps({ onSend });
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const view = render(<Composer {...props} ref={ref} />);
+    fireEvent.change(textarea(), { target: { value: "My introduction" } });
+    act(() => ref.current?.appendReplyQuote("First point"));
+
+    view.rerender(<Composer {...props} disabled ref={ref} />);
+    act(() => ref.current?.appendReplyQuote("Second point"));
+    expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+    for (const input of screen.getAllByRole("textbox")) expect(input).toBeEnabled();
+    for (const remove of screen.getAllByRole("button", { name: "Remove quote" })) {
+      expect(remove).toBeEnabled();
+    }
+    fireEvent.change(screen.getByLabelText("Reply text before quote 1"), {
+      target: { value: "My edited introduction" },
+    });
+    fireEvent.change(textarea(), { target: { value: "My answer" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledWith(
+      "Waiting for the session's agent. Try sending again in a moment.",
+    );
+
+    view.rerender(<Composer {...props} ref={ref} />);
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).toHaveBeenCalledOnce();
+    expect(onSend.mock.calls[0]?.[0]).toBe(
+      "My edited introduction\n\n> First point\n\n> Second point\n\nMy answer",
+    );
   });
 
   it("inserts a quote into the draft while the session is offline", () => {
@@ -7768,10 +7915,10 @@ describe("Composer reply quotes", () => {
     expect(props.onStop).not.toHaveBeenCalled();
   });
 
-  it("drops Esc from the Interrupt tooltip while the composer is disabled", async () => {
-    renderWithTooltips(
-      <Composer {...composerProps({ status: "streaming", isWorking: true, disabled: true })} />,
-    );
+  it("drops Esc from the Interrupt tooltip while the side chat locks the composer", async () => {
+    useChatStore.setState({ btwSidechat: { question: "q", answer: "a", truncated: false } });
+    onTestFinished(() => useChatStore.setState({ btwSidechat: null }));
+    renderWithTooltips(<Composer {...composerProps({ status: "streaming", isWorking: true })} />);
     expect(textarea()).toBeDisabled();
     fireEvent.pointerMove(screen.getByRole("button", { name: "Interrupt" }), {
       pointerType: "mouse",
@@ -7817,7 +7964,7 @@ describe("Composer reply quotes", () => {
       queuedMessages: [{ queueId: "q_1", conversationId: "conv_test", text: "queued" }],
     });
     renderWithTooltips(
-      <Composer {...composerProps({ status: "streaming", isWorking: true, disabled: true })} />,
+      <Composer {...composerProps({ status: "streaming", isWorking: true, permissionLevel: 1 })} />,
     );
     expect(textarea()).toBeDisabled();
     fireEvent.pointerMove(screen.getByRole("button", { name: "Edit queued message" }), {
@@ -10214,7 +10361,7 @@ describe("Composer — editing a sent message", () => {
 
     rerender(
       <TooltipProvider>
-        <Composer {...composerProps({ disabled: true })} ref={ref} />
+        <Composer {...composerProps({ readOnlyReason: "Read-only session" })} ref={ref} />
       </TooltipProvider>,
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Replace draft" }));
@@ -10224,9 +10371,11 @@ describe("Composer — editing a sent message", () => {
     expect(toasts).toEqual(["The composer can't take a message right now."]);
   });
 
-  it("ignores Edit while the composer is disabled", () => {
+  it("ignores Edit while the composer is read-only", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
-    renderWithTooltips(<Composer {...composerProps({ disabled: true })} ref={ref} />);
+    renderWithTooltips(
+      <Composer {...composerProps({ readOnlyReason: "Read-only session" })} ref={ref} />,
+    );
 
     act(() => ref.current?.editSentMessage(sentMessage));
 

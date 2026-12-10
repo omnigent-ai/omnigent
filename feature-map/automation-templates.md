@@ -18,6 +18,16 @@ to customize.
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
+- `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
+  GitHub and PagerDuty intake presets with the project and initial stage filled in.
+  A generated title follows the provider; a custom title carries into new provider
+  drafts, and a revisited provider restores its draft's title. Instructions
+  ask for a bounded, best-effort search by source key/title and matching output
+  links before commenting on an existing ticket or creating one with `external_ref`.
+  They forbid source-status changes and source comments from the task session.
+  The automation posts its session link only after explicit opt-in; presets save
+  an explicit off in their trigger header on Factory servers, which support those
+  headers. Ordinary template defaults are unchanged.
 - `scope`: **equals** matches one project, channel, repository, team, service, or calendar.
   Choose **in** for a comma-separated list. Equals rejects lists without losing
   the entered values. PagerDuty also offers **contains**, matching every service
@@ -47,12 +57,16 @@ to customize.
   Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
   later replies in a handled message's thread to the session that handled it. The
-  session must reply to each canonical mention of the Omnigent bot; for other replies
-  it may respond when asked or needed, not for acknowledgements or conversation
-  between people. The manager resolves and saves the bot's Slack user ID and marks
-  mentions before truncating text. If identity or text cannot be verified, it still
-  forwards replies and the session uses the non-mention judgment. Factory followed
-  threads use the same rule. No reply starts a session, and the form has no control
+  session must reply to each reply marked as mentioning the Omnigent bot; for other
+  replies it may respond when asked or needed, not for acknowledgements or
+  conversation between people. The manager recognizes the bot by name: it checks
+  mentioned users with `users.info` and treats a bot named `omni` or `Omnigent`
+  (ignoring case) as the Omnigent bot, saving the verified IDs for later runs, and
+  plain `@omni` or `@Omnigent` text also counts; it marks replies before truncating
+  text. A mention whose lookup fails is marked unknown, and the reply is still
+  forwarded for the non-mention judgment. Factory followed threads use the same rule,
+  while Factory's top-level messages still need the exact canonical bot mention. No
+  reply starts a session, and the form has no control
   for it. Saving an existing form-based trigger again picks up the rule. Threads are
   followed for 24 hours after their latest reply, at most 10 at a time; DM and group
   DM triggers don't follow threads.
@@ -105,9 +119,12 @@ to customize.
   read shows Trigger type with the five integrations (not Schedule). Picking another one opens that integration's
   form with the instructions, Harness for matching sessions, worker placement, and
   the task-session choice carried over and empty conditions; a default name follows the source, a custom
-  name is kept. Each integration's draft
-  comes back unchanged when switching back and forth, and switching back to the
-  saved source restores its prompt. A note warns that saving replaces the old trigger, and the
+  name is kept. Each integration's scope, conditions and instructions draft comes
+  back when switching back and forth, and switching back to the saved source
+  restores its prompt. With a valid trigger header, an explicit source-comment off
+  carries across sources; an explicit on carries only to a source whose default is
+  on. Untouched settings and older unmarked offs take the destination default.
+  Headerless tasks retain their existing default behavior. A note warns that saving replaces the old trigger, and the
   save always starts a new polling session (the reset checkbox is locked on); a
   task-session trigger's first match after that starts a new task session.
 - `default-project`: new automations select Omnigent Automation. Saving reuses or

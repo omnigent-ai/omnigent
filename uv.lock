@@ -3334,7 +3334,7 @@ wheels = [
 
 [[package]]
 name = "omnigent"
-version = "0.25.0.dev0"
+version = "0.26.0.dev0"
 source = { editable = "." }
 default-groups = []
 dependencies = [
@@ -3346,11 +3346,13 @@ dependencies = [
     { name = "certifi" },
     { name = "claude-agent-sdk" },
     { name = "click" },
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "filelock" },
     { name = "frizbee" },
     { name = "ftfy" },
     { name = "httpx" },
+    { name = "idna" },
     { name = "json5" },
     { name = "jsonschema" },
     { name = "keyring" },
@@ -3579,6 +3581,7 @@ requires-dist = [
     { name = "claude-agent-sdk", specifier = ">=0.1.62" },
     { name = "click", specifier = ">=8.0,<10" },
     { name = "connectrpc", marker = "extra == 'workspace-api'", specifier = ">=0.13,<0.14" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "cursor-sdk", marker = "extra == 'cursor'", specifier = ">=0.1.7" },
     { name = "cwsandbox", marker = "extra == 'cwsandbox'", specifier = ">=0.24,<1" },
     { name = "databricks-ai-bridge", marker = "extra == 'databricks'", specifier = ">=0.19" },
@@ -3597,6 +3600,7 @@ requires-dist = [
     { name = "hindsight-client", marker = "extra == 'hindsight'", specifier = ">=0.4.0" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "hvac", marker = "extra == 'vault'", specifier = ">=2,<3" },
+    { name = "idna", specifier = ">=3.7" },
     { name = "islo", marker = "extra == 'islo'", specifier = ">=0.3.5,<0.4" },
     { name = "json5", specifier = ">=0.10,<1" },
     { name = "jsonschema", specifier = ">=4.20,<5" },
@@ -3718,7 +3722,7 @@ test = [
 
 [[package]]
 name = "omnigent-client"
-version = "0.25.0.dev0"
+version = "0.26.0.dev0"
 source = { editable = "sdks/python-client" }
 dependencies = [
     { name = "httpx" },
@@ -3762,7 +3766,7 @@ dev = [
 
 [[package]]
 name = "omnigent-slack"
-version = "0.25.0.dev0"
+version = "0.26.0.dev0"
 source = { editable = "integrations/slack" }
 dependencies = [
     { name = "aiohttp" },
@@ -3787,7 +3791,7 @@ requires-dist = [
 
 [[package]]
 name = "omnigent-ui-sdk"
-version = "0.25.0.dev0"
+version = "0.26.0.dev0"
 source = { editable = "sdks/ui" }
 dependencies = [
     { name = "omnigent-client" },
@@ -3798,7 +3802,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "omnigent-client", specifier = "==0.25.0.dev0" },
+    { name = "omnigent-client", specifier = "==0.26.0.dev0" },
     { name = "prompt-toolkit", specifier = ">=3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=13" },

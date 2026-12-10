@@ -55,6 +55,8 @@ class ChromeBrowserSetup(BaseModel):
     started_by_session: str | None = None
     # Fixed, user-facing reason or progress text; never a page URL.
     message: str | None = None
+    # The running setup finishes when its window closes, so the tab says to close it.
+    close_when_done: bool = False
 
 
 class ChromeBrowserState(BaseModel):

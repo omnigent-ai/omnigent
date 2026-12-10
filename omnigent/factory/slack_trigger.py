@@ -54,16 +54,6 @@ class ManagerPlacement:
     guard: Callable[[ScheduledTask | None], None] | None = None
 
 
-def manager_workspace_fields(
-    task: ScheduledTask, *, discard_routing: bool
-) -> dict[str, str | None]:
-    """Discard the previous host's workspace and worktree branch when routing changes."""
-    return {
-        "workspace": None if discard_routing else task.workspace,
-        "base_branch": None if discard_routing else task.base_branch,
-    }
-
-
 @dataclass(frozen=True)
 class PreparedManagerSession:
     """A private continuation that its caller must attach or discard."""
@@ -78,7 +68,7 @@ class ManagerHostUnavailableError(OmnigentError):
 
     def __init__(self) -> None:
         super().__init__(
-            "Connect a host, then use Project Settings to repair and resume the watcher.",
+            "Connect a host, then use Connections to repair and resume the watcher.",
             code=ErrorCode.CONFLICT,
         )
 

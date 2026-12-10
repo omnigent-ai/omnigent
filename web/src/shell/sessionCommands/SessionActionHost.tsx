@@ -98,6 +98,7 @@ function SessionActionRunner({
     reportsAfterUnmount: true,
   });
   const [picker, setPicker] = useState<"rename" | "move-to-project" | "move-to-nest" | null>(null);
+  const commandAvailable = facts != null && sessionCommand(facts, command).availability.available;
   const latest = useRef({ actions, facts });
   latest.current = { actions, facts };
   useEffect(() => {
@@ -196,20 +197,25 @@ function SessionActionRunner({
           }}
         />
       )}
-      {picker === "move-to-project" && (
+      {picker === "move-to-project" && commandAvailable && (
         <MoveToProjectPicker
           currentProject={facts?.currentProject ?? null}
           onPick={(project) => {
+            const current = latest.current.facts;
+            if (!current || !sessionCommand(current, "move-to-project").availability.available)
+              return;
             moveToProject.mutate({ id: conversation.id, project });
             setPicker(null);
           }}
           onClose={() => setPicker(null)}
         />
       )}
-      {picker === "move-to-nest" && (
+      {picker === "move-to-nest" && commandAvailable && (
         <MoveToNestPicker
           conversation={conversation}
           onPick={(destination) => {
+            const current = latest.current.facts;
+            if (!current || !sessionCommand(current, "move-to-nest").availability.available) return;
             moveToNest.mutate({ id: conversation.id, destination });
             setPicker(null);
           }}

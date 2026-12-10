@@ -66,6 +66,7 @@ const {
   normalizeSavedServerUrl,
   fetchServerManifest,
   isDatabricksManagedServerUrl,
+  isDatabricksOAuthServerUrl,
   isLoopbackServerUrl,
   databricksWorkspaceUiUrl,
   PRE_MANIFEST_BASELINE,
@@ -74,6 +75,11 @@ const {
 } = require("./url");
 const { parseOmnigentDeepLink, chooseDeepLinkStrategy, acceptCliDeepLink } = require("./deepLink");
 const { startDesktopOpenServer } = require("./desktopOpenServer");
+const {
+  createDatabricksHostIdentities,
+  connectedWorkspacesBehind,
+  pageWorkspaceId,
+} = require("./databricksFrontDoor");
 const {
   parseServerLabels,
   serverLabel,
@@ -88,7 +94,7 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
-const { routeFindShortcut, composerFindScript } = require("./findShortcut");
+const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
@@ -1574,16 +1580,16 @@ function registerSessionExpiryAccess() {
  * name AND icon are read from the generic prebuilt Electron.app bundle, so they
  * show "Electron" + the atom logo; the correct name/icon only land in a
  * packaged build (electron-builder reads productName + icon.icns). We can't
- * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show the
- * real icon. No-op off macOS / if the image fails to load.
+ * change the dock NAME in dev, but `app.dock.setIcon` lets us at least show an
+ * icon. Dev builds, packaged or not, show the amber dev icon so they stand
+ * apart from an installed Omnigent. No-op off macOS / if the image fails to load.
  */
 function applyDockIcon() {
   if (process.platform !== "darwin" || !app.dock) return;
-  // Packaged builds get the bundle icon (Assets.car / icon.icns), which has
-  // the standard margins and dynamic-icon support; overriding it with the
-  // full-bleed PNG would render oversized in the Dock.
-  if (app.isPackaged) return;
-  const img = nativeImage.createFromPath(ICON_PNG);
+  // Release builds keep the bundle icon (Assets.car / icon.icns), which has
+  // dynamic-icon support.
+  if (!isDevBuild) return;
+  const img = nativeImage.createFromPath(path.join(__dirname, "..", "icons", "dev", "icon.png"));
   if (!img.isEmpty()) app.dock.setIcon(img);
 }
 
@@ -4456,14 +4462,13 @@ function buildMenu() {
         label: "Find…",
         accelerator: "CmdOrCtrl+F",
         click: async () => {
-          // The composer's own search wins while its editor has focus, in the main window or a panel.
+          // A find in the page (the composer's, a terminal's, a review's) wins when it claims the
+          // key, in the main window or a panel.
           const focused = BrowserWindow.getFocusedWindow();
-          const composerClaimed = focused
-            ? await focused.webContents
-                .executeJavaScript(composerFindScript(isMac))
-                .catch(() => false)
+          const pageClaimed = focused
+            ? await focused.webContents.executeJavaScript(pageFindScript(isMac)).catch(() => false)
             : false;
-          if (routeFindShortcut(composerClaimed) === "composer") return;
+          if (routeFindShortcut(pageClaimed) === "page") return;
           const target = findTargetForShortcut();
           if (target) openFindBar(target);
         },
@@ -7156,8 +7161,30 @@ async function openConversationFromBrowser(link) {
  * make the app connect to a new server or show a prompt.
  */
 async function startDesktopOpenListener() {
+  const isConnected = (origin) => knownOrigins().includes(origin) || isPinnedServerUrl(origin);
+  const { identityOf } = createDatabricksHostIdentities({
+    isDatabricksHost: isDatabricksOAuthServerUrl,
+  });
+  // A Databricks account's shared host serves pages for workspaces the app reaches on their own hosts.
+  const workspacesBehind = (origin) => {
+    const pinned = [...windows.values()].map((state) => state.origin).filter(Boolean);
+    return connectedWorkspacesBehind(
+      origin,
+      [...new Set([...knownOrigins(), ...pinned])],
+      identityOf,
+    );
+  };
+  // Asked ahead, so the first page to look for the app isn't kept waiting on these hosts.
+  for (const origin of knownOrigins()) void identityOf(origin);
   desktopOpenServer = await startDesktopOpenServer({
-    isKnownOrigin: (origin) => knownOrigins().includes(origin) || isPinnedServerUrl(origin),
+    isKnownOrigin: (origin) =>
+      isConnected(origin) || workspacesBehind(origin).then((behind) => behind.length > 0),
+    serverOriginFor: async (origin, pageUrl) => {
+      if (isConnected(origin)) return origin;
+      const workspaceId = pageWorkspaceId(origin, pageUrl);
+      const workspaces = workspaceId === null ? [] : await workspacesBehind(origin);
+      return workspaces.find((workspace) => workspace.workspaceId === workspaceId)?.origin ?? null;
+    },
     openLink: openConversationFromBrowser,
   });
   console.log(

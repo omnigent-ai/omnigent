@@ -120,6 +120,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "sidebar_saved_views": False,
         "chrome_browser": False,
         "shared_session_updates_socket": False,
+        "reduced_ui_polling": True,
         "pull_requests_v2": False,
         # Off: it follows pull_requests_v2 while no deployment names it.
         "pull_request_open_in_omnigent": False,
@@ -149,6 +150,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["scheduled_task_worktrees"] is True
     assert data["scheduled_task_default_timezone"] is True
     assert data["scheduled_task_notifications"] is True
+    assert data["factory_project_runtime_validation"] is True
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
     assert data["session_mute"] is True

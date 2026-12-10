@@ -22,6 +22,8 @@ import { apiErrorFromResponse } from "./sessionsApi";
 export interface ProjectConfig {
   /** Default host id, or the sandbox sentinel. */
   host_id?: string;
+  /** Managed sandboxes provision their own host and working directory. */
+  host_type?: "managed";
   /** Default working directory / repo path on that host. */
   workspace?: string;
   /**
@@ -83,6 +85,8 @@ export interface Project {
   updated_at?: number | null;
   /** Stored default session settings; `{}` when the project has none. */
   config?: ProjectConfig;
+  /** True when another user owns this Factory project and has shared it with the caller. */
+  shared?: boolean;
 }
 
 interface ProjectListResponse {
@@ -92,8 +96,13 @@ interface ProjectListResponse {
 
 async function readError(res: Response): Promise<string> {
   try {
-    const body = (await res.json()) as { error?: { message?: string }; message?: string };
-    return body.error?.message ?? body.message ?? `${res.status} ${res.statusText}`;
+    const body = (await res.json()) as {
+      error?: { message?: string };
+      message?: string;
+      detail?: unknown;
+    };
+    const detail = typeof body.detail === "string" && body.detail ? body.detail : undefined;
+    return body.error?.message ?? body.message ?? detail ?? `${res.status} ${res.statusText}`;
   } catch {
     return `${res.status} ${res.statusText}`;
   }
@@ -107,6 +116,9 @@ export async function listProjects(): Promise<Project[]> {
   return body.data;
 }
 
+/** Stable cache identity for an authorized project lookup by ID. */
+export const projectByIdKey = (id: string | null | undefined) => ["projects", "by-id", id] as const;
+
 /** Fetch a single project (including its `config`) by id. 404s if not owned. */
 export async function getProject(id: string): Promise<Project> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`);
@@ -118,11 +130,19 @@ export async function getProject(id: string): Promise<Project> {
  * Create a project, optionally with initial `config` defaults. Rejects with the
  * server's message on a duplicate name (409) so callers can surface it inline.
  */
-export async function createProject(name: string, config?: ProjectConfig): Promise<Project> {
+export async function createProject(
+  name: string,
+  config?: ProjectConfig,
+  factoryEnabled = false,
+): Promise<Project> {
   const res = await authenticatedFetch("/v1/projects", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config ? { name, config } : { name }),
+    body: JSON.stringify({
+      name,
+      ...(config ? { config } : {}),
+      ...(factoryEnabled ? { factory_enabled: true } : {}),
+    }),
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as Project;
