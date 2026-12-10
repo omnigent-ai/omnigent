@@ -1406,6 +1406,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         scalar subqueries are not locked. On SQLite the no-op ``UPDATE`` lock
         runs first, then one plain ``SELECT``.
 
+        Under ``READ COMMITTED`` the labels come from the statement's snapshot,
+        so a label committed while ``FOR UPDATE`` waited is not seen; callers
+        that need it must re-read after locking.
+
         :returns: The locked row (``None`` when it does not exist) and the
             requested labels that are set, keyed by label key.
         """
@@ -4043,7 +4047,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             prepared_rows.append((item, values, search))
 
         # Only agent output can latch scheduled-run activity, so other appends
-        # skip loading those labels.
+        # skip loading those labels. Output racing a run's start predates its
+        # prompt, so the snapshot read need not see that run's label.
         activity_label_keys = (
             _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
             if any(_is_agent_output(item) for item in items)
