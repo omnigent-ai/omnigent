@@ -7971,6 +7971,9 @@ def _build_native_terminal_message_event(
     }
     if agent_revision is not None:
         event["agent_revision"] = agent_revision
+    # What sent a message no person typed, e.g. another session; kept like the non-native forward.
+    if data.origin is not None:
+        event["origin"] = data.origin
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).

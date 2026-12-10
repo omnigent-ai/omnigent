@@ -10,6 +10,8 @@ SESSION_MESSAGE_MAX_CHARS = 32_000
 # Servers that don't advertise session_message_max_chars deliver at most this.
 LEGACY_SESSION_MESSAGE_MAX_CHARS = 8_000
 SESSION_MESSAGE_ROUTER_ALIASES = frozenset({"lead", "orchestrator"})
+# Message ``origin`` of another session's message, set by the server, never a person.
+SESSION_MESSAGE_ORIGIN = "session_message"
 INVALID_SESSION_MESSAGE_TARGET = "Provide a valid session_id (UUID or numeric managed ID)"
 
 

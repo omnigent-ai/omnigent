@@ -17,7 +17,6 @@ from fastapi import FastAPI
 from omnigent.runner.native.orchestration import _SESSION_METADATA_PARAMS
 from omnigent.runner.subagent_work import (
     _SUBAGENT_TERMINAL_STATUSES,
-    SUBAGENT_DISPATCH_ID_LABEL_KEY,
     SubagentFollowUpTarget,
     _child_session_parents,
     _deliver_subagent_completion,
@@ -210,43 +209,37 @@ def build_subagent_recovery(
             native=native,
         )
 
-    # Latest follow-up stamp per child; each waits for the one before it.
-    _follow_up_stamp_tails: dict[str, asyncio.Task[None]] = {}
-
-    async def _stamp_follow_up_dispatch(
-        entry: _SubagentWorkEntry, previous: asyncio.Task[None] | None
-    ) -> None:
+    def _stamp_follow_up_dispatch(entry: _SubagentWorkEntry) -> None:
         """
         Stamp a follow-up's id like a dispatch so restart recovery and receipts agree.
 
-        Stamps for one child commit in order, so a stalled older write cannot
-        land after a newer follow-up's id and hide its result from recovery.
+        The write is queued now, in order with every other dispatch-id write for
+        the child, so a stalled stamp cannot land over a later dispatch's id.
 
         :param entry: The follow-up whose id is written.
-        :param previous: The child's preceding stamp, awaited before writing.
         """
-        from omnigent.runner.tool_dispatch import _patch_subagent_label
+        from omnigent.runner.tool_dispatch import _stamp_subagent_dispatch_id
 
-        if previous is not None:
-            await asyncio.wait({previous})
-        if get_subagent_work(entry.child_session_id) is not entry:
-            return
-        try:
-            error = await _patch_subagent_label(
-                server_client,
-                entry.child_session_id,
-                SUBAGENT_DISPATCH_ID_LABEL_KEY,
-                entry.work_id,
-            )
-        except Exception as exc:  # noqa: BLE001 — live delivery does not depend on it
-            error = repr(exc)
-        if error is not None:
-            _logger.warning(
-                "Sub-agent follow-up dispatch-id stamp failed for child=%s: %s",
-                entry.child_session_id,
-                error,
-                extra={"session_id": entry.child_session_id},
-            )
+        child_id = entry.child_session_id
+        stamp = _stamp_subagent_dispatch_id(server_client, child_id, entry.work_id)
+
+        def _report(done: asyncio.Task[str | None]) -> None:
+            # Live delivery does not depend on the stamp; only recovery does.
+            if done.cancelled():
+                return
+            exc = done.exception()
+            error = repr(exc) if exc is not None else done.result()
+            if error is not None:
+                _logger.warning(
+                    "Sub-agent follow-up dispatch-id stamp failed for child=%s: %s",
+                    child_id,
+                    error,
+                    extra={"session_id": child_id},
+                )
+
+        _background_tasks.add(stamp)
+        stamp.add_done_callback(_background_tasks.discard)
+        stamp.add_done_callback(_report)
 
     def _start_subagent_follow_up(
         target: SubagentFollowUpTarget | None,
@@ -261,19 +254,7 @@ def build_subagent_recovery(
             return None
         entry = start_subagent_follow_up(target)
         if entry is not None and entry.follow_up:
-            child_id = entry.child_session_id
-            stamp = asyncio.get_running_loop().create_task(
-                _stamp_follow_up_dispatch(entry, _follow_up_stamp_tails.get(child_id))
-            )
-            _follow_up_stamp_tails[child_id] = stamp
-            _background_tasks.add(stamp)
-            stamp.add_done_callback(_background_tasks.discard)
-
-            def _forget_tail(done: asyncio.Task[None]) -> None:
-                if _follow_up_stamp_tails.get(child_id) is done:
-                    del _follow_up_stamp_tails[child_id]
-
-            stamp.add_done_callback(_forget_tail)
+            _stamp_follow_up_dispatch(entry)
         return entry
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:

@@ -9,13 +9,14 @@ child→parent mapping used to mirror child status onto the parent stream.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
 import math
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -23,6 +24,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.conversation import message_label
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
@@ -306,6 +308,66 @@ def in_flight_send_lock(child_session_id: str) -> asyncio.Lock:
     return lock
 
 
+# Latest dispatch-id label write per child. Each write waits for the one before
+# it, so a stalled older id never lands over a newer dispatch's id.
+_dispatch_label_write_tails: dict[str, asyncio.Task[Any]] = {}
+
+
+def ordered_dispatch_label_write[T](
+    child_session_id: str, write: Callable[[], Awaitable[T]]
+) -> asyncio.Task[T]:
+    """
+    Queue one dispatch-id label write for a child behind its earlier writes.
+
+    Every writer of a child's dispatch-id label goes through here, so the label
+    ends at the id of the most recently started dispatch. The order is taken
+    when this is called, not when the write first runs.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :param write: Performs the write once the child's earlier writes settle.
+    :returns: The queued write; await it for its result, or leave it running.
+    """
+    previous = _dispatch_label_write_tails.get(child_session_id)
+
+    async def _after_previous() -> T:
+        if previous is not None:
+            await asyncio.wait({previous})
+        return await write()
+
+    task = asyncio.get_running_loop().create_task(_after_previous())
+    _dispatch_label_write_tails[child_session_id] = task
+
+    def _forget(done: asyncio.Task[T]) -> None:
+        if _dispatch_label_write_tails.get(child_session_id) is done:
+            del _dispatch_label_write_tails[child_session_id]
+
+    task.add_done_callback(_forget)
+    return task
+
+
+# Children a parent send is recording as its own dispatch (stamping its id, then
+# registering it), counted per child; a follow-up does not start meanwhile.
+_dispatches_being_recorded: dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def recording_subagent_dispatch(child_session_id: str) -> Iterator[None]:
+    """
+    Mark a child as being claimed by a parent send until it is registered.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    """
+    _dispatches_being_recorded[child_session_id] = (
+        _dispatches_being_recorded.get(child_session_id, 0) + 1
+    )
+    try:
+        yield
+    finally:
+        remaining = _dispatches_being_recorded.pop(child_session_id) - 1
+        if remaining:
+            _dispatches_being_recorded[child_session_id] = remaining
+
+
 def register_subagent_work(
     *,
     parent_session_id: str,
@@ -544,14 +606,17 @@ def subagent_follow_up_can_start(child_session_id: str, *, native: bool = False)
     Whether a turn starting in a child now belongs to no parent dispatch.
 
     A parent dispatch registers its work before posting to the child, so a live
-    entry means the turn is that dispatch's. A result still awaiting delivery,
-    a launch-timeout guess the child's own edge must replace, or a native
-    optimistic cancellation a surviving turn may still correct, is kept.
+    entry, or a send still recording one, means the turn is that dispatch's. A
+    result still awaiting delivery, a launch-timeout guess the child's own edge
+    must replace, or a native optimistic cancellation a surviving turn may still
+    correct, is kept.
 
     :param child_session_id: Child session id, e.g. ``"conv_child456"``.
     :param native: Whether the child runs a native harness.
     :returns: ``True`` when the child has no dispatch that would carry the turn.
     """
+    if child_session_id in _dispatches_being_recorded:
+        return False
     entry = _subagent_work_by_child.get(child_session_id)
     if entry is None:
         return not (native and child_session_id in _provisional_cancelled_subagent_work)
@@ -608,16 +673,17 @@ def start_subagent_follow_up(target: SubagentFollowUpTarget) -> _SubagentWorkEnt
 
 def is_framework_message(body: Mapping[str, object]) -> bool:
     """
-    Whether a message was posted by Omnigent itself rather than a person.
+    Whether a message was posted by Omnigent or another agent rather than a person.
 
     Wake notices, timer firings and other framework notices are marked meta or
-    open with ``[System:``; a relayed answer from a person to the child's
-    question is not one.
+    open with ``[System:``. A generated prompt, such as another session's
+    message or a ``/loop`` run, carries an ``origin``. A relayed answer from a
+    person to the child's question is not one.
 
     :param body: Runner message body, e.g. ``{"content": [...], "is_meta": True}``.
-    :returns: ``True`` for a framework-originated message.
+    :returns: ``True`` for a message no person sent.
     """
-    if body.get("is_meta") is True:
+    if body.get("is_meta") is True or message_label(body.get("origin")) is not None:
         return True
     content = body.get("content")
     if isinstance(content, list):
@@ -1623,9 +1689,10 @@ def _format_subagent_wake_notice(
     """
     noun = "result" if pending == 1 else "results"
     waiting = noun if pending is None else f"{pending} {noun}"
-    turn = " a follow-up turn started in its own session" if follow_up else ""
+    # Kept before "finished (status)" so clients still read it as a wake notice.
+    turn = " (follow-up turn started in its own session)" if follow_up else ""
     return (
-        f"[System: sub-agent {agent}/{title} finished{turn} ({status}) — "
+        f"[System: sub-agent {agent}/{title}{turn} finished ({status}) — "
         f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
 

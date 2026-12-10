@@ -9,6 +9,7 @@ inbox and wakes the parent through the same path as a dispatched result, once.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import AsyncMock
@@ -46,6 +47,8 @@ def _clean_subagent_registry() -> Iterator[None]:
         subagent_work._children_accepted_turns,
         subagent_work._pending_child_acceptances,
         subagent_work._in_flight_send_locks,
+        subagent_work._dispatch_label_write_tails,
+        subagent_work._dispatches_being_recorded,
     ]
     saved = [dict(m) if isinstance(m, dict) else set(m) for m in maps]
     for registry in maps:
@@ -75,6 +78,10 @@ class _FollowUpServerClient(NullServerClient):
         # When set, the next dispatch-id write waits on this before it commits.
         self.stall_next_stamp: asyncio.Event | None = None
         self.stamp_stalled = asyncio.Event()
+        # The child's newest persisted assistant text, read by restart recovery.
+        self.child_latest_answer: str | None = None
+        # When set, messages posted to the child are refused.
+        self.refuse_child_posts = False
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         """Return the child or parent session snapshot."""
@@ -93,6 +100,13 @@ class _FollowUpServerClient(NullServerClient):
                     "created_at": 0,
                 },
             )
+        if url.endswith(f"/v1/sessions/{CHILD_ID}/items") and self.child_latest_answer:
+            answer = {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": self.child_latest_answer}],
+            }
+            return httpx.Response(200, json={"data": [answer], "has_more": False})
         if url.endswith(f"/v1/sessions/{PARENT_ID}/child_sessions"):
             child = {
                 "id": CHILD_ID,
@@ -122,6 +136,8 @@ class _FollowUpServerClient(NullServerClient):
             return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
         if url == f"/v1/sessions/{PARENT_ID}/events":
             self.wake_posts.append(kwargs["json"])
+        if url == f"/v1/sessions/{CHILD_ID}/events" and self.refuse_child_posts:
+            return httpx.Response(409, json={"detail": "busy"})
         return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
     async def patch(self, url: str, **kwargs: Any) -> Any:
@@ -428,38 +444,56 @@ async def test_message_steered_into_untracked_sdk_turn_starts_follow_up_when_con
 
 @pytest.mark.asyncio
 async def test_stalled_older_stamp_cannot_hide_a_later_follow_up_from_recovery() -> None:
-    """Follow-up stamps commit in order, so restart recovery still finds the newest result."""
+    """Every dispatch-id stamp commits in order, so recovery still finds the newest result."""
+    from omnigent.runner.tool_dispatch import _send_to_existing_session
+
     stamp_key = subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY
     server = _FollowUpServerClient()
     release_first_stamp = asyncio.Event()
     server.stall_next_stamp = release_first_stamp
-    app, _harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
+    app, harness = _build_app(server, "claude-sdk", _child_turn_frames("done"))
     inbox = _seed_returned_dispatch(drained=True)
 
+    follow_up_ids: list[str] = []
     async with _runner_client(app) as client:
-        await _send_user_message(client, "follow-up A")
-        await poll_until_async(lambda: inbox.qsize() == 1, timeout_s=5)
-        await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
-        await asyncio.wait_for(server.stamp_stalled.wait(), timeout=5)
-        [first] = _inbox_items(inbox)
-        # The parent reads A, which records A's receipt while A's stamp is still stalled.
-        await _drain_inbox(inbox, server_client=server, conversation_id=PARENT_ID)  # type: ignore[arg-type]
-        assert (
-            server.child_labels[subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY] == first["work_id"]
-        )
+        for text in ("follow-up A", "follow-up B"):
+            await _send_user_message(client, text)
+            await poll_until_async(lambda: inbox.qsize() == 1, timeout_s=5)
+            await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
+            await asyncio.wait_for(server.stamp_stalled.wait(), timeout=5)
+            follow_up_ids.append(_inbox_items(inbox)[0]["work_id"])
+            # The parent reads each follow-up while A's stamp is still stalled.
+            await _drain_inbox(inbox, server_client=server, conversation_id=PARENT_ID)  # type: ignore[arg-type]
 
-        await _send_user_message(client, "follow-up B")
-        await poll_until_async(lambda: inbox.qsize() == 1, timeout_s=5)
-        await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
-        [second] = _inbox_items(inbox)
+        # The parent's own later send queues its stamp behind the stalled one.
+        send = asyncio.create_task(
+            _send_to_existing_session(
+                CHILD_ID, "do D", server_client=server, conversation_id=PARENT_ID
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not send.done()
+        # A person's message meanwhile belongs to D, not to a new follow-up.
+        assert not subagent_work.subagent_follow_up_can_start(CHILD_ID)
         release_first_stamp.set()
-        await poll_until_async(
-            lambda: sum(stamp_key in patch["labels"] for patch in server.label_patches) == 2,
-            timeout_s=5,
-        )
+        handle = json.loads(await asyncio.wait_for(send, timeout=5))
+        assert handle["status"] == "launching"
+        dispatch = subagent_work.get_subagent_work(CHILD_ID)
+        assert dispatch is not None and not dispatch.follow_up
+        # D's turn runs and finishes, but the parent has not read it before the restart.
+        harness._sse_frames = _child_turn_frames("D result")
+        await _send_user_message(client, "do D")
+        await poll_until_async(lambda: inbox.qsize() == 1, timeout_s=5)
 
-    assert server.child_labels[stamp_key] == second["work_id"]
-    # A restarted runner rebuilds B's undrained result from the child's labels.
+    # Every stamp lands in the order its dispatch started.
+    stamps = [
+        patch["labels"][stamp_key]
+        for patch in server.label_patches
+        if stamp_key in patch["labels"]
+    ]
+    assert stamps == [*follow_up_ids, dispatch.work_id]
+    assert server.child_labels[stamp_key] == dispatch.work_id
+    server.child_latest_answer = "D result"
     for registry in (
         subagent_work._subagent_work_by_child,
         subagent_work._subagent_work_by_parent,
@@ -468,13 +502,16 @@ async def test_stalled_older_stamp_cannot_hide_a_later_follow_up_from_recovery()
         registry.clear()
     recovered: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     subagent_work._session_inboxes_ref[PARENT_ID] = recovered
+    woken: list[str] = []
     await subagent_work._recover_subagent_results_from_server(
         server_client=server,  # type: ignore[arg-type]
         parent_id=PARENT_ID,
-        schedule_wake=lambda entry: None,
+        schedule_wake=lambda entry: woken.append(entry.work_id),
     )
     [item] = _inbox_items(recovered)
-    assert item["work_id"] == second["work_id"]
+    assert item["work_id"] == dispatch.work_id
+    assert item["output"] == "D result"
+    assert woken == [dispatch.work_id]
 
 
 @pytest.mark.asyncio
@@ -514,23 +551,47 @@ async def test_streaming_input_starts_follow_up_only_once_accepted(accepted: boo
     assert server.label_patches == []
 
 
+def _peer_session_message(text: str) -> dict[str, Any]:
+    """The runner body the server forwards for another session's ``sys_session_message``."""
+    from omnigent.server.session_orchestration import orchestration_message
+
+    event = orchestration_message("9" * 32, text)
+    return {"type": event.type, "agent_id": "ag_worker", **event.data}
+
+
 @pytest.mark.asyncio
-async def test_framework_turn_in_child_does_not_report_to_parent() -> None:
-    """A child woken by its own sub-agent does not cascade a wake up the tree."""
-    notice = subagent_work._format_subagent_wake_notice(
-        agent="helper", title="lookup", status="completed", pending=None
-    )
+@pytest.mark.parametrize("source", ["sub_agent_wake", "peer_session_message"])
+async def test_framework_turn_in_child_does_not_report_to_parent(source: str) -> None:
+    """A child woken by its own sub-agent or messaged by another agent does not wake its parent."""
+    if source == "sub_agent_wake":
+        notice = subagent_work._format_subagent_wake_notice(
+            agent="helper", title="lookup", status="completed", pending=None
+        )
+        body = {
+            "type": "message",
+            "agent_id": "ag_worker",
+            "content": [{"type": "input_text", "text": notice}],
+        }
+        sent = "finished (completed)"
+    else:
+        sent = "Please re-run the migration check."
+        body = _peer_session_message(sent)
     server = _FollowUpServerClient()
     app, harness = _build_app(server, "claude-sdk", _child_turn_frames("handled"))
     inbox = _seed_returned_dispatch(drained=True)
 
     async with _runner_client(app) as client:
-        await _send_user_message(client, notice)
+        response = await client.post(f"/v1/sessions/{CHILD_ID}/events", json=body)
+        assert response.status_code == 202, response.text
     await poll_until_async(lambda: bool(harness.posted_bodies), timeout_s=5)
     await poll_until_async(lambda: CHILD_ID not in app.state.active_turns, timeout_s=5)
 
+    # The child still runs the message as an ordinary turn.
+    assert sent in str(harness.posted_bodies[-1])
+    assert subagent_work.get_subagent_work(CHILD_ID) is None
     assert inbox.empty()
     assert server.wake_posts == []
+    assert server.label_patches == []
 
 
 @pytest.mark.parametrize(
@@ -629,28 +690,48 @@ async def test_parent_steer_into_running_follow_up() -> None:
     """The parent's own send adopts a running follow-up, which now answers that send."""
     from omnigent.runner.tool_dispatch import _send_to_in_flight_child
 
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[PARENT_ID] = inbox
     follow_up = subagent_work.start_subagent_follow_up(
         subagent_work.SubagentFollowUpTarget(
             parent_session_id=PARENT_ID, child_session_id=CHILD_ID, agent="a", title="t"
         )
     )
     assert follow_up is not None and follow_up.follow_up
+    server = _FollowUpServerClient()
 
-    await _send_to_in_flight_child(
-        CHILD_ID,
-        "also check the indexes",
-        server_client=_FollowUpServerClient(),  # type: ignore[arg-type]
-        conversation_id=PARENT_ID,
-        agent="a",
-        title="t",
-        child_display_title="a:t",
-        wrapper_label=None,
-    )
+    async def steer() -> str:
+        return await _send_to_in_flight_child(
+            CHILD_ID,
+            "also check the indexes",
+            server_client=server,  # type: ignore[arg-type]
+            conversation_id=PARENT_ID,
+            agent="a",
+            title="t",
+            child_display_title="a:t",
+            wrapper_label=None,
+        )
 
+    # A send the server refuses leaves the follow-up as it was.
+    server.refuse_child_posts = True
+    assert (await steer()).startswith("Error:")
+    assert subagent_work.get_subagent_work(CHILD_ID) is follow_up and follow_up.follow_up
+
+    server.refuse_child_posts = False
+    await steer()
     entry = subagent_work.get_subagent_work(CHILD_ID)
     assert entry is follow_up
     assert entry.parent_session_id == PARENT_ID
     assert entry.follow_up is False
+
+    # Its one result reaches the parent as the reply to that send.
+    subagent_work.mark_subagent_work_terminal(CHILD_ID, status="completed", output="indexed")
+    [item] = _inbox_items(inbox)
+    assert item["work_id"] == follow_up.work_id
+    assert "follow_up" not in item
+    drained_text = await _drain_inbox(inbox, server_client=server, conversation_id=PARENT_ID)  # type: ignore[arg-type]
+    assert "indexed" in drained_text
+    assert "follow-up turn started in its own session" not in drained_text
 
 
 @pytest.mark.parametrize(
@@ -672,6 +753,9 @@ async def test_parent_steer_into_running_follow_up() -> None:
         ({"content": "[System: timer timer_1 fired]"}, True),
         ({"is_meta": True, "content": [{"type": "input_text", "text": "note"}]}, True),
         ({"content": [{"type": "input_text", "text": "Use Postgres."}]}, False),
+        # Another session's message and a /loop run carry an origin; no person sent them.
+        (_peer_session_message("Use Postgres."), True),
+        ({"origin": "loop", "content": [{"type": "input_text", "text": "check CI"}]}, True),
         (
             {"content": '[System: the user answered your question on task "plan"]\nQ: db?'},
             False,

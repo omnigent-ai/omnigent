@@ -132,6 +132,21 @@ def test_native_message_event_carries_the_session_harness_override() -> None:
     )
 
 
+def test_native_message_event_keeps_another_sessions_message_origin() -> None:
+    """A peer message keeps its origin, so a native sub-agent won't read it as a person's."""
+    from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.session_orchestration import orchestration_message
+
+    conv = _conversation_with_wrapper("codex-native-ui")
+    peer = orchestration_message("9" * 32, "re-run the check")
+
+    event = sessions_routes._build_native_terminal_message_event(conv, peer)
+    assert event["origin"] == "session_message"
+    assert "origin" not in sessions_routes._build_native_terminal_message_event(
+        conv, _message_event()
+    )
+
+
 def test_antigravity_native_runtime_maps_wrapper_to_agy_terminal() -> None:
     """
     The wrapper label resolves to the agy display name, model, harness, and

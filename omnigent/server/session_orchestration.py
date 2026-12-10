@@ -27,6 +27,7 @@ from omnigent.stores.permission_store import PermissionStore
 from omnigent.tools.builtins.session_message import (
     INVALID_SESSION_MESSAGE_TARGET,
     SESSION_MESSAGE_MAX_CHARS,
+    SESSION_MESSAGE_ORIGIN,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
@@ -334,6 +335,9 @@ def orchestration_message(
         type="message",
         data={
             "role": "user",
+            # Set only here, after the source is verified, so runners can tell
+            # another session's message from a person's.
+            "origin": SESSION_MESSAGE_ORIGIN,
             "content": [
                 {"type": "input_text", "text": f"[Message from session {source_id}]\n{message}"}
             ],

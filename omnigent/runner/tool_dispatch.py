@@ -1797,6 +1797,32 @@ async def _patch_subagent_label(
     return None
 
 
+def _stamp_subagent_dispatch_id(
+    server_client: httpx.AsyncClient,
+    child_session_id: str,
+    work_id: str,
+) -> asyncio.Task[str | None]:
+    """
+    Write a child's dispatch-id label in order with its other dispatch-id writes.
+
+    Every write lands, in call order, so the label ends at the id of the most
+    recently started dispatch even when an earlier one was already drained.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param child_session_id: Child session id, e.g. ``"conv_abc123"``.
+    :param work_id: Dispatch id, e.g. ``"subagent_a1b2c3d4e5f6"``.
+    :returns: The queued write, resolving to a failure description or ``None``.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+
+    return _subagent_work.ordered_dispatch_label_write(
+        child_session_id,
+        lambda: _patch_subagent_label(
+            server_client, child_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
+        ),
+    )
+
+
 async def _record_subagent_receipt(
     server_client: httpx.AsyncClient, child_session_id: str, work_id: str
 ) -> None:
@@ -1953,6 +1979,7 @@ async def _send_to_in_flight_child(
             f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
             f"{msg_resp.status_code} {msg_resp.text[:200]}"
         )
+    stamp: asyncio.Task[str | None] | None = None
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)
         if entry is not None and entry.status in ("running", "waiting"):
@@ -1988,20 +2015,18 @@ async def _send_to_in_flight_child(
             _subagent_work.apply_child_start_evidence(fresh)
             # Best-effort dispatch-id stamp for restart recovery only; the
             # in-memory entry above already makes the completion deliverable, so
-            # a stamp failure degrades recovery but never live delivery.
-            stamp_error = await _patch_subagent_label(
-                server_client,
-                child_session_id,
-                _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
-                work_id,
-            )
-            if stamp_error is not None:
-                _logger.warning(
-                    "steered sub-agent %s: dispatch-id stamp failed (%s); live "
-                    "delivery is unaffected, restart recovery for this turn is degraded",
-                    child_session_id,
-                    stamp_error,
-                )
+            # a stamp failure degrades recovery but never live delivery. Its order
+            # is taken under the lock; the write is awaited outside it.
+            stamp = _stamp_subagent_dispatch_id(server_client, child_session_id, work_id)
+    # The entry is already registered, so a cancelled send still keeps its stamp.
+    stamp_error = await asyncio.shield(stamp) if stamp is not None else None
+    if stamp_error is not None:
+        _logger.warning(
+            "steered sub-agent %s: dispatch-id stamp failed (%s); live "
+            "delivery is unaffected, restart recovery for this turn is degraded",
+            child_session_id,
+            stamp_error,
+        )
 
     return json.dumps(
         {
@@ -3304,31 +3329,33 @@ async def _execute_subagent_tool(
     # title/tool/session_name are known here (we set the title above), so
     # even a cold status update carries a display name. Cleaned up when
     # the child session ends.
-    if not created_child:
-        # A new child carries this turn's id in its create body; a continued
-        # child keeps its session, so the id is written first. A missing
-        # stamp would let the previous turn's receipt mask this turn's result.
-        stamp_error = await _patch_subagent_label(
-            server_client, child_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
+    # A follow-up must not start while this send records the child as its own.
+    with _subagent_work.recording_subagent_dispatch(child_session_id):
+        if not created_child:
+            # A new child carries this turn's id in its create body; a continued
+            # child keeps its session, so the id is written first. A missing
+            # stamp would let the previous turn's receipt mask this turn's result.
+            stamp_error = await _stamp_subagent_dispatch_id(
+                server_client, child_session_id, work_id
+            )
+            if stamp_error is not None:
+                return f"Error: failed to record sub-agent dispatch: {stamp_error}"
+        _subagent_work.register_child_session(
+            child_session_id,
+            parent_session_id=conversation_id,
+            title=f"{sub_agent_name}:{session_name}",
+            tool=sub_agent_name,
+            session_name=session_name,
         )
-        if stamp_error is not None:
-            return f"Error: failed to record sub-agent dispatch: {stamp_error}"
-    _subagent_work.register_child_session(
-        child_session_id,
-        parent_session_id=conversation_id,
-        title=f"{sub_agent_name}:{session_name}",
-        tool=sub_agent_name,
-        session_name=session_name,
-    )
-    _subagent_work.register_subagent_work(
-        parent_session_id=conversation_id,
-        child_session_id=child_session_id,
-        agent=str(sub_agent_name),
-        title=session_name,
-        wrapper_label=child_wrapper_label,
-        created_by=dispatch_created_by,
-        work_id=work_id,
-    )
+        _subagent_work.register_subagent_work(
+            parent_session_id=conversation_id,
+            child_session_id=child_session_id,
+            agent=str(sub_agent_name),
+            title=session_name,
+            wrapper_label=child_wrapper_label,
+            created_by=dispatch_created_by,
+            work_id=work_id,
+        )
     _publish_child_launching_update(
         parent_session_id=conversation_id,
         child_session_id=child_session_id,
@@ -3521,27 +3548,27 @@ async def _send_to_existing_session(
             created_by=created_by,
         )
     work_id = _subagent_work.new_subagent_work_id()
-    stamp_error = await _patch_subagent_label(
-        server_client, target_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
-    )
-    if stamp_error is not None:
-        return f"Error: failed to record sub-agent dispatch: {stamp_error}"
-    _subagent_work.register_child_session(
-        target_session_id,
-        parent_session_id=conversation_id,
-        title=display_title or "",
-        tool=agent_label,
-        session_name=instance_title,
-    )
-    _subagent_work.register_subagent_work(
-        parent_session_id=conversation_id,
-        child_session_id=target_session_id,
-        agent=agent_label,
-        title=instance_title,
-        wrapper_label=_session_wrapper_label(snap_data),
-        created_by=created_by,
-        work_id=work_id,
-    )
+    # A follow-up must not start while this send records the child as its own.
+    with _subagent_work.recording_subagent_dispatch(target_session_id):
+        stamp_error = await _stamp_subagent_dispatch_id(server_client, target_session_id, work_id)
+        if stamp_error is not None:
+            return f"Error: failed to record sub-agent dispatch: {stamp_error}"
+        _subagent_work.register_child_session(
+            target_session_id,
+            parent_session_id=conversation_id,
+            title=display_title or "",
+            tool=agent_label,
+            session_name=instance_title,
+        )
+        _subagent_work.register_subagent_work(
+            parent_session_id=conversation_id,
+            child_session_id=target_session_id,
+            agent=agent_label,
+            title=instance_title,
+            wrapper_label=_session_wrapper_label(snap_data),
+            created_by=created_by,
+            work_id=work_id,
+        )
     _publish_child_launching_update(
         parent_session_id=conversation_id,
         child_session_id=target_session_id,

@@ -216,8 +216,9 @@ MCP independent creation.
   session. Each later turn reports separately; a message sent while the parent's
   dispatch is still running is not reported on its own. A parent already
   archived or deleted when the message arrives is not woken, and a turn the
-  framework starts in the sub-agent (its own sub-agent's result, a timer) is not
-  reported upward. A message queued behind a running turn is reported by the turn
+  framework or another agent starts in the sub-agent (its own sub-agent's
+  result, a timer or `/loop` run, a `sys_session_message` from another session)
+  is not reported upward. A message queued behind a running turn is reported by the turn
   that takes it.
 - `refusal`: disabled orchestration, a destination the caller neither owns
   nor can edit, edit-shared sender or wrong runner binding
@@ -424,7 +425,9 @@ tests/runner/test_subagent_follow_up_delivery.py --reruns 0` drives a claude-sdk
   and a cursor-native child through the runner: the parent receives one
   follow-up result and wake, later turns report separately, an open dispatch
   keeps its own result, and archived/deleted parents and inbox wake notices
-  report nothing, as do framework wakes and refused streaming input. By hand, answer a sub-agent's question in its own session and
+  report nothing, as do framework wakes, another session's messages and refused
+  streaming input. A stalled follow-up stamp cannot hide a later dispatch's
+  result from restart recovery. By hand, answer a sub-agent's question in its own session and
   check that the parent's Chat shows a new turn reading the follow-up result.
 - Live sandbox provisioning and native terminal-entered prompts require separate
   verification; local process checks do not cover them.
