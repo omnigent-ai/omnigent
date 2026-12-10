@@ -8,12 +8,12 @@ from collections.abc import Iterator
 import pytest
 
 from omnigent.errors import OmnigentError
-from omnigent.factory import identities, tickets
+from omnigent.factory import identities, sign_off_actions, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -64,6 +64,152 @@ def _working_as(db_uri: str, project: str, identity: str) -> str:
     )
     assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(project, identity, session.id)
     return session.id
+
+
+def test_explicit_sign_off_journey(board: tuple[FactoryRuntime, str]) -> None:
+    """Snapshot signing preserves existing authority, ask semantics and human audit attribution."""
+    from omnigent.errors import ErrorCode
+
+    factory, project = board
+    owner, manager, editor = [_caller(board, person) for person in (OWNER, MANAGER, EDITOR)]
+    ticket = tickets.create_ticket(factory, editor, title="A feature")["id"]
+    tickets.update_ticket(
+        factory,
+        owner,
+        ticket,
+        add_labels=[
+            {"key": "kind", "value": "feature"},
+            {"key": "risk", "value": "Review the rollout"},
+            {"key": "needs-human"},
+            {"key": "approved", "value": "a" * 40},
+            {"key": "approved-pr1", "value": "b" * 40},
+        ],
+    )
+    view = sign_off_actions.get_sign_offs(factory, manager, ticket)
+    assert [(item["key"], item["action"]) for item in view["pending"]] == [
+        ("risk-ok", "approve"),
+        ("product-ok", "approve"),
+    ]
+    assert view["stored_commits"] == [
+        {"key": "approved", "sha": "a" * 40, "freshness": "unverified"}
+    ]
+    for caller in (
+        editor,
+        FactoryCaller(OWNER, owner.project, LEVEL_READ),
+        _caller(board, OWNER, uuid.uuid4().hex),
+    ):
+        refused = sign_off_actions.get_sign_offs(factory, caller, ticket)
+        assert all(not item["eligible"] and item["action"] is None for item in refused["pending"])
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, caller, ticket, key="product-ok", snapshot=refused["snapshot"]
+            )
+        assert error.value.code == ErrorCode.FORBIDDEN
+    for key in ("approved", "owner-ok", "gate-ok", "approved-pr1"):
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, manager, ticket, key=key, snapshot=view["snapshot"]
+            )
+        assert error.value.code == ErrorCode.INVALID_INPUT
+    signed = sign_off_actions.approve_sign_off(
+        factory, manager, ticket, key="product-ok", snapshot=view["snapshot"]
+    )
+    assert [item["key"] for item in signed["pending"]] == ["risk-ok"]
+    assert tickets.get_ticket(factory, manager, ticket)["ask"] is not None
+    with pytest.raises(OmnigentError) as error:
+        sign_off_actions.approve_sign_off(
+            factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+        )
+    assert error.value.code == ErrorCode.CONFLICT
+    sign_off_actions.approve_sign_off(
+        factory, manager, ticket, key="risk-ok", snapshot=signed["snapshot"]
+    )
+    assert tickets.get_ticket(factory, manager, ticket)["ask"] is None
+    events = tickets.list_events(factory, owner, ticket)["data"]
+    assert events[-1]["user_id"] == MANAGER and events[-1]["session_id"] is None
+    assert events[-1]["payload"]["sign_off"] == {
+        "key": "risk-ok",
+        "scope": "ticket",
+        "snapshot": signed["snapshot"],
+    }
+    assert events[-1]["payload"]["cleared_by"] == "risk-ok"
+    assert factory.tickets.get_ticket(project, ticket).labels[-2:] == [
+        {"key": "product-ok", "value": ""},
+        {"key": "risk-ok", "value": ""},
+    ]
+
+
+def test_sign_off_snapshot_and_revocation(board: tuple[FactoryRuntime, str]) -> None:
+    """Old views cannot be replayed after policy, content or access changes."""
+    from omnigent.errors import ErrorCode
+    from omnigent.factory.work_rules import default_work_rules
+
+    factory, project = board
+    owner, manager = _caller(board, OWNER), _caller(board, MANAGER)
+    ticket = tickets.create_ticket(
+        factory, owner, title="Review", labels=[{"key": "risk", "value": "Rollout"}]
+    )["id"]
+    for mutate in (
+        lambda: tickets.update_ticket(factory, owner, ticket, description="New context"),
+        lambda: factory.settings.update(
+            project, actor_user_id=OWNER, changes={"work_rules": default_work_rules().document()}
+        ),
+    ):
+        view = sign_off_actions.get_sign_offs(factory, _caller(board, MANAGER), ticket)
+        mutate()
+        with pytest.raises(OmnigentError) as error:
+            sign_off_actions.approve_sign_off(
+                factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+            )
+        assert error.value.code == ErrorCode.CONFLICT
+    view = sign_off_actions.get_sign_offs(factory, _caller(board, MANAGER), ticket)
+    factory.access_provider.revoke(owner.project, MANAGER, actor=OWNER)
+    with pytest.raises(OmnigentError) as error:
+        sign_off_actions.approve_sign_off(
+            factory, manager, ticket, key="risk-ok", snapshot=view["snapshot"]
+        )
+    assert error.value.code == ErrorCode.FORBIDDEN
+    assert "risk-ok" not in {
+        label["key"] for label in factory.tickets.get_ticket(project, ticket).labels
+    }
+    # Imported requesters owe a commit-bound owner decision, never a ticket-wide action.
+    outside = factory.tickets.create_ticket(
+        project,
+        title="Imported",
+        description="",
+        stage_id="open",
+        actor=owner.actor,
+        requested_by="github:contributor",
+    ).id
+    pending = sign_off_actions.get_sign_offs(factory, _caller(board, OWNER), outside)["pending"]
+    assert next(item for item in pending if item["key"] == "owner-ok")["action"] is None
+
+
+def test_concurrent_sign_offs(board: tuple[FactoryRuntime, str]) -> None:
+    """Two simultaneous submissions of one requirement produce exactly one audited decision."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.errors import ErrorCode
+
+    factory, _project = board
+    owner = _caller(board, OWNER)
+    ticket = tickets.create_ticket(factory, owner, title="Rollout", labels=[{"key": "risk"}])["id"]
+    snapshot = sign_off_actions.get_sign_offs(factory, owner, ticket)["snapshot"]
+
+    def submit() -> str:
+        try:
+            sign_off_actions.approve_sign_off(
+                factory, owner, ticket, key="risk-ok", snapshot=snapshot
+            )
+            return "accepted"
+        except OmnigentError as exc:
+            assert exc.code == ErrorCode.CONFLICT
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: submit(), range(2))) == ["accepted", "conflict"]
+    events = tickets.list_events(factory, owner, ticket)["data"]
+    assert sum("sign_off" in event["payload"] for event in events) == 1
 
 
 def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: str) -> None:

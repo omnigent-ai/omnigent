@@ -1175,6 +1175,42 @@ export function listTicketSessionNames(
   );
 }
 
+export interface TicketSignOffs {
+  snapshot: string;
+  last_position: number;
+  pending: {
+    key: string;
+    scope: "ticket" | "commit";
+    eligible: boolean;
+    action: "approve" | null;
+    unavailable_reason: string | null;
+  }[];
+  stored_commits: { key: string; sha: string; freshness: "unverified" }[];
+}
+
+export interface TicketSignOffSubmission {
+  key: "product-ok" | "risk-ok";
+  snapshot: string;
+}
+
+/** Requirements and caller eligibility, independent of whether an ask is open. */
+export function getTicketSignOffs(
+  projectId: string,
+  ticketId: string,
+  signal?: AbortSignal,
+): Promise<TicketSignOffs> {
+  return request(ticketPath(projectId, ticketId, "/sign-offs"), { signal });
+}
+
+/** An explicit human decision against a requirement snapshot; never retried automatically. */
+export function approveTicketSignOff(
+  projectId: string,
+  ticketId: string,
+  submission: TicketSignOffSubmission,
+): Promise<TicketSignOffs> {
+  return send(ticketPath(projectId, ticketId, "/sign-offs"), "POST", submission);
+}
+
 /** One page of the ticket's linked pull requests, newest first; a link can recur later. */
 export function listTicketPullRequests(
   projectId: string,
