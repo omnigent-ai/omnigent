@@ -233,9 +233,9 @@ export function knownSpaceSession(appId: string): string | null {
 
 /**
  * Opens the space beside `sessionId` at once, for a caller that knows the session exists and
- * shows the space. The server is asked before linking; a session that is no longer the space's
- * is forgotten, without moving the viewer again. Resolves once the server has been asked and
- * any link made.
+ * shows the space. The server is asked before linking. If it names another session, the viewer
+ * is moved there through `openSpaceFullScreen`, unless they have navigated away meanwhile.
+ * Resolves once the server has been asked and any link or move made.
  */
 export function openSpaceAtKnownSession(
   app: SpaceInfo,
@@ -246,6 +246,9 @@ export function openSpaceAtKnownSession(
   const remembered = lastOpenedBeside.get(app.id);
   requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen, keepSidebar });
   navigate(spaceSessionUrl(sessionId));
+  // History moves as `navigate` returns, so this is the page the viewer was sent to.
+  const openedPath = window.location.pathname;
+  const onOpenedPage = () => window.location.pathname === openedPath;
   // The space is usable while the server is asked. If it was opened or shown elsewhere
   // meanwhile, that is where it stands now, and this answer changes nothing.
   const stillStands = () =>
@@ -253,11 +256,18 @@ export function openSpaceAtKnownSession(
   return getSpaceSession(app.id)
     .then((sessionNow) => {
       if (!stillStands()) return undefined;
-      if (sessionNow !== sessionId) {
-        lastOpenedBeside.delete(app.id);
-        return undefined;
-      }
-      return showSpaceInSession(app.id, sessionId);
+      if (sessionNow === sessionId) return showSpaceInSession(app.id, sessionId);
+      lastOpenedBeside.delete(app.id);
+      // Only a viewer still on the page they were sent to is moved on.
+      if (!onOpenedPage()) return undefined;
+      // Checked again at the move: opening the current session takes two more requests.
+      return openSpaceFullScreen(
+        app,
+        (url) => {
+          if (onOpenedPage()) navigate(url);
+        },
+        { keepSidebar, fullScreen },
+      );
     })
     .catch(() => {
       if (stillStands()) lastOpenedBeside.delete(app.id);
