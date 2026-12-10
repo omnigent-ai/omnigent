@@ -168,6 +168,10 @@ vi.mock("@/hooks/usePullRequestCommits", async (importOriginal) => {
     },
   };
 });
+// The list's rows read nothing ahead here; usePullRequestRowReadAhead.test.tsx covers that.
+vi.mock("@/pullRequestList/usePullRequestRowReadAhead", () => ({
+  usePullRequestRowReadAhead: () => null,
+}));
 // Reading a stack ahead has its own suite; here it reads nothing, so each test counts its own reads.
 vi.mock("@/pullRequestPage/usePullRequestStackWarmup", () => ({
   usePullRequestStackWarmup: vi.fn(() => () => null),
@@ -4097,6 +4101,44 @@ describe("on the new pull request page", () => {
       },
     );
 
+    /** Activity's Add a comment, which opens the pinned box. */
+    const activityAddComment = () =>
+      within(activity()).getByRole("button", { name: "Add a comment" });
+
+    it("offers Add a comment at the top of Activity, where a new comment will show", () => {
+      renderPanel();
+
+      const list = screen.getByRole("list", { name: "Activity" });
+      // Newest first, a new comment shows first, under the button.
+      expect(
+        activityAddComment().compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      // The page keeps one comment box: the pinned one.
+      expect(screen.getAllByRole("button", { name: "Add a comment…" })).toHaveLength(1);
+    });
+
+    it("puts Activity's Add a comment after the timeline once Oldest First is chosen", () => {
+      commentsOrderPreference.write("oldest");
+      renderPanel();
+
+      const list = screen.getByRole("list", { name: "Activity" });
+      expect(
+        activityAddComment().compareDocumentPosition(list) & Node.DOCUMENT_POSITION_PRECEDING,
+      ).toBeTruthy();
+    });
+
+    it("opens the pinned comment box from Activity's Add a comment, caret in it", async () => {
+      renderPanel();
+
+      fireEvent.click(activityAddComment());
+      const box = await screen.findByRole("textbox", { name: "New PR comment" });
+      await waitFor(() => expect(box).toHaveFocus());
+      // It's the pinned box that opened, outside Activity and the contents that scroll.
+      expect(activity().contains(box)).toBe(false);
+      const overview = screen.getByRole("tabpanel", { name: "Overview" });
+      expect(overview.firstElementChild!.contains(box)).toBe(false);
+    });
+
     it("pins the comment box under the Overview, outside the contents that scroll", async () => {
       renderPanel();
 
@@ -6684,9 +6726,9 @@ describe("pull request list", () => {
       fireEvent.click(back[0]!);
       expect(onShowAllPullRequests).toHaveBeenCalledTimes(1);
       // Linking another pull request belongs to the list and the overview, not this one's header,
-      // whose menu refreshes this pull request alone.
+      // whose own button refreshes this pull request alone.
       expect(screen.getByRole("button", { name: "Pull request actions" })).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Refresh pull request" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Refresh pull request" })).toBeEnabled();
       expect(screen.queryByRole("button", { name: /^Link a PR/ })).toBeNull();
     });
 

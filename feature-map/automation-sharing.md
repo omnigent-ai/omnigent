@@ -117,6 +117,12 @@ runs' sessions in their own Omnigent Automation folder.
   only where sharing applies. Delete stays on its button, which deletes without
   asking (`web/src/components/scheduled/AutomationPaletteCommands.test.tsx`,
   `tests/e2e_ui/scheduled/test_quick_pick_automation_commands.py`).
+  Factory Slack watchers are an exception: list actions for the current watcher
+  or a displaced watcher awaiting cleanup open read-only details. Editing, sharing,
+  deletion and state changes stay unavailable there; use Connections to manage
+  the link. An ordinary or unbound task keeps its usual palette actions. The stored
+  watcher ownership journey in `web/src/projectHome/FactorySmokeJourneys.test.tsx`
+  covers this distinction.
 
 ## How to get to it (user POV)
 

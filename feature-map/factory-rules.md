@@ -38,17 +38,19 @@ identity/share pages; edits remain in the existing dialogs.
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Team and Share reuse their existing button hosts. Rules hosts
-  the existing Stages, project settings and dedicated Mandate dialogs; the header
-  also opens the Mandate dialog. Work-rule editing and effective-policy explanations
-  are unavailable.
+  owner-only here. Rules opens Share and Team from the board’s own state
+  (`rulesDialog` and `teamDialogMember`), and the header’s ⋯ menu also opens Share.
+  Rules hosts the existing Stages, project settings and dedicated Mandate
+  dialogs; the header also opens the Mandate dialog. Work-rule editing and
+  effective-policy explanations are unavailable.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
   read failures hide their source's values and allow retry.
 - `gates`: Factory/beta off means no Rules view or new read. Roster/share reads
-  start only while Rules is active. Opening Rules writes nothing. Team and Files
-  stay adjacent; Files/Close preserve replacement-navigation and folder behavior.
+  start only while Rules is active. Opening Rules writes nothing. The Team and
+  Files tools stay beside the board; Files and its close preserve
+  replacement-navigation and folder behavior.
 
 ## How to get to it (user POV)
 
@@ -57,6 +59,13 @@ navigation, or use Copy URL in Ownership & access to share that section.
 An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
+
+When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
+the project owner can open **⋯ → Home space** to link or remove one of their non-template
+Spaces. Once linked, the **Home** tab (`?tab=home`) appears before Board while Board stays
+the default route. Inside Home, toolbar actions refresh the Space, toggle comments, open
+`/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
+Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
 
 ## Driving it with the repro environment
 
@@ -76,5 +85,8 @@ URL feedback; `shareLink.test.ts` covers deployment and embedded routing.
 
 Configured landing profiles do not resolve a particular ticket's current sign-off
 policy. Missing fields are not empty policy. Board readers are owner-only and
-shares exclude the owner. Home, the global shell, the right rail, a new editor,
-product-approver management and ownership transfer remain outside this view.
+shares exclude the owner. The optional owner-only Home Space tab (`?tab=home`,
+configured from the owner's ⋯ menu **Home space** dialog when both `factory` and
+`spaces` are enabled) sits beside Board, Summary and Rules and clears `tab=home`
+when searching tickets; the global shell, the right rail, a new editor,
+product-approver management and ownership transfer remain outside Rules.

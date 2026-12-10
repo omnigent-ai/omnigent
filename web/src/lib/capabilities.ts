@@ -93,6 +93,7 @@ export type FeatureKey =
   | "pull_requests_v2"
   | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
+  | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload";
@@ -304,6 +305,8 @@ export interface ServerInfo {
    * the client offers Mute project only when this is set. Fails to ``false``.
    */
   project_mute?: boolean;
+  /** Project create accepts Factory intent and validates its runtime target. */
+  factory_project_runtime_validation?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -426,9 +429,9 @@ export interface ServerInfo {
   space_sharing?: boolean;
   /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
   space_copy?: boolean;
-  /** Spaces can be shared as templates (``/v1/spaces/templates``); absent on older servers (off). */
+  /** The viewer's own templates and those shared with them, under New space (``/v1/spaces/templates``); absent on older servers (off). */
   space_templates?: boolean;
-  /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
+  /** Template links (`/v1/spaces/templates/<id>`); off while space sharing is off. Absent on older servers. */
   space_template_links?: boolean;
   /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
   space_template_sample_data?: boolean;
@@ -652,6 +655,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_search_scope: false,
   session_mute: false,
   project_mute: false,
+  factory_project_runtime_validation: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -712,6 +716,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
   return info.features?.[feature] === true;
 }
 
+/** Read the server's polling policy without adding another capability request. */
+export function reducedUiPollingEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {
   return (
     isFeatureEnabled(info, "sandbox_profiles") &&
@@ -734,6 +743,11 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
 
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
+let completeInitialServerInfo!: (info: ServerInfo) => void;
+/** The boot probe's result; observing it never starts a capability request. */
+export const initialServerInfo = new Promise<ServerInfo>((resolve) => {
+  completeInitialServerInfo = resolve;
+});
 
 function parseSandboxProviderCapabilities(
   value: unknown,
@@ -861,6 +875,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_search_scope: data.session_search_scope === true,
           session_mute: data.session_mute === true,
           project_mute: data.project_mute === true,
+          factory_project_runtime_validation: data.factory_project_runtime_validation === true,
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,
@@ -944,6 +959,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
     cachedServerInfo = FALLBACK_SERVER_INFO;
     return cachedServerInfo;
   })();
+  void pendingServerInfo.then(completeInitialServerInfo);
   return pendingServerInfo;
 }
 

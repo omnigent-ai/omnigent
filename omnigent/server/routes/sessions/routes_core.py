@@ -376,7 +376,7 @@ ClearSessionIntoFreshSession = Callable[
 # for a person's request: ``(request, user_id, body, *, identity_source=None,
 # level_cap=None, role_session=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
-PersonSessionArchive = Callable[[Request, str, str], Awaitable[None]]
+PersonSessionArchive = Callable[..., Awaitable[bool]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -2623,6 +2623,7 @@ def register_core_routes(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
 
         if parsed_metadata.mcp_registry_services:
@@ -3718,58 +3719,62 @@ def register_core_routes(
         """
         if not watched:
             return []
-        if permission_store is not None:
-            perms_by_conv = await asyncio.to_thread(permission_store.list_for_sessions, watched)
-            user_is_admin = (
-                await asyncio.to_thread(permission_store.is_admin, user_id)
-                if user_id is not None
-                else False
-            )
-        else:
-            perms_by_conv = {}
-            user_is_admin = False
 
-        def _load_sessions(ids: list[str]) -> list[Conversation]:
-            """Bulk-load the accessible conversations that are sessions
-            (non-null ``agent_id``) in one batched store call, preserving
-            the caller's id order for deterministic output."""
-            by_id = conversation_store.get_conversations(ids)
-            return [
-                conv
-                for cid in ids
-                if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
-            ]
-
-        convs = await asyncio.to_thread(_load_sessions, list(watched))
-        project_levels = (
-            await asyncio.to_thread(_project_levels, user_id, convs, perms_by_conv, user_is_admin)
-            if permission_store is not None
-            else {}
-        )
-        if permission_store is not None:
-            convs = [
-                conv
-                for conv in convs
-                if conv.id in project_levels
-                or _permission_level_from_grants(
-                    user_id, perms_by_conv.get(conv.id, []), user_is_admin
+        def _read_watched() -> tuple[
+            list[Conversation],
+            dict[str, list[SessionPermission]],
+            bool,
+            dict[str, int],
+            dict[str, SessionFamily],
+        ]:
+            # Keep the serial store reads on one thread and one checkout per engine.
+            with shared_read_scope():
+                if permission_store is not None:
+                    perms_by_conv = permission_store.list_for_sessions(watched)
+                    user_is_admin = (
+                        permission_store.is_admin(user_id) if user_id is not None else False
+                    )
+                else:
+                    perms_by_conv = {}
+                    user_is_admin = False
+                by_id = conversation_store.get_conversations(watched)
+                convs = [
+                    conv
+                    for cid in watched
+                    if (conv := by_id.get(cid)) is not None and conv.agent_id is not None
+                ]
+                project_levels = (
+                    _project_levels(user_id, convs, perms_by_conv, user_is_admin)
+                    if permission_store is not None
+                    else {}
                 )
-                is not None
-            ]
-        if connection is not None and agent_scope_enabled(connection):
-            # An agent watches only sessions it may read, as in the list.
-            hidden = await asyncio.to_thread(
-                connection.app.state.agent_session_scope.hidden_ids, connection, convs
-            )
-            convs = [conv for conv in convs if conv.id not in hidden]
+                if permission_store is not None:
+                    convs = [
+                        conv
+                        for conv in convs
+                        if conv.id in project_levels
+                        or _permission_level_from_grants(
+                            user_id, perms_by_conv.get(conv.id, []), user_is_admin
+                        )
+                        is not None
+                    ]
+                if connection is not None and agent_scope_enabled(connection):
+                    hidden = connection.app.state.agent_session_scope.hidden_ids(connection, convs)
+                    convs = [conv for conv in convs if conv.id not in hidden]
+                from omnigent.server.session_families import project_families
 
+                convs, family_info = (
+                    project_families(conversation_store, permission_store, convs, user_id)
+                    if convs
+                    else ([], {})
+                )
+                return convs, perms_by_conv, user_is_admin, project_levels, family_info
+
+        convs, perms_by_conv, user_is_admin, project_levels, family_info = await asyncio.to_thread(
+            _read_watched
+        )
         if not convs:
             return []
-        from omnigent.server.session_families import project_families
-
-        convs, family_info = await asyncio.to_thread(
-            project_families, conversation_store, permission_store, convs, user_id
-        )
         conv_ids = [c.id for c in convs]
         (
             agent_metadata,
@@ -4388,16 +4393,41 @@ def register_core_routes(
         return await _update_session(request, session_id, body, include_usage)
 
     async def _set_session_archived(
-        request: Request, session_id: str, archived: bool, *, delete_worktree: bool = False
-    ) -> None:
-        """Persist archive state and schedule the normal runner teardown."""
-        await asyncio.to_thread(
-            conversation_store.update_conversation, session_id, archived=archived
-        )
+        request: Request,
+        session_id: str,
+        archived: bool,
+        *,
+        delete_worktree: bool = False,
+        expected_runner: Conversation | None = None,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> bool:
+        """Persist archive state and schedule teardown only after a successful write."""
+        if expected_runner is not None:
+            archive_options: dict[str, Any] = (
+                {"expected_identity": expected_identity, "stopped_by": stopped_by}
+                if expected_identity is not None
+                else {}
+            )
+            updated = await asyncio.to_thread(
+                conversation_store.archive_conversation_if_runner,
+                session_id,
+                expected_runner=expected_runner,
+                **archive_options,
+            )
+            if updated is None:
+                return False
+        else:
+            updated = await asyncio.to_thread(
+                conversation_store.update_conversation, session_id, archived=archived
+            )
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
+            from omnigent.server.startup_inputs import forget_factory_idle
+
+            forget_factory_idle(normalize_uuid(session_id) or session_id)
             _prune_session_read_state(session_id)
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
@@ -4422,16 +4452,35 @@ def register_core_routes(
             # Undo arriving on another replica.
             _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
 
-    async def archive_session_for_person(request: Request, user_id: str, session_id: str) -> None:
+        return True
+
+    async def archive_session_for_person(
+        request: Request,
+        user_id: str,
+        session_id: str,
+        *,
+        expected_runner: Conversation | None = None,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
             user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
         )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
-        await _set_session_archived(request, session_id, True)
+        if not await _set_session_archived(
+            request,
+            session_id,
+            True,
+            expected_runner=expected_runner,
+            expected_identity=expected_identity,
+            stopped_by=stopped_by,
+        ):
+            return False
         await asyncio.to_thread(
             conversation_store.delete_label, session_id, pinned_label_key(user_id)
         )
+        return True
 
     if register_session_archive is not None:
         register_session_archive(archive_session_for_person)
@@ -6074,6 +6123,12 @@ def register_core_routes(
         # freshly chosen mode. Only on an explicit pick: an untouched picker
         # sends no launch args and the label carries over as before.
         dropped_label_keys_set: set[str] = set()
+        from omnigent.stores.conversation_store import (
+            FACTORY_STARTED_BY_LABEL_KEY,
+            FACTORY_STOPPED_BY_LABEL_KEY,
+        )
+
+        dropped_label_keys_set |= {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,

@@ -102,7 +102,11 @@ export interface OmnigentCollection<T extends JsonValue = JsonValue> {
   readonly name: string;
   get: (id: string, options?: OmnigentCallOptions) => Promise<OmnigentDocument<T> | null>;
   list: (
-    page?: { limit?: number; cursor?: string },
+    page?: {
+      limit?: number;
+      /** Opaque page cursor; `null` (or omitted) loads the first page, so `nextCursor` can be passed back directly. */
+      cursor?: string | null;
+    },
     options?: OmnigentCallOptions,
   ) => Promise<OmnigentListPage<T>>;
   create: (value: T, options?: OmnigentCreateOptions) => Promise<OmnigentDocument<T>>;

@@ -287,6 +287,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     build_policy_engine,
+    deny_sentinel,
     get_agent_cache,
     get_caps,
     get_server_host_registry,
@@ -5620,6 +5621,10 @@ def _publish_status(
         return
     previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = status
+    if status in ("running", "waiting"):
+        from omnigent.server.startup_inputs import forget_factory_idle
+
+        forget_factory_idle(session_id)
     if previous_status != status:
         _session_last_applied_intake[session_id] = max(
             _session_last_applied_intake.get(session_id, 0), status_intake
@@ -10045,7 +10050,7 @@ async def _flush_relay_text(
         # from the stream (that flash is the residual gap full buffering
         # would close), so without a visible sentinel the deny would only
         # be discoverable after a reload.
-        text = f"{_DENY_SENTINEL_PREFIX}{deny_reason}]"
+        text = deny_sentinel(deny_reason)
         # Commit the substitution into the retry buffer itself: a failed
         # persist below leaves ``text_acc`` for the next flush, and that
         # retry must carry the sentinel, never the denied content. Without
@@ -10711,7 +10716,7 @@ def _publish_policy_deny(session_id: str, reason: str) -> None:
         session_id,
         {
             "type": "response.output_text.delta",
-            "delta": f"[Denied by policy: {reason}]",
+            "delta": deny_sentinel(reason),
             # Unique per deny so two separate denials don't fold into one
             # block; a single delta carries the whole sentinel, so index 0.
             "message_id": f"deny_{secrets.token_hex(8)}",
@@ -10736,7 +10741,7 @@ def _publish_input_deny_terminal(session_id: str, conv: Conversation, reason: st
     :param conv: Conversation whose agent/model name tags the response.
     :param reason: Human-readable deny reason from the policy verdict.
     """
-    sentinel = f"{_DENY_SENTINEL_PREFIX}{reason}]"
+    sentinel = deny_sentinel(reason)
     response = ResponseObject(
         id=f"deny_{secrets.token_hex(8)}",
         status="completed",
@@ -10791,7 +10796,7 @@ async def _persist_policy_deny_sentinel(
     """
     import uuid
 
-    sentinel = f"{_DENY_SENTINEL_PREFIX}{reason}]"
+    sentinel = deny_sentinel(reason)
     agent = agent_store.get(conv.agent_id) if conv.agent_id else None
     agent_name = agent.name if agent is not None else conv.agent_id or "policy"
     item = NewConversationItem(
@@ -10945,8 +10950,8 @@ async def _evaluate_output_policy(
     # original (Option B).
     if result.set_labels:
         await asyncio.to_thread(engine.apply_label_writes, result.set_labels)
-    reason = result.reason or "Denied by policy"
-    sentinel = f"{_DENY_SENTINEL_PREFIX}{reason}]"
+    reason = result.denial_reason
+    sentinel = deny_sentinel(reason)
     denied_body = _replace_text_in_message_body(body, sentinel)
     return {
         "verdict": "deny",
@@ -12036,7 +12041,9 @@ def _scope_muted_label_seed(labels: dict[str, str], user_id: str | None) -> None
 
 
 def _reject_server_reserved_label_seed(
-    labels: dict[str, str] | None, *, at_creation: bool = False
+    labels: dict[str, str] | None,
+    *,
+    at_creation: bool = False,
 ) -> None:
     """
     Reject a client-supplied label map that touches server-internal keys.
@@ -12047,8 +12054,8 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        may carry its predecessor's browser-tool label and copied loop labels
-        are discarded.
+        may carry its predecessor's browser-tool label and copied loop and
+        lifecycle attribution labels are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -12105,11 +12112,21 @@ def _reject_server_reserved_label_seed(
     if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in labels):
         raise OmnigentError("Family pins are server-owned", code=ErrorCode.INVALID_INPUT)
     from omnigent.stores.conversation_store import (
+        FACTORY_STARTED_BY_LABEL_KEY,
+        FACTORY_STOPPED_BY_LABEL_KEY,
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
 
+    for key in (FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY):
+        if key in labels:
+            if not at_creation:
+                raise OmnigentError(
+                    "Factory lifecycle attribution is server-owned",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            del labels[key]
     if any(
         key in labels
         for key in (

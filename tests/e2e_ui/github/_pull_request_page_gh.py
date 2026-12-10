@@ -190,7 +190,7 @@ if args[:1] == ["api"] and "graphql" in args:
             "id": "PR_kwDOAAAA", **heads, "reviews": {"nodes": []}}}}})
     if "timelineItems(" in query:
         answer({"data": {"repository": {"pullRequest": {
-            "comments": {"nodes": []},
+            "comments": {"nodes": config["pr"]["comments"]},
             "timelineItems": {"pageInfo": {"hasPreviousPage": False}, "nodes": []}}}}})
     # One PR's title and state by URL, as a chat link's hover card reads it; it names isDraft
     # too, so it's matched before the draft read.
@@ -248,6 +248,7 @@ def pull_request_config(
     head_owner: str | None = None,
     head_ref: str | None = None,
     body: str | None = None,
+    comments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -260,12 +261,15 @@ def pull_request_config(
     :param head_owner: The owner of the fork the PR's head branch is in; ``repo``'s own by default.
     :param head_ref: The head branch's name as GitHub reports it; ``feature`` by default.
     :param body: The PR's description, in place of the stand-in's own.
+    :param comments: The PR's conversation comments, as ``gh pr view`` and GraphQL read them.
     """
     pr = _overview(repo, number, title, draft=draft, branch=head_ref or "feature")
     if head_owner is not None:
         pr["headRepositoryOwner"] = {"login": head_owner}
     if body is not None:
         pr["body"] = body
+    if comments is not None:
+        pr["comments"] = comments
     return {
         "repo": repo,
         "login": login,
