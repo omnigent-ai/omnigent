@@ -488,6 +488,82 @@ async def test_tool_result_deny_with_default_policy(
     assert resp2.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
+async def test_cost_gate_judges_each_sub_agent_flush_once_it_returns(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The cost gate sees a sub-agent's spend as soon as its usage post returns.
+
+    A sub-agent's back-to-back posts move its tree's cost. The root's next
+    tool call is judged on the latest one, even while the tree's badges are
+    still catching up, and the root's badge then settles on the same total.
+    """
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.session_stream.publish",
+        lambda session_id, event: published.append(event),
+    )
+    agent = await create_test_agent(
+        client,
+        guardrails={
+            "policies": {
+                "session_cost_guard": {
+                    "type": "function",
+                    "function": {
+                        "path": "omnigent.policies.builtins.cost.cost_budget",
+                        "arguments": {"max_cost_usd": 1.0},
+                    },
+                }
+            }
+        },
+    )
+    root_id = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation(
+        kind="sub_agent",
+        title="worker",
+        parent_conversation_id=root_id,
+        agent_id=agent["id"],
+    )
+
+    async def flush(cost: float) -> None:
+        resp = await client.post(
+            f"/v1/sessions/{child.id}/events",
+            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": cost}},
+        )
+        assert resp.status_code == 202, resp.text
+
+    async def root_verdict() -> str:
+        resp = await client.post(
+            f"/v1/sessions/{root_id}/policies/evaluate",
+            json=_tool_call_request("Bash"),
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["result"]
+
+    def root_badge() -> float | None:
+        costs = [
+            event["total_cost_usd"]
+            for event in published
+            if event.get("type") == "session.usage"
+            and event.get("conversation_id") == root_id
+            and "total_cost_usd" in event
+        ]
+        return costs[-1] if costs else None
+
+    await flush(0.25)
+    await flush(0.5)
+    assert await root_verdict() == "POLICY_ACTION_ALLOW"
+    await flush(3.0)
+    assert await root_verdict() == "POLICY_ACTION_DENY"
+    await poll_until_async(lambda: root_badge() == 3.0, timeout_s=budget(10))
+
+
 async def test_missing_session_returns_404(
     client: httpx.AsyncClient,
 ) -> None:

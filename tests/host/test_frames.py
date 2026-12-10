@@ -864,6 +864,7 @@ def test_hello_frame_round_trip() -> None:
         frame_protocol_version=1,
         name="corey-laptop",
         runners=["runner_token_aaa", "runner_token_bbb"],
+        workspace_file_mentions={"acp:coder": True},
         interactive_shells=["zsh", "bash"],
         connection_id="host-connection-1",
         workspace_socket="/tmp/omnigent-workspace-x/workspace.sock",
@@ -875,6 +876,7 @@ def test_hello_frame_round_trip() -> None:
     assert decoded.frame_protocol_version == 1
     assert decoded.name == "corey-laptop"
     assert decoded.runners == ["runner_token_aaa", "runner_token_bbb"]
+    assert decoded.workspace_file_mentions == {"acp:coder": True}
     assert decoded.interactive_shells == ["zsh", "bash"]
     assert decoded.connection_id == "host-connection-1"
     assert decoded.workspace_socket == "/tmp/omnigent-workspace-x/workspace.sock"
@@ -897,6 +899,7 @@ def test_hello_frame_without_interactive_shells_is_backward_compatible() -> None
     )
     assert isinstance(decoded, HostHelloFrame)
     assert decoded.interactive_shells is None
+    assert decoded.workspace_file_mentions is None
     # An older host advertises no capabilities — the server must read this as an
     # empty set (feature unsupported), not choke on the missing key.
     assert decoded.capabilities == []
@@ -3373,6 +3376,16 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         ),
         lambda frames: frames.HostChromeCopySignInsResultFrame(
             request_id="r1", status="refused", reason="keychain_denied", error="Denied."
+        ),
+        lambda frames: frames.HostChromeBrowserConfigFrame(request_id="r1"),
+        lambda frames: frames.HostChromeBrowserConfigFrame(
+            request_id="r1", save=True, enabled=True
+        ),
+        lambda frames: frames.HostChromeBrowserConfigResultFrame(
+            request_id="r1", status="ok", enabled=True, saved=True, requested_by_flag=True
+        ),
+        lambda frames: frames.HostChromeBrowserConfigResultFrame(
+            request_id="r1", status="unavailable", external=True, error="Another Chrome."
         ),
     ],
 )

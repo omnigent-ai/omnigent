@@ -12,6 +12,7 @@ import {
   isSessionPinned,
   sessionFamilyGroups,
 } from "@/lib/sessionFamilies";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import {
   forkSourceRegistrations,
@@ -2419,6 +2420,9 @@ function ProjectFolder({
         return;
       }
       setPendingName(null);
+      // A newer rename of this project, say from its menu, replaced this one while it waited out
+      // a 429; that rename owns the outcome.
+      if (isSupersededWrite(error)) return;
       const message = error instanceof Error ? error.message : String(error);
       showToast(`Couldn't rename the project: ${message}`);
     }
@@ -7577,6 +7581,8 @@ function ConversationRowImpl({
           onClick={onToggleFamily}
           className={cn(
             "absolute top-1/2 left-2 z-10 -translate-y-1/2 rounded p-0.5",
+            // Touch fills the row's leading gutter, so a near-miss tap toggles instead of opening the row.
+            "max-md:inset-y-0 max-md:left-0 max-md:grid max-md:w-8 max-md:translate-y-0 max-md:place-items-center max-md:p-0",
             !selectionMode && isActive
               ? "text-[var(--sidebar-active-foreground)]"
               : "text-muted-foreground hover:text-foreground",

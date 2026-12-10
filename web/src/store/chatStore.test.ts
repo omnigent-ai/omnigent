@@ -5,6 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
+import { RATE_LIMITED_RETRIES_MAX } from "@/lib/rateLimitedRetry";
 
 import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -374,6 +375,32 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       });
       return acknowledge;
     }
+
+    it.each(["clear", "compact"] as const)(
+      "doesn't resend a refused %s, since a late one could act on newer work",
+      async (type) => {
+        useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+        const posts: string[] = [];
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === "/v1/sessions/conv_old/events" && init?.method === "POST") {
+            posts.push(String(init.body));
+            return new Response(
+              JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+              { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "1" } },
+            );
+          }
+          return defaultFetchHandler(input, init);
+        });
+
+        const action =
+          type === "clear"
+            ? useChatStore.getState().clearContext()
+            : useChatStore.getState().compact();
+        await expect(action).rejects.toMatchObject({ status: 429 });
+
+        expect(posts).toEqual([JSON.stringify({ type, data: {} })]);
+      },
+    );
 
     it("follows the new session when the live redirect was missed", async () => {
       useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
@@ -14484,6 +14511,58 @@ describe("chatStore — client-side message queue", () => {
       },
     );
 
+    it("keeps a background send that waited its turn behind a rate-limited message", async () => {
+      seedSession("conv_other", []);
+      const posted: string[] = [];
+      let refuseFirst: (() => void) | undefined;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events") && init?.method === "POST") {
+          const text = (JSON.parse(String(init.body)) as { data: { content: { text: string }[] } })
+            .data.content[0]!.text;
+          posted.push(text);
+          if (text === "first") {
+            return new Promise<Response>((resolve) => {
+              refuseFirst = () =>
+                resolve(
+                  new Response(
+                    JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }),
+                    {
+                      status: 429,
+                      headers: { "Content-Type": "application/json", "Retry-After": "1" },
+                    },
+                  ),
+                );
+            });
+          }
+          return mockResponse({ queued: true, item_id: "item_next" });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      useChatStore.getState().enqueueMessage("first");
+      useChatStore.getState().enqueueMessage("second");
+      useChatStore.getState().steerMessage(useChatStore.getState().queuedMessages[0]!.queueId);
+      await vi.waitFor(() => expect(refuseFirst).toBeDefined());
+      await useChatStore.getState().switchTo("conv_other");
+
+      // The sidebar reads the left session idle, so its background flush takes "second",
+      // which waits its turn behind "first".
+      seedConversationsCache([conv("conv_abc", "idle"), conv("conv_other", "idle")]);
+      useChatStore.getState().flushBackgroundQueues();
+      await tick();
+      refuseFirst!();
+
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
+          "first",
+          "second",
+        ]),
+      );
+      expect(posted).toEqual(["first"]);
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit?.resendAt).toEqual(
+        expect.any(Number),
+      );
+    });
+
     it("keeps failed messages with their conversation and pauses background flushing after a switch", async () => {
       seedSession("conv_other", []);
       let failPost: (() => void) | undefined;
@@ -15004,6 +15083,216 @@ describe("chatStore — background cross-session flush", () => {
     await tick();
     expect(posts).toBe(1);
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["flaky"]);
+  });
+
+  it("holds a rate-limited background send on the bounded retry policy, not the cooldown", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [{ queueId: "q_1", text: "throttled", conversationId: "conv_bg" }],
+    });
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+        retries: 1,
+        resendAt: expect.any(Number),
+      }),
+    );
+    expect(posts).toBe(1);
+    // Held: the next triggers send nothing before the wait is over.
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(posts).toBe(1);
+
+    // Out of retries, it waits for the user's Retry instead of retrying forever.
+    useChatStore.setState((s) => ({
+      queuedMessages: s.queuedMessages.map((m) => ({
+        ...m,
+        rateLimit: {
+          retries: RATE_LIMITED_RETRIES_MAX,
+          since: Date.now(),
+          resendAt: null,
+          order: 1,
+        },
+      })),
+    }));
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+    );
+    expect(posts).toBe(2);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(posts).toBe(2);
+  });
+
+  it("stops a rate-limit resend that fails otherwise in the background, for an explicit retry", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "was rate limited",
+          conversationId: "conv_bg",
+          rateLimit: { retries: 1, since: Date.now(), resendAt: null, order: 1 },
+        },
+      ],
+    });
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return mockResponse({}, { ok: false, status: 503 });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+    );
+    expect(useChatStore.getState().queuedMessages[0]?.rateLimit).toMatchObject({
+      failed: true,
+      order: 1,
+    });
+    expect(posts).toBe(1);
+  });
+
+  it("keeps the usual cooldown for a background send only held behind a refused one", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "waited behind",
+          conversationId: "conv_bg",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        },
+      ],
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        return mockResponse({}, { ok: false, status: 503 });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    await tick();
+
+    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["waited behind"]);
+    expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBeFalsy();
+  });
+
+  it("doesn't resend a background message whose wait outlasted the retry budget", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "released late",
+          conversationId: "conv_bg",
+          rateLimit: { retries: 1, since: Date.now() - 61_000, resendAt: null, order: 1 },
+        },
+      ],
+    });
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return mockResponse({ queued: true, item_id: "item" });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+    );
+    expect(posts).toBe(0);
+    expect(useChatStore.getState().queuedMessages[0]).toMatchObject({ text: "released late" });
+  });
+
+  it("doesn't resend a background message whose uploads outlasted the retry budget", async () => {
+    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+    const file = new File(["x"], "a.png", { type: "image/png" });
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "slow upload",
+          conversationId: "conv_bg",
+          files: [file],
+          rateLimit: { retries: 1, since: Date.now() - 59_000, resendAt: null, order: 1 },
+        },
+      ],
+    });
+    let releaseUpload = () => {};
+    const uploadReleased = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    let uploads = 0;
+    let posts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/sessions/conv_bg/resources/files") && init?.method === "POST") {
+        uploads += 1;
+        return uploadReleased.then(() =>
+          mockResponse({
+            id: "file_slow",
+            name: "a.png",
+            metadata: { filename: "a.png", bytes: 1, created_at: 0 },
+          }),
+        );
+      }
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(url) && init?.method === "POST") {
+        posts += 1;
+        return mockResponse({ queued: true, item_id: "item" });
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.waitFor(() => expect(uploads).toBe(1));
+    // The upload finishes once the first refusal is past 60 s old.
+    const realNow = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2_000);
+    try {
+      releaseUpload();
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().queuedMessages[0]?.requiresRetry).toBe(true),
+      );
+    } finally {
+      clock.mockRestore();
+    }
+    expect(posts).toBe(0);
+    expect(useChatStore.getState().queuedMessages[0]).toMatchObject({
+      text: "slow upload",
+      files: [file],
+    });
   });
 
   it("re-queues a failed head ahead of its own successors (FIFO preserved)", async () => {

@@ -938,6 +938,35 @@ def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_show
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_a_long_pull_request_titles_tab_menu_keeps_a_menus_width(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A tab's menu cuts a long PR title short in its Close row, and names it in full on hover."""
+    long_title = (
+        "fix(web): drop the Find button from a pull request's Changes toolbar,"
+        " as on the Diffs page"
+    )
+    with _pull_request_stack(tmp_path, others={12: long_title}) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, 12)
+        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(long_title[:20])}"))
+        tab.click(button="right")
+        menu = page.get_by_role("menu")
+        close = menu.get_by_role("menuitem", name=re.compile(r"^Close fix\(web\)"))
+        expect(close).to_be_visible(timeout=10_000)
+        page.screenshot(path=str(tmp_path / "tab-menu-light.png"))
+        page.emulate_media(color_scheme="dark")
+        page.screenshot(path=str(tmp_path / "tab-menu-dark.png"))
+        # The menu's width stays a menu's, and the title is cut with an ellipsis.
+        menu_box = menu.bounding_box()
+        assert menu_box and menu_box["width"] <= 320, menu_box
+        label = close.get_by_title(re.compile(r"^Close fix\(web\)"))
+        expect(label).to_have_attribute("title", re.compile(re.escape(long_title)))
+        assert label.evaluate("element => element.scrollWidth > element.clientWidth")
+        assert label.evaluate("element => getComputedStyle(element).textOverflow") == "ellipsis"
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_link_a_pr_and_the_command_palette_open_the_link_picker(
     page: Page, unlinked_pull_request_session: PullRequestSession
 ) -> None:

@@ -2210,6 +2210,40 @@ async def test_a_failed_startup_retries_on_the_next_poll(store, monkeypatch, ove
     assert (unfinished.call_count, session_busy.await_count) == (checks, checks)
 
 
+async def test_a_rate_limited_startup_starts_again_only_once_it_is_due(store, monkeypatch) -> None:
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "deferred_start_delay_s", lambda attempt: 30)
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store)
+    assert task.max_retries == 0
+    clock = FakeClock(task.next_run_at)
+    fired = []
+    poll_over = asyncio.Event()
+
+    async def fire(snapshot, lease):
+        fired.append(lease.run.trigger_key)
+        await poll_over.wait()
+        if len(fired) == 1:
+            await lease.finish("failed", error_code="rate_limited", retryable=True)
+        else:
+            await lease.finish("succeeded", conversation_id=uuid.uuid4().hex)
+
+    scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
+    await scheduler.poll_once()
+    poll_over.set()
+    await _drain(scheduler)
+    # Deferred outside max_retries, and due 30 s later: still waiting a second before that.
+    clock.advance(29)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fired == [f"schedule:{task.next_run_at}"]
+    clock.advance(1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fired == [f"schedule:{task.next_run_at}", f"retry:1:schedule:{task.next_run_at}"]
+
+
 @pytest.mark.parametrize(("found", "retried"), [("unsent", True), ("failed", False)])
 async def test_recovery_retries_only_a_startup_whose_prompt_was_never_sent(
     store, monkeypatch, caplog, found, retried

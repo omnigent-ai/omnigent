@@ -9,6 +9,7 @@ import {
   RATE_LIMIT_BASE_MS,
   rateLimitRefusalCount,
   rateLimitRemainingMs,
+  runRateLimitRecoveries,
   subscribePageRateLimit,
   subscribeRateLimitRefusals,
 } from "@/lib/throttleWindow";
@@ -17,7 +18,7 @@ export const RATE_LIMIT_MESSAGE = "Too many requests right now.";
 
 /**
  * Read again, one at a time, what gave up during the limit, then reload rate-limited
- * conversations. Only reads still on screen whose failure a retry can fix are re-read.
+ * conversations and the other reads registered for it. Only reads still on screen whose failure a retry can fix are re-read.
  * It stops when one is refused with 429 again: one request that got through doesn't
  * mean the limit has lifted, and this way it costs one more at most. Any other failure
  * is that read's own and doesn't hold back the rest. Reads still retrying keep their
@@ -50,7 +51,7 @@ async function refreshWhatFailed(queryClient: QueryClient): Promise<boolean> {
       if (rateLimitRefusalCount() > refusalsBefore) return true;
     }
   }
-  return retryRateLimitedConversationLoads();
+  return (await retryRateLimitedConversationLoads()) || runRateLimitRecoveries();
 }
 
 /** Say the server is rate limiting the page, then refresh what failed once a request gets through. */

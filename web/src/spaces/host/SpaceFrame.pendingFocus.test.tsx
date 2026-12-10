@@ -62,6 +62,8 @@ class MessageChannelBoundary {
 
 afterEach(() => {
   cleanup();
+  // An Allow is remembered in the browser; each case starts without one.
+  window.localStorage.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();

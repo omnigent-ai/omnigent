@@ -746,8 +746,9 @@ the header menu), and each place is a separate entry point.
   lands on the Spaces list) and **Preview**. The
   original's data never comes with it. The link's viewers find the template under New space's
   **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
-  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
-  that navigated itself stops with **Reload space**, after which it asks again.
+  read the viewer's sessions waits for **Allow** / **Don’t allow** first. Allow is remembered in this browser
+  for that space: across new versions of a space the viewer owns, and for the current version of anyone else's;
+  **Space details** lists **Ask again** to forget it. A space that navigated itself stops with **Reload space**.
   With that allowed, a space can show which of the viewer's sessions wait for an answer
   (the ones the Inbox lists under Awaiting response). Its **Answer** button opens the
   session's own question or approval card in a popover beside it (a sheet along the bottom
@@ -2084,8 +2085,9 @@ feature overrides cannot enable unavailable ticket routes.
   in. Another session should be signed out. Log out and refresh the same-session
   tabs; all should be signed out. Chrome cookie import needs a real Keychain and
   Chrome profile, so it is manual: sign into two sites in Chrome, open one in
-  the pane, click the cookie button, confirm the native prompt for all websites,
-  and check both sites are signed in. In another session pick the current site
+  the pane, click the cookie button (in a narrow pane, More tools > Import
+  cookies from Chrome), confirm the native prompt for all websites, and check
+  both sites are signed in. In another session pick the current site
   as Site scope instead, and check the page is signed in while the unrelated
   site is not.
 - **`canvas-workspace` (sidebar entry, project cards, chat, focus, and history):**

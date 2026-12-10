@@ -19,6 +19,7 @@ from ._session import Session
 from ._session_host import default_transport
 from ._sessions import SessionsNamespace
 from ._sessions_chat import SessionsChat, ToolCallable
+from ._timeouts import _HELD_INPUT_READ_TIMEOUT_S
 from ._tool_handler import StreamHooks, ToolHandler
 from .wire import OMNIGENT_INTERNAL_WS_ORIGIN, UsageReport
 
@@ -82,6 +83,10 @@ async def _refuse_cross_origin_redirects(response: httpx.Response) -> None:
     )
 
 
+#: Timeout for non-streaming requests when the caller sets none.
+_DEFAULT_TIMEOUT_S = 30.0
+
+
 class OmnigentClient:
     """Typed Python client for the omnigent server API.
 
@@ -123,11 +128,13 @@ class OmnigentClient:
         session request to its session's host across server replicas
         (``omnigent.session_host.SessionRoutingTransport``) when the
         ``omnigent`` package is installed, and uses httpx's own otherwise.
-    :param timeout: Default timeout for non-streaming HTTP requests in
-        seconds. SSE streams use a 600-second read timeout so server-side
+    :param timeout: Timeout for non-streaming HTTP requests in seconds; 30
+        when omitted. SSE streams use a 600-second read timeout so server-side
         tool execution can pause the stream for several minutes. Session
         creation with ``host_id`` allows at least 3660 seconds for the
-        server's host-launch acknowledgement.
+        server's host-launch acknowledgement. When omitted, a posted input
+        also waits up to 270 seconds while the server holds it for the
+        session's runner; an explicit value applies to posted inputs too.
 
     The client follows 3xx redirects on the configured origin (including
     http→https upgrades on the same host) and refuses cross-origin hops
@@ -141,7 +148,7 @@ class OmnigentClient:
         *,
         headers: dict[str, str] | None = None,
         auth: httpx.Auth | None = None,
-        timeout: float = 30.0,
+        timeout: float | None = None,
         request_hooks: list[Callable[[httpx.Request], Awaitable[None]]] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -166,7 +173,7 @@ class OmnigentClient:
         self._http = httpx.AsyncClient(
             headers=default_headers,
             auth=auth,
-            timeout=httpx.Timeout(timeout),
+            timeout=httpx.Timeout(_DEFAULT_TIMEOUT_S if timeout is None else timeout),
             # Follow proxy/gateway redirects (3xx) transparently, streams
             # included, but only on the configured origin: the response hook
             # refuses cross-origin hops so headers and bodies never leave
@@ -184,7 +191,12 @@ class OmnigentClient:
             **transport_kwargs,
         )
 
-        self.sessions = SessionsNamespace(self._http, self._base_url)
+        # A caller's own timeout wins; only the default waits out a held input.
+        self.sessions = SessionsNamespace(
+            self._http,
+            self._base_url,
+            held_input_read_timeout_s=_HELD_INPUT_READ_TIMEOUT_S if timeout is None else None,
+        )
         self.files = FilesNamespace(self._http, self._base_url)
         self.responses = ResponsesNamespace(self._http, self._base_url)
 

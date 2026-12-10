@@ -105,12 +105,15 @@ async function fetchSetupRoute(
 ): Promise<{ fields: Record<string, unknown>; httpStatus: number } | null> {
   let response: Response;
   try {
+    // A 429 here is the host's starts-per-10-minutes limit, which the user is told; a
+    // minute of retries can't outlast it.
     response = await authenticatedFetch(
       setupPath(sessionId, action),
       payload === undefined
-        ? { method }
+        ? { method, retryRateLimited: false }
         : {
             method,
+            retryRateLimited: false,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           },

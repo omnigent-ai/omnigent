@@ -89,7 +89,7 @@ import {
 } from "@/hooks/useNativeServerSwitcher";
 import { isIOSShell, onNativeSidebarDrag, setNativeServerSwitcherHidden } from "@/lib/nativeBridge";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
-import { useFileMentionHarnesses } from "@/lib/agentLabels";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { useSessionShared } from "@/hooks/useSessionShared";
 import type { NativeModelOption, Session, SessionStatus, SkillSummary } from "@/lib/types";
@@ -114,6 +114,7 @@ import {
   takeFailedSendDraft,
   consumePendingInitialPrompt,
   holdsInitialDraft,
+  isRateLimitHeld,
   isStaleTempConvId,
   onPendingInitialPrompt,
   returnPendingInitialPrompt,
@@ -170,7 +171,6 @@ import {
   type SessionMention,
   type TaggedMentions,
   detectMentionAt,
-  harnessSupportsFileMentions,
   type MentionItem,
   mentionMarkerFor,
   type MentionState,
@@ -2967,7 +2967,11 @@ function ComposerImpl(
   const composerQueuedMessages = queuedMessages.filter(
     (message) => message.conversationId === conversationId,
   );
-  const hasQueuedComposerMessages = composerQueuedMessages.length > 0;
+  // The rows the queue strip shows: a send a rate limit holds stays in the transcript instead.
+  const stripQueuedMessages = composerQueuedMessages.filter(
+    (message) => !isRateLimitHeld(message, composerQueuedMessages),
+  );
+  const hasQueuedComposerMessages = stripQueuedMessages.length > 0;
   const composerContextWindow = useChatStore((s) => s.contextWindow);
   const composerTokensUsed = useChatStore((s) => s.tokensUsed);
   const openGithubTab = useOpenGithubTab();
@@ -3077,8 +3081,11 @@ function ComposerImpl(
   // menu, so the workspace listing is never fetched for them. Codex's marker
   // says "Attached file:" while the others say "Attached:" - see
   // ``mentionMarkerFor``. FileViewer's "Attach to agent" gate uses the same helper.
-  const fileMentionHarnesses = useFileMentionHarnesses();
-  const mentionEnabled = harnessSupportsFileMentions(sessionHarness, fileMentionHarnesses);
+  const mentionEnabled = useSessionFileMentions(
+    composerSessionId,
+    sessionHarness,
+    hostMcpRoutingId,
+  );
   const valueRef = useRef(fullText);
   valueRef.current = fullText;
   const replyDraftRef = useRef(storedReplyDraft);
@@ -4753,7 +4760,7 @@ function ComposerImpl(
   // is empty and quote-free.
   const arrowUpRecallQueueId =
     !inputDisabled && composerEmptyForRecall && draft.quotes.length === 0
-      ? composerQueuedMessages.at(-1)?.queueId
+      ? stripQueuedMessages.at(-1)?.queueId
       : undefined;
 
   const handleKeyDown = (
@@ -4856,7 +4863,7 @@ function ComposerImpl(
       if (e.key === "ArrowUp" && ta.selectionStart === top) {
         // Empty-composer recall takes the last queued row before browsing history.
         if (composerEmptyForRecall) {
-          const target = queuedMessages.findLast((m) => m.conversationId === conversationId);
+          const target = stripQueuedMessages.at(-1);
           if (target !== undefined) {
             e.preventDefault();
             resetCursor();

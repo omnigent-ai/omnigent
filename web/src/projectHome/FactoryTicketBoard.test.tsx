@@ -6660,7 +6660,7 @@ describe("Factory board groups", () => {
     }
   });
 
-  it("loads owner candidates on demand, retries pages and combines or clears exact owners", async () => {
+  async function renderOwnerCandidates(paginate = false) {
     identity.owner = "owner@example.com";
     const firstOwner = "sam@example.test";
     const secondOwner = "sam@example.org";
@@ -6671,32 +6671,34 @@ describe("Factory board groups", () => {
         owner_id: secondOwner,
       },
     ];
-    let fail = true;
     let release!: (reply: Reply) => void;
     const held = new Promise<Reply>((resolve) => {
       release = resolve;
     });
-    let groups = ["owner"];
-    let ownerHandoffs = true;
-    let permission = LEVEL_MANAGE;
-    let ownerEcho: "valid" | "missing" | "different" = "valid";
+    const state = {
+      fail: true,
+      groups: ["owner"],
+      ownerHandoffs: true,
+      permission: LEVEL_MANAGE,
+      ownerEcho: "valid" as "valid" | "missing" | "different",
+    };
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
       extraSettings: () => ({
         ticket_filters: true,
-        ticket_owner_handoffs: ownerHandoffs,
-        permission_level: permission,
-        ticket_filter_groups: groups,
+        ticket_owner_handoffs: state.ownerHandoffs,
+        permission_level: state.permission,
+        ticket_filter_groups: state.groups,
         ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
       }),
       override: (_method, path, _body, url) => {
         const owners = url.searchParams.getAll("owner");
-        const applied = ownerEcho === "valid" ? owners : owners.slice(-1);
+        const applied = state.ownerEcho === "valid" ? owners : owners.slice(-1);
         const filtered = rows.filter((row) => !applied.length || applied.includes(row.owner_id));
         const echo =
-          owners.length > 1 && ownerEcho !== "missing"
-            ? { applied_owners: ownerEcho === "valid" ? owners : ["other@example.test"] }
+          owners.length > 1 && state.ownerEcho !== "missing"
+            ? { applied_owners: state.ownerEcho === "valid" ? owners : ["other@example.test"] }
             : {};
         if (path.endsWith("/tickets/summary"))
           return [
@@ -6716,35 +6718,92 @@ describe("Factory board groups", () => {
             },
           ];
         if (!path.endsWith("/tickets/owner-candidates")) return undefined;
-        if (!url.searchParams.has("after")) return held;
-        return fail
+        if (!url.searchParams.has("after"))
+          return paginate
+            ? held
+            : [
+                200,
+                { data: [{ user_id: firstOwner }, { user_id: secondOwner }], next_cursor: null },
+              ];
+        return state.fail
           ? [503, { error: { message: "People unavailable" } }]
           : [200, { data: [{ user_id: firstOwner }, { user_id: secondOwner }], next_cursor: null }];
       },
     });
     const client = renderHome(true);
+    const controls = within(await screen.findByRole("region", { name: "Board controls" }));
+    const board = () => within(screen.getByRole("region", { name: "Payments ticket board" }));
+    const menu = () => within(screen.getAllByRole("menu").at(-1)!);
+    const toggleOwner = async (option: string) => {
+      fireEvent.keyDown(await controls.findByRole("button", { name: /^Filter tickets/ }), {
+        key: "ArrowDown",
+      });
+      fireEvent.click(await menu().findByRole("menuitem", { name: /^Owner/ }));
+      fireEvent.click(await menu().findByRole("menuitemcheckbox", { name: option }));
+      fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    };
     const candidates = () => recorded.filter(({ path }) => path.includes("/owner-candidates"));
-    await screen.findByRole("link", { name: /First owner's ticket/ });
+    const refreshOwners = (since: number) =>
+      recorded
+        .slice(since)
+        .filter(({ path }) => /\/tickets(?:\?|\/summary)/.test(path))
+        .map(({ path }) => new URL(path, "http://localhost").searchParams.getAll("owner"));
+    return {
+      state,
+      firstOwner,
+      secondOwner,
+      client,
+      controls,
+      board,
+      menu,
+      toggleOwner,
+      candidates,
+      recorded,
+      refreshOwners,
+      release,
+    };
+  }
+
+  it("loads owner candidates on demand, retries pages and combines exact owners", async () => {
+    const {
+      state,
+      firstOwner,
+      secondOwner,
+      client,
+      controls,
+      board,
+      menu,
+      candidates,
+      recorded,
+      refreshOwners,
+      release,
+    } = await renderOwnerCandidates(true);
+    await board().findByRole("link", { name: /First owner's ticket/ });
     expect(candidates()).toHaveLength(0);
-    fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), { key: "ArrowDown" });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
-    expect(await screen.findByText("Loading owners…")).toHaveAttribute("role", "status");
+    fireEvent.keyDown(controls.getByRole("button", { name: "Filter tickets" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    expect(await menu().findByText("Loading owners…")).toHaveAttribute("role", "status");
     await act(async () =>
       release([200, { data: [{ user_id: firstOwner }], next_cursor: "next/+" }]),
     );
-    const firstOption = await screen.findByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` });
+    const firstOption = await menu().findByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` });
     expect(within(firstOption).getByText("Sam")).toBeInTheDocument();
     expect(within(firstOption).queryByText(firstOwner)).toBeNull();
-    fireEvent.click(await screen.findByRole("menuitem", { name: "More owners" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("People unavailable");
-    expect(screen.getAllByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveLength(1);
-    fail = false;
-    fireEvent.click(screen.getByRole("menuitem", { name: "Retry owners" }));
-    const secondOption = await screen.findByRole("menuitemcheckbox", {
+    fireEvent.click(await menu().findByRole("menuitem", { name: "More owners" }));
+    expect(await menu().findByRole("alert")).toHaveTextContent("People unavailable");
+    expect(menu().getAllByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveLength(1);
+    state.fail = false;
+    fireEvent.click(menu().getByRole("menuitem", { name: "Retry owners" }));
+    const secondOption = await menu().findByRole("menuitemcheckbox", {
       name: `Sam ${secondOwner}`,
     });
     const ownerOrder = () =>
-      screen.getAllByRole("menuitemcheckbox").map((option) => option.getAttribute("aria-label"));
+      menu()
+        .getAllByRole("menuitemcheckbox")
+        .map((option) => option.getAttribute("aria-label"));
     const order = ownerOrder();
     await act(async () => {
       await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
@@ -6752,75 +6811,107 @@ describe("Factory board groups", () => {
     expect(candidates()).toHaveLength(3);
     fireEvent.click(secondOption);
     expect(ownerOrder()).toEqual(order);
-    expect(screen.getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveAttribute(
+    expect(menu().getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveAttribute(
       "aria-checked",
       "false",
     );
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Yours" }));
-    expect(screen.getByRole("menuitemcheckbox", { name: `Sam ${secondOwner}` })).toHaveAttribute(
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: "Yours" }));
+    expect(menu().getByRole("menuitemcheckbox", { name: `Sam ${secondOwner}` })).toHaveAttribute(
       "aria-checked",
       "true",
     );
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Yours" }));
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` }));
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: "Yours" }));
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(screen.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
-    await screen.findByRole("link", { name: /First owner's ticket/ });
-    await screen.findByRole("link", { name: /Second owner's ticket/ });
-    expect(screen.getByRole("heading", { name: "Open2" })).toBeInTheDocument();
+    expect(controls.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    await board().findByRole("link", { name: /Second owner's ticket/ });
+    expect(board().getByRole("heading", { name: "Open2" })).toBeInTheDocument();
     const filteredRefresh = recorded.length;
     await act(async () => {
       await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
     });
-    const refreshOwners = (since: number) =>
-      recorded
-        .slice(since)
-        .filter(({ path }) => /\/tickets(?:\?|\/summary)/.test(path))
-        .map(({ path }) => new URL(path, "http://localhost").searchParams.getAll("owner"));
     expect(refreshOwners(filteredRefresh).length).toBeGreaterThan(0);
     for (const owners of refreshOwners(filteredRefresh)) {
       expect(owners).toEqual([firstOwner, secondOwner].sort());
     }
+    expect(candidates()[1].path).toContain("after=next%2F%2B");
+  });
+
+  it("falls back to one owner when multi-owner replies are unsupported, then clears filters", async () => {
+    const {
+      state,
+      firstOwner,
+      secondOwner,
+      client,
+      controls,
+      board,
+      menu,
+      toggleOwner,
+      candidates,
+      recorded,
+      refreshOwners,
+    } = await renderOwnerCandidates();
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    fireEvent.keyDown(controls.getByRole("button", { name: "Filter tickets" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    fireEvent.click(await menu().findByRole("menuitemcheckbox", { name: `Sam ${secondOwner}` }));
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` }));
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await act(async () => {
+      await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+    });
     const assertUnsupportedOwner = async (mode: "missing" | "different") => {
-      ownerEcho = mode;
+      state.ownerEcho = mode;
       await act(async () => {
         await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
       });
       expect(
-        await screen.findByText(
+        await controls.findByText(
           "This server can filter by one owner at a time. Kept the first selected owner.",
         ),
       ).toHaveAttribute("role", "status");
-      expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
-      await screen.findByRole("link", { name: /Second owner's ticket/ });
-      expect(screen.queryByRole("link", { name: /First owner's ticket/ })).toBeNull();
-      expect(screen.getByRole("heading", { name: "Open1" })).toBeInTheDocument();
-      ownerEcho = "valid";
-      await toggleFilter("Owner", `Sam ${firstOwner}`);
-      await screen.findByRole("link", { name: /First owner's ticket/ });
-      expect(screen.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
+      expect(
+        controls.getByRole("button", { name: "Filter tickets, 1 applied" }),
+      ).toBeInTheDocument();
+      await board().findByRole("link", { name: /Second owner's ticket/ });
+      expect(board().queryByRole("link", { name: /First owner's ticket/ })).toBeNull();
+      expect(board().getByRole("heading", { name: "Open1" })).toBeInTheDocument();
+      state.ownerEcho = "valid";
+      await toggleOwner(`Sam ${firstOwner}`);
+      await board().findByRole("link", { name: /First owner's ticket/ });
+      expect(
+        controls.getByRole("button", { name: "Filter tickets, 2 applied" }),
+      ).toBeInTheDocument();
     };
     await assertUnsupportedOwner("missing");
     await assertUnsupportedOwner("different");
-    expect(candidates()).toHaveLength(3);
-    expect(candidates()[1].path).toContain("after=next%2F%2B");
-    fireEvent.keyDown(screen.getByRole("button", { name: /^Filter tickets/ }), {
+    expect(candidates()).toHaveLength(1);
+    fireEvent.keyDown(controls.getByRole("button", { name: /^Filter tickets/ }), {
       key: "ArrowDown",
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Clear filters" }));
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Clear filters" }));
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    expect(controls.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
     const clearedRefresh = recorded.length;
     await act(async () => {
       await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
     });
     expect(refreshOwners(clearedRefresh).length).toBeGreaterThan(0);
     expect(refreshOwners(clearedRefresh).every((owners) => owners.length === 0)).toBe(true);
-    await toggleFilter("Owner", "Yours");
-    ownerEcho = "missing";
-    await toggleFilter("Owner", "No owner");
-    await screen.findByText(
+  });
+
+  it("keeps Yours when a multi-owner reply rejects No owner", async () => {
+    const { state, client, controls, toggleOwner, recorded, refreshOwners } =
+      await renderOwnerCandidates();
+    await toggleOwner("Yours");
+    state.ownerEcho = "missing";
+    await toggleOwner("No owner");
+    await controls.findByText(
       "This server can filter by one owner at a time. Kept the first selected owner.",
     );
     const fallbackRefresh = recorded.length;
@@ -6831,55 +6922,60 @@ describe("Factory board groups", () => {
     expect(refreshOwners(fallbackRefresh).every((owners) => owners.join() === identity.owner)).toBe(
       true,
     );
-    ownerEcho = "valid";
-    await toggleFilter("Owner", "Yours");
-    await toggleFilter("Owner", `Sam ${firstOwner}`);
-    groups = [];
+    state.ownerEcho = "valid";
+    await toggleOwner("Yours");
+  });
+
+  it("clears exact owners when grouping, permission or handoff support changes", async () => {
+    const { state, firstOwner, client, controls, menu, toggleOwner, candidates, recorded } =
+      await renderOwnerCandidates();
+    await toggleOwner(`Sam ${firstOwner}`);
+    state.groups = [];
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    expect(await screen.findByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    expect(await controls.findByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
     const before = recorded.length;
-    groups = ["owner"];
+    state.groups = ["owner"];
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    await screen.findByRole("button", { name: "Group tickets into lanes" });
+    await controls.findByRole("button", { name: "Group tickets into lanes" });
     expect(recorded.slice(before).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
-    expect(candidates()).toHaveLength(3);
-    await toggleFilter("Owner", `Sam ${firstOwner}`);
-    permission = LEVEL_READ;
+    expect(candidates()).toHaveLength(1);
+    await toggleOwner(`Sam ${firstOwner}`);
+    state.permission = LEVEL_READ;
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    fireEvent.keyDown(await screen.findByRole("button", { name: "Filter tickets" }), {
+    fireEvent.keyDown(await controls.findByRole("button", { name: "Filter tickets" }), {
       key: "ArrowDown",
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
-    expect(screen.queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
-    expect(screen.getByRole("menuitemcheckbox", { name: "Yours" })).toBeInTheDocument();
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    expect(menu().queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
+    expect(menu().getByRole("menuitemcheckbox", { name: "Yours" })).toBeInTheDocument();
     expect(
-      screen.getByText("Other owners are unavailable for this account or server."),
+      menu().getByText("Other owners are unavailable for this account or server."),
     ).toBeInTheDocument();
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    permission = LEVEL_MANAGE;
-    ownerHandoffs = false;
+    state.permission = LEVEL_MANAGE;
+    state.ownerHandoffs = false;
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), {
+    fireEvent.keyDown(controls.getByRole("button", { name: "Filter tickets" }), {
       key: "ArrowDown",
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
-    expect(screen.queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    expect(menu().queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
     expect(
-      screen.getByText("Other owners are unavailable for this account or server."),
+      menu().getByText("Other owners are unavailable for this account or server."),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Yours" }));
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: "Yours" }));
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(candidates()).toHaveLength(3);
+    expect(candidates()).toHaveLength(1);
   });
 
   it("groups by the server's owner lanes and filters each cell by its exact owner and stage", async () => {

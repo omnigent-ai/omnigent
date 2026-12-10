@@ -1,7 +1,7 @@
 """A Chrome the host launches and owns for the Chrome browser tab.
 
-Opt in with ``host.chrome_browser: host`` in ``config.yaml`` or
-``omnigent host --chrome-browser``. The host then runs one headless Chrome
+Opt in with ``host.chrome_browser: host`` in ``config.yaml``, the Settings switch
+that saves it, or ``omnigent host --chrome-browser``. The host then runs one headless Chrome
 with its own profile under ``<data_dir>/chrome-browser/profile``, on a
 loopback port chosen once and kept in ``state.json``, so the address runners
 are given stays valid across every restart. Each session works in its own
@@ -36,6 +36,7 @@ from pydantic import ValidationError
 
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
+    MAX_DEVICE_SCALE_FACTOR,
     connect_cdp,
     resolve_browser_websocket_url,
 )
@@ -55,6 +56,10 @@ CHROME_BROWSER_SETTING_HOST: Final[str] = "host"
 # The host's own profile setup setting, under ``host:`` in config.yaml, edited from Settings.
 CHROME_BROWSER_PROFILE_SETUP_KEY: Final[str] = "chrome_browser_profile_setup"
 CHROME_BROWSER_BINARY_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_BINARY"
+CHROME_NOT_INSTALLED: Final[str] = (
+    "Google Chrome is not installed on this host. Install it, or set "
+    f"{CHROME_BROWSER_BINARY_ENV} to a Chrome or Chromium binary."
+)
 
 _LOOPBACK: Final[str] = "127.0.0.1"
 _STARTUP_TIMEOUT_S: Final[float] = 45.0
@@ -148,8 +153,8 @@ def saved_profile_setup(config_path: Path) -> ChromeBrowserProfileSetup | None:
         return None
 
 
-def save_profile_setup(config_path: Path, setting: ChromeBrowserProfileSetup | None) -> None:
-    """Save *setting* under ``host:`` in *config_path*, or remove it when ``None``.
+def _save_host_setting(config_path: Path, key: str, value: object | None) -> None:
+    """Set *key* under ``host:`` in *config_path*, or remove it when *value* is ``None``.
 
     :raises yaml.YAMLError: The file isn't valid YAML.
     :raises ValueError: The file isn't a mapping.
@@ -161,11 +166,35 @@ def save_profile_setup(config_path: Path, setting: ChromeBrowserProfileSetup | N
         raise ValueError("config.yaml isn't a mapping")
     host_section = config.get("host")
     updated = dict(host_section) if isinstance(host_section, Mapping) else {}
-    if setting is None:
-        updated.pop(CHROME_BROWSER_PROFILE_SETUP_KEY, None)
+    if value is None:
+        updated.pop(key, None)
     else:
-        updated[CHROME_BROWSER_PROFILE_SETUP_KEY] = setting.to_json_object()
+        updated[key] = value
     save_global_config({"host": updated}, path=config_path)
+
+
+def save_profile_setup(config_path: Path, setting: ChromeBrowserProfileSetup | None) -> None:
+    """Save *setting* under ``host:`` in *config_path*, or remove it when ``None``.
+
+    :raises yaml.YAMLError: The file isn't valid YAML.
+    :raises ValueError: The file isn't a mapping.
+    """
+    _save_host_setting(
+        config_path,
+        CHROME_BROWSER_PROFILE_SETUP_KEY,
+        setting.to_json_object() if setting is not None else None,
+    )
+
+
+def save_chrome_browser_enabled(config_path: Path, enabled: bool) -> None:
+    """Set ``host.chrome_browser: host`` in *config_path*, or remove it when not *enabled*.
+
+    :raises yaml.YAMLError: The file isn't valid YAML.
+    :raises ValueError: The file isn't a mapping.
+    """
+    _save_host_setting(
+        config_path, "chrome_browser", CHROME_BROWSER_SETTING_HOST if enabled else None
+    )
 
 
 def find_chrome_binary(environ: Mapping[str, str] | None = None) -> str | None:
@@ -201,6 +230,8 @@ def chrome_command(
         # Each session streams its own window; headless Chrome stops painting covered ones.
         "--disable-backgrounding-occluded-windows",
         f"--window-size={_WINDOW_SIZE}",
+        # A screencast never has more pixels than the window; each viewer scales it down.
+        f"--force-device-scale-factor={MAX_DEVICE_SCALE_FACTOR:g}",
     ]
     if profile_directory:
         command.append(f"--profile-directory={profile_directory}")
@@ -375,6 +406,7 @@ def configure_chrome_browser_host(
     config_path: Path,
     requested: bool,
     environ: MutableMapping[str, str] | None = None,
+    host_factory: Callable[[Path], ChromeBrowserHost] | None = None,
 ) -> ChromeBrowserHost | None:
     """
     Return the host's Chrome when it is turned on, with runner variables set.
@@ -387,6 +419,7 @@ def configure_chrome_browser_host(
     :param config_path: The host's ``config.yaml``.
     :param requested: Whether ``--chrome-browser`` was passed.
     :param environ: The environment runners inherit; ``os.environ`` by default.
+    :param host_factory: Builds the host's Chrome from *data_dir*; tests swap in a fake.
     :raises ChromeProfileInUseError: If another host on this machine owns the profile.
     """
     env = os.environ if environ is None else environ
@@ -398,7 +431,7 @@ def configure_chrome_browser_host(
             CHROME_BROWSER_CDP_URL_ENV,
         )
         return None
-    host = ChromeBrowserHost(data_dir)
+    host = (host_factory or ChromeBrowserHost)(data_dir)
     host.prepare()
     env.update(host.runner_env())
     return host
@@ -443,6 +476,9 @@ class ChromeBrowserHost:
         # Serializes launching and stopping the process.
         self._process_lock = asyncio.Lock()
         self._launched = asyncio.Event()
+        # Set once the first launch has started Chrome or failed, with its error if it failed.
+        self._first_launch_done = asyncio.Event()
+        self._first_launch_error: str | None = None
         # The supervisor's loop, so a stop signal's thread can wake it.
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ready_pid: int | None = None
@@ -534,6 +570,15 @@ class ChromeBrowserHost:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._launched.wait(), timeout=timeout)
         return self._launched.is_set()
+
+    async def first_launch_error(self, timeout: float) -> str | None:
+        """Why the first launch failed, waiting up to *timeout* for it to finish.
+
+        ``None`` once Chrome has started, or when it is still starting at *timeout*.
+        """
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._first_launch_done.wait(), timeout=timeout)
+        return self._first_launch_error
 
     async def stop(self) -> None:
         """Stop Chrome and its supervisor; used when the host stops."""
@@ -667,6 +712,11 @@ class ChromeBrowserHost:
                         closed.add(target_id)
         return closed
 
+    def _note_first_launch(self, error: str | None) -> None:
+        if not self._first_launch_done.is_set():
+            self._first_launch_error = error
+            self._first_launch_done.set()
+
     def _set_mode(self, mode: ChromeBrowserMode) -> None:
         self._mode = mode
         self._mode_changed.set()
@@ -689,15 +739,18 @@ class ChromeBrowserHost:
                 _logger.error("Chrome browser could not start: %s", str(exc).partition("\n")[0])
                 _logger.debug("Chrome browser launch failure: %s", exc)
                 await asyncio.to_thread(self._record_launch_error, str(exc))
+                self._note_first_launch(str(exc))
                 process = None
             except Exception as exc:
                 _logger.exception("Chrome browser could not start")
                 await asyncio.to_thread(
                     self._record_launch_error, f"Chrome could not start: {exc}"
                 )
+                self._note_first_launch(f"Chrome could not start: {exc}")
                 process = None
             if process is not None:
                 self._launched.set()
+                self._note_first_launch(None)
                 returncode = await self._wait_for_exit_or_mode_change(process)
                 if returncode is None or self._mode is not ChromeBrowserMode.RUNNING:
                     continue
@@ -755,10 +808,7 @@ class ChromeBrowserHost:
                 )
             binary = self._binary or find_chrome_binary()
             if binary is None:
-                raise ChromeLaunchError(
-                    "Google Chrome is not installed on this host. Install it, or set "
-                    f"{CHROME_BROWSER_BINARY_ENV} to a Chrome or Chromium binary."
-                )
+                raise ChromeLaunchError(CHROME_NOT_INSTALLED)
             state = await asyncio.to_thread(self._forget_tabs)
             command = list(
                 self._command_builder(

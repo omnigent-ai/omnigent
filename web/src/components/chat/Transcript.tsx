@@ -75,6 +75,7 @@ import {
   stripGatedSubagentRoutingChips,
   stripPendingElicitations,
   userMessageOrigin,
+  buildRateLimitedBubbles,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import { TranscriptPaletteCommands } from "@/components/chat/TranscriptPaletteCommands";
@@ -259,6 +260,9 @@ function TranscriptImpl({
   const pendingUserMessages = useChatStore((s) => s.pendingUserMessages);
   const failedUploads = useChatStore((s) => s.failedUploads);
   const failedInputs = useChatStore((s) => s.failedInputs);
+  const queuedMessages = useChatStore((s) => s.queuedMessages);
+  const steerMessage = useChatStore((s) => s.steerMessage);
+  const dequeueMessage = useChatStore((s) => s.dequeueMessage);
   const activeResponse = useChatStore((s) => s.activeResponse);
   const interruptedResponseIds = useChatStore((s) => s.interruptedResponseIds);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -308,14 +312,23 @@ function TranscriptImpl({
       ),
       subagentRoutingOverride,
     );
-    return withUncommittedUserBubbles(
-      committed,
-      pendingUserMessages,
-      failedInputs,
-      getCurrentAuthorId(),
-      failedUploads,
-      failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, blocks) : [],
-    );
+    const author = getCurrentAuthorId();
+    return [
+      ...withUncommittedUserBubbles(
+        committed,
+        pendingUserMessages,
+        failedInputs,
+        author,
+        failedUploads,
+        failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, blocks) : [],
+      ),
+      // Sends a rate limit refused wait to go again where they were sent, after the rest.
+      ...buildRateLimitedBubbles(
+        queuedMessages.filter((m) => m.conversationId === conversationId),
+        author,
+        { retry: steerMessage, remove: dequeueMessage },
+      ),
+    ];
   }, [
     blocks,
     loadedItemIds,
@@ -324,6 +337,10 @@ function TranscriptImpl({
     pendingUserMessages,
     failedUploads,
     failedInputs,
+    queuedMessages,
+    conversationId,
+    steerMessage,
+    dequeueMessage,
     subagentRoutingOverride,
     sessionStatus,
   ]);

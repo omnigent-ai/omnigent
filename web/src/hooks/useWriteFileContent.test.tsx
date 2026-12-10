@@ -48,6 +48,24 @@ describe("useWriteFileContent", () => {
     expect(JSON.parse(init.body as string)).toEqual({ content: "# Hello", encoding: "utf-8" });
   });
 
+  it("doesn't resend a save the rate limiter refused, so it can't overwrite a newer edit", async () => {
+    // A replay would skip autosave's conflict check; autosave saves again through it instead.
+    fetchMock.mockResolvedValue({
+      ...errorResponse(429),
+      headers: new Headers({ "Retry-After": "1" }),
+    });
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const { result } = renderHook(() => useWriteFileContent("sess_1"), { wrapper: wrapper(qc) });
+
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({ path: "src/notes.md", content: "# Stale" }),
+      ).rejects.toThrow("429");
+    });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("encodes special characters in path segments", async () => {
     fetchMock.mockResolvedValue(okResponse());
     const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
