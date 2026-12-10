@@ -6439,11 +6439,15 @@ async def _post_delta_batch(
     session_id: str,
     deltas: list[ClaudeMessageDelta],
     batch_capability: _SessionEventBatchCapability,
-) -> None:
-    async def post_individually() -> None:
+) -> bool:
+    """Post *deltas*; return whether the server accepted any of them."""
+
+    async def post_individually() -> bool:
+        delivered = False
         for delta in deltas:
             try:
                 await _post_external_output_text_delta(client, session_id=session_id, delta=delta)
+                delivered = True
             except httpx.HTTPError as exc:
                 if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
                     raise  # rate limited: the caller drops the rest and holds back later posts
@@ -6456,10 +6460,10 @@ async def _post_delta_batch(
                     _http_status_for_log(exc),
                     extra={"session_id": session_id},
                 )
+        return delivered
 
     if len(deltas) == 1 or batch_capability.supported is False:
-        await post_individually()
-        return
+        return await post_individually()
     events = [_delta_event(delta) for delta in deltas]
     try:
         response = await client.post(f"/v1/sessions/{session_id}/events", json=events)
@@ -6469,9 +6473,9 @@ async def _post_delta_batch(
             raise
         # Servers predating event arrays reject a list before applying entries.
         batch_capability.supported = False
-        await post_individually()
-    else:
-        batch_capability.supported = True
+        return await post_individually()
+    batch_capability.supported = True
+    return True
 
 
 async def _forward_available_deltas(
@@ -6536,13 +6540,14 @@ async def _forward_available_deltas(
             pending_bytes = 2
             return
         try:
-            await _post_delta_batch(
+            delivered = await _post_delta_batch(
                 client,
                 session_id=session_id,
                 deltas=pending,
                 batch_capability=batch_capability,
             )
-            if rate_limit_gate is not None:
+            # Only a delta the server took ends a rate limit; a swallowed 503 doesn't.
+            if delivered and rate_limit_gate is not None:
                 rate_limit_gate.reset()
         except httpx.HTTPError as exc:
             _record_rate_limit(rate_limit_gate, exc)

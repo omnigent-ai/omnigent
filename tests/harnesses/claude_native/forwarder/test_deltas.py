@@ -422,3 +422,42 @@ async def test_a_rate_limited_session_drops_previews_instead_of_posting_them(
     assert gate.remaining_s() > 0
     # The dropped previews still advance the cursor, so none is replayed later.
     assert state.byte_offset == os.path.getsize(bridge_dir / "message_deltas.jsonl")
+
+
+async def test_a_failed_preview_does_not_restart_the_rate_limit_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 503 between two 429s isn't a success, so the shared backoff keeps growing."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: now[0])
+    bridge_dir = prepare_bridge_dir("conv_x", bridge_id="b1", workspace=tmp_path)
+    gate = RateLimitGate()
+    statuses = iter([429, 503, 429])
+    seen: dict[tuple[str, int], None] = {}
+    state = forwarder.DeltaForwardState()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(next(statuses), json={})
+
+    waits: list[float] = []
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
+        for index in range(3):
+            _write_deltas_file(
+                bridge_dir,
+                [{"message_id": "m1", "index": index, "final": False, "delta": f"part {index}"}],
+            )
+            state = await forwarder._forward_available_deltas(
+                client=client,
+                session_id="conv_x",
+                bridge_dir=bridge_dir,
+                state=state,
+                seen_keys=seen,
+                rate_limit_gate=gate,
+            )
+            waits.append(gate.remaining_s())
+            now[0] += 10.0  # let the gate open before the next preview
+
+    # 429 waits 1 s; the 503 sets no wait and keeps the strike; the next 429 waits 2 s.
+    assert waits == [1.0, 0.0, 2.0]
