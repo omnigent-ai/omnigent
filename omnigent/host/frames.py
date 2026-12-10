@@ -123,6 +123,9 @@ CAP_CHROME_PROFILE_SETUP_CONFIG = "chrome_profile_setup_config"
 # The host copies the owner's cookies for chosen sites from their everyday
 # Google Chrome into its running host-owned Chrome (``host.chrome_copy_sign_ins``):
 CAP_CHROME_COPY_SIGN_INS = "chrome_copy_sign_ins"
+# The host turns its host-owned Chrome on or off without a restart and saves it as
+# ``host.chrome_browser`` (``host.chrome_browser_config``):
+CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -151,6 +154,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_PROFILE_SETUP_FLOW,
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
+    CAP_CHROME_BROWSER_CONFIG,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
@@ -349,6 +353,8 @@ class HostFrameKind(str, Enum):
     CHROME_PROFILE_SETUP_CONFIG_RESULT = "host.chrome_profile_setup_config_result"
     CHROME_COPY_SIGN_INS = "host.chrome_copy_sign_ins"
     CHROME_COPY_SIGN_INS_RESULT = "host.chrome_copy_sign_ins_result"
+    CHROME_BROWSER_CONFIG = "host.chrome_browser_config"
+    CHROME_BROWSER_CONFIG_RESULT = "host.chrome_browser_config_result"
 
 
 # ── Frame dataclasses ────────────────────────────────────
@@ -1939,6 +1945,40 @@ class HostChromeProfileSetupConfigResultFrame:
 
 
 @dataclass
+class HostChromeBrowserConfigFrame:
+    """Server → host: read whether the host runs its own Chrome, or turn it on or off.
+
+    :param save: Turn host-owned Chrome to *enabled* and save it; read it otherwise.
+    """
+
+    request_id: str
+    save: bool = False
+    enabled: bool = False
+
+
+@dataclass
+class HostChromeBrowserConfigResultFrame:
+    """Host → server: host-owned Chrome's state after the read or change.
+
+    :param status: ``"ok"``, ``"busy"`` (setup or a copy holds Chrome), ``"unavailable"``
+        (Chrome isn't installed, or another host owns the profile) or ``"failed"`` (the host
+        couldn't record that Chrome is off, so left it on, or couldn't save config.yaml).
+    :param enabled: Whether the host runs its own Chrome now.
+    :param saved: Whether ``host.chrome_browser: host`` is in its config.yaml.
+    :param requested_by_flag: The host was started with ``--chrome-browser``.
+    :param external: ``OMNIGENT_CHROME_BROWSER_CDP_URL`` points runners at another Chrome.
+    """
+
+    request_id: str
+    status: str
+    enabled: bool = False
+    saved: bool = False
+    requested_by_flag: bool = False
+    external: bool = False
+    error: str | None = None
+
+
+@dataclass
 class HostChromeCopySignInsFrame:
     """Server → host: copy the owner's cookies from their everyday Chrome, or preview it.
 
@@ -2069,6 +2109,8 @@ HostFrame = (
     | HostChromeProfileSetupConfigResultFrame
     | HostChromeCopySignInsFrame
     | HostChromeCopySignInsResultFrame
+    | HostChromeBrowserConfigFrame
+    | HostChromeBrowserConfigResultFrame
 )
 
 
@@ -2991,6 +3033,28 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "environment": frame.environment,
             }
         )
+    if isinstance(frame, HostChromeBrowserConfigFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_BROWSER_CONFIG.value,
+                "request_id": frame.request_id,
+                "save": frame.save,
+                "enabled": frame.enabled,
+            }
+        )
+    if isinstance(frame, HostChromeBrowserConfigResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.CHROME_BROWSER_CONFIG_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "enabled": frame.enabled,
+                "saved": frame.saved,
+                "requested_by_flag": frame.requested_by_flag,
+                "external": frame.external,
+                "error": frame.error,
+            }
+        )
     if isinstance(frame, HostChromeCopySignInsFrame):
         return _encode_payload(
             {
@@ -3589,6 +3653,22 @@ def _decode_known_host_frame(
                 profile_setup=_optional_profile_setup(msg),
                 error=_optional_nullable_str(msg, "error"),
                 environment=_optional_profile_setup(msg, "environment"),
+            )
+        case HostFrameKind.CHROME_BROWSER_CONFIG:
+            return HostChromeBrowserConfigFrame(
+                request_id=_required_str(msg, "request_id"),
+                save=_optional_bool(msg, "save"),
+                enabled=_optional_bool(msg, "enabled"),
+            )
+        case HostFrameKind.CHROME_BROWSER_CONFIG_RESULT:
+            return HostChromeBrowserConfigResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                enabled=_optional_bool(msg, "enabled"),
+                saved=_optional_bool(msg, "saved"),
+                requested_by_flag=_optional_bool(msg, "requested_by_flag"),
+                external=_optional_bool(msg, "external"),
+                error=_optional_nullable_str(msg, "error"),
             )
         case HostFrameKind.CHROME_COPY_SIGN_INS:
             return HostChromeCopySignInsFrame(

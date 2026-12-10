@@ -1,3 +1,4 @@
+import { RateLimitBanner } from "@/components/RateLimitBanner";
 import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
@@ -160,6 +161,7 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
         <ExtensionProvider>
           <ThemeProvider>
             <ServerRestartBanner />
+            <RateLimitBanner />
             <TooltipProvider>
               <ImageLightboxProvider>
                 <BrowserRouter basename={getBasePath() || undefined}>

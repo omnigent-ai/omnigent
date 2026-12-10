@@ -3374,6 +3374,16 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeCopySignInsResultFrame(
             request_id="r1", status="refused", reason="keychain_denied", error="Denied."
         ),
+        lambda frames: frames.HostChromeBrowserConfigFrame(request_id="r1"),
+        lambda frames: frames.HostChromeBrowserConfigFrame(
+            request_id="r1", save=True, enabled=True
+        ),
+        lambda frames: frames.HostChromeBrowserConfigResultFrame(
+            request_id="r1", status="ok", enabled=True, saved=True, requested_by_flag=True
+        ),
+        lambda frames: frames.HostChromeBrowserConfigResultFrame(
+            request_id="r1", status="unavailable", external=True, error="Another Chrome."
+        ),
     ],
 )
 def test_chrome_profile_setup_frames_round_trip(frame_factory: Callable[..., object]) -> None:

@@ -1359,6 +1359,12 @@ def _server_event_to_sdk_event(event: object) -> object | None:
     return None
 
 
+#: How long a send's POST goes unanswered before the REPL says it is still sending,
+#: as the web composer does.
+_STILL_SENDING_AFTER_S = 10.0
+_STILL_SENDING_MESSAGE = "Still sending, waiting for the agent's runner…"
+
+
 class _SessionsChatReplAdapter:
     """
     Sessions-API adapter for the REPL.
@@ -2553,7 +2559,11 @@ class _SessionsChatReplAdapter:
                     file=sys.stderr,
                     flush=True,
                 )
-            await self._client.sessions.post_event(session_id, event_payload)
+            still_sending = asyncio.ensure_future(self._say_still_sending())
+            try:
+                await self._client.sessions.post_event(session_id, event_payload)
+            finally:
+                still_sending.cancel()
             if _dbg:
                 print(
                     "[sessions-adapter] POST returned; waiting for terminal event",
@@ -2587,6 +2597,20 @@ class _SessionsChatReplAdapter:
             )
         finally:
             self._is_streaming = False
+
+    async def _say_still_sending(self) -> None:
+        """Say the send is still going once its POST has waited a while.
+
+        The server holds a message while the session's runner reconnects or is
+        relaunched, which can take minutes during a runner rate limit.
+        """
+        await asyncio.sleep(_STILL_SENDING_AFTER_S)
+        if self._host is None or self._fmt is None:
+            return
+        from rich.text import Text
+
+        muted = self._fmt.muted
+        self._host.output(Text.from_markup(f"  [{muted}]{_STILL_SENDING_MESSAGE}[/{muted}]"))
 
     async def send_skill_slash_command(
         self,

@@ -448,7 +448,13 @@ import { useComposerPresentation, type ComposerAppPage } from "./composerPresent
 import { panelAllowsHost, panelDestinations } from "./floatingComposer/panelDestinations";
 import { buildAgentBundle, type AgentBundleInput } from "@/lib/agentBundle";
 import { installAgentBundle } from "@/lib/agentsApi";
-import { createBundledSession, getSessionSlim, launchRunner } from "@/lib/sessionsApi";
+import {
+  createBundledSession,
+  getSessionSlim,
+  launchRunner,
+  parseRetryAfterMs,
+} from "@/lib/sessionsApi";
+import { createWithRateLimitRetries, rateLimitedCreateMessage } from "./rateLimitedCreate";
 import { promoteSessionDraft, recoverFailedSessionDraft } from "@/lib/sessionDrafts";
 import {
   NEW_SESSION_HANDOFF_PARAM,
@@ -868,6 +874,10 @@ export function sessionsSharingDirectory(
  *   when the body isn't a recognizable error shape.
  */
 export async function describeCreateError(res: Response): Promise<string> {
+  // A refusal by the rate limiter, from its status and Retry-After alone.
+  if (res.status === 429) {
+    return rateLimitedCreateMessage(parseRetryAfterMs(res.headers?.get("Retry-After") ?? null));
+  }
   try {
     const body: unknown = await res.json();
     if (body && typeof body === "object") {
@@ -6861,15 +6871,22 @@ function NewChatLandingContent({
           createForm.append("metadata", createPayload);
           for (const file of files) createForm.append("initial_files", file, file.name);
         }
-        const createRequest = authenticatedFetch("/v1/sessions", {
-          method: "POST",
-          headers: {
-            ...(createForm === null ? { "Content-Type": "application/json" } : {}),
-            ...backgroundSessionTitlesRequestHeaders(),
-            ...timezoneRequestHeaders(),
-          },
-          body: createForm ?? createPayload,
-        });
+        // A rate-limited create goes again on its own; the server never saw it.
+        const createRequest = createWithRateLimitRetries(
+          () =>
+            authenticatedFetch("/v1/sessions", {
+              method: "POST",
+              // createWithRateLimitRetries resends a 429 itself, with its countdown.
+              retryRateLimited: false,
+              headers: {
+                ...(createForm === null ? { "Content-Type": "application/json" } : {}),
+                ...backgroundSessionTitlesRequestHeaders(),
+                ...timezoneRequestHeaders(),
+              },
+              body: createForm ?? createPayload,
+            }),
+          `create-rate-limited-${createToken}`,
+        );
         // Managed launch validation continues after the row is announced, so
         // only its HTTP response can resolve the temp chat.
         const abortPush = new AbortController();

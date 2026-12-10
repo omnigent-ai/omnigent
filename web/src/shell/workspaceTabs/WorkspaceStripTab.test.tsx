@@ -8,7 +8,7 @@ import { Tabs, TabsList } from "@/components/ui/tabs";
 
 import { TAB_GAP, sharedTabWidth } from "./tabStripWidth";
 import { useTabStripWidth } from "./useTabStripWidth";
-import { StripTab } from "./WorkspaceStripTab";
+import { StripTab, StripTabMenu } from "./WorkspaceStripTab";
 
 const AREA_WIDTH = 428;
 const RESERVED = 28;
@@ -240,5 +240,45 @@ describe("a pinned StripTab", () => {
     // A middle click still closes it.
     fireEvent(tab, new MouseEvent("auxclick", { bubbles: true, button: 1 }));
     expect(onClose).toHaveBeenCalledWith("pointer");
+  });
+});
+
+describe("a StripTab's menu", () => {
+  it("keeps a normal width, cutting a long title short and naming it in full on hover", () => {
+    const label =
+      "Close fix(web): drop the Find button from a pull request's Changes toolbar, as on the Diffs page";
+    render(
+      <TooltipProvider>
+        <Tabs value="pr" activationMode="manual">
+          <TabsList aria-label="Workspace tabs">
+            <StripTab
+              tabId="pr"
+              index={0}
+              title={{ label: "fix(web)", tooltip: "fix(web)", icon: FileIcon, connecting: false }}
+              selected
+              closable
+              width={120}
+              onClose={() => {}}
+              onKeyDown={() => {}}
+              menu={
+                <StripTabMenu
+                  items={[
+                    { id: "close-tab", label, disabled: false, onSelect: () => {} },
+                    { id: "pin", label: "Pin tab", disabled: false, onSelect: () => {} },
+                  ]}
+                />
+              }
+            />
+          </TabsList>
+        </Tabs>
+      </TooltipProvider>,
+    );
+    fireEvent.contextMenu(screen.getByRole("tab"));
+    // jsdom has no layout: the menu's bound and the label's cut are the menus' shared classes.
+    expect(screen.getByRole("menu").className).toContain("max-w-80");
+    const title = screen.getByText(label);
+    expect(title).toHaveClass("truncate");
+    expect(title).toHaveAttribute("title", label);
+    expect(screen.getByRole("menuitem", { name: label })).toBeInTheDocument();
   });
 });

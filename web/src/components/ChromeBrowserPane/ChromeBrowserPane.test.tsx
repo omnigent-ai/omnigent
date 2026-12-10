@@ -1,11 +1,14 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
+import type * as SetupApiModule from "./chromeBrowserSetupApi";
 import {
   cancelChromeBrowserSetup,
   chromeBrowserMenuOptions,
@@ -16,7 +19,10 @@ import {
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
 
-vi.mock("./chromeBrowserSetupApi", () => ({
+vi.mock("./chromeBrowserSetupApi", async (importOriginal) => ({
+  // The hint's host_chrome client words its errors with these.
+  errorText: (await importOriginal<typeof SetupApiModule>()).errorText,
+  UNREACHABLE: (await importOriginal<typeof SetupApiModule>()).UNREACHABLE,
   startChromeBrowserSetup: vi.fn(),
   getChromeBrowserSetup: vi.fn(),
   cancelChromeBrowserSetup: vi.fn(),
@@ -25,6 +31,10 @@ vi.mock("./chromeBrowserSetupApi", () => ({
   previewCopySignIns: vi.fn(),
   copySignIns: vi.fn(),
 }));
+
+// The server, as the tab's hint asks it; each test sets what the host_chrome route answers.
+let network = settingsRouteTable([]);
+const HINT_HOST_CHROME_URL = "/v1/hosts/host_hint/chrome_browser/host_chrome";
 
 const NO_MENU_OPTIONS = { signIn: false, copySignIns: false };
 const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
@@ -169,6 +179,8 @@ beforeEach(() => {
     vi.mocked(call).mockReset();
   }
   serverHasSetup = true;
+  network = settingsRouteTable([]);
+  vi.stubGlobal("fetch", network.fetch);
   vi.mocked(startChromeBrowserSetup).mockResolvedValue({ status: "started" });
   vi.mocked(getChromeBrowserSetup).mockResolvedValue({ status: "idle" });
   vi.mocked(cancelChromeBrowserSetup).mockResolvedValue({ status: "ok" });
@@ -226,6 +238,43 @@ describe("ChromeBrowserPane", () => {
     await waitFor(() =>
       expect(socket().sentOfType("frame_ack")).toEqual([{ type: "frame_ack", seq: 7 }]),
     );
+  });
+
+  it("asks for the page at the screen's pixel density, again when the density changes", async () => {
+    let resizeStage: (width: number, height: number) => void = () => {};
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resizeStage = (width, height) =>
+            callback(
+              [{ contentRect: { width, height } } as ResizeObserverEntry],
+              this as unknown as ResizeObserver,
+            );
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const densityListeners = new Map<string, () => void>();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      addEventListener: (_type: string, listener: () => void) =>
+        densityListeners.set(query, listener),
+      removeEventListener: () => densityListeners.delete(query),
+    }));
+    vi.stubGlobal("devicePixelRatio", 2);
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    act(() => resizeStage(800.4, 600));
+    await goLive();
+
+    vi.stubGlobal("devicePixelRatio", 1);
+    act(() => densityListeners.get("(resolution: 2dppx)")?.());
+
+    expect(socket().sentOfType("resize")).toEqual([
+      { type: "resize", width: 800, height: 600, device_scale_factor: 2 },
+      { type: "resize", width: 800, height: 600, device_scale_factor: 1 },
+    ]);
+    expect([...densityListeners.keys()]).toEqual(["(resolution: 1dppx)"]);
   });
 
   it("draws and acknowledges a frame only on the socket it came from", async () => {
@@ -395,6 +444,94 @@ describe("ChromeBrowserPane", () => {
       "No Chrome browser is set up on this session's host.",
     );
     expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("points the host's owner to the Settings switch when the host can run a Chrome", async () => {
+    setSessionHost("conv_hint", "host_hint");
+    const answer = {
+      status: "ok",
+      enabled: false,
+      saved: false,
+      requested_by_flag: false,
+      external: false,
+    };
+    network.set({ url: HINT_HOST_CHROME_URL, body: answer });
+    const { unmount } = render(
+      <MemoryRouter>
+        <ChromeBrowserPane conversationId="conv_hint" />
+      </MemoryRouter>,
+    );
+
+    act(() => socket().drop(4404));
+
+    expect(await screen.findByText(/Run a Chrome browser on this host/)).toBeInTheDocument();
+    expect(network.answered()).toContain(`GET ${HINT_HOST_CHROME_URL}`);
+    // Settings opens with this session's host picked under Machine.
+    expect(screen.getByRole("link", { name: "Open Settings" })).toHaveAttribute(
+      "href",
+      "/settings/general?host=host_hint#chrome-browser-host-chrome",
+    );
+    unmount();
+
+    // Turned on after the session's runner started: it shows at the next start.
+    network.set({ url: HINT_HOST_CHROME_URL, body: { ...answer, enabled: true, saved: true } });
+    render(
+      <MemoryRouter>
+        <ChromeBrowserPane conversationId="conv_hint" />
+      </MemoryRouter>,
+    );
+    act(() => socket(1).drop(4404));
+    expect(await screen.findByText(/Chrome browser is on now/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Open Settings" })).not.toBeInTheDocument();
+    // Retry dials the runner again, which sees the host's Chrome once it runs.
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(FakeWebSocket.instances).toHaveLength(3);
+  });
+
+  it.each([
+    [
+      "someone else's host",
+      { url: HINT_HOST_CHROME_URL, status: 403, body: { detail: "Forbidden" } },
+    ],
+    [
+      "a host too old for the switch",
+      {
+        url: HINT_HOST_CHROME_URL,
+        status: 409,
+        body: { status: "not_supported", error: "Update it." },
+      },
+    ],
+    [
+      "a server without the route",
+      { url: HINT_HOST_CHROME_URL, status: 404, body: { detail: "Not Found" } },
+    ],
+    [
+      "a host using the user's own Chrome",
+      {
+        url: HINT_HOST_CHROME_URL,
+        body: { status: "ok", enabled: false, saved: false, external: true },
+      },
+    ],
+  ])("offers no Settings hint for %s", async (_case, route) => {
+    setSessionHost("conv_hint", "host_hint");
+    network.set(route);
+    render(
+      <MemoryRouter>
+        <ChromeBrowserPane conversationId="conv_hint" />
+      </MemoryRouter>,
+    );
+
+    act(() => socket().drop(4404));
+
+    await waitFor(() => expect(network.answered()).toContain(`GET ${HINT_HOST_CHROME_URL}`));
+    // The answer has reached the hint once the client's read of it settles.
+    await act(async () => {});
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No Chrome browser is set up on this session's host.",
+    );
+    expect(screen.queryByRole("link", { name: "Open Settings" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Run a Chrome browser on this host/)).not.toBeInTheDocument();
   });
 
   it("tells a viewer who isn't the owner that the browser is owner-only", async () => {

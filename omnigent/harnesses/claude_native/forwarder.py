@@ -213,6 +213,8 @@ _SUBAGENT_POST_TIMEOUT_S = 30.0
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 5.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 120.0
 _MAX_SEEN_SOURCE_IDS = 2000
+# A backlog that built up behind a failed post drains no faster than one item per interval.
+_DRAIN_ITEM_INTERVAL_S = 0.25
 _SUBAGENT_FORWARD_CONCURRENCY = 8
 # A batch gets a bounded number of attempts before it is split into
 # source-keyed individual posts. Individual transient failures stay pending
@@ -1161,6 +1163,8 @@ class _PostRetryTracker:
         self._base_delay_s = max(0.0, base_delay_s)
         self._max_delay_s = max(0.0, max_delay_s)
         self._entries: dict[str, _PostRetryEntry] = {}
+        # Set by a failed post: the backlog behind it drains gradually instead of in one burst.
+        self.draining = False
 
     @property
     def rate_limit_gate(self) -> RateLimitGate | None:
@@ -1765,6 +1769,7 @@ async def forward_claude_transcript_to_session(
                             compaction_retry_tracker=compaction_retries,
                             skip_user_messages=skip_user_messages,
                             dedupe=dedupe,
+                            batch_capability=session_event_batch_capability,
                         )
                         hook_state = await _forward_available_status_events(
                             client=client,
@@ -2457,6 +2462,15 @@ async def _post_external_conversation_item_batch(
         for row in acknowledgements
     ):
         raise httpx.HTTPError("session event batch response contained an invalid acknowledgement")
+
+
+def _capped_for_upload(item: ClaudeTranscriptItem) -> ClaudeTranscriptItem:
+    """Return ``item`` as the per-item post uploads it, with a tool result's output capped."""
+    if item.item_type == "function_call_output" and isinstance(
+        output := item.data.get("output"), str
+    ):
+        return replace(item, data={**item.data, "output": cap_tool_output(output)})
+    return item
 
 
 async def _post_external_conversation_items(
@@ -3748,6 +3762,11 @@ async def _forward_session_cost(
         dedupe.posted_policy_cost = policy_cost
     if "subagent_costs_usd" in payload:
         dedupe.posted_subagent_costs = subagent_costs
+
+
+async def _drain_pause(seconds: float) -> None:
+    """Pause between a draining backlog's item posts; a helper so tests can stub it."""
+    await asyncio.sleep(seconds)
 
 
 async def _supervisor_sleep(seconds: float) -> None:
@@ -5678,6 +5697,7 @@ async def _forward_available_items(
     dedupe: _ForwardDedupeState,
     compaction_retry_tracker: _PostRetryTracker | None = None,
     skip_user_messages: bool = False,
+    batch_capability: _SessionEventBatchCapability | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -5693,6 +5713,8 @@ async def _forward_available_items(
         compaction snapshot reads; ``retry_tracker`` when omitted.
     :param dedupe: Last usage / context-window / model values POSTed;
         mutated in place to suppress duplicate ``external_*`` events.
+    :param batch_capability: Whether the server accepts event arrays. With it, a backlog left
+        by a failed post goes up in arrays rather than one request per item.
     :returns: The updated transcript cursor state. On post failure it
         is the last durable cursor so retries don't re-post successful
         items.
@@ -5722,6 +5744,8 @@ async def _forward_available_items(
         if result.line_cursor == state.line_cursor and result.byte_offset == (
             state.byte_offset or 0
         ):
+            # Nothing new to post, so a backlog behind a failed post is drained.
+            retry_tracker.draining = False
             # A quiet poll can activate a pending settle once the file is
             # present and its last complete record reaches EOF.
             promoted = _promote_pending_settle(
@@ -5761,6 +5785,75 @@ async def _forward_available_items(
     )
     if updated != state:
         await _write_forward_state_async(bridge_dir, updated)
+    posted_this_pass = 0
+    # A backlog left by a failed post (``retry_tracker.draining``) goes up in arrays. Live items,
+    # user messages and compaction boundaries keep the one-request-per-item path below.
+    batch: list[ClaudeTranscriptItem] = []
+    batch_bytes = 2  # JSON array brackets.
+
+    async def flush_batch() -> bool:
+        """Post the queued backlog in one request; False ends this pass with the cursor kept."""
+        nonlocal updated, posted_this_pass, batch_bytes
+        queued = list(batch)
+        batch.clear()
+        batch_bytes = 2
+        assert batch_capability is not None
+        if posted_this_pass:
+            await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
+        try:
+            await _post_external_conversation_item_batch(
+                client,
+                session_id=session_id,
+                items=[_PendingSubagentItem(item=_capped_for_upload(entry)) for entry in queued],
+            )
+        except httpx.HTTPError as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422:
+                # Servers predating event arrays reject them; the backlog goes one item at a time.
+                batch_capability.supported = False
+                _logger.info(
+                    "Omnigent server does not accept session event arrays; "
+                    "forwarding the transcript backlog one item at a time"
+                )
+                return False
+            # The first queued item retries on its own next, under the per-item rules.
+            decision = retry_tracker.record_failure(
+                f"item:{queued[0].source_id}", exc, session_id=session_id
+            )
+            _logger.warning(
+                "Failed to forward a backlog of Claude transcript items; session=%s items=%s "
+                "attempt=%s next_retry_s=%.3f http_status=%s",
+                session_id,
+                len(queued),
+                decision.attempts,
+                decision.delay_s,
+                _http_status_for_log(exc),
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return False
+        if batch_capability.supported is None:
+            batch_capability.supported = True
+        posted_this_pass += 1
+        for entry in queued:
+            retry_tracker.clear(f"item:{entry.source_id}")
+            await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=entry)
+            seen.add(entry.source_id)
+            seen_source_ids.append(entry.source_id)
+        updated = replace(
+            updated,
+            transcript_path=state.transcript_path,
+            line_cursor=state.line_cursor,
+            byte_offset=state.byte_offset,
+            current_response_id=current_response_id,
+            seen_source_ids=_bounded_seen_source_ids(seen_source_ids),
+            cursor_fingerprint=state.cursor_fingerprint,
+            settled_response_id=dedupe.settled_response_id,
+            pending_settled_response_id=dedupe.pending_settled_response_id,
+            pending_settled_at=dedupe.pending_settled_at,
+        )
+        await _write_forward_state_async(bridge_dir, updated)
+        return True
+
     for item in items:
         if item.source_id in seen:
             continue
@@ -5806,6 +5899,8 @@ async def _forward_available_items(
         # silently skipped, or resume would reload the full pre-compaction
         # history.
         if item.is_compact_summary:
+            if batch and not await flush_batch():
+                return updated
             handled = await _handle_compact_summary_item(
                 client,
                 session_id=session_id,
@@ -5862,7 +5957,36 @@ async def _forward_available_items(
             continue
         retry_key = f"item:{item.source_id}"
         if retry_tracker.retry_delay_s(retry_key) is not None:
+            if batch and not await flush_batch():
+                return updated
+            retry_tracker.draining = True
             return updated
+        if (
+            retry_tracker.draining
+            and batch_capability is not None
+            and batch_capability.supported is not False
+            # An item retrying after a failed batch goes on its own, then batching resumes.
+            and not retry_tracker.has_retry_state(retry_key)
+            and not (item.item_type == "message" and item.data.get("role") == "user")
+        ):
+            item_bytes = (
+                len(_encoded_subagent_batch([_PendingSubagentItem(_capped_for_upload(item))])) - 2
+            )
+            if item_bytes + 2 <= MAX_SUBAGENT_EVENT_BATCH_BYTES:
+                if batch and (
+                    len(batch) >= MAX_SESSION_EVENT_BATCH_EVENTS
+                    or batch_bytes + 1 + item_bytes > MAX_SUBAGENT_EVENT_BATCH_BYTES
+                ):
+                    if not await flush_batch():
+                        return updated
+                batch_bytes += (1 if batch else 0) + item_bytes
+                batch.append(item)
+                continue
+        if batch and not await flush_batch():
+            return updated
+        if retry_tracker.draining and posted_this_pass:
+            # Pace the backlog in this same pass, so cursor, turn and hook order stay as is.
+            await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         try:
             await _post_external_conversation_item(
                 client,
@@ -5872,6 +5996,7 @@ async def _forward_available_items(
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+            retry_tracker.draining = True
             if decision.exhausted:
                 _logger.error(
                     "Dropping Claude transcript item after permanent HTTP failures; "
@@ -5955,6 +6080,7 @@ async def _forward_available_items(
             )
             return updated
         retry_tracker.clear(retry_key)
+        posted_this_pass += 1
         await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=item)
         seen.add(item.source_id)
         seen_source_ids.append(item.source_id)
@@ -5971,6 +6097,13 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
+    if batch and not await flush_batch():
+        return updated
+    # Everything read was posted. Pacing continues while the session wrote more meanwhile.
+    if retry_tracker.draining and (
+        _transcript_end_offset(state.transcript_path) <= result.byte_offset
+    ):
+        retry_tracker.draining = False
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(

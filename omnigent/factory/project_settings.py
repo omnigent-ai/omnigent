@@ -162,6 +162,11 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     return dict(settings) if isinstance(settings, dict) else {}
 
 
+def home_space_id_or_none(value: object) -> str | None:
+    """*value* as the stored Home space ID, or ``None`` when unset or not a valid ID."""
+    return value if isinstance(value, str) and _SPACE_ID.fullmatch(value) else None
+
+
 @dataclass
 class FactorySettingsSnapshot:
     """Settings for one project read, shared by callers for the life of a request."""
@@ -289,7 +294,7 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
-    if key == HOME_SPACE_SETTING and not (isinstance(value, str) and _SPACE_ID.fullmatch(value)):
+    if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:
         raise _invalid("home_space_id must be a space id")
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)

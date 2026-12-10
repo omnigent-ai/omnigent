@@ -41,6 +41,7 @@ import {
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
+  buildRateLimitedBubbles,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import {
@@ -504,6 +505,9 @@ export function SideChatPane({
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
 
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
+  const allQueuedMessages = useChatStore((s) => s.queuedMessages);
+  const steerQueuedMessage = useChatStore((s) => s.steerMessage);
+  const dequeueQueuedMessage = useChatStore((s) => s.dequeueMessage);
   const bubbles = useMemo<Bubble[]>(() => {
     const committed = stripGatedSubagentRoutingChips(
       reorderCommittedRequestElicitations(
@@ -519,14 +523,23 @@ export function SideChatPane({
     );
     // A session opened in a grid shows its undelivered startup messages too.
     // Inherited items stay as invisible anchors even when their bubbles are hidden.
-    return withUncommittedUserBubbles(
-      committed,
-      pendingUserMessages,
-      failedInputs,
-      getCurrentAuthorId(),
-      failedUploads,
-      failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
-    );
+    const author = getCurrentAuthorId();
+    return [
+      ...withUncommittedUserBubbles(
+        committed,
+        pendingUserMessages,
+        failedInputs,
+        author,
+        failedUploads,
+        failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
+      ),
+      // Sends a rate limit refused wait to go again where they were sent, after the rest.
+      ...buildRateLimitedBubbles(
+        allQueuedMessages.filter((m) => m.conversationId === childId),
+        author,
+        { retry: steerQueuedMessage, remove: dequeueQueuedMessage },
+      ),
+    ];
   }, [
     visibleBlocks,
     loadedItemIds,
@@ -535,6 +548,10 @@ export function SideChatPane({
     pendingUserMessages,
     failedUploads,
     failedInputs,
+    allQueuedMessages,
+    childId,
+    steerQueuedMessage,
+    dequeueQueuedMessage,
     subagentRoutingOverride,
     sessionStatus,
   ]);

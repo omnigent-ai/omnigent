@@ -4186,7 +4186,11 @@ async def _persist_external_acp_subagent_start(
         # won the insert, or an earlier one died before ``set_labels``. Adopt the
         # row and re-stamp, mirroring the native helpers' recovery.
         adopted = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+            _find_subagent_child_by_title,
+            conversation_store,
+            parent_id,
+            title,
+            include_archived=True,
         )
         if adopted is None:
             raise
@@ -4207,6 +4211,8 @@ def _find_subagent_child_by_title(
     conversation_store: ConversationStore,
     parent_id: str,
     title: str,
+    *,
+    include_archived: bool = False,
 ) -> Conversation | None:
     """
     Look up an existing sub-agent child by its exact title.
@@ -4223,6 +4229,8 @@ def _find_subagent_child_by_title(
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param title: Exact child title, e.g. ``"Explore:a5c7effac5a9a35ab"``.
+    :param include_archived: Also match archived children. Collision recovery
+        passes ``True``: an archived child still holds its title in the unique check.
     :returns: Matching child :class:`Conversation`, or ``None`` when no
         row under *parent_id* carries that title.
     """
@@ -4233,6 +4241,7 @@ def _find_subagent_child_by_title(
             parent_conversation_id=parent_id,
             limit=100,
             after=after,
+            include_archived=include_archived,
         )
         for child in page.data:
             if child.title == title:
@@ -4430,7 +4439,7 @@ async def _persist_external_subagent_start(
             runner_id=parent_conv.runner_id,
             sub_agent_name=agent_type,
         )
-    except NameAlreadyExistsError:
+    except NameAlreadyExistsError as exc:
         # The (parent, title) unique index fired: the row already exists
         # but the label-based idempotency lookup above missed it — either
         # a concurrent POST won the insert race, or an earlier POST died
@@ -4445,9 +4454,14 @@ async def _persist_external_subagent_start(
             conversation_store,
             parent_id,
             title,
+            include_archived=True,
         )
         if adopted is None:
-            raise
+            # The colliding row went away before the lookup; a retry creates or finds it.
+            raise OmnigentError(
+                f"sub-agent {subagent_id!r} is being registered concurrently; retry",
+                code=ErrorCode.CONFLICT,
+            ) from exc
         await asyncio.to_thread(conversation_store.set_labels, adopted.id, labels)
         # The POST that created this orphan died before reaching the
         # ``session.created`` publish below, so live clients (the web
@@ -4557,7 +4571,11 @@ async def _create_and_publish_antigravity_child(
         # redelivery that arrived before ``set_labels`` ran. Adopt the row and
         # upsert labels rather than 500ing the sub-agent out of the rail.
         existing = await asyncio.to_thread(
-            _find_subagent_child_by_title, conversation_store, parent_id, title
+            _find_subagent_child_by_title,
+            conversation_store,
+            parent_id,
+            title,
+            include_archived=True,
         )
         if existing is None:
             raise
@@ -4864,6 +4882,7 @@ async def _create_and_publish_codex_child(
                 conversation_store,
                 parent_id,
                 title,
+                include_archived=True,
             )
         if existing is not None:
             await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
@@ -4980,7 +4999,11 @@ async def _create_and_publish_devin_child(
         )
         if existing is None:
             existing = await asyncio.to_thread(
-                _find_subagent_child_by_title, conversation_store, parent_id, title
+                _find_subagent_child_by_title,
+                conversation_store,
+                parent_id,
+                title,
+                include_archived=True,
             )
         if existing is not None:
             await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
@@ -9200,7 +9223,9 @@ async def _dispatch_skill_slash_command_to_runner(
         runner_client,
         legacy_name=(legacy_skill_names or {}).get(skill_name),
     )
-    if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
+    if startup_input is not None and not await startup_input.claim(
+        conversation_store, session_id, conversation=conv
+    ):
         return startup_input.input_id
     startup_input_id = startup_input.input_id if startup_input is not None else None
 

@@ -52,6 +52,7 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
     push,
+    rate_limit_pull_request_reads,
     review_thread,
     slow_changes,
     slow_label_list,
@@ -654,6 +655,41 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_a_read_gh_fails_after_the_page_loads_keeps_the_pull_request_and_the_draft(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """Once the page shows the PR, a read that gh fails (rate limited) keeps the PR, the comment
+    being written and its box, and says the refresh failed, not a full-page sign-in state."""
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        activity = overview.get_by_role("region", name="Activity")
+        expect(activity).to_be_visible(timeout=60_000)
+        activity.get_by_role("button", name="Add a comment").click()
+        box = overview.get_by_role("textbox", name="New PR comment")
+        expect(box).to_be_focused()
+        page.keyboard.type("Ship it once CI passes")
+
+        rate_limit_pull_request_reads(session.gh_binary)
+        sidebar.get_by_role("button", name="Refresh pull request").filter(visible=True).click()
+
+        # A manual refresh settles on its own note, with Try again, not the poll's update banner.
+        refresh_failed = sidebar.get_by_role("alert").filter(
+            has_text="Couldn’t refresh this pull request:"
+        )
+        expect(refresh_failed).to_be_visible(timeout=60_000)
+        expect(refresh_failed.get_by_role("button", name="Try again")).to_be_visible()
+        expect(sidebar.get_by_text("Couldn’t open this repository")).to_have_count(0)
+        expect(sidebar.get_by_text(_TITLE).first).to_be_visible()
+        expect(box).to_have_value("Ship it once CI passes")
+        page.screenshot(path=str(tmp_path / "read-failed-keeps-pr.png"))
+        assert any(
+            call["args"][:2] == ["pr", "view"] and call["rc"] == 1
+            for call in gh_calls(session.gh_binary)
+        )
+
+
 def _visible_rings(box_shadow: str) -> list[tuple[float, int]]:
     """Each visible layer of a computed ``box-shadow``: its color's alpha and its spread in px.
 
@@ -899,6 +935,35 @@ def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_show
         # The first tab, named by its pull request's title, still shows its list.
         sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(others[9])}")).click()
         expect(beside).to_be_visible()
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_long_pull_request_titles_tab_menu_keeps_a_menus_width(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A tab's menu cuts a long PR title short in its Close row, and names it in full on hover."""
+    long_title = (
+        "fix(web): drop the Find button from a pull request's Changes toolbar,"
+        " as on the Diffs page"
+    )
+    with _pull_request_stack(tmp_path, others={12: long_title}) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, 12)
+        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(long_title[:20])}"))
+        tab.click(button="right")
+        menu = page.get_by_role("menu")
+        close = menu.get_by_role("menuitem", name=re.compile(r"^Close fix\(web\)"))
+        expect(close).to_be_visible(timeout=10_000)
+        page.screenshot(path=str(tmp_path / "tab-menu-light.png"))
+        page.emulate_media(color_scheme="dark")
+        page.screenshot(path=str(tmp_path / "tab-menu-dark.png"))
+        # The menu's width stays a menu's, and the title is cut with an ellipsis.
+        menu_box = menu.bounding_box()
+        assert menu_box and menu_box["width"] <= 320, menu_box
+        label = close.get_by_title(re.compile(r"^Close fix\(web\)"))
+        expect(label).to_have_attribute("title", re.compile(re.escape(long_title)))
+        assert label.evaluate("element => element.scrollWidth > element.clientWidth")
+        assert label.evaluate("element => getComputedStyle(element).textOverflow") == "ellipsis"
         _assert_no_gh_call_failed(session.gh_binary)
 
 

@@ -59,6 +59,12 @@ import {
 } from "./spacePages";
 import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
 import {
+  type SpaceConsentKind,
+  type SpaceConsentScope,
+  isSpaceConsentRemembered,
+  rememberSpaceConsent,
+} from "./spaceConsentStore";
+import {
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
@@ -360,6 +366,8 @@ export interface SpaceFrameProps {
 
 interface PendingConfirmation {
   resolve: (allowed: boolean) => void;
+  /** What an Allow remembers, captured when the question opened; none in a preview. */
+  scope: SpaceConsentScope | null;
 }
 
 /** A session's answer UI the frame asked to show, named by the token the frame got back. */
@@ -747,27 +755,59 @@ export function SpaceFrame({
     bridgeRef.current?.setConsentPending(waits.size > 0);
   }, []);
 
+  // The scope a consent decision covers, from what is on screen now.
+  const consentScopeFor = useCallback(
+    (kind: SpaceConsentKind): SpaceConsentScope | null => {
+      if (preview) return null;
+      const latest = latestRef.current;
+      // The username alone would carry an Allow to an account that later takes the same name.
+      const viewerId = latest.app.viewer_principal_id;
+      if (viewerId === undefined) return null;
+      const projectId = latest.ticketsProject?.id;
+      if (kind === "tickets" && projectId === undefined) return null;
+      return {
+        kind,
+        viewerId,
+        spaceId: latest.app.id,
+        ...(kind === "tickets" ? { projectId } : {}),
+        revisionId: latest.content.revision_id,
+        ownsSpace: latest.app.owner_id === latest.app.viewer_id,
+      };
+    },
+    [preview],
+  );
+
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first. Allow and
-  // Don't allow last for this page load; Not now asks again.
+  // viewer's sessions where its author can read them, so the viewer decides first. Allow is
+  // remembered in this browser; Don't allow lasts for this page load; Not now asks again.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
-      setSessionsAccess({ resolve });
+      const scope = consentScopeFor("sessions");
+      if (scope !== null && isSpaceConsentRemembered(scope)) {
+        resolve(true);
+        return;
+      }
+      setSessionsAccess({ resolve, scope });
       setConsentWaiting("sessions", true);
     });
     return sessionsAccessRef.current;
-  }, [setConsentWaiting]);
+  }, [consentScopeFor, setConsentWaiting]);
 
   // Space code that reads the project's tickets could copy them where others who can reach the
-  // space see them, and only the server knows who can, so the viewer always decides first. Allow
-  // and Don't allow last for this page load; Not now asks again.
+  // space see them, and only the server knows who can, so the viewer always decides first. The
+  // same answers as for sessions apply; a remembered Allow replaces only the question.
   const askTicketsAccess = useCallback(() => {
     ticketsAccessRef.current ??= new Promise<boolean>((resolve) => {
-      setTicketsAccess({ resolve });
+      const scope = consentScopeFor("tickets");
+      if (scope !== null && isSpaceConsentRemembered(scope)) {
+        resolve(true);
+        return;
+      }
+      setTicketsAccess({ resolve, scope });
       setConsentWaiting("tickets", true);
     });
     return ticketsAccessRef.current;
-  }, [setConsentWaiting]);
+  }, [consentScopeFor, setConsentWaiting]);
 
   const listSessions = useCallback(
     async (request: SpaceSessionListRequest, signal: AbortSignal) => {
@@ -1008,6 +1048,7 @@ export function SpaceFrame({
       }
       setConsentWaiting("sessions", false);
       setSessionsAccess((pending) => {
+        if (allowed && pending?.scope) rememberSpaceConsent(pending.scope);
         pending?.resolve(allowed);
         return null;
       });
@@ -1024,6 +1065,7 @@ export function SpaceFrame({
       }
       setConsentWaiting("tickets", false);
       setTicketsAccess((pending) => {
+        if (allowed && pending?.scope) rememberSpaceConsent(pending.scope);
         pending?.resolve(allowed);
         return null;
       });
@@ -1489,7 +1531,9 @@ export function SpaceFrame({
               whether it needs your input or is yours. The people this space is shared with may be
               able to see what it reads: its code could save ticket details where they can see them,
               or send them out of Omnigent. Whether you allow this or not, space code can also send
-              out records and other data it reads.
+              out records and other data it reads. If you allow it, Omnigent remembers that in this
+              browser. In a space you own, that also covers new versions published by people who can
+              edit it; in anyone else’s, a new version asks again.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1545,7 +1589,9 @@ export function SpaceFrame({
               sessions your Inbox lists as waiting for your answer, including any shared with you
               there. Its code could save them where other people with access to this space can see
               them, or send them out of Omnigent. Whether you allow this or not, space code can also
-              send out records and other data it reads.
+              send out records and other data it reads. If you allow it, Omnigent remembers that in
+              this browser. In a space you own, that also covers new versions published by people
+              who can edit it; in anyone else’s, a new version asks again.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
