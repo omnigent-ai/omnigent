@@ -10903,6 +10903,9 @@ def _build_spawn_env_from_spec(
             env = _build_acp_cli_spawn_env(
                 effective_spec, harness=harness, cwd=cwd, workdir=workdir, session_id=session_id
             )
+            if ACP_CLI_HARNESSES[harness].forwards_model:
+                # Like generic ACP: reset restores the spec's model, or the agent's own.
+                env["HARNESS_ACP_DEFAULT_MODEL"] = getattr(spec.executor, "model", None) or ""
         else:
             builder_path = spawn_env_builders().get(harness)
             if builder_path is not None:

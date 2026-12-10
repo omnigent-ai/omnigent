@@ -213,10 +213,21 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
 @pytest.mark.skipif(
     sys.platform == "win32", reason="the fake agy launcher is a POSIX shell script"
 )
-async def test_antigravity_acp_agent_model_edit_runs_the_next_turn_on_the_new_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "turns",
+    [
+        pytest.param(
+            [("model-b", None, "model-b"), ("model-c", None, "model-c")], id="edit-agent"
+        ),
+        pytest.param([(None, "model-b", "model-b"), (None, None, "model-a")], id="reset-pick"),
+    ],
+)
+async def test_antigravity_acp_turns_run_on_the_selected_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    turns: list[tuple[str | None, str | None, str]],
 ) -> None:
-    """Editing the agent's model between turns of one session reaches agy."""
+    """Each turn of one session runs on the agent's model, a pick, or after reset agy's own."""
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     script = tmp_path / "fake_acp.py"
     script.write_text(_FAKE_ACP_AGENT)
@@ -230,7 +241,7 @@ async def test_antigravity_acp_agent_model_edit_runs_the_next_turn_on_the_new_mo
     agy.chmod(0o755)
     monkeypatch.setenv("OMNIGENT_ANTIGRAVITY_ACP_PATH", str(agy))
 
-    def spec(model: str) -> AgentSpec:
+    def spec(model: str | None) -> AgentSpec:
         return AgentSpec(
             spec_version=1,
             name="test-agy",
@@ -244,15 +255,23 @@ async def test_antigravity_acp_agent_model_edit_runs_the_next_turn_on_the_new_mo
         manager = HarnessProcessManager(tmp_parent=Path(socket_root))
         await manager.start(sweep_orphans=False)
         try:
-            for model in ("model-b", "model-c"):
-                env = _build_spawn_env_from_spec(spec(model), "antigravity-acp")
+            for spec_model, override, expected in turns:
+                env = _build_spawn_env_from_spec(
+                    spec(spec_model), "antigravity-acp", model_override=override
+                )
                 client = await manager.get_client("conv_agy_model", "antigravity-acp", env=env)
                 response = await client.post(
                     "/v1/sessions/conv_agy_model/events",
-                    json={"type": "message", "role": "user", "model": "test-agy", "content": "hi"},
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "model": "test-agy",
+                        "content": "hi",
+                        "model_override": override,
+                    },
                 )
                 response.raise_for_status()
                 assert "event: response.completed" in response.text
-                assert f"model={model}" in response.text
+                assert f"model={expected}" in response.text
         finally:
             await manager.shutdown()

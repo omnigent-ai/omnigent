@@ -205,6 +205,33 @@ async def test_session_new_success_skips_authenticate_despite_auth_methods() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("delegate_writes", [True, False])
+async def test_initialize_offers_file_writes_unless_the_extension_declines(
+    delegate_writes: bool,
+) -> None:
+    """Generic agents keep delegated writes; an extension may offer reads only."""
+    from omnigent.inner.acp_extension import AcpExtension
+
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+        extension=AcpExtension(name="acme", delegate_fs_writes=delegate_writes),
+    )
+    sent: dict[str, dict] = {}
+
+    async def fake_rpc(method, params, timeout=30.0):
+        sent[method] = params
+        return {"result": {"agentCapabilities": {}}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._ensure_initialized()
+    assert sent["initialize"]["clientCapabilities"]["fs"] == {
+        "readTextFile": True,
+        "writeTextFile": delegate_writes,
+    }
+
+
+@pytest.mark.asyncio
 async def test_initialize_skips_authenticate_without_auth_methods() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     calls: list[str] = []
