@@ -11,6 +11,11 @@ import pytest
 from omnigent.runner import acp_model_options
 
 
+@pytest.fixture(autouse=True)
+def _forget_deliveries() -> None:
+    acp_model_options.forget_delivered()
+
+
 @pytest.mark.asyncio
 async def test_a_stalled_server_cannot_hold_the_turn_open(monkeypatch: pytest.MonkeyPatch) -> None:
     """Turn finalization awaits this post, so a server that never answers must time out."""
@@ -29,6 +34,30 @@ async def test_a_stalled_server_cannot_hold_the_turn_open(monkeypatch: pytest.Mo
             ),
             timeout=5,
         )
+
+
+@pytest.mark.asyncio
+async def test_each_list_is_posted_until_the_server_has_it() -> None:
+    """Unchanged lists are skipped once accepted; a failure or reconnect sends again."""
+    statuses = [503, 200, 200, 200]
+    posted: list[object] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content)["data"]["models"])
+        return httpx.Response(statuses[len(posted) - 1], json={})
+
+    models = [{"id": "m"}]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.invalid"
+    ) as client:
+        for _ in range(3):
+            await acp_model_options.post_acp_model_options(
+                client, session_id="conv_1", models=models
+            )
+        acp_model_options.forget_delivered()
+        await acp_model_options.post_acp_model_options(client, session_id="conv_1", models=models)
+    # Failed, retried and accepted, skipped, then resent after the reconnect.
+    assert posted == [models, models, models]
 
 
 @pytest.mark.asyncio

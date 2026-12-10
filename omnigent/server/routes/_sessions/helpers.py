@@ -2929,8 +2929,8 @@ def _persist_external_model_options(
 
     Gated to pi-native and ACP sessions: only :func:`_fetch_model_options`
     *serves* this cache for those, so accepting a push from any other session
-    would just leave a stray cache entry alive until teardown. ACP agents push
-    after every turn, so an unchanged list returns before the harness lookup.
+    would just leave a stray cache entry alive until teardown. An unchanged list
+    returns before the harness lookup.
 
     Stores into :data:`_pushed_model_options_cache` (which a browser reload
     does NOT clear — the extension only pushes on session start) and publishes

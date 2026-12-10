@@ -593,10 +593,9 @@ class AcpExecutor(Executor):
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
         self._session_model_ids: set[str] = set()
-        # The agent's own model list as ``(id, display name)``, for the picker.
-        self._advertised_models: list[tuple[str, str]] = []
-        # The picker rows last reported, so an unchanged list is not sent again.
-        self._reported_model_options: list[dict[str, object]] | None = None
+        # The agent's own model list as ``(id, display name)``, for the picker;
+        # ``None`` until the agent advertises one.
+        self._advertised_models: list[tuple[str, str]] | None = None
 
         # ACP toolCallId → tool name / rawInput from the originating tool_call, so
         # a later tool_call_update can close the right tool card, and a permission
@@ -1633,7 +1632,7 @@ class AcpExecutor(Executor):
         self._initial_model = None
         self._system_prompt_sent = False
         self._system_prompt_in_session = False
-        self._advertised_models = []
+        self._advertised_models = None
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
@@ -1766,8 +1765,8 @@ class AcpExecutor(Executor):
         if model_option is None:
             return None
         self._model_config_option_id = model_option["id"]
-        if not self._session_model_ids:
-            self._advertised_models = _select_option_values(model_option.get("options"))
+        if not self._session_model_ids and isinstance(model_option.get("options"), list):
+            self._advertised_models = _select_option_values(model_option["options"])
         current = model_option.get("currentValue")
         if not isinstance(current, str) or not current:
             return None
@@ -1885,7 +1884,7 @@ class AcpExecutor(Executor):
         default_model = self._default_model()
         return [
             {"id": model_id, "displayName": name, "isDefault": model_id == default_model}
-            for model_id, name in self._advertised_models
+            for model_id, name in self._advertised_models or []
         ]
 
     async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
@@ -2132,10 +2131,9 @@ class AcpExecutor(Executor):
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
-                model_options = self._model_options()
-                if model_options and model_options != self._reported_model_options:
-                    self._reported_model_options = model_options
-                    yield ModelOptionsReported(models=model_options)
+                # In-process every turn; the runner posts only a list the server lacks.
+                if self._advertised_models is not None:
+                    yield ModelOptionsReported(models=self._model_options())
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 

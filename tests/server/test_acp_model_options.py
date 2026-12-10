@@ -161,9 +161,18 @@ async def test_acp_picker_lists_the_agents_own_models_without_a_curated_list(
 
 
 @pytest.mark.asyncio
-async def test_acp_curated_shortlist_wins_over_advertised_models() -> None:
+@pytest.mark.parametrize(
+    ("curated", "expected"),
+    [
+        (("gpt-5.4", "claude-fable-5"), ["gpt-5.4", "claude-fable-5"]),
+        # A one-model allowlist shows no picker rather than the agent's wider list.
+        (("only-model",), []),
+    ],
+)
+async def test_acp_curated_list_wins_over_advertised_models(
+    curated: tuple[str, ...], expected: list[str]
+) -> None:
     conv = _conv(harness_override="acp")
-    curated = ("gpt-5.4", "claude-fable-5")
     with (
         patch.object(orch, "_load_agent_spec_for_session", return_value=MagicMock()),
         patch("omnigent.models.model_catalog.acp_curated_models", return_value=curated),
@@ -178,7 +187,7 @@ async def test_acp_curated_shortlist_wins_over_advertised_models() -> None:
             None, "conv_acp", conv, MagicMock(), harness="acp"
         )
 
-    assert [option["id"] for option in options] == list(curated)
+    assert [option["id"] for option in options] == expected
 
 
 def test_model_options_push_is_rejected_outside_pi_and_acp_sessions() -> None:
@@ -216,7 +225,7 @@ async def test_load_acp_model_options_caches_and_serves() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("curated", [(), ("only-model",)])
+@pytest.mark.parametrize("curated", [()])
 async def test_load_acp_model_options_caches_empty_catalog(curated: tuple[str, ...]) -> None:
     """An uncurated session does not reread configuration on every snapshot."""
     conv = _conv()

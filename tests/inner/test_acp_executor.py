@@ -245,6 +245,8 @@ def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> 
         ]
     )
     ex._initial_model = ex._active_model
+    # A later update that omits ``options`` keeps the list.
+    ex._note_config_options([{"id": "model", "currentValue": "fast"}])
     assert ex._model_options() == [
         {"id": "fast", "displayName": "Fast", "isDefault": True},
         {"id": "large", "displayName": "large", "isDefault": False},
