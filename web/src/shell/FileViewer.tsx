@@ -1037,8 +1037,6 @@ function FileViewerBody({
     };
   }, [pdfBlob]);
   const pdfAnchorPending = !!pdfBlob && pdfAnchorVersion?.blob !== pdfBlob;
-  const pdfGeneration = pdfAnchorVersion?.generation ?? 0;
-  const pdfCurrentIds = pdfAnchorVersion?.currentIds;
   const stalePdfSelection = pdfAnchorVersion?.selection;
   const unanchoredIds = useMemo(
     () =>
@@ -1059,8 +1057,7 @@ function FileViewerBody({
                     !anchor ||
                     !page ||
                     !pdfAnchorMatchesPage(anchor, page) ||
-                    pdfAnchorPending ||
-                    (pdfGeneration > 0 && !pdfCurrentIds?.has(comment.id))
+                    pdfAnchorPending
                   );
                 }
                 if (detectLang(path) === "markdown")
@@ -1078,8 +1075,6 @@ function FileViewerBody({
       path,
       projectAnchorMatch,
       markdownAnchorPending,
-      pdfGeneration,
-      pdfCurrentIds,
       pdfAnchorPending,
       pdfBlob,
       pdfTextPages,
@@ -1152,6 +1147,20 @@ function FileViewerBody({
       ),
     [allComments, fileContent, remapFormatted, unanchoredIds, projectDocument],
   );
+  const documentSelection = useMemo(() => {
+    if (!viewedSelection) return viewerSelection;
+    const comment = [...openComments, ...addressedComments].find(
+      (candidate) => candidate.id === viewedSelection.comment_id,
+    );
+    return comment
+      ? {
+          ...viewedSelection,
+          start_index: comment.start_index,
+          end_index: comment.end_index,
+          anchor_content: comment.anchor_content ?? "",
+        }
+      : null;
+  }, [viewedSelection, viewerSelection, openComments, addressedComments]);
   // Address All sends Files drafts across paths; this file's own query supplies its drafts.
   // Until both lists load, a send would silently skip the unloaded list's drafts.
   const { ids: addressableCommentIds, fileCount: addressableFileCount } = useMemo(() => {
@@ -1192,7 +1201,12 @@ function FileViewerBody({
       }
       if (project) setViewedSelection(nextSelection?.comment_id ? nextSelection : null);
       // Reading another comment must not move an unsent draft's anchor.
-      if (project && !explicitSelection && pendingBodyRef.current && (nextSelection === null || nextSelection.comment_id))
+      if (
+        project &&
+        !explicitSelection &&
+        pendingBodyRef.current &&
+        (nextSelection === null || nextSelection.comment_id)
+      )
         nextSelection = selectionRef.current;
       setActiveSelection(nextSelection);
       if (selection !== null) {
@@ -2646,7 +2660,7 @@ function FileViewerBody({
                         wrapLines={wrapLines}
                         conversationId={conversationId}
                         comments={openComments}
-                        activeSelection={viewedSelection ?? viewerSelection}
+                        activeSelection={documentSelection}
                         onSetActiveSelection={handleSetActiveSelection}
                         pendingBodyRef={pendingBodyRef}
                         attachToAgent={attachToAgent}
@@ -2670,7 +2684,7 @@ function FileViewerBody({
                     onSaveStatusChange={setSaveStatus}
                     comments={openComments}
                     addressedComments={addressedComments}
-                    activeSelection={viewedSelection ?? viewerSelection}
+                    activeSelection={documentSelection}
                     onSetActiveSelection={handleSetActiveSelection}
                     pendingBodyRef={pendingBodyRef}
                     panelOpen={open}

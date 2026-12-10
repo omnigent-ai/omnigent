@@ -856,7 +856,8 @@ describe("project document anchors", () => {
       content_type: extension === "csv" ? "text/csv" : "text/tab-separated-values",
     });
     state.comments = [{ ...comment, start_index: 10, end_index: 15, anchor_content: "Riley" }];
-    mount(view(level), undefined, ["/?comment=comment"]);
+    mount(view(level));
+    fireEvent.click(await screen.findByText("Review this"));
     await waitFor(() =>
       expect(
         screen.getByRole("dialog").querySelector('[data-line="2"] .bg-yellow-400\\/25'),

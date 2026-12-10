@@ -155,17 +155,22 @@ export function PdfDocumentViewer({
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const [floating, setFloating] = useState<FloatingAnchor | null>(null);
+  const documentVersion = useRef({ data, generation: 0 });
+  if (documentVersion.current.data !== data)
+    documentVersion.current = { data, generation: documentVersion.current.generation + 1 };
+  const generation = documentVersion.current.generation;
   const pageTextReady = useMemo(
     () =>
       onTextLayerReady
         ? Array.from({ length: numPages }, (_, i) => () => {
+            if (documentVersion.current.generation !== generation) return;
             const page = containerRef.current?.querySelector<HTMLElement>(
               `[data-page-number="${i + 1}"]`,
             );
             if (page) onTextLayerReady(i + 1, page);
           })
         : [],
-    [numPages, onTextLayerReady],
+    [numPages, onTextLayerReady, generation],
   );
 
   const commentsRef = useRef(comments);
@@ -397,6 +402,7 @@ export function PdfDocumentViewer({
       <div ref={containerRef} className="pdf-viewer min-h-0 flex-1 overflow-auto bg-muted/30 p-4">
         {pdfFile && (
           <Document
+            key={generation}
             file={pdfFile}
             onLoadSuccess={(doc) => setNumPages(doc.numPages)}
             onLoadError={() => setErrored(true)}

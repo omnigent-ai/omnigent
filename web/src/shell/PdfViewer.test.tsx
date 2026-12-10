@@ -268,7 +268,22 @@ it.each([
       expect(
         screen.getAllByText("Unanchored — the selected text is no longer available."),
       ).toHaveLength(2);
+      // A remote comment on an in-place replacement must validate against the new page.
+      pdfText.value = sourceText;
+      state.comments.push({
+        ...comment,
+        ...expected,
+        id: "remote-current",
+        body: "Remote replacement review",
+      });
+      state.content = new Uint8Array([37, 80, 68, 73]);
+      await reopened.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
+      await waitFor(() => expect(fresh.querySelector(".pdf-comment")).not.toBeNull());
+      expect(
+        screen.getByText("Remote replacement review").closest(".rounded-lg"),
+      ).not.toHaveTextContent("Unanchored");
       cleanup();
+      state.comments = state.comments.filter((c) => c.id !== "remote-current");
       pdfText.value = sourceText;
       state.content = new Uint8Array([37, 80, 68, 70]);
       mount();
