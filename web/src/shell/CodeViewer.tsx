@@ -385,7 +385,9 @@ function PreviewWithSearch({
   onTocOpenChange,
   commentHint,
   deferOffscreen,
+  renderedContent,
 }: {
+  renderedContent?: ReactNode;
   content: string;
   deferOffscreen?: boolean;
   /** Workspace path of the previewed file, for resolving relative links. */
@@ -491,7 +493,15 @@ function PreviewWithSearch({
           onSwitchToEdit={commentHint.onSwitchToEdit}
         />
       )}
-      <div className="min-h-0 flex-1">{preview}</div>
+      <div className="min-h-0 flex-1">
+        {renderedContent ? (
+          <div ref={previewRef} className="h-full overflow-auto p-6" onScroll={handleScroll}>
+            {renderedContent}
+          </div>
+        ) : (
+          preview
+        )}
+      </div>
     </div>
   );
 }
@@ -1265,15 +1275,6 @@ function CodeViewerBody({
     );
   }
 
-  if (projectFile && isMarkdownOrNotebookPreview) {
-    return (
-      <div className="p-6">
-        <Suspense fallback={<p>Loading Markdown…</p>}>
-          <ProjectMarkdown>{content}</ProjectMarkdown>
-        </Suspense>
-      </div>
-    );
-  }
   if (isMarkdownOrNotebookPreview) {
     const isNotebook = isNotebookPath(path);
     return (
@@ -1290,8 +1291,15 @@ function CodeViewerBody({
         tocOpen={tocOpen}
         onTocOpenChange={(open) => !open && onTocToggle?.()}
         deferOffscreen={markdownSourceFallback}
+        renderedContent={
+          projectFile ? (
+            <Suspense fallback={<p>Loading Markdown…</p>}>
+              <ProjectMarkdown>{content}</ProjectMarkdown>
+            </Suspense>
+          ) : undefined
+        }
         commentHint={
-          !isNotebook && onRequestEditMode
+          !projectFile && !isNotebook && onRequestEditMode
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
             : undefined
         }

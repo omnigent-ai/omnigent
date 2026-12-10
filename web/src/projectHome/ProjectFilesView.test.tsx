@@ -671,6 +671,25 @@ describe("Factory files", () => {
     expect((form.get("file") as File).size).toBe(0);
   });
 
+  // A renderer's early return can silently bypass Preview's shared search controls.
+  it("finds text through File actions in project Markdown Preview", async () => {
+    vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect());
+    const state = await serve();
+    state.content = "# Search guide\n\nFirst needle, then another needle.";
+    mount();
+    await mode("Preview");
+    await screen.findByRole("heading", { name: "Search guide" });
+    fireEvent.pointerDown(button("File actions"), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Find in file/i }));
+    const search = await screen.findByPlaceholderText("Find…");
+    fireEvent.change(search, { target: { value: "needle" } });
+    await screen.findByText("1 / 2");
+    click("Next match");
+    expect(screen.getByText("2 / 2")).toBeVisible();
+    fireEvent.keyDown(search, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByPlaceholderText("Find…")).toBeNull());
+  });
+
   it("routes same-project links in real Markdown Edit before the session-file fallback", async () => {
     const state = await serve();
     state.content =
