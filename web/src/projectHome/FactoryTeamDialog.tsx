@@ -54,6 +54,7 @@ import {
   normalizedOverrides,
   type SessionOverrides,
 } from "./FactoryIdentitySettings";
+import { FactoryIdentityPlacement } from "./FactoryIdentityPlacement";
 
 /** Character caps; the server also validates UTF-8 byte and storage limits. */
 const NAME_MAX_CHARS = 60;
@@ -749,11 +750,13 @@ function InstructionsField({
 function AgentAndModel({
   custom,
   open,
+  keepMounted = false,
   onOpenChange,
   children,
 }: {
   custom: boolean;
   open?: boolean;
+  keepMounted?: boolean;
   onOpenChange?: (open: boolean) => void;
   children: ReactNode;
 }) {
@@ -770,7 +773,13 @@ function AgentAndModel({
         </span>
         <ChevronRightIcon className="ml-auto size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
       </CollapsibleTrigger>
-      <CollapsibleContent className="px-3 pb-3">{children}</CollapsibleContent>
+      <CollapsibleContent
+        className="px-3 pb-3"
+        forceMount={keepMounted || undefined}
+        hidden={keepMounted ? !open : undefined}
+      >
+        {children}
+      </CollapsibleContent>
     </Collapsible>
   );
 }
@@ -824,6 +833,8 @@ function IdentityPane({
   const canEdit = access.canManage;
   const formId = useId();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpened, setSettingsOpened] = useState(false);
+  const [placementUnsaved, setPlacementUnsaved] = useState(false);
   const [name, setName] = useState(identity.name);
   const [instructions, setInstructions] = useState(identity.instructions);
   const [overrides, setOverrides] = useState<SessionOverrides>(identity.session_overrides);
@@ -915,7 +926,7 @@ function IdentityPane({
         owner={access.owner}
         manager={access.canManage}
         leadSessionControls={leadSessionControls}
-        hasUnsavedChanges={Object.keys(edit).length > 0 || busy}
+        hasUnsavedChanges={Object.keys(edit).length > 0 || busy || placementUnsaved}
       />
       <form id={formId} onSubmit={submit} className="flex flex-col gap-3">
         <InstructionsField
@@ -942,7 +953,23 @@ function IdentityPane({
           }}
           readOnly={!canEdit || busy}
         />
-        <AgentAndModel custom={customSettings} open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <AgentAndModel
+          custom={customSettings}
+          open={settingsOpen}
+          keepMounted={settingsOpened}
+          onOpenChange={(open) => {
+            setSettingsOpen(open);
+            if (open) setSettingsOpened(true);
+          }}
+        >
+          {settingsOpened && access.canManage && !access.owner && (
+            <FactoryIdentityPlacement
+              projectId={projectId}
+              identityId={identity.id}
+              onSaved={refresh}
+              onUnsavedChange={setPlacementUnsaved}
+            />
+          )}
           <IdentitySessionSettings
             projectId={projectId}
             overrides={overrides}
