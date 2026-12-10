@@ -7921,6 +7921,37 @@ class _AcceptingConnect:
         return False
 
 
+class _RefusedBeforeHello:
+    """Accepted tunnel whose server refused the host and closed before reading its hello.
+
+    The server's admission error is queued unread; sending the hello fails on the close.
+    """
+
+    def __init__(self) -> None:
+        close = Close(4004, "Execution is temporarily disabled by an administrator.")
+        self._closed = ConnectionClosedError(close, close, True)
+        error = HostConnectionErrorFrame(
+            stage="admission",
+            error="Execution is temporarily disabled by an administrator.",
+            retryable=False,
+        )
+        self._queued = [encode_host_frame(error)]
+
+    async def __aenter__(self) -> _RefusedBeforeHello:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+    async def send(self, data: str | bytes) -> None:
+        raise self._closed
+
+    async def recv(self) -> str:
+        if self._queued:
+            return self._queued.pop(0)
+        raise self._closed
+
+
 class _ConnectSpy:
     """Stub for ``websockets.asyncio.client.connect`` that records calls
     and scripts each handshake with the next queued entry.
@@ -9967,6 +9998,24 @@ async def test_endpoint_port_is_not_a_recycle(
     ]
     assert len(reconnects) == 1
     assert "(recycle" not in reconnects[0]
+
+
+async def test_admission_error_queued_before_a_close_stops_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that refuses the host and closes before reading the hello still stops it."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    calls: list[str] = []
+
+    def _connect(url: str, **_kwargs: object) -> _RefusedBeforeHello:
+        calls.append(url)
+        return _RefusedBeforeHello()
+
+    _patch_connect(monkeypatch, _connect)  # type: ignore[arg-type]
+
+    with pytest.raises(HostConnectError, match="during admission: Execution is temporarily"):
+        await asyncio.wait_for(_host().run(), timeout=10)
+    assert len(calls) == 1
 
 
 async def test_sustained_recycle_failures_fall_back_to_backoff(
