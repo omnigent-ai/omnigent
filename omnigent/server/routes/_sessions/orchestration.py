@@ -168,7 +168,6 @@ from omnigent.server.bundles import (
     validate_agent_bundle,
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
-from omnigent.server.factory_turn_cap import enabled as _forwarded_caps_enabled
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
@@ -9894,7 +9893,7 @@ async def _dispatch_session_event_to_runner_impl(
                 )
                 return _SessionEventDispatchResult(item_id=None, pending_id=repeated_pending_id)
         if startup_input is not None and not await startup_input.claim(
-            conversation_store, session_id
+            conversation_store, session_id, conversation=conv
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
         pending_id: str | None = (
@@ -10072,8 +10071,9 @@ async def _dispatch_session_event_to_runner_impl(
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
-                    and startup_input.factory_level_cap is not None
-                    and _forwarded_caps_enabled(startup_input.app, startup_input.user_id)
+                    and await startup_input.factory_cap_enabled(
+                        conversation_store, session_id, conversation=conv
+                    )
                 ),
             )
             forwarded = True
@@ -10146,7 +10146,9 @@ async def _dispatch_session_event_to_runner_impl(
                     decision_id=_native_decision_id,
                 )
         return _SessionEventDispatchResult(item_id=None, pending_id=pending_id)
-    if startup_input is not None and not await startup_input.claim(conversation_store, session_id):
+    if startup_input is not None and not await startup_input.claim(
+        conversation_store, session_id, conversation=conv
+    ):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
     item_id = await _forward_event_to_runner(
         session_id,

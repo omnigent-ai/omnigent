@@ -78,6 +78,9 @@ pytestmark = pytest.mark.asyncio
         ("manager", "immediate", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "queued", "lead-to-role", "claude-sdk", "immutable"),
         ("manager", "immediate", "lead-to-role", "claude-sdk", "unavailable"),
+        ("owner-only", "queued", "lead-to-role", "claude-sdk", "forwarded"),
+        ("owner-only", "immediate", "lead-to-role", "claude-sdk", "immutable"),
+        ("manager", "queued", "lead-to-role", "codex-native", "requester-off"),
     ],
 )
 async def test_shared_factory_project_messages_keep_the_turn_author(
@@ -100,16 +103,17 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
     from tests.server.test_factory_tools import SHA, _call, _with_tools, _work_as_reviewer
 
     client, source_id, target_id, headers = await _factory_message_peers(
-        factory_client_for, db_uri, direction=direction
+        factory_client_for, db_uri, direction=direction, shared=author != "owner-only"
     )
     actor = {
         "owner": "alice@example.com",
+        "owner-only": "alice@example.com",
         "editor": "bob@example.com",
         "manager": "manager@example.com",
     }[author]
     app = client._transport.app
     store = app.state.factory.conversation_store
-    if source_cap in {"forwarded", "destination-read"}:
+    if source_cap in {"forwarded", "destination-read", "requester-off"}:
         reserve_input(store, source_id, "a" * 32, LEVEL_EDIT)
     elif source_cap is not None:
         store.set_labels(source_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
@@ -117,6 +121,11 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             app.state.factory_forwarded_caps_enabled = lambda: False
     if source_cap == "destination-read":
         store.set_labels(target_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
+    if source_cap == "requester-off":
+        enabled_for = app.state.factory.enabled_for
+        monkeypatch.setattr(
+            app.state.factory, "enabled_for", lambda user: user != actor and enabled_for(user)
+        )
     target = store.get_conversation(target_id)
     _with_tools(client, db_uri)
     if direction == "lead-to-role":
@@ -219,6 +228,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
                 await _session_turn_actor(server_client=client, conversation_id=target_id) == actor
             )
             assert captured["body"]["type"] == "message"
+            assert captured["body"].get("factory_capped_input", False) is bool(source_cap)
         target_headers = {
             **headers,
             ORCHESTRATION_SOURCE_HEADER: target_id,
@@ -562,6 +572,7 @@ async def _factory_message_peers(
     db_uri,
     *,
     direction="lead-to-role",
+    shared=True,
 ):
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from tests.server.routes.test_factory_identity_sessions import (
@@ -576,8 +587,9 @@ async def _factory_message_peers(
     app = client._transport.app
     project = app.state.factory.project(project_id)
     shares = SqlProjectShareProvider(db_uri)
-    shares.grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
-    shares.grant(project, "manager@example.com", LEVEL_MANAGE, actor=ALICE)
+    if shared:
+        shares.grant(project, "bob@example.com", LEVEL_EDIT, actor=ALICE)
+        shares.grant(project, "manager@example.com", LEVEL_MANAGE, actor=ALICE)
     lead = await _start(client, project_id, "orchestrator")
     role = await _start(client, project_id, identity_id)
     assert lead.status_code == role.status_code == 200, (lead.text, role.text)
@@ -586,7 +598,7 @@ async def _factory_message_peers(
         app.state.factory.conversation_store.get_conversation(session_id)
         for session_id in (source_id, target_id)
     ]
-    for writer in ("bob@example.com", "manager@example.com"):
+    for writer in ("bob@example.com", "manager@example.com") if shared else ():
         assert app.state.factory.session_levels(writer, sessions) == {
             source_id: LEVEL_EDIT,
             target_id: LEVEL_EDIT,

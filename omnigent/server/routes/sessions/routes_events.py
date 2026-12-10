@@ -1755,7 +1755,17 @@ def register_events_routes(
             )
             if context is not None:
                 forwarding_source_id = source.id
-            if factory_message_actor is not None or context is not None:
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
+
+            capped_project_relay = (
+                source.project_id is not None
+                and source.project_id == conv.project_id
+                and any(
+                    key in source.labels
+                    for key in (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
+                )
+            )
+            if factory_message_actor is not None or context is not None or capped_project_relay:
                 from omnigent.server.factory_turn_cap import effective_level_cap, enabled
 
                 caps_enabled = enabled(request.app, user_id)
