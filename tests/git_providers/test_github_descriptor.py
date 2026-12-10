@@ -40,6 +40,7 @@ def gh_config_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[P
     monkeypatch.setattr(registry, "PROVIDER_MODULES", ("omnigent.git_providers.github",))
     for name in (
         "OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS",
+        "OMNIGENT_GITHUB_HOST",
         "GH_HOST",
         "XDG_CONFIG_HOME",
     ):

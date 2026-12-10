@@ -105,6 +105,11 @@ def parse_github_host(host: str | None, api_url: str | None) -> GitHubHost:
             raise ValueError(
                 f"{HOST_ENV_VAR} must be a bare host name such as ghe.example.com, got {host!r}"
             )
+        if ":" in resolved_host:
+            raise ValueError(
+                f"{HOST_ENV_VAR} must not include a port, got {host!r}; "
+                f"a port is only supported in {API_URL_ENV_VAR}"
+            )
     else:
         resolved_host = DEFAULT_HOST
     if api_url and api_url.strip():

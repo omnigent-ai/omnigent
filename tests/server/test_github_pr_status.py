@@ -396,3 +396,11 @@ async def test_viewer_credential_uses_the_viewers_own_unexpired_token_unrefreshe
     # An expired token reads publicly rather than being refreshed here.
     assert await github_pr_status.viewer_credential(on, "bob") == (PUBLIC, None)
     assert await github_pr_status.viewer_credential(on, "carol") == (PUBLIC, None)
+    # These reads go to github.com's API, so another host's token is never used for them.
+    from omnigent.git_providers.github_host import parse_github_host
+
+    enterprise = SimpleNamespace(
+        github_store=store,
+        github_config=SimpleNamespace(github=parse_github_host("ghe.example.com", None)),
+    )
+    assert await github_pr_status.viewer_credential(enterprise, "alice") == (PUBLIC, None)

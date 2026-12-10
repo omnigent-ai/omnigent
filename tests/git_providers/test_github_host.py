@@ -39,10 +39,10 @@ def test_explicit_api_url_wins_and_is_normalized() -> None:
     assert github.api_url == "https://api.ghe.example.com:8443/v3"
 
 
-def test_host_with_port_is_accepted() -> None:
-    assert parse_github_host("ghe.example.com:8443", None).api_url == (
-        "https://ghe.example.com:8443/api/v3"
-    )
+def test_host_with_port_is_rejected() -> None:
+    # Remote parsing and gh's hosts.yml match bare host names only.
+    with pytest.raises(ValueError, match="must not include a port"):
+        parse_github_host("ghe.example.com:8443", None)
 
 
 @pytest.mark.parametrize(

@@ -187,7 +187,7 @@ Register the App on your GitHub Enterprise Server instance instead of
 github.com (the steps above are the same, under your host), then also set:
 
 ```bash
-OMNIGENT_GITHUB_HOST=ghe.example.com              # bare host name, optionally :port
+OMNIGENT_GITHUB_HOST=ghe.example.com              # bare host name, no port
 # Optional; defaults to https://$OMNIGENT_GITHUB_HOST/api/v3, where GHES serves its API.
 OMNIGENT_GITHUB_API_URL=https://ghe.example.com/api/v3
 ```
