@@ -7577,6 +7577,8 @@ function ConversationRowImpl({
           onClick={onToggleFamily}
           className={cn(
             "absolute top-1/2 left-2 z-10 -translate-y-1/2 rounded p-0.5",
+            // Touch fills the row's leading gutter, so a near-miss tap toggles instead of opening the row.
+            "max-md:inset-y-0 max-md:left-0 max-md:grid max-md:w-8 max-md:translate-y-0 max-md:place-items-center max-md:p-0",
             !selectionMode && isActive
               ? "text-[var(--sidebar-active-foreground)]"
               : "text-muted-foreground hover:text-foreground",
