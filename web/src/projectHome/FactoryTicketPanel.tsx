@@ -75,7 +75,7 @@ import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
-import { askComment, askCommentText } from "./factoryTicketEvents";
+import { askCommentText } from "./factoryTicketEvents";
 import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
@@ -199,6 +199,9 @@ export function FactoryTicketPanel({
   const viewerId = useViewerId();
   const identities = useFactoryIdentities(projectId);
   const loadedEvents = useLoadedTicketEvents(projectId, ticketId);
+  const [scrollRequest, setScrollRequest] = useState<{ position: number; count: number } | null>(
+    null,
+  );
   const assigneeLabelId = useId();
   const ownerReloadKey = factoryKeys.ticketOwnerReload(projectId, ticketId);
   const ownerWrite = useTicketWrite(projectId, ticketId, async (change: TicketOwnerChange) => {
@@ -572,20 +575,18 @@ export function FactoryTicketPanel({
                     : null
                 }
                 onShowAsk={(position) => {
-                  // The timeline seeks to, scrolls to and highlights a newly linked entry.
-                  if (search.get("event") !== String(position)) {
+                  // The timeline seeks to, scrolls to and highlights the linked entry, and
+                  // scrolls again on each request, even when that entry was already linked.
+                  if (search.get("event") !== String(position))
                     setSearch((current) => {
                       const next = new URLSearchParams(current);
                       next.set("event", String(position));
                       return next;
                     });
-                    return;
-                  }
-                  // Already linked: scroll again to what the timeline shows, the comment once paired.
-                  const shown = askComment(loadedEvents, position)?.position ?? position;
-                  document
-                    .querySelector(`[data-ticket-event-position="${shown}"]`)
-                    ?.scrollIntoView({ block: "center" });
+                  setScrollRequest((current) => ({
+                    position,
+                    count: (current?.count ?? 0) + 1,
+                  }));
                 }}
               />
             )}
@@ -688,6 +689,7 @@ export function FactoryTicketPanel({
             paused={activityPaused}
             viewerId={viewerId}
             fileSessionId={leadSessionId}
+            scrollRequest={scrollRequest}
           />
         </div>
       )}
@@ -1029,6 +1031,7 @@ function TicketActivity({
   paused,
   viewerId,
   fileSessionId,
+  scrollRequest,
 }: {
   projectId: string;
   ticketId: string;
@@ -1036,6 +1039,7 @@ function TicketActivity({
   paused: boolean;
   viewerId: string | null;
   fileSessionId: string | null;
+  scrollRequest: { position: number; count: number } | null;
 }) {
   const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
   return paused ? null : (
@@ -1046,6 +1050,7 @@ function TicketActivity({
       firstUnreadPosition={firstUnreadPosition}
       viewerId={viewerId}
       fileSessionId={fileSessionId}
+      scrollRequest={scrollRequest}
     />
   );
 }

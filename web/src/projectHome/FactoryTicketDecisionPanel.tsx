@@ -165,6 +165,7 @@ export function FactoryTicketDecision({
         </p>
         {question && (
           <FoldedQuestion
+            key={askKey}
             stored={question}
             whole={askText}
             cut={cut}
@@ -216,6 +217,7 @@ export function FactoryTicketDecision({
       </p>
       {/* Removing the choices can leave no question text, but a cut question still expands. */}
       <FoldedQuestion
+        key={askKey}
         stored={stem}
         whole={wholeStem}
         cut={cut}

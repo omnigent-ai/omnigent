@@ -1443,23 +1443,69 @@ it("folds a long ask on its card, then jumps to and expands the whole comment", 
   fireEvent.click(fold);
   expect(fold).toHaveAttribute("aria-expanded", "true");
   expect(card).toHaveTextContent("The rest of this question hasn’t loaded here.");
+  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
   fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
   const entry = (position: string) =>
     screen
       .getAllByTestId("factory-ticket-event")
       .find((item) => item.dataset.ticketEventPosition === position);
   await waitFor(() => expect(entry("1")).toHaveAttribute("aria-current", "true"));
+  // The comment arrived on a later page, and the timeline scrolls to it once it shows.
+  await waitFor(() => expect(scroll.mock.contexts).toContain(entry("1")));
   expect(card).toHaveTextContent("Reply by Friday.");
   expect(card).not.toHaveTextContent("hasn’t loaded");
   // Following it again scrolls back to the comment the timeline shows, not the hidden ask.
-  const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+  const scrolled = scroll.mock.calls.length;
   fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+  expect(scroll.mock.calls.length).toBeGreaterThan(scrolled);
   expect(scroll.mock.contexts.at(-1)).toBe(entry("1"));
   scroll.mockRestore();
   fireEvent.click(within(card).getByRole("button", { name: "Show less" }));
   expect(fold).toHaveAttribute("aria-expanded", "false");
   expect(card).not.toHaveTextContent("Reply by Friday.");
 });
+
+// The comment and its ask show as one entry, so relinking from one to the other changes nothing
+// the timeline watches; and from any other link, the old entry must not take the click's scroll.
+it.each([
+  ["the ask's comment", "1"],
+  ["another entry", "3"],
+])(
+  "scrolls to the ask's comment on the first full-ask click from a link to %s",
+  async (_case, linked) => {
+    const text = `${"Which release window should we use? ".repeat(15)}Reply by Friday.`;
+    const server = serve();
+    server.events.push(
+      { ...comment(1, text), payload: { text, audience: "human", ask: true } },
+      {
+        ...comment(2, ""),
+        kind: "ask",
+        payload: { reason: "question", question: text.slice(0, 500) },
+      },
+      comment(3, "Noted"),
+    );
+    server.ticket = {
+      ...server.ticket,
+      last_position: 3,
+      ask: { reason: "question", question: text.slice(0, 500), responders: [OWNER], position: 2 },
+    };
+    await resolveIdentity();
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    mount(<TicketView />, `/projects/Payments?ticket=${TICKET_ID}&event=${linked}`);
+    const card = await screen.findByRole("region", { name: "Question for you" });
+    const entry = (position: string) =>
+      screen
+        .getAllByTestId("factory-ticket-event")
+        .find((item) => item.dataset.ticketEventPosition === position);
+    // The link lands first; the click must then scroll again by itself.
+    await waitFor(() => expect(scroll.mock.contexts).toContain(entry(linked)));
+    const landed = scroll.mock.calls.length;
+    fireEvent.click(within(card).getByRole("button", { name: "See the full ask" }));
+    await waitFor(() => expect(scroll.mock.contexts.slice(landed)).toContain(entry("1")));
+    expect(scroll.mock.contexts.slice(landed)).not.toContain(entry("3"));
+    scroll.mockRestore();
+  },
+);
 
 it.each(["", "login"])(
   "uses both header rows and preserves settings drafts (pending query %j)",

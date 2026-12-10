@@ -227,6 +227,43 @@ it.each([
   },
 );
 
+// A new ask replacing an expanded one starts folded, so it can't claim a remainder it lacks,
+// on the viewer's card and on the card for an ask that waits on someone else.
+it.each([
+  ["for the viewer", [VIEWER], "factory-ticket-decision"],
+  ["waiting on someone else", [OTHER], "factory-ticket-waiting"],
+])("starts a replacing ask folded %s", (_case, responders, testId) => {
+  const client = new QueryClient();
+  const view = (ask: TicketAsk) => (
+    <MemoryRouter>
+      <QueryClientProvider client={client}>
+        <LinkedAsk ask={ask} askText={null} />
+      </QueryClientProvider>
+    </MemoryRouter>
+  );
+  const long = {
+    ...question,
+    responders,
+    question: "Pick a window. ".repeat(40).slice(0, 500),
+  };
+  const rendered = render(view(long));
+  fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+  expect(screen.getByText(/The rest of this question hasn’t loaded here/)).toBeInTheDocument();
+  rendered.rerender(view({ ...question, responders, question: "Ship it?", position: 7 }));
+  const detail = screen.getByTestId(testId);
+  expect(detail).toHaveTextContent("Ship it?");
+  expect(within(detail).queryByRole("button", { name: /Show (more|less)/ })).toBeNull();
+  expect(detail).not.toHaveTextContent("hasn’t loaded");
+  // A new ask repeating the old one's long text is still a new ask, so it starts folded too.
+  rendered.rerender(view(long));
+  fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+  rendered.rerender(view({ ...long, position: 9 }));
+  expect(screen.getByRole("button", { name: "Show more" })).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+});
+
 it("does not identify an unknown viewer or an ask's author as its responder", () => {
   expect(askAttentionText(question, null)).toBe("Question · Waiting on Viewer");
   expect(askAttentionText({ ...question, raised_by_user_id: VIEWER }, VIEWER)).toBe(
