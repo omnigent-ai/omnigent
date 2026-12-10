@@ -39,6 +39,7 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.github_attachments import attachment_url, github_attachments
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui._quick_pick_palette import run_palette_command
@@ -121,6 +122,7 @@ def _pull_request_stack(
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
+    host_env: dict[str, str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -139,6 +141,7 @@ def _pull_request_stack(
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments.
     :param size: The diff size and update time the PR's overview reports.
+    :param host_env: More environment for the host, such as a proxy for its HTTPS reads.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -187,7 +190,9 @@ def _pull_request_stack(
         server_runner(tmp_path / "stack", server_env=server_env) as stack,
         httpx.Client(base_url=stack.base_url, timeout=60.0, trust_env=False) as client,
     ):
-        stack.start_host(env={"PATH": f"{binary}{os.pathsep}{os.environ['PATH']}"})
+        stack.start_host(
+            env={"PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", **(host_env or {})}
+        )
         agents = client.get("/v1/agents", params={"limit": 100})
         agents.raise_for_status()
         # An SDK agent needs no CLI on the host, and no turn runs here.
@@ -1033,6 +1038,40 @@ def test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar(
         timeout=60_000
     )
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_description_image_loads_through_the_host(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """An image uploaded to the PR's description loads through the session's host, which
+    follows github.com's redirect to its user-asset bucket, sending the token to github.com
+    alone."""
+    asset = "0f1e2d3c-aaaa-bbbb-cccc-000000000001"
+    body = f"Before and after:\n\n![The new layout]({attachment_url(asset)})"
+    page.emulate_media(color_scheme=color_scheme)
+    with (
+        github_attachments(tmp_path / "attachments") as attachments,
+        _pull_request_stack(tmp_path, body=body, host_env=attachments.env) as session,
+    ):
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        image = sidebar.get_by_role("img", name="The new layout").filter(visible=True)
+        expect(image).to_have_attribute("src", re.compile(r"^blob:"), timeout=60_000)
+        expect(sidebar.get_by_text("Couldn't load this image.")).to_have_count(0)
+        assert image.evaluate("(element) => element.naturalWidth") == 240
+        assert attachments.requests == [
+            ("github.com", f"/user-attachments/assets/{asset}", True),
+            ("github-production-user-asset-6210df.s3.amazonaws.com", f"/1/{asset}.png", False),
+        ]
+        if shots := os.environ.get("SHOTS_DIR"):
+            image.scroll_into_view_if_needed()
+            sidebar.screenshot(
+                path=f"{shots}/description-image-{os.environ.get('SHOTS_LABEL', 'after')}"
+                f"-{color_scheme}.png",
+                animations="disabled",
+            )
+        _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_a_link_to_another_pr_in_a_description_opens_it_in_its_own_tab(
