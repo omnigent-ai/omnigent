@@ -1623,61 +1623,24 @@ class _RateLimitedThenOkSessionsNamespace(_FakeSessionsNamespace):
         return await super().list(**kwargs)
 
 
-async def test_wrapper_label_picker_retries_transient_429(
+async def test_wrapper_label_picker_leaves_a_rate_limit_to_its_client(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """A once-only 429 on the list call is absorbed by a bounded retry."""
-    import io
+    """The CLI's client already waits out a 429, so the picker lists once and re-raises it.
 
-    from omnigent.repl import _resume_picker
-    from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
-
-    monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(tmp_path / "state"))
-    # No real sleeping in unit tests.
-    monkeypatch.setattr(_resume_picker, "_SESSION_LIST_RETRY_DELAYS_S", (0.0, 0.0))
-    rows = [
-        _BadgeRow(
-            id="5f0f4a3f7b0c4c05a6c81e2b6d5c0a11",
-            title="claude one",
-            labels={"omnigent.wrapper": "claude-code-native-ui"},
-        ),
-    ]
-    client = _FakeAPClient(rows=rows)
-    client.sessions = _RateLimitedThenOkSessionsNamespace(rows, fail_times=1)
-    out = io.StringIO()
-    selected = await pick_conversation_by_wrapper_label_from_sdk(
-        client,
-        wrapper_value="claude-code-native-ui",
-        agent_name="claude-native-ui",
-        out=out,
-        in_=io.StringIO("1\n"),
-    )
-    assert selected == "5f0f4a3f7b0c4c05a6c81e2b6d5c0a11"
-    assert client.sessions.calls == 2
-
-
-async def test_wrapper_label_picker_persistent_429_raises_typed_error(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """A 429 that outlives the retry budget surfaces as the typed error.
-
-    The caller (the CLI resume path) turns it into a concise
-    ``ClickException`` — the picker itself must re-raise the typed
-    error after the last attempt, not loop forever or crash earlier.
+    A retry loop here would multiply the client's wait. The caller (the CLI resume
+    path) turns the typed error into a concise ``ClickException``.
     """
     import io
 
     from omnigent_client import RateLimitedError
 
-    from omnigent.repl import _resume_picker
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
     monkeypatch.setenv("OMNIGENT_CLAUDE_NATIVE_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr(_resume_picker, "_SESSION_LIST_RETRY_DELAYS_S", (0.0, 0.0))
     client = _FakeAPClient(rows=[])
-    client.sessions = _RateLimitedThenOkSessionsNamespace([], fail_times=10)
+    client.sessions = _RateLimitedThenOkSessionsNamespace([], fail_times=1)
     with pytest.raises(RateLimitedError):
         await pick_conversation_by_wrapper_label_from_sdk(
             client,
@@ -1686,5 +1649,4 @@ async def test_wrapper_label_picker_persistent_429_raises_typed_error(
             out=io.StringIO(),
             in_=io.StringIO(""),
         )
-    # Initial attempt + one retry per configured delay, then give up.
-    assert client.sessions.calls == 3
+    assert client.sessions.calls == 1

@@ -8,6 +8,7 @@ tests cover the bookkeeping behind each; these check the rendered result.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from tests.e2e_ui.files._diffs_review import (
 )
 from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
+    _pick_comparison,
     git_session,  # noqa: F401 — shared real-host fixture
 )
 
@@ -406,6 +408,47 @@ def test_the_review_follows_the_file_a_person_is_looking_at(
     expect(file_header(review, "src/mod0.py")).not_to_be_in_viewport()
 
 
+def test_the_tree_selects_the_file_the_reader_scrolls_to(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """A file picked in the changed-files tree stays selected only while the review shows it: as
+    the reader scrolls on, the file whose header is pinned at the top becomes the selected row."""
+    base_url, session_id = git_session
+    commit_then_edit(_repository(tmp_path), _MODULES)
+    sidebar, review = open_diffs(page, base_url, session_id, WIDE)
+    set_rail_width(page, sidebar, 760)
+    expect(file_header(review, "src/mod0.py")).to_be_in_viewport(timeout=30_000)
+    tree = sidebar.get_by_role("complementary", name="Changed files")
+
+    def row(name: str) -> Locator:
+        return tree.get_by_role("treeitem", name=re.compile(rf"^{re.escape(name)}"))
+
+    choose_in_tree(page, sidebar, "src/mod1.py")
+    expect(row("mod1.py")).to_have_attribute("aria-selected", "true")
+
+    # The reader scrolls on, past the file they picked, to the end. The last file is too short
+    # to reach the top, so the one above it keeps its header pinned there.
+    _wheel_down_to(page, review, "new 3 40")
+    expect(file_header(review, "src/mod2.py")).to_be_in_viewport()
+    _capture_sidebar_both_schemes(page, sidebar, "tree-follows-review")
+    expect(row("mod2.py")).to_have_attribute("aria-selected", "true", timeout=10_000)
+    expect(row("mod1.py")).to_have_attribute("aria-selected", "false")
+
+
+def _capture_sidebar_both_schemes(page: Page, sidebar: Locator, name: str) -> None:
+    """Save the sidebar as ``name``-light/-dark.png under OMNIGENT_E2E_CAPTURES, when it's set."""
+    target = os.environ.get("OMNIGENT_E2E_CAPTURES")
+    if not target:
+        return
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        page.wait_for_timeout(200)
+        sidebar.screenshot(path=str(Path(target, f"{name}-{scheme}.png")))
+    page.emulate_media(color_scheme="light")
+
+
 # The header's box and its title and ⋯ menu, read across the diff's shadow root.
 _HEADER_GEOMETRY = """(menu) => {
     const header = menu.closest("[slot]").assignedSlot.closest("[data-diffs-header]");
@@ -446,7 +489,8 @@ _NAME_END_SHOWN = """(menu) => {
 }"""
 
 
-@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+# Light only: every check is truncation geometry, which the color scheme doesn't change.
+@pytest.mark.parametrize("color_scheme", ["light"])
 def test_a_long_path_gives_up_its_folders_first(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
@@ -626,6 +670,49 @@ def test_a_million_line_review_loads_and_find_searches_it_without_a_long_stall(
     )
 
 
+# Enough files that loading every one ahead of the last takes tens of seconds on a real host.
+_SCROLLED_FILE_COUNT = 1_500
+
+
+def _scrolled_file(index: int) -> str:
+    return f"src/scroll/File{index:04}.ts"
+
+
+def test_files_scrolled_to_in_a_large_review_load_before_the_ones_above_them(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """Wheeling quickly to the end of 1,500 changed files shows the files on screen within
+    seconds, though most files above them haven't loaded yet."""
+    base_url, session_id = git_session
+    files = {
+        _scrolled_file(index): ("", f"export const value{index} = 'scrolled';\n")
+        for index in range(_SCROLLED_FILE_COUNT)
+    }
+    commit_then_edit(_repository(tmp_path), files)
+    sidebar, review = open_diffs(page, base_url, session_id)
+    _pick_comparison(page, sidebar, "All branch changes")
+    last = _SCROLLED_FILE_COUNT - 1
+    last_header = file_header(review, _scrolled_file(last))
+    expect(file_header(review, _scrolled_file(0))).to_be_visible(timeout=60_000)
+
+    scroller = review.locator(".diff-review-scroll")
+    scroller.hover()
+    for _ in range(200):
+        if _in_view(last_header, scroller):
+            break
+        page.mouse.wheel(0, 4_000)
+        page.wait_for_timeout(20)
+    expect(last_header).to_be_in_viewport()
+
+    # The files on screen load next: long before every file above them could.
+    for index in (last, last - 3):
+        expect(review.get_by_text(f"export const value{index} = 'scrolled';")).to_be_visible(
+            timeout=10_000
+        )
+
+
 # The rich diff's look, read from the rendered page: an added section's bar and tint, a changed
 # word's mark, and whether off-screen groups of sections skip layout.
 _RICH_DIFF_STYLE = """() => {
@@ -648,9 +735,8 @@ _RICH_DIFF_STYLE = """() => {
 }"""
 
 
-@pytest.mark.parametrize(
-    ("color_scheme", "palette"), [("light", None), ("dark", None), ("dark", "dracula")]
-)
+# The dracula case makes every dark-scheme check before it switches palette.
+@pytest.mark.parametrize(("color_scheme", "palette"), [("light", None), ("dark", "dracula")])
 def test_a_markdown_rich_diff_marks_its_changes_and_skips_laying_out_far_sections(
     page: Page,
     git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture

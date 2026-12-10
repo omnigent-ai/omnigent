@@ -173,6 +173,8 @@ def test_right_panel_terminals_and_file_viewer(
         wait_until_shells_read(base_url, session_id, ["idle"])
         rail.get_by_role("button", name="Close zsh · main", exact=True).click()
         expect(terminal_view).to_have_count(0, timeout=30_000)
+        # The tab leaves once the kill returns.
+        expect(shell_tab).to_have_count(0, timeout=30_000)
 
         # Switch to the Files tab and open the seeded file. The
         # changed-file row renders two buttons carrying the filename: the

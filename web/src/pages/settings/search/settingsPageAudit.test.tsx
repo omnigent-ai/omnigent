@@ -411,6 +411,7 @@ const CHROME_BROWSER_OFF =
   "Shows only where the server offers the Chrome browser; the web › Chrome browser scenario checks it.";
 const GENERAL_WEB_HIDES = {
   "default-browser": CHROME_BROWSER_OFF,
+  "chrome-browser-profile-setup": CHROME_BROWSER_OFF,
   "open-links-in-app": DESKTOP_ONLY,
   "global-shortcut": DESKTOP_ONLY,
   "floating-composer-shortcut": DESKTOP_ONLY,
@@ -718,11 +719,22 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "general",
     scenario: "web › Chrome browser",
     info: { features: { ...SERVER_INFO.features, chrome_browser: true } },
-    ready: [TITLES_LOADED],
+    ready: [TITLES_LOADED, "Sign-in start page"],
     hides: Object.fromEntries(
-      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "default-browser"),
+      Object.entries(GENERAL_WEB_HIDES).filter(
+        ([id]) => !["default-browser", "chrome-browser-profile-setup"].includes(id),
+      ),
     ),
-    states: { "session-title-instructions": ["loaded"] },
+    states: {
+      "session-title-instructions": ["loaded"],
+      "chrome-browser-profile-setup": ["editable"],
+    },
+    routes: [
+      {
+        url: "/v1/hosts/host_1/chrome_browser/profile_setup",
+        body: { status: "ok", deployment: null, saved: null },
+      },
+    ],
   },
   {
     section: "general",

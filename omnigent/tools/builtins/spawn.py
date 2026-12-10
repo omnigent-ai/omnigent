@@ -19,6 +19,7 @@ from omnigent.entities import (
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import (
@@ -745,7 +746,13 @@ class SysSessionGetInfoTool(Tool):
             "harness has no permission modes or the mode is unknown), "
             "parent session, workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
-            "prompts. Pass include_usage: true to add a usage object with "
+            "prompts. pending_input_ids and failed_input_ids contain receipt IDs only "
+            f"(null when unavailable), capped at {MAX_PENDING_INPUTS} each with "
+            "*_ids_truncated flags. "
+            "Match a send's pending_id to check whether it is "
+            "awaiting a receipt or failed. Absence alone does not prove consumption or "
+            "work started; use ticket-specific history or acknowledgement. "
+            "Pass include_usage: true to add a usage object with "
             "cost so far (total_cost_usd) and token totals, overall and per "
             "model. Usage counts the session and the sub-agents it started; "
             "total_cost_usd is null when the session is unpriced or the "

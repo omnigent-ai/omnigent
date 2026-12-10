@@ -770,7 +770,7 @@ async def test_host_reconnect_and_missed_run_history(
                 await fire_module.build_on_fire(deps)(task.workspace_id, task.id)
                 await asyncio.wait_for(_drain(), timeout=1)
             assert not checked_clock.is_set()
-            # The ordinary fire retains its one existing pinned-host authorization read.
+            # Pinned-host authorization requires one read.
             assert len([sql for sql in statements if "from hosts" in sql.lower()]) == 1
             rows, _ = store.list_runs(task.id)
             assert len(rows) == 1 and rows[0].error_code == "host_offline"

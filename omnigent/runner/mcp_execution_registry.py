@@ -14,6 +14,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from time import monotonic
 
@@ -21,6 +22,9 @@ from omnigent.util.json_types import JsonObject
 
 _COMPLETED_TTL_S = 300.0
 _MAX_COMPLETED = 1024
+_executing_operation: ContextVar[tuple[str, str] | None] = ContextVar(
+    "executing_mcp_operation", default=None
+)
 
 # Private runner/server protocol fields. The detached error is only actionable
 # when the caller can prove it still owns the matching operation locally.
@@ -63,11 +67,16 @@ class McpExecutionRegistry:
         self._entries: dict[tuple[str, str, str], _Execution] = {}
         self._operation_leases: dict[tuple[str, str], int] = {}
         self._released_at: dict[tuple[str, str], float] = {}
+        self._operation_guards: dict[tuple[str, str], Callable[[], bool]] = {}
 
-    def retain_operation(self, session_id: str, operation_id: str) -> None:
+    def retain_operation(
+        self, session_id: str, operation_id: str, *, can_execute: Callable[[], bool] | None = None
+    ) -> None:
         """Keep an operation reattachable while its originating call is live."""
         key = (session_id, operation_id)
         self._operation_leases[key] = self._operation_leases.get(key, 0) + 1
+        if can_execute is not None:
+            self._operation_guards[key] = can_execute
         self._released_at.pop(key, None)
         self._prune()
 
@@ -81,6 +90,7 @@ class McpExecutionRegistry:
         if leases == 0:
             return
         self._operation_leases.pop(key, None)
+        self._operation_guards.pop(key, None)
         if any(entry_key[:2] == key for entry_key in self._entries):
             self._released_at[key] = monotonic()
         self._prune()
@@ -94,6 +104,16 @@ class McpExecutionRegistry:
             stored_session == session_id and stored_operation == operation_id
             for stored_session, stored_operation, _step in self._entries
         )
+
+    def current_operation_can_execute(self, session_id: str) -> bool:
+        """Recheck a retained call's admission guard at its mutation boundary."""
+        operation = _executing_operation.get()
+        if operation is None:
+            return True
+        if operation[0] != session_id or operation not in self._operation_leases:
+            return False
+        guard = self._operation_guards.get(operation)
+        return guard is None or guard()
 
     async def execute(
         self,
@@ -118,7 +138,11 @@ class McpExecutionRegistry:
         else:
 
             async def _run() -> McpExecutionResult:
-                return await run()
+                token = _executing_operation.set((session_id, operation_id))
+                try:
+                    return await run()
+                finally:
+                    _executing_operation.reset(token)
 
             task = asyncio.create_task(
                 _run(),
@@ -141,6 +165,7 @@ class McpExecutionRegistry:
         for key in tuple(self._operation_leases):
             if key[0] == session_id:
                 self._operation_leases.pop(key, None)
+                self._operation_guards.pop(key, None)
         for key in tuple(self._released_at):
             if key[0] == session_id:
                 self._released_at.pop(key, None)
