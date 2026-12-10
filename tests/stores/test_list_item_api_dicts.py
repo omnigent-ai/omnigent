@@ -251,6 +251,19 @@ def test_declines_when_list_items_is_replaced_on_the_class(
     assert conversation_store.list_item_api_dicts(conversation.id) is None
 
 
+def test_declines_when_list_items_is_replaced_on_the_instance(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = conversation_store.list_items
+    monkeypatch.setattr(
+        conversation_store, "list_items", lambda *args, **kwargs: original(*args, **kwargs)
+    )
+    conversation = conversation_store.create_conversation()
+    assert conversation_store.list_item_api_dicts(conversation.id) is None
+    monkeypatch.undo()
+    assert conversation_store.list_item_api_dicts(conversation.id) is not None
+
+
 class _EncodedDataStore(SqlAlchemyConversationStore):
     """Stores item data base64-encoded through the documented encode/decode hooks."""
 

@@ -3983,12 +3983,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         List items like :meth:`list_items`, as their ``to_api_dict`` dicts.
 
         Maps the stored data of the common item types straight to the API shape
-        instead of building each item's models. Declines with ``None`` when
-        :meth:`list_items` is no longer this class's own method (a subclass
-        override, or a wrapper set on the class), so whatever that version does to
-        ids or items still applies through the caller's :meth:`list_items` read.
+        instead of building each item's models. Declines with ``None`` when this
+        store's :meth:`list_items` is not the method defined here (a subclass
+        override, or a wrapper set on the class or the instance), so whatever that
+        version does to ids or items still applies through the caller's read.
         """
-        if self.__class__.list_items is not SqlAlchemyConversationStore._api_dicts_list_items:
+        own = getattr(self.list_items, "__func__", None)
+        if own is not SqlAlchemyConversationStore._api_dicts_list_items:
             return None
         with self._conv_session("list_items") as session:
             rows, has_more = self._list_item_rows(
