@@ -531,14 +531,17 @@ async def test_objects_an_alternate_no_longer_gives_are_refused_as_the_spawning_
 
 
 async def test_alternates_git_wouldnt_follow_use_the_spawning_path(
-    tmp_path: Path, started: Started
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started: Started
 ) -> None:
     root = tmp_path / "repo"
     request = _one_blob_repository(root)
     alternates = root / ".git" / "objects" / "info" / "alternates"
-    for text in ('"/a quoted name"\n', "#" * (64 * 1024 + 1)):
+    # A quoted name, read as written only if unquoting were skipped; a NUL inside a name; and
+    # a file past the size read.
+    (alternates.parent.parent / '"quoted"' / "pack").mkdir(parents=True)
+    for text in ('"quoted"\n', f"{tmp_path}/a\0name\n", "#" * (64 * 1024 + 1)):
         alternates.write_text(text)
-        assert (await _answer(root, request))[-1] == b"a\n"
+        assert (await _answers_as_spawning(root, request, monkeypatch))[-1] == b"a\n"
         assert not started.batch
 
     # Six alternates deep, one past the five Git follows.

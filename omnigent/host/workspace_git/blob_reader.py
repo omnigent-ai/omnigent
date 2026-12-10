@@ -338,8 +338,10 @@ def _object_directory(path: Path) -> tuple[_ObjectDirectory, list[Path]] | None:
         for line in alternates.decode("utf-8", "surrogateescape").split("\n"):
             if not line or line.startswith("#"):
                 continue
-            if line.startswith('"'):
-                return None  # a quoted name: left to the spawning path rather than unquoted here
+            if line.startswith('"') or "\0" in line:
+                # A quoted name, left to the spawning path rather than unquoted here, or one no
+                # path can hold.
+                return None
             named.append(path / line)  # an absolute name replaces ``path``
     return _ObjectDirectory(path, packs), named
 
