@@ -1,4 +1,4 @@
-// Keep a shown PR through a read that failed; a sign-in the host checked and found failing replaces it.
+// Keep a shown GitHub PR through a read that failed; a sign-in gh checked and found failing replaces it.
 
 import { githubRecovery } from "@/lib/codeHostRecovery";
 import type { NormalizedPullRequestInfo } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -38,6 +38,8 @@ export function lostLoadedPullRequest(
   // After an account switch the new account's answer shows, whatever it is.
   if (previous?.account_changed) return false;
   if (!shown || next.pr || !next.available || next.reason === "no_remote") return false;
+  // Other providers answer a sign-out, and only a sign-out, as not authenticated.
+  if (next.provider !== "github") return false;
   const selected = next.selected_pr_url;
   if (selected && selected.toLowerCase() !== shown.toLowerCase()) return false;
   const { auth, repo } = next;

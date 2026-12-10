@@ -68,6 +68,24 @@ describe("lostLoadedPullRequest", () => {
     ["the workspace has no remote", { ...UNOPENED, reason: "no_remote" }, false],
     ["the workspace isn't a git repo", { available: false, reason: "not_a_git_repo" }, false],
     ["gh isn't installed", { ...UNOPENED, gh_available: false }, false],
+    // Another provider answers a sign-in it can't make for certain: no credential, or a 401.
+    [
+      "Azure DevOps answers the host is signed out",
+      {
+        ...UNOPENED,
+        provider: "azure_devops",
+        gh_available: undefined,
+        accounts: undefined,
+        auth: {
+          authenticated: false,
+          hint: null,
+          cli: { name: "az", available: true },
+          accounts: null,
+          selected_account: null,
+        },
+      },
+      false,
+    ],
     ["the answer is another PR's", { ...UNOPENED, selected_pr_url: `${PR}0` }, false],
   ] as const)("when %s: %s", (_case, overrides, lost) => {
     expect(lostLoadedPullRequest(SHOWN, info(overrides as Partial<PullRequestInfo>))).toBe(lost);
