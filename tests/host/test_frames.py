@@ -919,6 +919,9 @@ def test_hello_frame_process_age_tolerates_older_and_newer_peers() -> None:
     decoded = decode_host_frame(json.dumps(encoded))
     assert isinstance(decoded, HostHelloFrame)
     assert decoded.process_age_ms == 850
+    # A reconnect's hello omits the key, the same wire shape an older host sends.
+    reconnect = HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox")
+    assert "process_age_ms" not in json.loads(encode_host_frame(reconnect))
     # An older server reads a newer hello this way: keys it does not know are ignored.
     assert decode_host_frame(json.dumps({**encoded, "not_a_known_field": 1})) == decoded
     # Diagnostic only, so a malformed age is dropped rather than refusing the host.

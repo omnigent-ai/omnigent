@@ -4645,12 +4645,12 @@ class _HostStartupTimer:
         # Stays None when the caller has none, so legacy launchers still receive none.
         self.on_stage: SandboxStageObserver | None = None if on_stage is None else self._observe
 
-    def _observe(self, stage: str, details: str | None = None) -> None:
+    def _observe(self, stage: str, *args: Any, **kwargs: Any) -> None:
         if stage == "starting":
             self._started_at = time.time()
         if self._on_stage is not None:
-            # Forwarded as called: some observers take the stage alone.
-            self._on_stage(stage) if details is None else self._on_stage(stage, details)
+            # Forwarded exactly as the launcher called it; its errors propagate.
+            self._on_stage(stage, *args, **kwargs)
 
     def command_returned(self) -> None:
         """Mark the launcher's start commands as issued and returned."""
@@ -4659,9 +4659,16 @@ class _HostStartupTimer:
     def log_online(self, host_id: str) -> None:
         """Log where the time went, once the launch has seen the host online.
 
-        The host's process start and hello are ``None`` when its tunnel landed on
-        another replica; the process start is also ``None`` from an older host.
+        Best effort: a timing failure must never fail a launch or a wake.
         """
+        try:
+            self._log_online(host_id)
+        except Exception:
+            _logger.debug("Could not log managed host startup timing", exc_info=True)
+
+    def _log_online(self, host_id: str) -> None:
+        # Process start and hello are None when the tunnel landed on another
+        # replica; the process start is also None from an older host.
         from omnigent.server.routes._sessions.common import get_server_host_registry
 
         online_at = time.time()

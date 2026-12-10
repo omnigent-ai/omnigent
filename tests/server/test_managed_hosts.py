@@ -7733,6 +7733,44 @@ async def test_host_startup_timer_logs_the_split_of_the_starting_stage(
     assert _HostStartupTimer(None).on_stage is None
 
 
+async def test_host_startup_timer_never_changes_the_outcome_of_a_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stages reach the observer as the launcher called it, and timing errors are swallowed."""
+    from omnigent.server.managed_hosts import _HostStartupTimer
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    timer = _HostStartupTimer(lambda *args, **kwargs: calls.append((args, kwargs)))
+    assert timer.on_stage is not None
+    timer.on_stage("starting")
+    timer.on_stage("action_required", "Sign in on your laptop.")
+    timer.on_stage("action_required", details="Sign in on your laptop.")
+    assert calls == [
+        (("starting",), {}),
+        (("action_required", "Sign in on your laptop."), {}),
+        (("action_required",), {"details": "Sign in on your laptop."}),
+    ]
+
+    # The observer's own failure is the launch's failure, as before the timer existed.
+    def _refuse(stage: str) -> None:
+        raise RuntimeError(f"observer refused {stage}")
+
+    refusing = _HostStartupTimer(_refuse).on_stage
+    assert refusing is not None
+    with pytest.raises(RuntimeError, match="observer refused starting"):
+        refusing("starting")
+
+    # A failure while reading the registry for the log line stays inside the timer.
+    def _broken_registry() -> None:
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.common.get_server_host_registry", _broken_registry
+    )
+    timer.command_returned()
+    timer.log_online("host_sandbox")
+
+
 async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

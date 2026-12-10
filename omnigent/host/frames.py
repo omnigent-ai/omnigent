@@ -2213,7 +2213,12 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "workspace_socket": frame.workspace_socket,
                 "workspace_token_key": frame.workspace_token_key,
                 "recover_interrupted_sessions": frame.recover_interrupted_sessions,
-                "process_age_ms": frame.process_age_ms,
+                # Omitted when unset, as on the runner hello.
+                **(
+                    {"process_age_ms": frame.process_age_ms}
+                    if frame.process_age_ms is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostConnectionErrorFrame):
