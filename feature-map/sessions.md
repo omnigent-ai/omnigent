@@ -995,6 +995,10 @@ On phones, the progress link opens the Import panel directly; its header arrow
 returns to the Settings menu.
 For a local Pi session, the CLI also accepts
 `omnigent import --harness pi --session <id> --server <url>`.
+For a long Claude Code session, `omnigent import --harness claude --session <id>
+--full-history` keeps the turns before each compaction, and a resume starts from
+the latest summary and the turns it kept. Past the import caps it keeps the last
+compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 

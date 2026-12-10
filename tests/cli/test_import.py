@@ -308,6 +308,45 @@ def test_import_command_sends_force_override(tmp_path: Path) -> None:
     assert "conv_replaced" in result.output
 
 
+@pytest.mark.parametrize("full_history", [False, True])
+@respx.mock
+def test_import_command_sends_compactions_only_with_full_history(
+    tmp_path: Path, full_history: bool
+) -> None:
+    """``--full-history`` sends a compaction summary as a compaction item; off by default."""
+    session_id = "a1b2c3d4-1234-5678-9abc-def01234567b"
+    transcript = _write_claude_transcript(tmp_path, session_id, text="before compaction")
+    with transcript.open("a", encoding="utf-8") as handle:
+        for record in (
+            {
+                "type": "user",
+                "uuid": "summary-1",
+                "isCompactSummary": True,
+                "message": {"role": "user", "content": "summary so far"},
+            },
+            {"type": "user", "uuid": "user-2", "message": {"role": "user", "content": "after"}},
+        ):
+            handle.write(json.dumps(record) + "\n")
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201, json={"session_id": "conv_whole", "status": "imported", "item_count": 3}
+        )
+    )
+    flag = ["--full-history"] if full_history else []
+
+    with patch("omnigent.cli._resolve_attach_server", return_value=_BASE):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id, *flag],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    posted = json.loads(route.calls.last.request.content)["items"]
+    middle = "compaction" if full_history else "message"
+    assert [item["type"] for item in posted] == ["message", middle, "message"]
+
+
 @respx.mock
 def test_import_command_names_and_files_the_imported_session(tmp_path: Path) -> None:
     """``--title`` replaces the harness title and ``--project`` files the import."""
@@ -776,7 +815,7 @@ def test_import_command_all_harnesses_spans_sources() -> None:
     def fake_across(*, limit: int) -> list[tuple[str, str]]:
         return [("codex", "x1"), ("claude", "c1")]
 
-    def fake_load(source: str, session_id: str) -> LocalSessionImport:
+    def fake_load(source: str, session_id: str, *, full_history: bool) -> LocalSessionImport:
         item = NewConversationItem(
             type="message",
             response_id="r1",
