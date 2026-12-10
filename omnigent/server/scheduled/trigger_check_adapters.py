@@ -1,9 +1,14 @@
-"""Built-in trigger check adapters for the GitHub and Jira trigger templates.
+"""Built-in trigger check adapters for the GitHub, Jira, Slack and Linear trigger templates.
 
-Each adapter asks the source's search tool for anything in the trigger's scope created
-(or, for coarse events, updated) since the check's window. Conditions are never sent, so a
-"new" answer can be wrong in the safe direction: the poll is sent and the agent decides.
-A scope or event this module does not express exactly gets no check.
+The GitHub, Jira and Linear adapters ask the source's search or list tool for anything in the
+trigger's scope created (or, for coarse events, updated) since the check's window. The Slack
+adapter searches each channel for messages posted since the window's start, thread replies
+included. Conditions are never sent, so a "new" answer can be wrong in the safe direction: the
+poll is sent and the agent decides. A scope or event this module does not express exactly gets
+no check.
+
+Linear: one call per team key. An unknown team key reads as an empty result, the same as the
+manager's own search would see.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_MAX_CALLS,
     TRIGGER_CHECK_PAGE_SIZE,
     CheckResult,
     PlannedCall,
@@ -27,6 +33,8 @@ from omnigent.server.scheduled.trigger_check import (
 
 GITHUB_SOURCE = "github"
 JIRA_SOURCE = "jira"
+SLACK_SOURCE = "slack"
+LINEAR_SOURCE = "linear"
 
 # The GitHub search tools of the official GitHub MCP server, by their bare names. The
 # issue tool returns only issues for a query without an is: qualifier, so pull requests
@@ -35,6 +43,27 @@ _GITHUB_SEARCH_TOOL = "search_issues"
 _GITHUB_PULLS_TOOL = "search_pull_requests"
 # The JQL search tool of the Jira vendor's MCP server, by its bare name.
 _JQL_SEARCH_TOOL = "searchJiraIssuesUsingJql"
+# The message search of Slack's MCP server, by its bare name. It covers thread replies too.
+_SLACK_SEARCH_TOOL = "slack_search_public_and_private"
+# The issue lister of Linear's hosted MCP server, by its bare name.
+_LINEAR_LIST_TOOL = "list_issues"
+# Linear team keys, as the template's scope takes them (for example "ENG").
+_LINEAR_TEAM_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,15}$")
+# Slack channel IDs (public, private, group) and channel names, as the scope takes them.
+_SLACK_CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{6,}$")
+_SLACK_CHANNEL_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$")
+# The search modifier this adapter writes for a channel, and the pattern that reads it back.
+_SLACK_FILTER = re.compile(r"^in:(?:<#([CG][A-Z0-9]{6,})>|#([a-z0-9][a-z0-9._-]{0,79}))$")
+# Slack's rendered search result. Quoted message content starts with "> ", and the field
+# patterns below apply only to lines that do not, so a quoted marker never counts.
+_SLACK_SEARCH_HEADER = re.compile(r"^# Search Results for:")
+_SLACK_EMPTY_BODY = "No results found."
+_SLACK_MESSAGES_HEADER = re.compile(r"^## Messages \((\d+) results?\)\s*$")
+_SLACK_RESULT_HEADER = re.compile(r"^### Result (\d+) of (\d+)\s*$")
+_SLACK_CHANNEL_LINE = re.compile(r"^Channel: (\S.*?) \(ID: ([A-Z0-9]+)\)\s*$")
+_SLACK_MESSAGE_TS = re.compile(r"^Message_ts: (\d+\.\d+)\s*$")
+_SLACK_NO_MORE = "End of results - No more pages available."
+_SLACK_MORE = re.compile(r"^For the next page of results use cursor `[^`]+`$")
 
 # GitHub events → (qualifier the prompt's search adds, qualifier-by-time field). Review
 # requests are found by update time, since a request does not create anything. "any" has
@@ -51,6 +80,7 @@ _JIRA_EVENTS: dict[str, str] = {"created": "created", "assigned": "updated"}
 _GITHUB_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _GITHUB_OPERATORS = (None, "is", "in")
 _JIRA_OPERATORS = (None, "is", "in")
+_SLACK_OPERATORS = (None, "is", "in")
 # Jira's pagination fields that, when set, say more results exist beyond this page.
 _JIRA_NEXT_PAGE_FIELDS = ("nextPageToken", "nextPage")
 
@@ -263,6 +293,202 @@ class JiraSearchAdapter:
         return CheckResult(tuple(key for key in keys if key is not None), complete)
 
 
+def _slack_channel_modifier(entry: str) -> str | None:
+    """The search modifier for one scope entry, a channel ID or a channel name, else ``None``."""
+    if _SLACK_CHANNEL_ID.match(entry):
+        return f"in:<#{entry}>"
+    name = entry.removeprefix("#")
+    return f"in:#{name}" if _SLACK_CHANNEL_NAME.match(name) else None
+
+
+def _slack_scope_of_call(call: PlannedCall) -> tuple[str | None, str | None] | None:
+    """The (channel ID, channel name) a planned search names; one of them is ``None``."""
+    filters = call.arguments.get("filters")
+    match = _SLACK_FILTER.match(filters) if isinstance(filters, str) else None
+    return None if match is None else (match.group(1), match.group(2))
+
+
+def _slack_pagination_complete(pagination: str) -> bool | None:
+    """Whether the result is the last page, or ``None`` for wording this adapter does not know."""
+    sentence = pagination.strip()
+    if sentence == _SLACK_NO_MORE:
+        return True
+    return False if _SLACK_MORE.match(sentence) else None
+
+
+def _slack_result_keys(
+    results: str, scope: tuple[str | None, str | None], page_size: int
+) -> tuple[str, ...] | None:
+    """The message keys of a rendered search result, or ``None`` if any part is not understood."""
+    lines = results.split("\n")
+    if not _SLACK_SEARCH_HEADER.match(lines[0]):
+        return None
+    body = [line for line in lines[1:] if line.strip()]
+    if body == [_SLACK_EMPTY_BODY]:
+        return ()
+    messages = _SLACK_MESSAGES_HEADER.match(body[0]) if body else None
+    if messages is None:
+        return None
+    total = int(messages.group(1))
+    if total > page_size:
+        return None
+    blocks: list[list[str]] = []
+    for line in body[1:]:
+        result = _SLACK_RESULT_HEADER.match(line)
+        if result is not None:
+            index, of = int(result.group(1)), int(result.group(2))
+            if of != total or index != len(blocks) + 1:
+                return None
+            blocks.append([])
+        elif blocks:
+            blocks[-1].append(line)
+        else:
+            return None
+    if len(blocks) != total:
+        return None
+    channel_id, channel_name = scope
+    keys: list[str] = []
+    for block in blocks:
+        fields = [line for line in block if not line.startswith(">")]
+        stamps = [m.group(1) for line in fields if (m := _SLACK_MESSAGE_TS.match(line))]
+        channels = [m for line in fields if (m := _SLACK_CHANNEL_LINE.match(line))]
+        if len(stamps) != 1 or len(channels) != 1:
+            return None
+        block_name, block_id = channels[0].group(1), channels[0].group(2)
+        if channel_id is not None and block_id != channel_id:
+            return None
+        if channel_name is not None and block_name != f"#{channel_name}":
+            return None
+        keys.append(f"{block_id}:{stamps[0]}")
+    return tuple(keys)
+
+
+class SlackSearchAdapter:
+    """Checks Slack search for messages posted in each scoped channel since the window's start."""
+
+    def plan(
+        self,
+        config: Mapping[str, Any],
+        tools: Sequence[Mapping[str, Any]],
+        since: datetime,
+        _now: datetime,
+        /,
+    ) -> tuple[PlannedCall, ...] | None:
+        if config.get("event") != "posted" or config.get("scopeOperator") not in _SLACK_OPERATORS:
+            return None
+        entries = _scope_entries(config)
+        if entries is None or len(entries) > TRIGGER_CHECK_MAX_CALLS:
+            return None
+        modifiers: list[str] = []
+        for entry in entries:
+            modifier = _slack_channel_modifier(entry)
+            if modifier is None:
+                return None
+            modifiers.append(modifier)
+        shape = tool_shape(tools, _SLACK_SEARCH_TOOL)
+        if shape is None or not {"filters", "after"} <= shape.properties:
+            return None
+        # Each optional argument is sent only when the schema declares it. The search
+        # covers the window's start onward, oldest messages last; no keywords or other filters.
+        optional: dict[str, Any] = {
+            "limit": TRIGGER_CHECK_PAGE_SIZE,
+            "sort": "timestamp",
+            "sort_dir": "desc",
+            "response_format": "detailed",
+            "include_context": False,
+            "include_bots": True,
+            "natural_language_query": "",
+        }
+        shared = {key: value for key, value in optional.items() if key in shape.properties}
+        shared["after"] = str(math.floor(since.timestamp()))
+        if not shape.required <= {"filters", *shared}:
+            return None
+        page_size = TRIGGER_CHECK_PAGE_SIZE if "limit" in shape.properties else None
+        return tuple(
+            PlannedCall(shape.name, {**shared, "filters": modifier}, page_size)
+            for modifier in modifiers
+        )
+
+    def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
+        parsed = _parse_output(output)
+        if not isinstance(parsed, dict):
+            return None
+        results, pagination = parsed.get("results"), parsed.get("pagination_info")
+        scope = _slack_scope_of_call(call)
+        if not (isinstance(results, str) and isinstance(pagination, str)) or scope is None:
+            return None
+        complete = _slack_pagination_complete(pagination)
+        page_size = call.page_size if call.page_size is not None else TRIGGER_CHECK_PAGE_SIZE
+        keys = _slack_result_keys(results, scope, page_size)
+        if complete is None or keys is None:
+            return None
+        return CheckResult(keys, complete)
+
+
+def _iso_utc(value: datetime) -> str:
+    """An ISO 8601 UTC timestamp, e.g. ``2030-01-01T12:00:00Z``."""
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class LinearIssueAdapter:
+    """Checks Linear teams for issues created since the window's start."""
+
+    def plan(
+        self,
+        config: Mapping[str, Any],
+        tools: Sequence[Mapping[str, Any]],
+        since: datetime,
+        _now: datetime,
+        /,
+    ) -> tuple[PlannedCall, ...] | None:
+        if (
+            config.get("event") != "created"
+            or config.get("scopeOperator") not in _GITHUB_OPERATORS
+        ):
+            return None
+        teams = _scope_entries(config)
+        if teams is None or len(teams) > TRIGGER_CHECK_MAX_CALLS:
+            return None
+        if not all(_LINEAR_TEAM_KEY.match(team) for team in teams):
+            return None
+        shape = tool_shape(tools, _LINEAR_LIST_TOOL)
+        if shape is None or not {"team", "createdAt"} <= shape.properties:
+            return None
+        base: dict[str, Any] = {"createdAt": _iso_utc(since)}
+        page_size: int | None = None
+        if "orderBy" in shape.properties:
+            base["orderBy"] = "createdAt"
+        if "limit" in shape.properties:
+            base["limit"] = TRIGGER_CHECK_PAGE_SIZE
+            page_size = TRIGGER_CHECK_PAGE_SIZE
+        if "fields" in shape.properties:
+            base["fields"] = ["id", "createdAt"]
+        if not shape.required <= {"team", *base}:
+            return None
+        return tuple(PlannedCall(shape.name, {**base, "team": team}, page_size) for team in teams)
+
+    def items(self, output: Any, _since: datetime, call: PlannedCall, /) -> CheckResult | None:
+        parsed = _parse_output(output)
+        if not isinstance(parsed, dict):
+            return None
+        issues, has_next = parsed.get("issues"), parsed.get("hasNextPage")
+        team = call.arguments.get("team")
+        if not (isinstance(issues, list) and isinstance(has_next, bool) and isinstance(team, str)):
+            return None
+        if len(issues) > TRIGGER_CHECK_PAGE_SIZE:
+            return None
+        # A cursor with no further page contradicts the flag, so nothing can be said.
+        if has_next is False and parsed.get("cursor"):
+            return None
+        keys = []
+        for issue in issues:
+            identifier = issue.get("id") if isinstance(issue, Mapping) else None
+            if not isinstance(identifier, str) or not identifier:
+                return None
+            keys.append(f"{team}:{identifier}")
+        return CheckResult(tuple(keys), has_next is False)
+
+
 def register_builtin_trigger_check_adapters() -> None:
     """Register the GitHub and Jira adapters, leaving a source that is already registered alone.
 
@@ -271,6 +497,8 @@ def register_builtin_trigger_check_adapters() -> None:
     for source, adapter in (
         (GITHUB_SOURCE, GithubSearchAdapter()),
         (JIRA_SOURCE, JiraSearchAdapter()),
+        (SLACK_SOURCE, SlackSearchAdapter()),
+        (LINEAR_SOURCE, LinearIssueAdapter()),
     ):
         if trigger_check_adapter(source) is None:
             register_trigger_check_adapter(source, adapter)

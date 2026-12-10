@@ -20,6 +20,8 @@ from omnigent.server.scheduled.trigger_check import (
 from omnigent.server.scheduled.trigger_check_adapters import (
     GithubSearchAdapter,
     JiraSearchAdapter,
+    LinearIssueAdapter,
+    SlackSearchAdapter,
     register_builtin_trigger_check_adapters,
 )
 
@@ -525,7 +527,9 @@ def test_builtin_adapters_register_once_and_survive_a_second_call(empty_registry
 
     assert isinstance(trigger_check_adapter("github"), GithubSearchAdapter)
     assert isinstance(trigger_check_adapter("jira"), JiraSearchAdapter)
-    assert set(empty_registry) == {"github", "jira"}
+    assert isinstance(trigger_check_adapter("slack"), SlackSearchAdapter)
+    assert isinstance(trigger_check_adapter("linear"), LinearIssueAdapter)
+    assert set(empty_registry) == {"github", "jira", "slack", "linear"}
 
 
 def test_a_deployment_adapter_registered_first_is_kept(empty_registry) -> None:
@@ -557,8 +561,16 @@ def test_github_review_keys_carry_the_update_time() -> None:
     assert result == CheckResult((f"{ITEM_URL}@2030-01-01T12:05:00Z",), True)
 
 
-def test_github_versioned_keys_without_an_update_time_cannot_be_told() -> None:
-    output = json.dumps({"total_count": 1, "items": [{"html_url": ITEM_URL}]})
+@pytest.mark.parametrize(
+    "item",
+    [
+        pytest.param({"html_url": ITEM_URL}, id="no-update-time"),
+        pytest.param({"html_url": "", "updated_at": "2030-01-01T12:05:00Z"}, id="empty-url"),
+        pytest.param({"updated_at": "2030-01-01T12:05:00Z"}, id="no-url"),
+    ],
+)
+def test_github_versioned_items_without_a_key_or_update_time_cannot_be_told(item) -> None:
+    output = json.dumps({"total_count": 1, "items": [item]})
 
     assert GithubSearchAdapter().items(output, SINCE, _call(PAGE, versioned=True)) is None
 
@@ -588,3 +600,512 @@ def test_jira_versioned_keys_without_an_update_time_cannot_be_told() -> None:
     output = json.dumps({"issues": [{"key": "ES-1"}], "total": 1})
 
     assert JiraSearchAdapter().items(output, SINCE, _call(PAGE, versioned=True)) is None
+
+
+# Slack: one message search per channel, parsed from the rendered result of Slack's MCP server.
+
+SLACK_TOOL = "slack__slack_search_public_and_private"
+SLACK_CHANNEL = "C0123456789"
+SLACK_OTHER_CHANNEL = "C0987654321"
+SLACK_NAME = "example-room"
+SLACK_NO_MORE = "End of results - No more pages available."
+SLACK_MORE = "For the next page of results use cursor `c-example`"
+SLACK_STAMP = "1800000100.000100"
+SLACK_EMPTY_RESULTS = "# Search Results for: \n\nNo results found.\n"
+SLACK_PROPERTIES = (
+    "filters",
+    "after",
+    "limit",
+    "sort",
+    "sort_dir",
+    "response_format",
+    "include_context",
+    "include_bots",
+    "natural_language_query",
+)
+SLACK_AFTER = str(int(SINCE.timestamp()))
+SLACK_CALL = PlannedCall(
+    SLACK_TOOL, {"filters": f"in:<#{SLACK_CHANNEL}>", "after": SLACK_AFTER}, PAGE
+)
+SLACK_NAME_CALL = PlannedCall(
+    SLACK_TOOL, {"filters": f"in:#{SLACK_NAME}", "after": SLACK_AFTER}, PAGE
+)
+
+
+def _slack_tools(properties=SLACK_PROPERTIES, required=("filters", "after")):
+    return [_tool(SLACK_TOOL, list(properties), list(required))]
+
+
+def _slack_config(scope: str = SLACK_CHANNEL, event: str = "posted", **extra):
+    return {"source": "slack", "event": event, "scope": scope, **extra}
+
+
+def _slack_block(stamp: str, text: str, channel: str = SLACK_CHANNEL) -> list[str]:
+    """One result block as Slack's search renders it: the channel, sender, timestamp, and quote."""
+    return [
+        f"Channel: #{SLACK_NAME} (ID: {channel})",
+        "From: Example Person <person@example.test> (ID: U0123456789) ",
+        "Time: 2030-01-15 07:00:00 PST",
+        f"Message_ts: {stamp}",
+        f"Permalink: [link](https://example.test/archives/{channel}/p{stamp.replace('.', '')})",
+        "Text: ",
+        f"> {text}",
+    ]
+
+
+def _slack_output(*blocks: list[str], total: int | None = None, pagination=SLACK_NO_MORE) -> str:
+    """The tool's JSON output for a page of result blocks; ``total`` overrides the stated count."""
+    count = len(blocks) if total is None else total
+    lines = ["# Search Results for: ", "", f"## Messages ({count} results)"]
+    for index, block in enumerate(blocks, start=1):
+        lines += [f"### Result {index} of {count}", *block, ""]
+    return json.dumps({"results": "\n".join(lines), "pagination_info": pagination})
+
+
+def _slack_raw(*lines: str, pagination=SLACK_NO_MORE) -> str:
+    """The tool's JSON output with the result text given line by line."""
+    return json.dumps({"results": "\n".join(lines), "pagination_info": pagination})
+
+
+def test_slack_plans_one_bounded_search_per_channel() -> None:
+    planned = SlackSearchAdapter().plan(_slack_config(), _slack_tools(), SINCE, NOW)
+
+    assert planned == (
+        PlannedCall(
+            SLACK_TOOL,
+            {
+                "filters": f"in:<#{SLACK_CHANNEL}>",
+                "after": SLACK_AFTER,
+                "limit": PAGE,
+                "sort": "timestamp",
+                "sort_dir": "desc",
+                "response_format": "detailed",
+                "include_context": False,
+                "include_bots": True,
+                "natural_language_query": "",
+            },
+            PAGE,
+        ),
+    )
+
+
+def test_slack_sends_only_the_arguments_its_schema_declares() -> None:
+    [call] = SlackSearchAdapter().plan(
+        _slack_config(), _slack_tools(properties=("filters", "after")), SINCE, NOW
+    )
+
+    assert call.arguments == {"filters": f"in:<#{SLACK_CHANNEL}>", "after": SLACK_AFTER}
+    assert call.page_size is None
+
+
+def test_slack_window_start_is_whole_seconds_rounded_down() -> None:
+    since = SINCE + timedelta(milliseconds=900)
+    [call] = SlackSearchAdapter().plan(_slack_config(), _slack_tools(), since, NOW)
+
+    assert call.arguments["after"] == SLACK_AFTER
+
+
+@pytest.mark.parametrize("scope", [SLACK_NAME, f"#{SLACK_NAME}"], ids=["bare-name", "hash-name"])
+def test_slack_plans_a_channel_name_with_or_without_its_hash(scope: str) -> None:
+    [call] = SlackSearchAdapter().plan(_slack_config(scope), _slack_tools(), SINCE, NOW)
+
+    assert call.arguments["filters"] == f"in:#{SLACK_NAME}"
+
+
+def test_slack_plans_every_channel_of_a_small_scope_in_order() -> None:
+    scope = f"{SLACK_CHANNEL}, #{SLACK_NAME}, {SLACK_OTHER_CHANNEL}"
+    planned = SlackSearchAdapter().plan(_slack_config(scope), _slack_tools(), SINCE, NOW)
+
+    assert [call.arguments["filters"] for call in planned] == [
+        f"in:<#{SLACK_CHANNEL}>",
+        f"in:#{SLACK_NAME}",
+        f"in:<#{SLACK_OTHER_CHANNEL}>",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tools", "config"),
+    [
+        pytest.param(_slack_tools(), _slack_config("Example-Room"), id="uppercase-name"),
+        pytest.param(_slack_tools(), _slack_config("example room"), id="name-with-space"),
+        pytest.param(_slack_tools(), _slack_config("##example-room"), id="double-hash"),
+        pytest.param(_slack_tools(), _slack_config("U0123456789"), id="user-id"),
+        pytest.param(_slack_tools(), _slack_config("D0123456789"), id="dm-id"),
+        pytest.param(_slack_tools(), _slack_config(event="dm"), id="dm-event"),
+        pytest.param(_slack_tools(), _slack_config(event="group_dm"), id="group-dm-event"),
+        pytest.param(
+            _slack_tools(), _slack_config(scopeOperator="contains"), id="unsupported-operator"
+        ),
+        pytest.param(
+            _slack_tools(),
+            _slack_config(", ".join(f"C000000{n}" for n in range(6))),
+            id="over-the-call-bound",
+        ),
+        pytest.param(
+            _slack_tools(properties=("after", "limit")), _slack_config(), id="no-filters-argument"
+        ),
+        pytest.param(
+            _slack_tools(properties=("filters", "limit")), _slack_config(), id="no-after-argument"
+        ),
+        pytest.param(
+            _slack_tools(required=("filters", "after", "keywords")),
+            _slack_config(),
+            id="unfillable-required-argument",
+        ),
+        pytest.param(
+            [
+                *_slack_tools(),
+                _tool("other__slack_search_public_and_private", ["filters", "after"], ["filters"]),
+            ],
+            _slack_config(),
+            id="ambiguous-tool",
+        ),
+        pytest.param([], _slack_config(), id="tool-missing"),
+    ],
+)
+def test_slack_declines_what_it_cannot_check_exactly(tools, config) -> None:
+    assert SlackSearchAdapter().plan(config, tools, SINCE, NOW) is None
+
+
+def test_slack_no_results_is_complete_with_no_keys() -> None:
+    assert SlackSearchAdapter().items(
+        _slack_raw(SLACK_EMPTY_RESULTS.rstrip("\n")), SINCE, SLACK_CALL
+    ) == CheckResult((), True)
+
+
+def test_slack_reads_each_message_key_by_channel_and_timestamp_including_thread_replies() -> None:
+    # A thread reply is an ordinary result, so the search returns it alongside top-level messages.
+    output = _slack_output(
+        _slack_block("1800000300.000100", "Newest"),
+        _slack_block("1800000200.000100", "Thread reply"),
+        _slack_block(SLACK_STAMP, "Oldest"),
+    )
+
+    assert SlackSearchAdapter().items(output, SINCE, SLACK_CALL) == CheckResult(
+        (
+            f"{SLACK_CHANNEL}:1800000300.000100",
+            f"{SLACK_CHANNEL}:1800000200.000100",
+            f"{SLACK_CHANNEL}:{SLACK_STAMP}",
+        ),
+        True,
+    )
+
+
+def test_slack_a_name_scope_keys_messages_by_their_channel_id() -> None:
+    output = _slack_output(_slack_block(SLACK_STAMP, "text"))
+
+    assert SlackSearchAdapter().items(output, SINCE, SLACK_NAME_CALL) == CheckResult(
+        (f"{SLACK_CHANNEL}:{SLACK_STAMP}",), True
+    )
+
+
+def test_slack_a_next_page_is_incomplete() -> None:
+    output = _slack_output(_slack_block(SLACK_STAMP, "Only this page"), pagination=SLACK_MORE)
+
+    assert SlackSearchAdapter().items(output, SINCE, SLACK_CALL) == CheckResult(
+        (f"{SLACK_CHANNEL}:{SLACK_STAMP}",), False
+    )
+
+
+def test_slack_fields_this_adapter_does_not_read_are_tolerated() -> None:
+    block = [*_slack_block(SLACK_STAMP, "text"), "Reactions: example"]
+
+    assert SlackSearchAdapter().items(_slack_output(block), SINCE, SLACK_CALL) == CheckResult(
+        (f"{SLACK_CHANNEL}:{SLACK_STAMP}",), True
+    )
+
+
+def test_slack_quoted_markers_in_message_content_are_never_counted() -> None:
+    block = [
+        *_slack_block(SLACK_STAMP, "text"),
+        "> Channel: #example-room (ID: C0987654321)",
+        "> Message_ts: 1800000999.000100",
+    ]
+
+    assert SlackSearchAdapter().items(_slack_output(block), SINCE, SLACK_CALL) == CheckResult(
+        (f"{SLACK_CHANNEL}:{SLACK_STAMP}",), True
+    )
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param(
+            _slack_output(_slack_block(SLACK_STAMP, "text"), total=2), id="count-above-blocks"
+        ),
+        pytest.param(
+            _slack_output(_slack_block(SLACK_STAMP, "text"), total=0), id="count-below-blocks"
+        ),
+        pytest.param(
+            _slack_raw(
+                "# Search Results for: ",
+                "",
+                "## Messages (2 results)",
+                "### Result 1 of 2",
+                *_slack_block(SLACK_STAMP, "one"),
+                "### Result 3 of 2",
+                *_slack_block("1800000200.000100", "two"),
+            ),
+            id="index-gap",
+        ),
+        pytest.param(
+            _slack_raw(
+                "# Search Results for: ",
+                "",
+                "## Messages (2 results)",
+                "### Result 1 of 3",
+                *_slack_block(SLACK_STAMP, "one"),
+                "### Result 2 of 2",
+                *_slack_block("1800000200.000100", "two"),
+            ),
+            id="wrong-total-in-a-header",
+        ),
+        pytest.param(
+            _slack_output(
+                *[_slack_block(f"1800000{n:03d}.000100", f"text {n}") for n in range(PAGE + 1)]
+            ),
+            id="above-the-requested-size",
+        ),
+        pytest.param(
+            _slack_output(
+                [line for line in _slack_block(SLACK_STAMP, "t") if "Message_ts" not in line]
+            ),
+            id="no-message-timestamp",
+        ),
+        pytest.param(
+            _slack_output([*_slack_block(SLACK_STAMP, "t"), "Message_ts: 1800000200.000100"]),
+            id="two-message-timestamps",
+        ),
+        pytest.param(
+            _slack_output(
+                [line for line in _slack_block(SLACK_STAMP, "t") if "Channel:" not in line]
+            ),
+            id="no-channel-line",
+        ),
+        pytest.param(
+            _slack_raw(
+                "# Search Results for: ",
+                "",
+                "## Messages (1 results)",
+                "Example Person: a concise line with no result blocks",
+            ),
+            id="concise-body-without-result-blocks",
+        ),
+        pytest.param(
+            _slack_raw("# Search Results for: ", "", *_slack_block(SLACK_STAMP, "no header")),
+            id="missing-messages-header",
+        ),
+        pytest.param(
+            _slack_raw("# Results for: ", "", "No results found."), id="other-results-header"
+        ),
+    ],
+)
+def test_slack_results_that_do_not_account_for_every_message_are_unknown(output: str) -> None:
+    assert SlackSearchAdapter().items(output, SINCE, SLACK_CALL) is None
+
+
+def test_slack_a_channel_other_than_the_planned_one_is_unknown() -> None:
+    output = _slack_output(_slack_block(SLACK_STAMP, "text", channel=SLACK_OTHER_CHANNEL))
+
+    assert SlackSearchAdapter().items(output, SINCE, SLACK_CALL) is None
+
+
+def test_slack_a_channel_name_other_than_the_planned_one_is_unknown() -> None:
+    block = _slack_block(SLACK_STAMP, "text")
+    block[0] = f"Channel: #other-room (ID: {SLACK_CHANNEL})"
+
+    assert SlackSearchAdapter().items(_slack_output(block), SINCE, SLACK_NAME_CALL) is None
+
+
+@pytest.mark.parametrize(
+    "pagination",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("More results may be available.", id="other-wording"),
+        pytest.param("End of results - No more pages available!", id="changed-punctuation"),
+        pytest.param("For the next page of results use cursor", id="cursor-without-value"),
+    ],
+)
+def test_slack_unknown_pagination_wording_is_unknown(pagination: str) -> None:
+    output = _slack_output(_slack_block(SLACK_STAMP, "text"), pagination=pagination)
+
+    assert SlackSearchAdapter().items(output, SINCE, SLACK_CALL) is None
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param("not json", id="not-json"),
+        pytest.param(json.dumps(["a", "list"]), id="not-an-object"),
+        pytest.param(
+            json.dumps({"results": 3, "pagination_info": SLACK_NO_MORE}), id="results-type"
+        ),
+        pytest.param(json.dumps({"results": SLACK_EMPTY_RESULTS}), id="no-pagination"),
+    ],
+)
+def test_slack_output_that_is_not_the_rendered_shape_is_unknown(output: str) -> None:
+    assert SlackSearchAdapter().items(output, SINCE, SLACK_CALL) is None
+
+
+# Linear: one team's issues created since the window's start, read with one call per team key.
+
+LINEAR_TOOL = "linear__list_issues"
+LINEAR_TEAM = "ENG"
+LINEAR_CALL = PlannedCall(
+    LINEAR_TOOL, {"team": LINEAR_TEAM, "createdAt": "2030-01-01T12:00:00Z"}, 20
+)
+
+
+def _linear_tools(
+    properties=("team", "createdAt", "orderBy", "limit", "fields", "state"),
+    required=(),
+):
+    return [_tool(LINEAR_TOOL, list(properties), list(required))]
+
+
+def _linear_config(scope: str = LINEAR_TEAM, event: str = "created", **extra):
+    return {"source": "linear", "event": event, "scope": scope, **extra}
+
+
+def test_linear_plans_one_bounded_list_per_team() -> None:
+    planned = LinearIssueAdapter().plan(_linear_config(), _linear_tools(), SINCE, NOW)
+
+    assert planned == (
+        PlannedCall(
+            LINEAR_TOOL,
+            {
+                "team": LINEAR_TEAM,
+                "createdAt": "2030-01-01T12:00:00Z",
+                "orderBy": "createdAt",
+                "limit": PAGE,
+                "fields": ["id", "createdAt"],
+            },
+            PAGE,
+        ),
+    )
+
+
+def test_linear_plans_every_team_of_a_small_scope_in_order() -> None:
+    planned = LinearIssueAdapter().plan(_linear_config("ENG, OPS"), _linear_tools(), SINCE, NOW)
+
+    assert [call.arguments["team"] for call in planned] == ["ENG", "OPS"]
+
+
+def test_linear_sends_only_the_arguments_its_schema_declares() -> None:
+    tools = _linear_tools(properties=("team", "createdAt"))
+
+    [call] = LinearIssueAdapter().plan(_linear_config(), tools, SINCE, NOW)
+
+    assert call.arguments == {"team": LINEAR_TEAM, "createdAt": "2030-01-01T12:00:00Z"}
+    assert call.page_size is None
+
+
+@pytest.mark.parametrize(
+    ("tools", "config"),
+    [
+        pytest.param(_linear_tools(), _linear_config("eng team"), id="team-with-a-space"),
+        pytest.param(_linear_tools(), _linear_config("1ENG"), id="team-key-starts-with-digit"),
+        pytest.param(_linear_tools(), _linear_config("A" * 17), id="team-key-too-long"),
+        pytest.param(_linear_tools(), _linear_config(event="updated"), id="other-event"),
+        pytest.param(
+            _linear_tools(properties=("createdAt", "limit")),
+            _linear_config(),
+            id="no-team-argument",
+        ),
+        pytest.param(
+            _linear_tools(properties=("team", "limit")), _linear_config(), id="no-window-argument"
+        ),
+        pytest.param(
+            _linear_tools(required=("cycleId",)),
+            _linear_config(),
+            id="unfillable-required-argument",
+        ),
+        pytest.param(
+            [*_linear_tools(), _tool("other__list_issues", ["team", "createdAt"], [])],
+            _linear_config(),
+            id="ambiguous-tool-name",
+        ),
+        pytest.param(
+            _linear_tools(),
+            _linear_config(", ".join(f"T{n}" for n in range(6))),
+            id="over-the-call-bound",
+        ),
+        pytest.param([], _linear_config(), id="tool-missing"),
+    ],
+)
+def test_linear_declines_what_it_cannot_check_exactly(tools, config) -> None:
+    assert LinearIssueAdapter().plan(config, tools, SINCE, NOW) is None
+
+
+def test_linear_empty_window_is_complete_with_no_keys() -> None:
+    output = json.dumps({"issues": [], "hasNextPage": False})
+
+    assert LinearIssueAdapter().items(output, SINCE, LINEAR_CALL) == CheckResult((), True)
+
+
+def test_linear_a_page_with_more_results_is_incomplete() -> None:
+    output = json.dumps(
+        {
+            "issues": [
+                {
+                    "id": "ENG-101",
+                    "uuid": "00000000-0000-4000-8000-000000000101",
+                    "createdAt": "2030-01-15T07:00:00.000Z",
+                    "title": "Synthetic issue",
+                }
+            ],
+            "hasNextPage": True,
+            "cursor": "c-example",
+        }
+    )
+
+    assert LinearIssueAdapter().items(output, SINCE, LINEAR_CALL) == CheckResult(
+        ("ENG:ENG-101",), False
+    )
+
+
+def test_linear_reduced_fields_are_read_by_identifier() -> None:
+    output = json.dumps(
+        {
+            "issues": [
+                {"id": "ENG-102", "createdAt": "2030-01-15T07:05:00.000Z"},
+                {"id": "ENG-101", "createdAt": "2030-01-15T07:00:00.000Z"},
+            ],
+            "hasNextPage": False,
+        }
+    )
+
+    assert LinearIssueAdapter().items(output, SINCE, LINEAR_CALL) == CheckResult(
+        ("ENG:ENG-102", "ENG:ENG-101"), True
+    )
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        pytest.param(
+            json.dumps({"issues": [], "hasNextPage": False, "cursor": "c-example"}),
+            id="cursor-without-a-next-page",
+        ),
+        pytest.param(
+            json.dumps(
+                {"issues": [{"createdAt": "2030-01-15T07:00:00.000Z"}], "hasNextPage": False}
+            ),
+            id="missing-id",
+        ),
+        pytest.param(json.dumps({"issues": [{"id": ""}], "hasNextPage": False}), id="empty-id"),
+        pytest.param(json.dumps({"issues": [], "hasNextPage": "no"}), id="flag-not-a-boolean"),
+        pytest.param(
+            json.dumps({"issues": "ENG-101", "hasNextPage": False}), id="issues-not-a-list"
+        ),
+        pytest.param("not json at all", id="not-json"),
+        pytest.param(
+            json.dumps(
+                {"issues": [{"id": f"ENG-{n}"} for n in range(PAGE + 1)], "hasNextPage": False}
+            ),
+            id="over-the-requested-page",
+        ),
+    ],
+)
+def test_linear_unexpected_results_are_unknown(output) -> None:
+    assert LinearIssueAdapter().items(output, SINCE, LINEAR_CALL) is None

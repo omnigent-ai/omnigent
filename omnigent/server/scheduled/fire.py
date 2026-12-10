@@ -191,20 +191,24 @@ from omnigent.server.scheduled.telemetry import (
     startup_failure_stage,
 )
 from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_MAX_CALLS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
-    TRIGGER_CHECK_SEEN_LABEL,
-    TRIGGER_CHECK_SINCE_LABEL,
+    TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
+    CheckResult,
     PlannedCall,
     TriggerPollResolver,
+    combine_results,
     decide_check,
     format_seen,
     format_since,
     item_key_hash,
     parse_trigger_config,
+    plan_calls,
     query_since,
     seen_keys,
     trigger_check_adapter,
+    trigger_check_label_keys,
     trigger_check_wanted,
     trigger_config_fingerprint,
 )
@@ -948,7 +952,12 @@ def _runner_result(response: Any) -> dict[str, Any] | None:
 
 
 async def _runner_tools(runner_client: Any, session_id: str) -> list[Any] | None:
-    """The session's tool schemas, or ``None`` when the runner did not list them."""
+    """The session's tool schemas, or ``None`` when the runner did not list all of them.
+
+    A reply that reports discovery ``failures`` (a server whose tools were not listed) is
+    unavailable too: a search over the surviving tools can come back empty while the failed
+    server holds new items.
+    """
     listed = _runner_result(
         await runner_client.post(
             f"/v1/sessions/{session_id}/mcp/execute",
@@ -956,7 +965,9 @@ async def _runner_tools(runner_client: Any, session_id: str) -> list[Any] | None
             timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
         )
     )
-    tools = listed.get("schemas") if listed is not None else None
+    if listed is None or listed.get("failures"):
+        return None
+    tools = listed.get("schemas")
     return tools if isinstance(tools, list) else None
 
 
@@ -1008,10 +1019,11 @@ async def _run_trigger_check(
     if factory_target(task.prompt) is not None:
         return _inconclusive(task, "not_authorized")
     fingerprint = trigger_config_fingerprint(config)
+    since_key, seen_key = trigger_check_label_keys(task.id)
     conversation = await asyncio.to_thread(
         deps.conversation_store.get_conversation,
         task.session_id,
-        label_keys=_TRIGGER_CHECK_LABEL_KEYS,
+        label_keys=_trigger_check_label_keys_for(task.id),
     )
     if conversation is None:
         return _inconclusive(task, "no_runner")
@@ -1033,8 +1045,8 @@ async def _run_trigger_check(
         return _inconclusive(task, "no_runner")
     labels = conversation.labels
     since = query_since(
-        labels.get(TRIGGER_CHECK_SINCE_LABEL),
-        labels.get(TRIGGER_CHECK_SEEN_LABEL),
+        labels.get(since_key),
+        labels.get(seen_key),
         task.last_run_at,
         now,
         fingerprint,
@@ -1050,25 +1062,31 @@ async def _run_trigger_check(
     tools = await _runner_tools(runner_client, conversation.id)
     if tools is None:
         return _inconclusive(task, "tools_unavailable")
-    planned = adapter.plan(config, tools, since, datetime.fromtimestamp(now, tz=UTC))
-    if planned is None:
+    calls = plan_calls(adapter.plan(config, tools, since, datetime.fromtimestamp(now, tz=UTC)))
+    if not 0 < len(calls) <= TRIGGER_CHECK_MAX_CALLS:
         return _inconclusive(task, "adapter_declined")
-    if not _live_check_enabled(resolver, task, now):
-        return _inconclusive(task, "disabled")
-    output = await _runner_call(runner_client, conversation.id, planned)
-    if output is None:
-        return _inconclusive(task, "call_failed")
-    result = adapter.items(output, since, planned)
-    if result is None:
-        return _inconclusive(task, "result_unknown")
-    handled = seen_keys(labels.get(TRIGGER_CHECK_SEEN_LABEL), task.last_run_at, fingerprint)
+    parts: list[CheckResult] = []
+    for call in calls:
+        # Each call is made only while checks are still enabled. No partial answer is kept: a
+        # failure in any call makes the whole check inconclusive, and nothing is recorded.
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        output = await _runner_call(runner_client, conversation.id, call)
+        if output is None:
+            return _inconclusive(task, "call_failed")
+        part = adapter.items(output, since, call)
+        if part is None:
+            return _inconclusive(task, "result_unknown")
+        parts.append(part)
+    result = combine_results(parts)
+    handled = seen_keys(labels.get(seen_key), task.last_run_at, fingerprint)
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         await asyncio.to_thread(
             deps.conversation_store.set_labels,
             conversation.id,
-            {TRIGGER_CHECK_SINCE_LABEL: format_since(now, fingerprint)},
+            {since_key: format_since(now, fingerprint)},
         )
         return True
     if not result.complete:
@@ -1079,13 +1097,16 @@ async def _run_trigger_check(
         # The manager handles a bounded number per run, so this poll would leave some unhandled.
         # Leaving the state unchanged keeps the next check answering "new".
         return False
+    if len({item_key_hash(key) for key in result.keys}) > TRIGGER_CHECK_MAX_RECORDED_KEYS:
+        # The label cannot hold every key, so a partial record would hide some of them later.
+        return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     # The poll is sent with these items, so the next check must not report them again.
     await asyncio.to_thread(
         deps.conversation_store.set_labels,
         conversation.id,
-        {TRIGGER_CHECK_SEEN_LABEL: format_seen(now, result.keys, fingerprint)},
+        {seen_key: format_seen(now, result.keys, fingerprint)},
     )
     return False
 
@@ -2031,12 +2052,10 @@ CONTINUED_SESSION_LABEL_KEYS: tuple[str, ...] = (
 )
 
 
-_TRIGGER_CHECK_LABEL_KEYS = (
-    *ROUTING_LABEL_KEYS,
-    TRIGGER_CHECK_SINCE_LABEL,
-    TRIGGER_CHECK_SEEN_LABEL,
-    *CONTINUED_SESSION_LABEL_KEYS,
-)
+def _trigger_check_label_keys_for(task_id: str) -> tuple[str, ...]:
+    """The exact label keys one check reads: its routing, admission, and own state labels."""
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    return (*ROUTING_LABEL_KEYS, since_key, seen_key, *CONTINUED_SESSION_LABEL_KEYS)
 
 
 def check_continued_session(

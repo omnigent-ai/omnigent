@@ -44,12 +44,12 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS,
     TRIGGER_CHECK_LABEL_MAX_LENGTH,
     TRIGGER_CHECK_LOOKBACK,
+    TRIGGER_CHECK_MAX_CALLS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_IN_FLIGHT,
+    TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_MAX_SKIP_SECONDS,
     TRIGGER_CHECK_OVERLAP,
-    TRIGGER_CHECK_SEEN_LABEL,
-    TRIGGER_CHECK_SINCE_LABEL,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     TRIGGER_POLL_DEFAULT_SECONDS,
     CheckResult,
@@ -57,16 +57,20 @@ from omnigent.server.scheduled.trigger_check import (
     ResolvedTriggerPoll,
     TriggerPollResolver,
     TriggerPollSettings,
+    combine_results,
     decide_check,
     find_tool_name,
+    format_check_time,
     format_seen,
     format_since,
     item_key_hash,
     parse_seen,
     parse_trigger_config,
+    plan_calls,
     query_since,
     register_trigger_check_adapter,
     seen_keys,
+    trigger_check_label_keys,
     trigger_config_fingerprint,
 )
 from omnigent.server.scheduled.trigger_check_adapters import (
@@ -123,6 +127,11 @@ def github_builtin(no_adapters) -> None:
     register_builtin_trigger_check_adapters()
 
 
+# The check state of the default trigger task that ``_task`` creates.
+DEFAULT_TASK_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "trigger-check").hex
+SINCE_LABEL, SEEN_LABEL = trigger_check_label_keys(DEFAULT_TASK_ID)
+
+
 def _task(
     store: SqlAlchemyScheduledTaskStore,
     *,
@@ -161,10 +170,18 @@ class _Runner:
     """A runner whose ``/mcp/execute`` lists ``schemas`` and answers calls with ``reply``."""
 
     def __init__(
-        self, *, schemas=None, reply=None, status=200, delay: float = 0.0, session_id=SESSION_ID
+        self,
+        *,
+        schemas=None,
+        reply=None,
+        status=200,
+        delay: float = 0.0,
+        session_id=SESSION_ID,
+        failures=None,
     ) -> None:
         self.schemas = [{"name": TOOL, "parameters": {}}] if schemas is None else schemas
         self.reply = {"result": {"output": {"items": []}}} if reply is None else reply
+        self.failures = {} if failures is None else failures
         self.status = status
         self.delay = delay
         self.session_id = session_id
@@ -176,7 +193,8 @@ class _Runner:
         if self.delay:
             await asyncio.sleep(self.delay)
         if json["method"] == "tools/list":
-            return _Response({"result": {"schemas": self.schemas}}, self.status)
+            listed = {"schemas": self.schemas, "tool_names": [], "failures": self.failures}
+            return _Response({"result": listed}, self.status)
         return _Response(self.reply, self.status)
 
 
@@ -427,7 +445,7 @@ async def test_nothing_new_skips_and_advances_the_cursor(store, monkeypatch) -> 
     assert await build_trigger_check(_deps(conversations))(_task(store), NOW) is True
 
     stamped = format_since(NOW, FAKE_FP)
-    assert conversations.writes == [{TRIGGER_CHECK_SINCE_LABEL: stamped}]
+    assert conversations.writes == [{SINCE_LABEL: stamped}]
     # With no check time stored, the window starts an hour back.
     assert adapter.since == [datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK]
     assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
@@ -443,7 +461,7 @@ async def test_a_label_for_another_scope_does_not_move_this_window(store, monkey
     prompt = f"<!-- omnigent-trigger v1 {json.dumps(scoped)} -->\n" + TRIGGER_BODY
     other_scope = trigger_config_fingerprint({**FAKE_CONFIG, "scope": "project-a"})
     stored = int(datetime(2030, 1, 1, 12, 0, tzinfo=UTC).timestamp())
-    conversations = _Conversations({TRIGGER_CHECK_SINCE_LABEL: format_since(stored, other_scope)})
+    conversations = _Conversations({SINCE_LABEL: format_since(stored, other_scope)})
     adapter = _FakeAdapter(False)
     register_trigger_check_adapter("fake", adapter)
 
@@ -541,6 +559,54 @@ async def test_an_adapter_error_sends_the_poll(store, monkeypatch) -> None:
 
     assert await build_trigger_check(_deps(conversations))(_task(store), NOW) is False
     assert conversations.writes == []
+
+
+@pytest.mark.parametrize(
+    "failures",
+    [
+        pytest.param({"second-server": "connection refused"}, id="dict"),
+        pytest.param(["second-server"], id="list"),
+    ],
+)
+async def test_a_partial_tool_discovery_sends_the_poll_without_a_search(
+    store, monkeypatch, caplog, failures
+) -> None:
+    # One server's tools were not listed; the surviving match searches empty, yet the failed
+    # server may hold new items, so nothing is concluded and no state moves.
+    caplog.set_level(logging.INFO)
+    runner = _Runner(failures=failures, reply={"result": {"output": {"items": []}}})
+    connect = _connect(monkeypatch, runner)
+    conversations = _Conversations()
+
+    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
+
+    assert [call["method"] for call in runner.calls] == ["tools/list"]
+    assert conversations.writes == []
+    assert _inconclusive_reasons(caplog) == ["tools_unavailable"]
+    connect.assert_awaited()
+
+
+async def test_two_triggers_on_one_manager_keep_separate_check_state(store, monkeypatch) -> None:
+    # Both triggers share the manager session and scope. A's checks must not move B's window.
+    _connect(monkeypatch, _Runner())
+    conversations = _Conversations()
+    adapter = _FakeAdapter(False)
+    register_trigger_check_adapter("fake", adapter)
+    check = build_trigger_check(_deps(conversations))
+    task_a = _task(store, seed="trigger-a")
+    task_b = _task(store, seed="trigger-b")
+
+    assert await check(task_a, NOW) is True
+    assert await check(task_b, NOW + 60) is True
+
+    # B has no state of its own, so its window is the lookback from its check, not A's start.
+    assert adapter.since[-1] == datetime.fromtimestamp(NOW + 60, tz=UTC) - TRIGGER_CHECK_LOOKBACK
+    a_since, a_seen = trigger_check_label_keys(task_a.id)
+    b_since, b_seen = trigger_check_label_keys(task_b.id)
+    assert a_since != b_since and a_seen != b_seen
+    # Each stored value is "<fingerprint> <ISO start time>"; A keeps its own start after B's check.
+    assert conversations.labels[a_since].split(" ", 1)[1] == format_check_time(NOW)
+    assert conversations.labels[b_since].split(" ", 1)[1] == format_check_time(NOW + 60)
 
 
 # Scheduler side
@@ -672,8 +738,8 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     # A is new: the poll is sent, and the seen label records A with this check's time. A new
     # answer never writes the since label, so the window keeps starting at the last sent poll.
     assert await _check_stored(store, conversations, task_id, NOW) is False
-    assert not any(TRIGGER_CHECK_SINCE_LABEL in write for write in conversations.writes)
-    assert parse_seen(conversations.labels[TRIGGER_CHECK_SEEN_LABEL], GITHUB_FP) == (
+    assert not any(SINCE_LABEL in write for write in conversations.writes)
+    assert parse_seen(conversations.labels[SEEN_LABEL], GITHUB_FP) == (
         datetime.fromtimestamp(NOW, tz=UTC),
         frozenset({item_key_hash(ITEM_A)}),
     )
@@ -686,7 +752,7 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
     store.update(task_id, last_run_at=NOW + 180)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
-    assert parse_seen(conversations.labels[TRIGGER_CHECK_SEEN_LABEL], GITHUB_FP) == (
+    assert parse_seen(conversations.labels[SEEN_LABEL], GITHUB_FP) == (
         datetime.fromtimestamp(NOW + 240, tz=UTC),
         frozenset({item_key_hash(ITEM_A), item_key_hash(ITEM_B)}),
     )
@@ -827,14 +893,12 @@ async def test_the_label_read_and_write_round_trip_through_the_real_conversation
     assert await build_trigger_check(_deps(conversation_store))(task, NOW) is True
 
     [(keys, loaded, read_workspace)] = reads
-    assert keys is not None and {TRIGGER_CHECK_SINCE_LABEL, TRIGGER_CHECK_SEEN_LABEL} <= set(keys)
+    assert keys is not None and {SINCE_LABEL, SEEN_LABEL} <= set(keys)
     assert unrelated not in loaded
     assert read_workspace == workspace
     with workspace_scope(workspace):
-        saved = conversation_store.get_conversation(
-            conversation.id, label_keys=(TRIGGER_CHECK_SINCE_LABEL,)
-        )
-    assert saved.labels == {TRIGGER_CHECK_SINCE_LABEL: format_since(NOW, GITHUB_FP)}
+        saved = conversation_store.get_conversation(conversation.id, label_keys=(SINCE_LABEL,))
+    assert saved.labels == {SINCE_LABEL: format_since(NOW, GITHUB_FP)}
 
 
 def _review_runner(*items: dict) -> _Runner:
@@ -975,7 +1039,7 @@ async def test_an_empty_github_search_skips_the_poll_with_the_builtin_adapter(
     assert store.get(task.id).next_run_at == task.next_run_at + 120
     query = runner.calls[1]["params"]["arguments"]["query"]
     assert query.startswith("repo:owner/repo is:issue created:>=")
-    assert conversations.writes and TRIGGER_CHECK_SINCE_LABEL in conversations.writes[0]
+    assert conversations.writes and SINCE_LABEL in conversations.writes[0]
 
 
 async def test_a_check_started_for_a_task_reads_its_conversation_in_the_tasks_workspace(
@@ -1227,13 +1291,13 @@ async def test_a_check_with_more_unseen_items_than_one_poll_handles_records_noth
     assert await _check_stored(store, conversations, task_id, NOW) is False
 
     if unseen <= TRIGGER_CHECK_MAX_HANDLED_PER_POLL:
-        assert TRIGGER_CHECK_SEEN_LABEL in conversations.labels
+        assert SEEN_LABEL in conversations.labels
     else:
         # The poll may not handle them all, so the next identical check still answers "new".
-        assert TRIGGER_CHECK_SEEN_LABEL not in conversations.labels
+        assert SEEN_LABEL not in conversations.labels
         store.update(task_id, last_run_at=NOW + 60)
         assert await _check_stored(store, conversations, task_id, NOW + 120) is False
-        assert TRIGGER_CHECK_SEEN_LABEL not in conversations.labels
+        assert SEEN_LABEL not in conversations.labels
 
 
 # Authorization: a check acts with the owner's authority, and refuses what a fire refuses.
@@ -1584,7 +1648,7 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
 
     # A complete, empty answer stores the since time: the window's boundary is now set.
     assert await _check_stored(store, conversations, task_id, NOW) is True
-    stored_since = conversations.labels[TRIGGER_CHECK_SINCE_LABEL]
+    stored_since = conversations.labels[SINCE_LABEL]
 
     # Then incomplete pages with unseen items: each sends, and neither label may change.
     items = [{"html_url": f"https://example.test/owner/repo/issues/{n}"} for n in range(5)]
@@ -1594,8 +1658,8 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
     store.update(task_id, last_run_at=NOW + 180)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
 
-    assert conversations.labels[TRIGGER_CHECK_SINCE_LABEL] == stored_since
-    assert TRIGGER_CHECK_SEEN_LABEL not in conversations.labels
+    assert conversations.labels[SINCE_LABEL] == stored_since
+    assert SEEN_LABEL not in conversations.labels
     queries = [call["params"]["arguments"]["query"] for call in runner.calls[1::2]]
     # The first query had no stored boundary; after the since label, every query shares it.
     assert len(queries) == 3 and len(set(queries[1:])) == 1
@@ -1949,3 +2013,294 @@ async def test_admission_decides_the_same_on_the_projection_as_on_the_full_conve
 
         assert full_problem == projected_problem, name
         assert full_problem is None, name
+
+
+# A source with no cross-scope search: one call per scope entry, combined into one answer.
+
+
+def _scoped_prompt(scopes: str) -> str:
+    config = {"source": "fake", "event": "new", "scope": scopes}
+    return f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\n" + TRIGGER_BODY
+
+
+class _ScopedAdapter:
+    """Plans one call per scope entry; each call's output lists the keys found in its scope."""
+
+    def plan(self, config, tools, since, now):
+        name = find_tool_name(tools, "list_items")
+        if name is None:
+            return None
+        scopes = [part.strip() for part in config["scope"].split(",") if part.strip()]
+        return tuple(PlannedCall(name, {"scope": scope}) for scope in scopes)
+
+    def items(self, output, since, call):
+        if not isinstance(output, dict):
+            return None
+        return CheckResult(tuple(output["keys"]), bool(output["complete"]))
+
+
+class _ScriptedRunner(_Runner):
+    """Answers each scope's call with its own reply, and runs ``on_call`` after each call."""
+
+    def __init__(self, replies: dict, on_call=None) -> None:
+        super().__init__(schemas=[{"name": TOOL, "parameters": {}}])
+        self.replies = replies
+        self.on_call = on_call
+
+    async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
+        if json["method"] != "tools/call":
+            return await super().post(path, json=json, timeout=timeout)
+        self.calls.append(json)
+        scope = json["params"]["arguments"]["scope"]
+        reply = self.replies[scope]
+        if self.on_call is not None:
+            self.on_call(scope)
+        return _Response(reply, 200)
+
+
+def _scope_reply(keys, complete: bool = True) -> dict:
+    return {"result": {"output": {"keys": list(keys), "complete": complete}}}
+
+
+def _tool_calls(runner) -> list[str]:
+    return [
+        call["params"]["arguments"]["scope"]
+        for call in runner.calls
+        if call["method"] == "tools/call"
+    ]
+
+
+def test_combined_results_are_the_union_of_keys_and_complete_only_when_every_call_is() -> None:
+    combined = combine_results([CheckResult(("a#1",), True), CheckResult(("b#1", "a#1"), True)])
+    assert combined == CheckResult(("a#1", "b#1"), True)
+    assert combine_results([CheckResult(("a#1",), True), CheckResult((), False)]).complete is False
+    assert plan_calls(None) == ()
+    assert plan_calls(PlannedCall("t", {})) == (PlannedCall("t", {}),)
+
+
+async def test_two_empty_scopes_are_nothing_new(store, monkeypatch) -> None:
+    runner = _ScriptedRunner({"a": _scope_reply(()), "b": _scope_reply(())})
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    conversations = _Conversations()
+    task = _task(store, prompt=_scoped_prompt("a, b"))
+
+    assert await build_trigger_check(_deps(conversations))(task, NOW) is True
+
+    assert _tool_calls(runner) == ["a", "b"]
+    assert SINCE_LABEL in conversations.labels
+
+
+async def test_a_new_item_in_one_scope_sends_and_records_its_key(store, monkeypatch) -> None:
+    runner = _ScriptedRunner({"a": _scope_reply(()), "b": _scope_reply(("b#1",))})
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    conversations = _Conversations()
+    config = {"source": "fake", "event": "new", "scope": "a, b"}
+    task = _task(store, prompt=_scoped_prompt("a, b"))
+
+    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
+
+    seen = parse_seen(conversations.labels[SEEN_LABEL], trigger_config_fingerprint(config))
+    assert seen is not None and seen[1] == frozenset({item_key_hash("b#1")})
+    assert SINCE_LABEL not in conversations.labels
+
+
+async def test_an_incomplete_scope_moves_no_state(store, monkeypatch) -> None:
+    runner = _ScriptedRunner({"a": _scope_reply(()), "b": _scope_reply(("b#1",), complete=False)})
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    conversations = _Conversations()
+    task = _task(store, prompt=_scoped_prompt("a, b"))
+
+    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
+    assert conversations.writes == []
+
+
+async def test_a_failed_call_makes_the_whole_check_inconclusive_and_records_nothing(
+    store, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    runner = _ScriptedRunner(
+        {
+            "a": _scope_reply(("a#1",)),
+            "b": {"error": {"code": -32000, "message": "boom"}},
+        }
+    )
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    conversations = _Conversations()
+    task = _task(store, prompt=_scoped_prompt("a, b"))
+
+    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
+
+    # The first call answered, but its result is not recorded.
+    assert conversations.writes == []
+    assert _inconclusive_reasons(caplog) == ["call_failed"]
+
+
+async def test_a_plan_over_the_call_bound_is_declined_without_any_call(
+    store, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    scopes = ", ".join(f"s{n}" for n in range(TRIGGER_CHECK_MAX_CALLS + 1))
+    runner = _ScriptedRunner(
+        {f"s{n}": _scope_reply(()) for n in range(TRIGGER_CHECK_MAX_CALLS + 1)}
+    )
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    conversations = _Conversations()
+    task = _task(store, prompt=_scoped_prompt(scopes))
+
+    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
+
+    assert _tool_calls(runner) == []
+    assert conversations.writes == []
+    assert _inconclusive_reasons(caplog) == ["adapter_declined"]
+
+
+async def test_disabling_between_calls_makes_no_further_call_and_writes_nothing(
+    store, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    enabled = {"on": True}
+    runner = _ScriptedRunner(
+        {"a": _scope_reply(()), "b": _scope_reply(())},
+        on_call=lambda scope: enabled.update(on=False) if scope == "a" else None,
+    )
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    conversations = _Conversations()
+    task = _task(store, prompt=_scoped_prompt("a, b"))
+    check = build_trigger_check(_deps(conversations), _resolver(lambda: enabled["on"]))
+
+    assert await check(task, NOW) is False
+
+    assert _tool_calls(runner) == ["a"]
+    assert conversations.writes == []
+    assert _inconclusive_reasons(caplog) == ["disabled"]
+
+
+async def test_combined_keys_over_the_label_capacity_send_without_state(
+    store, monkeypatch
+) -> None:
+    # Lift the per-poll cap so only the label's capacity is the limit under test.
+    monkeypatch.setattr(fire_mod, "TRIGGER_CHECK_MAX_HANDLED_PER_POLL", 100)
+    keys_a = tuple(f"a#{n}" for n in range(TRIGGER_CHECK_MAX_RECORDED_KEYS // 2 + 1))
+    keys_b = tuple(f"b#{n}" for n in range(TRIGGER_CHECK_MAX_RECORDED_KEYS // 2 + 1))
+    runner = _ScriptedRunner({"a": _scope_reply(keys_a), "b": _scope_reply(keys_b)})
+    _connect(monkeypatch, runner)
+    register_trigger_check_adapter("fake", _ScopedAdapter())
+    conversations = _Conversations()
+    task = _task(store, prompt=_scoped_prompt("a, b"))
+
+    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
+    assert conversations.writes == []
+
+
+# Slack: a multi-channel check searches each channel once, and records the keys of both.
+
+SLACK_CHANNEL = "C0123456789"
+SLACK_OTHER_CHANNEL = "C0987654321"
+SLACK_CONFIG = {
+    "source": "slack",
+    "event": "posted",
+    "scope": f"{SLACK_CHANNEL}, {SLACK_OTHER_CHANNEL}",
+}
+
+
+def _slack_search_page(channel: str, *stamps: str) -> str:
+    """A channel's search result as Slack's MCP server renders it, newest message first."""
+    if not stamps:
+        results = "# Search Results for: \n\nNo results found.\n"
+    else:
+        lines = ["# Search Results for: ", "", f"## Messages ({len(stamps)} results)"]
+        for index, stamp in enumerate(sorted(stamps, reverse=True), start=1):
+            lines += [
+                f"### Result {index} of {len(stamps)}",
+                f"Channel: #example-room (ID: {channel})",
+                "From: Example Person <person@example.test> (ID: U0123456789) ",
+                "Time: 2030-01-15 07:00:00 PST",
+                f"Message_ts: {stamp}",
+                "Text: ",
+                "> Synthetic message",
+                "",
+            ]
+        results = "\n".join(lines)
+    return json.dumps(
+        {"results": results, "pagination_info": "End of results - No more pages available."}
+    )
+
+
+class _ChannelRunner(_Runner):
+    """Answers each channel's search with that channel's rendered result."""
+
+    def __init__(self, pages: dict[str, str]) -> None:
+        super().__init__(
+            schemas=[
+                {
+                    "name": "slack__slack_search_public_and_private",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"filters": {}, "after": {}, "limit": {}},
+                        "required": ["filters", "after"],
+                    },
+                }
+            ]
+        )
+        self.pages = pages
+
+    async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
+        if json["method"] != "tools/call":
+            return await super().post(path, json=json, timeout=timeout)
+        self.calls.append(json)
+        # The channel is the ID inside the search modifier, for example "in:<#C0123456789>".
+        channel = json["params"]["arguments"]["filters"].removeprefix("in:<#").removesuffix(">")
+        return _Response({"result": {"output": self.pages[channel]}}, 200)
+
+
+async def test_a_multi_channel_check_records_the_keys_of_every_channel(
+    store, monkeypatch, github_builtin
+) -> None:
+    fingerprint = trigger_config_fingerprint(SLACK_CONFIG)
+    runner = _ChannelRunner(
+        {
+            SLACK_CHANNEL: _slack_search_page(SLACK_CHANNEL, "1800000100.000100"),
+            SLACK_OTHER_CHANNEL: _slack_search_page(SLACK_OTHER_CHANNEL),
+        }
+    )
+    _connect(monkeypatch, runner)
+    task_id = _task(
+        store,
+        prompt=f"<!-- omnigent-trigger v1 {json.dumps(SLACK_CONFIG)} -->\n" + TRIGGER_BODY,
+    ).id
+    conversations = _Conversations()
+
+    # One channel has a new message: the poll is sent, and that channel's key is recorded.
+    assert await _check_stored(store, conversations, task_id, NOW) is False
+    _, hashes = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
+    assert hashes == {item_key_hash(f"{SLACK_CHANNEL}:1800000100.000100")}
+    searched = [
+        c["params"]["arguments"]["filters"] for c in runner.calls if c["method"] == "tools/call"
+    ]
+    assert searched == [f"in:<#{SLACK_CHANNEL}>", f"in:<#{SLACK_OTHER_CHANNEL}>"]
+
+    # Recorded after that check, the same messages are reported: nothing new.
+    store.update(task_id, last_run_at=NOW + 60)
+    assert await _check_stored(store, conversations, task_id, NOW + 120) is True
+
+    # A message appears in the other channel: sent, and both channels' keys are now recorded.
+    runner.pages[SLACK_OTHER_CHANNEL] = _slack_search_page(
+        SLACK_OTHER_CHANNEL, "1800000200.000100"
+    )
+    store.update(task_id, last_run_at=NOW + 180)
+    assert await _check_stored(store, conversations, task_id, NOW + 240) is False
+    _, hashes = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
+    assert hashes == {
+        item_key_hash(f"{SLACK_CHANNEL}:1800000100.000100"),
+        item_key_hash(f"{SLACK_OTHER_CHANNEL}:1800000200.000100"),
+    }
+
+    # Both were reported by a poll sent after their check: skipped.
+    store.update(task_id, last_run_at=NOW + 300)
+    assert await _check_stored(store, conversations, task_id, NOW + 360) is True

@@ -415,13 +415,22 @@ automation whose [overlap mode](#overlap-mode) is `skip` skips an occurrence.
 With the `trigger_mcp_check` feature on, a due trigger poll of an eligible source (a registered
 adapter, a session, and a poll recorded within the last hour) first asks the session's runner
 for one coarse search. Per eligible poll the cost is one bounded conversation read (the routing
-labels and the two trigger labels), one `tools/list` and at most one `tools/call` to the runner,
+labels and the two trigger labels), one `tools/list` and at most five `tools/call`s to the runner (one per scope entry, when a source
+has no cross-scope search),
 and at most one label write. The runner is read, never woken. A check runs in the background
-and defers its poll, so a slow runner holds up no other task; at most 8 checks run at once per
-server process, and a poll beyond that is sent without a check. Checks run only for the
-built-in GitHub and Jira adapters (`trigger_check_adapters.py`) and for adapters a deployment
-registers with `register_trigger_check_adapter`. Both search the trigger's scope and a time
-window and ignore its conditions.
+and defers its poll, so a slow runner holds up no other task; at most 8 checks are awaited at once
+per server process, and a poll beyond that is sent without a check. A check that times out is
+abandoned rather than awaited, so a search it already sent may still run on the runner after the
+poll goes out; the bound counts only awaited checks. Checks run only for the
+built-in GitHub, Jira, Slack and Linear adapters (`trigger_check_adapters.py`) and for adapters a
+deployment registers with `register_trigger_check_adapter`. The search-based adapters search the
+trigger's scope and a time window and ignore its conditions. A Slack or Linear check makes one call
+per scope entry, up to five. Sources with no check: Slack events other than `posted` (direct and
+group messages), Slack scope entries that are neither a channel ID nor a channel name (user and DM
+IDs, names with uppercase letters or spaces), and PagerDuty and Google Calendar, which have no
+adapter yet.
+
+A check makes its calls one after another, and the answer is the union of their keys: it is complete only if every call is, and a failed or unreadable call makes the whole check inconclusive with nothing recorded. Calls beyond five, or a combined result with more keys than the label holds, send the poll without recording state.
 
 Only a complete result whose every item was already reported skips the poll. Items are keyed by
 their URL or key. For update-based events (GitHub `review`, Jira `assigned`) the key also carries
@@ -434,12 +443,17 @@ A tool name that the session lists more than once (for example two servers offer
 
 Every stored value starts with a fingerprint of the trigger's source, event, scope and scope
 operator. A value written for another configuration is ignored, and a pending check started for
-one is discarded when the trigger is edited. Two labels on the manager session hold the state:
+one is discarded when the trigger is edited. Two labels on the manager session hold each trigger's
+state. Their names end with the first 16 hex characters of the SHA-256 of the trigger's task ID
+(`omnigent.trigger_check.since.<digest>`, `omnigent.trigger_check.seen.<digest>`), so triggers that
+share one manager and scope keep separate windows and do not skip on each other's answers. Each
+trigger adds two labels to the manager, and a label keeps its name when the trigger is edited:
 
-- `omnigent.trigger_check.since`: `<fingerprint> <ISO 8601 UTC>`, the time of the last "nothing
-  new" answer.
-- `omnigent.trigger_check.seen`: `<fingerprint> <ISO 8601 UTC> <hash>...`, the time of the last
-  check that sent a poll, then the first 10 hex characters of the SHA-256 of each key it reported.
+- `omnigent.trigger_check.since.<digest>`: `<fingerprint> <ISO 8601 UTC>`, the time of the last
+  "nothing new" answer.
+- `omnigent.trigger_check.seen.<digest>`: `<fingerprint> <ISO 8601 UTC> <hash>...`, the time of the
+  last check that sent a poll, then the first 10 hex characters of the SHA-256 of each key it
+  reported.
   At most 20 hashes fit the 256-character cap, so a scope with more than 20 items in one window is
   polled every time.
 
@@ -473,6 +487,30 @@ results carry `total_count`, `incomplete_results`, and `items[].html_url`, `node
 vendor MCP server's published tool name, `searchJiraIssuesUsingJql`. It has not been verified
 against a live server. It declines whenever the listed schema has a required argument it cannot
 fill, or the result is not the expected shape.
+
+Slack: verified against Slack's MCP server. The adapter uses `slack_search_public_and_private` once
+per channel, with `filters` set to `in:<#ID>` (or `in:#name` for a channel name, one leading `#`
+allowed), `after` (the window start as whole Unix seconds, rounded down), and `sort` `timestamp`,
+`sort_dir` `desc`, `limit` 20, `response_format` `detailed`, `include_context` false, `include_bots`
+true and `natural_language_query` `""`. Each optional argument is sent only when the schema declares
+it. Search covers channel messages and thread replies, so a reply in a followed thread is an ordinary
+new item. The result is one JSON text block with `results` and `pagination_info`. With no matches,
+`results` is `No results found.` under the `# Search Results for:` header. Otherwise a
+`## Messages (N results)` line is followed by N `### Result i of N` blocks, each with a
+`Channel: #<name> (ID: <id>)` line and a `Message_ts: <seconds>.<micros>` line, with quoted content
+on `> ` lines that never count as fields. A block's channel must match the planned channel (ID
+scopes) or name (name scopes), and a result that does not account for every block is unknown.
+`pagination_info` of "End of results - No more pages available." is complete; "For the next page of
+results use cursor `<cursor>`" is not. Any other wording is unknown. Search indexing measured within
+about 15 to 30 seconds in two samples, well under the 5-minute overlap; the hourly safety net bounds a
+slower index. `include_bots` is on, so the automation's own replies can cause one extra poll. A
+channel with more than 20 messages (replies included) in one window is polled normally.
+
+Linear: verified against Linear's hosted MCP server. The adapter uses `list_issues` with `team`
+(a team key such as `ENG`), `createdAt` (the window start in ISO 8601 UTC), and, when the schema
+declares them, `orderBy`, `limit` and `fields`. The result is JSON with `issues` and `hasNextPage`.
+An empty window is `{"issues": [], "hasNextPage": false}`. An unknown team key is not an error: it
+reads as an empty result, the same as the manager's own search would see it.
 
 The check has one 20-second deadline that covers identity entry, the check itself, and identity exit. A
 stall at any of those ends as `timeout` and the poll is sent on that pass. An identity exit that

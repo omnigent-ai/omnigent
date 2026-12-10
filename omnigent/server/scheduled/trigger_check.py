@@ -19,16 +19,22 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 if TYPE_CHECKING:
     from omnigent.entities import ScheduledTask
 
-# The conversation label on the manager session that holds the last definite check's start time.
-TRIGGER_CHECK_SINCE_LABEL = "omnigent.trigger_check.since"
-# The conversation label that holds the check's start time and the keys it reported when it sent.
-TRIGGER_CHECK_SEEN_LABEL = "omnigent.trigger_check.seen"
+# Prefixes of the per-trigger labels on the manager session. Each label name ends with a digest of
+# the trigger's task ID, so triggers that share one manager keep separate state.
+TRIGGER_CHECK_SINCE_LABEL_PREFIX = "omnigent.trigger_check.since."
+TRIGGER_CHECK_SEEN_LABEL_PREFIX = "omnigent.trigger_check.seen."
+# Hex characters of the task ID's SHA-256 that name its two labels.
+TRIGGER_CHECK_TASK_DIGEST_CHARS = 16
 # Label values are stored with this cap.
 TRIGGER_CHECK_LABEL_MAX_LENGTH = 256
 # Each reported key is kept as this many hex characters of its SHA-256.
 TRIGGER_CHECK_HASH_CHARS = 10
 # Characters of the trigger configuration's digest that prefix each stored label value.
 TRIGGER_CHECK_FINGERPRINT_CHARS = 8
+# Calls one check may make: one per scope entry for a source with no cross-scope search.
+TRIGGER_CHECK_MAX_CALLS = 5
+# Keys a check can record in the seen label, the most its 256-character cap holds.
+TRIGGER_CHECK_MAX_RECORDED_KEYS = 20
 # Items requested per check; a result short of this page is complete without a count.
 TRIGGER_CHECK_PAGE_SIZE = 20
 # Queries start this long before the later of the stored check times. It matches the manager
@@ -49,7 +55,7 @@ TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS = 300
 TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
 # Bounds the whole check: identity entry, its runner calls and the adapter, and identity exit.
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
-# Slack past that deadline before the scheduler gives up a pending check on its own.
+# Seconds past that deadline before the scheduler gives up a pending check on its own.
 TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS = 10
 # Checks that may run at once in one server process. A poll beyond that is sent without a check.
 TRIGGER_CHECK_MAX_IN_FLIGHT = 8
@@ -87,6 +93,29 @@ class CheckResult:
     complete: bool
 
 
+# A plan is one call, several calls (one per scope entry), or nothing.
+PlanResult = PlannedCall | Sequence[PlannedCall] | None
+
+
+def plan_calls(plan: PlanResult) -> tuple[PlannedCall, ...]:
+    """The calls a plan makes, in order: none for ``None``, one for a bare call."""
+    if plan is None:
+        return ()
+    if isinstance(plan, PlannedCall):
+        return (plan,)
+    return tuple(plan)
+
+
+def combine_results(results: Sequence[CheckResult]) -> CheckResult:
+    """One result for a check's calls: the union of their keys, complete only if every call is.
+
+    An adapter gives keys unique across its calls (for example by including the scope entry in
+    a key); a key that still repeats is counted once.
+    """
+    keys = tuple(dict.fromkeys(key for result in results for key in result.keys))
+    return CheckResult(keys, all(result.complete for result in results))
+
+
 class TriggerCheckAdapter(Protocol):
     """Plans and interprets a trigger check for one trigger source."""
 
@@ -97,11 +126,13 @@ class TriggerCheckAdapter(Protocol):
         since: datetime,
         now: datetime,
         /,
-    ) -> PlannedCall | None:
-        """Return the call that checks for items after ``since``, or ``None`` to poll normally.
+    ) -> PlanResult:
+        """Return the calls that check for items after ``since``, or ``None`` to poll normally.
 
-        ``config`` is the parsed trigger header and ``tools`` the session's tool schemas,
-        whose ``name`` is namespaced as ``<server>__<tool>``. ``now`` is the check's start.
+        A source with no cross-scope search returns one call per scope entry, at most
+        ``TRIGGER_CHECK_MAX_CALLS``. ``config`` is the parsed trigger header and ``tools`` the
+        session's tool schemas, whose ``name`` is namespaced as ``<server>__<tool>``. ``now`` is
+        the check's start.
         """
         ...
 
@@ -110,7 +141,8 @@ class TriggerCheckAdapter(Protocol):
 
         ``call`` is the planned call that produced ``output``: its ``page_size`` says what
         page was requested, and its ``versioned`` flag says whether keys must carry the
-        item's update time.
+        item's update time. Keys must be unique across a plan's calls, so a key that names
+        a scope entry includes it.
         """
         ...
 
@@ -224,6 +256,15 @@ def _check_time(value: str) -> datetime | None:
 def format_check_time(now: int) -> str:
     """The stored form of a check's start time, ISO 8601 in UTC."""
     return datetime.fromtimestamp(now, tz=UTC).isoformat()
+
+
+def trigger_check_label_keys(task_id: str) -> tuple[str, str]:
+    """The (since, seen) label keys that hold the check state of the task ``task_id``."""
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:TRIGGER_CHECK_TASK_DIGEST_CHARS]
+    return (
+        f"{TRIGGER_CHECK_SINCE_LABEL_PREFIX}{digest}",
+        f"{TRIGGER_CHECK_SEEN_LABEL_PREFIX}{digest}",
+    )
 
 
 def format_since(now: int, fingerprint: str) -> str:
