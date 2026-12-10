@@ -13200,7 +13200,11 @@ def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[expl
     """Yield an authenticated client for ``/v1/agents`` on the resolved server."""
 
     from omnigent.chat import _remote_headers
-    from omnigent.server_rejection import RateLimitRetryingClient
+    from omnigent.server_rejection import (
+        RateLimitRetryingClient,
+        ServerRejectionError,
+        server_rejection,
+    )
 
     configured = _load_effective_config().get("server")
     chosen = server if server is not None else configured
@@ -13221,6 +13225,8 @@ def _agent_api_client(server: str | None) -> Iterator[Any]:  # type: ignore[expl
         # Older servers lack user agents; say so rather than failing with a
         # 405 or reporting an empty list.
         info = client.get("/v1/info")
+        if (rejection := server_rejection(info)) is not None:
+            raise ServerRejectionError(rejection)
         if not (info.is_success and info.json().get("agent_install") is True):
             raise _agent_cli_error(
                 f"{base_url} does not support installing agents; upgrade the server "
@@ -13409,6 +13415,8 @@ def agent_add(source: str, yes: bool, list_only: bool, server: str | None) -> No
       omnigent agent add acme/agents@orion
       omnigent agent add https://github.com/acme/agents/tree/main/orion
     """
+    from omnigent.server_rejection import ServerRejectionError
+
     path = Path(source)
     github = None if path.exists() else _parse_github_source(source)
     if github is None:
@@ -13476,6 +13484,8 @@ def agent_add(source: str, yes: bool, list_only: bool, server: str | None) -> No
                 # One conflict (e.g. a built-in's name) shouldn't skip the rest.
                 try:
                     _upload_agent(client, bundle_bytes)
+                except ServerRejectionError:
+                    raise
                 except click.ClickException as exc:
                     click.echo(f"Skipped {_printable(n)}: {_printable(exc.message)}", err=True)
                     failed.append(n)
