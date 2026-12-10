@@ -16,6 +16,7 @@ from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.runtime.prompt import message_with_sender
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -34,6 +35,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -218,7 +220,8 @@ def register_items_routes(
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
-        if access.conversation is None:
+        conv = access.conversation
+        if conv is None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
@@ -232,6 +235,12 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
+        if await session_sender_context(request.app, conv):
+            for item in data:
+                if item.get("type") == "message" and item.get("role") == "user":
+                    item["agent_content"] = message_with_sender(
+                        item.get("content", []), item.get("created_by")
+                    )
         return PaginatedList(
             data=data,
             first_id=page.first_id,

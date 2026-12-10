@@ -128,6 +128,7 @@ from omnigent.server.failed_status_diagnostics import (
     failed_status_intake_attributes,
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -4497,6 +4498,7 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
+            sender_context=await session_sender_context(request.app, conv),
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

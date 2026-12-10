@@ -125,6 +125,7 @@ from omnigent.native.input_diagnostics import input_attributes, log_input_event
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
+_SENDER_CORRELATION_TTL_S: float = 7 * 24 * 3600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
 # :func:`record`: the oldest unheld entries are evicted when a new one would
@@ -242,6 +243,7 @@ class DrainedInput:
 
     pending_id: str
     content: list[dict[str, Any]]
+    delivered_content: list[dict[str, Any]] | None = None
     created_by: str | None = None
     origin: str | None = None
     stable_id: str | None = None
@@ -324,6 +326,7 @@ class _Entry:
 
     pending_id: str
     content: list[dict[str, Any]]
+    delivered_content: list[dict[str, Any]] | None = None
     created_by: str | None = None
     origin: str | None = None
     stable_id: str | None = None
@@ -397,7 +400,10 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     stale = [
         pid
         for pid, entry in entries.items()
-        if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
+        if now - entry.created_at
+        > (_SENDER_CORRELATION_TTL_S if entry.delivered_content is not None else _TTL_S)
+        and not (entry.held and entry.delivered_content is not None)
+        and not _awaits_shell_mirror(entry)
     ]
     for pid in stale:
         entries.pop(pid, None)
@@ -423,6 +429,7 @@ def record(
     *,
     background_titles_enabled: bool = True,
     origin: str | None = None,
+    delivered_content: list[dict[str, Any]] | None = None,
 ) -> str:
     """
     Record an un-consumed web-composer user message.
@@ -469,6 +476,7 @@ def record(
         entry = _Entry(
             pending_id=pending_id,
             content=copy.deepcopy(content),
+            delivered_content=copy.deepcopy(delivered_content),
             created_by=created_by,
             # The mirror copies this onto the stored message past its validator.
             origin=message_label(origin),
@@ -894,6 +902,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
     entry = _Entry(
         pending_id=drained.pending_id,
         content=copy.deepcopy(drained.content),
+        delivered_content=copy.deepcopy(drained.delivered_content),
         created_by=drained.created_by,
         origin=drained.origin,
         stable_id=drained.stable_id,
@@ -909,7 +918,8 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         lifecycle_response_id=drained.lifecycle_response_id,
         created_at=(
             drained.created_at
-            if _shell_command_text(drained.content) and drained.created_at is not None
+            if (drained.delivered_content is not None or _shell_command_text(drained.content))
+            and drained.created_at is not None
             else _now()
         ),
         retired=drained.retired,
@@ -1000,7 +1010,10 @@ def resolve_matching_text(
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
-        candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        sender_entries = any(entry.delivered_content is not None for entry in entries.values())
+        candidates = list(
+            entries.items() if shell_command or sender_entries else _active_entries(entries, now)
+        )
         if shell_command and any(
             not entry.retired and _shell_command_text(entry.content) == exact_needle
             for _pid, entry in candidates
@@ -1011,7 +1024,7 @@ def resolve_matching_text(
         texts = [
             _shell_command_text(entry.content)
             if shell_command
-            else _collapse_whitespace(_content_text(entry.content))
+            else _collapse_whitespace(_content_text(entry.delivered_content or entry.content))
             for _pid, entry in ordered
         ]
         # Two passes. An exact (whitespace-collapsed) match first, so two
@@ -1036,6 +1049,37 @@ def resolve_matching_text(
                 ):
                     marker_matches.append(index)
             match_index = _prefer_live(marker_matches, interrupted)
+        if sender_entries and not shell_command:
+            all_matches = [
+                index
+                for index, (_pid, entry) in enumerate(ordered)
+                if texts[index] == exact_needle
+                or (
+                    _attachment_count(entry.content)
+                    and _collapse_whitespace(
+                        _strip_generated_markers(text, _attachment_count(entry.content))
+                    )
+                    == texts[index]
+                )
+            ]
+            if len(all_matches) > 1 and any(
+                (
+                    ordered[index][1].created_by,
+                    ordered[index][1].content,
+                    ordered[index][1].delivered_content,
+                )
+                != (
+                    ordered[all_matches[0]][1].created_by,
+                    ordered[all_matches[0]][1].content,
+                    ordered[all_matches[0]][1].delivered_content,
+                )
+                for index in all_matches[1:]
+            ):
+                for _pid, entry in ordered:
+                    entry.uncertain = True
+                return MatchedDrain(
+                    matched=None, skipped=[], match_method="ambiguous_sender_context"
+                )
         if match_index is None:
             return MatchedDrain(matched=None, skipped=[])
         if report_ambiguity:
@@ -1159,6 +1203,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
     return DrainedInput(
         pending_id=entry.pending_id,
         content=copy.deepcopy(entry.content),
+        delivered_content=copy.deepcopy(entry.delivered_content),
         created_by=entry.created_by,
         origin=entry.origin,
         stable_id=entry.stable_id,
