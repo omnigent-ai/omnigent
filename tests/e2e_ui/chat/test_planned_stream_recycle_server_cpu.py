@@ -91,6 +91,11 @@ _STEP_MS = 25_000
 # both recycles, the old reconnect re-reads at 3, 8 and 20 s after them, and exactly one tick
 # of the on-screen conversation's 60 s status check, whatever that tick's phase.
 _ROUND_MS = 60_000
+# Real time each measured round's count spans. The server's own periodic work (stream
+# heartbeats, the page's updates socket rescanning its watched sessions every 4 s) then
+# lands the same number of times in every round, however long the page steps take.
+_ROUND_WALL_S = 12.0
+_IDLE_SAMPLE_S = 4.0
 _REAL_STEP_WAIT_S = 1.5
 _ITEMS_PER_SESSION = 40
 
@@ -564,7 +569,7 @@ class _Measured:
     loadavg: tuple[float, float, float]
 
 
-def _idle_instructions_per_s(pid: int, window_s: float = 3.0) -> float:
+def _idle_instructions_per_s(pid: int, window_s: float = _IDLE_SAMPLE_S) -> float:
     started = time.monotonic()
     counts, _ = count_process(pid, lambda: time.sleep(window_s))
     return counts.instructions / (time.monotonic() - started)
@@ -586,13 +591,14 @@ def _measure_round(tab: _Tab, stack: _Stack, counting: bool) -> _Round:
     span: list[float] = []
 
     def window() -> None:
+        opened = time.monotonic()
         start = tab.now()
         span.append(start)
         tab.step_through_recycles()
         tab.advance(start + _ROUND_MS - tab.now(), step_ms=5_000, wait_s=0.3)
         span.append(tab.now())
-        # Let the last reads land.
-        time.sleep(1.5)
+        # Page time stands still from here; the last reads land meanwhile.
+        time.sleep(max(1.5, _ROUND_WALL_S - (time.monotonic() - opened)))
 
     server_before = process_tree_cpu_s(pid)
     runner_before = process_tree_cpu_s(runner_pid) if runner_pid else 0.0
