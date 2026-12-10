@@ -1390,8 +1390,8 @@ class GitFilesystemRegistry(FilesystemRegistry):
         with its skip directories excluded, but git walks only the new
         directories. A nested repository stays one ``?? dir/`` line, as there.
         Past :data:`_MAX_EXPANDED_UNTRACKED_DIRECTORIES` new directories, or when
-        a staged rename has a side in a root skip directory, it lists the
-        workspace in that single excluded pass instead.
+        a tracked or staged change has a side in a root skip directory, it lists
+        the workspace in that single excluded pass instead.
 
         :param status_lines: Porcelain lines from a normal-mode status.
         :returns: The lines with every collapsed directory expanded.
@@ -1399,10 +1399,10 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         kept: list[str] = []
         directories: list[str] = []
-        rename_touches_skip_directory = False
+        tracked_change_in_skip_directory = False
         for line in status_lines:
-            if "R" in line[:2] or "C" in line[:2]:
-                rename_touches_skip_directory |= self._rename_touches_skip_directory(line)
+            if not line.startswith("?? "):
+                tracked_change_in_skip_directory |= self._touches_skip_directory(line)
             parsed = _parse_git_porcelain_line(line) if line.startswith("?? ") else None
             if parsed is None or not parsed[0].endswith("/"):
                 kept.append(line)
@@ -1411,9 +1411,12 @@ class GitFilesystemRegistry(FilesystemRegistry):
             if rel_parts and rel_parts[0] in _SKIP_DIRS:
                 continue
             directories.append(parsed[0])
-        if rename_touches_skip_directory or len(directories) > _MAX_EXPANDED_UNTRACKED_DIRECTORIES:
-            # The excludes split such a rename into its visible side, and too many
-            # directories won't fit one argv: list the workspace in one pass instead.
+        if (
+            tracked_change_in_skip_directory
+            or len(directories) > _MAX_EXPANDED_UNTRACKED_DIRECTORIES
+        ):
+            # Skip-dir entries change how git pairs renames, so only the excludes
+            # reproduce the listing; too many directories won't fit one argv either.
             return self._changes_git_lines(
                 [
                     "git",
@@ -1441,16 +1444,16 @@ class GitFilesystemRegistry(FilesystemRegistry):
         )
         return kept + [f"?? {path}" for path in untracked_files]
 
-    def _rename_touches_skip_directory(self, line: str) -> bool:
-        """Return whether a porcelain rename or copy line has a side in a root skip dir.
+    def _touches_skip_directory(self, line: str) -> bool:
+        """Return whether a porcelain line has a path in a root skip directory.
 
         :param line: A ``git status --porcelain`` line, e.g. ``"R  a -> node_modules/a"``.
-        :returns: ``True`` when either side's first workspace component is in
-            :data:`_SKIP_DIRS`.
+        :returns: ``True`` when the path, or either side of a rename or copy, has
+            its first workspace component in :data:`_SKIP_DIRS`.
         """
-        sides = line[3:].split(" -> ", 1)
-        if len(sides) != 2:
-            return False
+        path_part = line[3:]
+        is_pair = "R" in line[:2] or "C" in line[:2]
+        sides = path_part.split(" -> ", 1) if is_pair else [path_part]
         for side in sides:
             rel_path = self._git_to_rel(_strip_git_quotes(side))
             parts = Path(rel_path).parts if rel_path else ()
