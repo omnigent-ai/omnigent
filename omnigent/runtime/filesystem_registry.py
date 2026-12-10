@@ -169,6 +169,10 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     }
 )
 
+# Brand-new directories one changes listing expands with a single pathspec-limited
+# ``git ls-files``; past this, it lists the whole workspace in one pass instead.
+_MAX_EXPANDED_UNTRACKED_DIRECTORIES = 256
+
 # Caps on reading untracked files to count their lines, per changes listing.
 # Each read reserves the listed size plus one byte, which detects a grown file.
 _UNTRACKED_LINES_MAX_FILES = 1_000
@@ -1333,28 +1337,13 @@ class GitFilesystemRegistry(FilesystemRegistry):
         _count_untracked_lines(self._cwd, records, untracked)
         return records
 
-    def _list_git_changes(self) -> tuple[list[dict[str, Any]], set[str]]:
-        """Return every change record, newest first, and the untracked paths.
+    def _changes_git_lines(self, argv: list[str]) -> list[str]:
+        """Run one git read of a changes listing and return its output lines.
 
-        :returns: ``(records, untracked)``; *untracked* holds the paths
-            ``git status`` reported as ``??``.
-        :raises GitStatusUnavailable: When ``git status`` cannot answer.
+        :param argv: Full argv, e.g. ``["git", "status", "--porcelain"]``.
+        :returns: The output lines.
+        :raises GitStatusUnavailable: On timeout, spawn error or non-zero exit.
         """
-        # ``--untracked-files=all`` forces git to expand entirely-untracked
-        # directories into their individual files.  Without it, a new file
-        # inside a brand-new directory tree collapses to a single ``?? dir/``
-        # line, so the UI would show the directory (stat'd as ~96 B) instead
-        # of the added file.
-        #
-        # The ``:(exclude)`` pathspecs stop git from walking large untracked
-        # build/cache trees (node_modules/, .venv/ …) that we would discard
-        # below anyway.  With ``-uall`` git otherwise stat's every file in them,
-        # which dominates the runtime on big repos.  These mirror the
-        # ``_SKIP_DIRS`` root-level prune (kept below as a safety net).
-        # Exclude-only pathspecs still scan the whole repo, so also scope to the workspace.
-        argv = ["git", "status", "--porcelain", "--untracked-files=all"]
-        argv.extend(self._workspace_pathspecs())
-        argv.extend(self._skip_dir_pathspecs())
         started = time.monotonic()
         try:
             result = self._run_git(argv)
@@ -1366,7 +1355,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 self._git_root,
                 elapsed,
             )
-            raise GitStatusUnavailable(f"git status timed out after {elapsed:.1f}s") from exc
+            raise GitStatusUnavailable(f"git {argv[1]} timed out after {elapsed:.1f}s") from exc
         except OSError as exc:
             elapsed = time.monotonic() - started
             _logger.warning(
@@ -1376,7 +1365,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 elapsed,
                 exc,
             )
-            raise GitStatusUnavailable(f"git status could not run: {exc}") from exc
+            raise GitStatusUnavailable(f"git {argv[1]} could not run: {exc}") from exc
 
         elapsed = time.monotonic() - started
         if result.returncode != 0:
@@ -1390,13 +1379,87 @@ class GitFilesystemRegistry(FilesystemRegistry):
                 stderr,
             )
             raise GitStatusUnavailable(
-                f"git status exited {result.returncode}" + (f": {stderr}" if stderr else "")
+                f"git {argv[1]} exited {result.returncode}" + (f": {stderr}" if stderr else "")
             )
+        return result.stdout.decode("utf-8", errors="replace").splitlines()
+
+    def _expand_untracked_directories(self, status_lines: list[str]) -> list[str]:
+        """Replace each collapsed ``?? dir/`` line with that directory's untracked files.
+
+        The result matches an ``--untracked-files=all`` status of the workspace
+        with its skip directories excluded, but git walks only the new
+        directories. A nested repository stays one ``?? dir/`` line, as there.
+
+        :param status_lines: Porcelain lines from a normal-mode status.
+        :returns: The lines with every collapsed directory expanded.
+        :raises GitStatusUnavailable: When the expanding git read cannot answer.
+        """
+        kept: list[str] = []
+        directories: list[str] = []
+        for line in status_lines:
+            parsed = _parse_git_porcelain_line(line) if line.startswith("?? ") else None
+            if parsed is None or not parsed[0].endswith("/"):
+                kept.append(line)
+                continue
+            rel_parts = Path(self._git_to_rel(parsed[0]) or ".").parts
+            if rel_parts and rel_parts[0] in _SKIP_DIRS:
+                continue
+            directories.append(parsed[0])
+        if len(directories) > _MAX_EXPANDED_UNTRACKED_DIRECTORIES:
+            # Too many for one argv: list the whole workspace in one pass instead.
+            return self._changes_git_lines(
+                [
+                    "git",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    *self._workspace_pathspecs(),
+                    *self._skip_dir_pathspecs(),
+                ]
+            )
+        if not directories:
+            return kept
+        # Everything under a collapsed directory is untracked, so listing the
+        # untracked files skips status's index refresh and HEAD comparison.
+        untracked_files = self._changes_git_lines(
+            [
+                "git",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                *(f":(literal){directory}" for directory in directories),
+                *self._skip_dir_pathspecs(),
+            ]
+        )
+        return kept + [f"?? {path}" for path in untracked_files]
+
+    def _list_git_changes(self) -> tuple[list[dict[str, Any]], set[str]]:
+        """Return every change record, newest first, and the untracked paths.
+
+        :returns: ``(records, untracked)``; *untracked* holds the paths
+            ``git status`` reported as ``??``.
+        :raises GitStatusUnavailable: When ``git status`` cannot answer.
+        """
+        # Normal untracked mode with no pathspec beyond the workspace scope lets
+        # git answer from its untracked cache instead of walking every directory,
+        # which dominates the runtime on big repos. Brand-new directories, which
+        # this mode collapses to ``?? dir/``, are then listed file by file.
+        status_lines = self._changes_git_lines(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                *self._workspace_pathspecs(),
+            ]
+        )
+        status_lines = self._expand_untracked_directories(status_lines)
 
         numstat = self._run_git_numstat()
         records: list[dict[str, Any]] = []
         untracked: set[str] = set()
-        for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        for line in status_lines:
             parsed = _parse_git_porcelain_line(line)
             if parsed is None:
                 continue

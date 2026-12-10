@@ -892,6 +892,133 @@ def test_git_list_changed_files_expands_untracked_nested_dir(tmp_path: Path) -> 
     )
 
 
+def _mixed_change_repo(repo: Path) -> dict[str, str]:
+    """Give *repo* one of each kind of change a listing must report.
+
+    :returns: Workspace-relative path → status the listing must contain.
+    """
+    env = _git_env()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True, env=env)
+    (repo / "src").mkdir()
+    for name in ("src/kept.py", "src/edited.py", "src/removed.py"):
+        (repo / name).write_text("original\n")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=env
+    )
+    (repo / "src" / "edited.py").write_text("changed\n")
+    (repo / "src" / "removed.py").unlink()
+    (repo / "src" / "beside.py").write_text("new in a tracked directory\n")
+    (repo / "fresh" / "deep" / "deeper").mkdir(parents=True)
+    (repo / "fresh" / "top.md").write_text("new\n")
+    (repo / "fresh" / "deep" / "deeper" / "with space.md").write_text("new\n")
+    (repo / "fresh" / "node_modules").mkdir()
+    (repo / "fresh" / "node_modules" / "keep.js").write_text("not a root skip dir\n")
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "node_modules" / "pkg" / "index.js").write_text("pruned\n")
+    subprocess.run(
+        ["git", "init", str(repo / "vendored")], check=True, capture_output=True, env=env
+    )
+    return {
+        "src/edited.py": "modified",
+        "src/removed.py": "deleted",
+        "src/beside.py": "created",
+        "fresh/top.md": "created",
+        "fresh/deep/deeper/with space.md": "created",
+        "fresh/node_modules/keep.js": "created",
+        "vendored": "created",
+    }
+
+
+@pytest.mark.parametrize("workspace", ["", "fresh"], ids=["repository-root", "untracked-subdir"])
+def test_git_changes_match_a_full_untracked_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workspace: str
+) -> None:
+    """Expanding collapsed directories lists exactly what a full ``-uall`` walk does.
+
+    Covers nested new directories, quoted names, a nested repository (kept as
+    one entry), a pruned root skip dir and a non-root ``node_modules``. Forcing
+    the whole-workspace fallback gives the single-pass listing to compare with.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    expected = _mixed_change_repo(tmp_path)
+    if workspace:
+        # Inside the workspace, fresh/node_modules is a root skip dir and is pruned.
+        prefix = f"{workspace}/"
+        expected = {
+            p[len(prefix) :]: s
+            for p, s in expected.items()
+            if p.startswith(prefix) and not p.startswith(f"{prefix}node_modules/")
+        }
+    watch = tmp_path / workspace if workspace else tmp_path
+
+    expanded = GitFilesystemRegistry(watch, tmp_path).list_changed_files("any-conv", limit=100)
+    monkeypatch.setattr(
+        filesystem_registry_mod, "_MAX_EXPANDED_UNTRACKED_DIRECTORIES", 0, raising=False
+    )
+    single_pass = GitFilesystemRegistry(watch, tmp_path).list_changed_files("any-conv", limit=100)
+
+    assert {r["path"]: r["status"] for r in expanded} == expected
+    assert sorted(expanded, key=lambda r: r["path"]) == sorted(
+        single_pass, key=lambda r: r["path"]
+    )
+
+
+def test_git_changes_status_leaves_the_untracked_cache_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The whole-repository status runs in normal untracked mode with no pathspec.
+
+    Any pathspec, or ``--untracked-files=all``, stops git from answering from
+    its untracked cache, so a big repository's scan walks every directory.
+    Only the new directories it collapses are listed, by ``ls-files``.
+    """
+    _mixed_change_repo(tmp_path)
+    registry = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
+    listings: list[list[str]] = []
+    run_git = registry._run_git
+
+    def record_listing(argv: list[str]) -> subprocess.CompletedProcess[bytes]:
+        if argv[1] in ("status", "ls-files"):
+            listings.append(argv)
+        return run_git(argv)
+
+    monkeypatch.setattr(registry, "_run_git", record_listing)
+    registry.list_changed_files("any-conv", limit=100)
+
+    assert listings[0] == ["git", "status", "--porcelain", "--untracked-files=normal"]
+    assert listings[1][:5] == ["git", "ls-files", "--others", "--exclude-standard", "--"]
+    assert set(listings[1][5:]) == {
+        ":(literal)fresh/",
+        ":(literal)vendored/",
+        *registry._skip_dir_pathspecs(),
+    }
+    assert len(listings) == 2
+
+
+def test_multi_repo_changes_expand_a_new_directory_inside_a_repository(tmp_path: Path) -> None:
+    """A sibling repository's brand-new directory is listed file by file, prefixed."""
+    repo = tmp_path / "alpha"
+    repo.mkdir()
+    _init_git_with_commit(repo, "same.txt", "original\n")
+    (repo / "added" / "inner").mkdir(parents=True)
+    (repo / "added" / "inner" / "file.txt").write_text("new\n")
+    commands: list[str] = []
+
+    def run_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
+        commands.append(argv[0])
+        return _trusted_test_git(argv, cwd, timeout)
+
+    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(run_git)
+    changes = reader.list_changed_files("session", limit=100)
+
+    assert [(r["path"], r["status"]) for r in changes] == [
+        ("alpha/added/inner/file.txt", "created")
+    ]
+    assert commands == ["status", "ls-files", "diff"]
+
+
 # ── git-status performance tuning (timeout / pathspec / untracked cache) ──────
 
 
