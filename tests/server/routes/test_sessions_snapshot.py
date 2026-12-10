@@ -1815,6 +1815,60 @@ async def test_session_snapshot_uses_persisted_status_after_server_restart(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("live_status", "runner_online", "expected"),
+    [
+        ("running", True, "permission prompt"),
+        ("running", None, "permission prompt"),
+        ("running", False, None),
+        ("idle", True, None),
+    ],
+)
+async def test_session_snapshot_reports_persisted_terminal_prompt_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    live_status: str,
+    runner_online: bool | None,
+    expected: str | None,
+) -> None:
+    """A reload still learns the running agent is parked on a terminal prompt.
+
+    The status edge that parked it is not replayed, so the snapshot reads the
+    persisted reason; an idle session or offline runner cannot still be parked.
+    """
+    from omnigent.server.routes import sessions as _mod
+
+    session_id = "5c0fb1f9e2d34a8f9d41f0a6b7c8d9e0"
+    _mod._session_status_cache.pop(session_id, None)
+    _mod._session_blocked_on_cache.pop(session_id, None)
+    monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: None)
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: None)
+    conv = Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        agent_id="087b7cb7ac30abf4debfaa578d052ec6",
+        live_status=live_status,
+        blocked_on="permission prompt",
+    )
+
+    def _liveness_lookup(session_ids: list[str]) -> dict[str, SessionLiveness]:
+        return {session_id: SessionLiveness(runner_online=runner_online, host_online=True)}
+
+    try:
+        snapshot = await _get_session_snapshot(
+            _ConversationStore([], conversations={session_id: conv}),  # type: ignore[arg-type]
+            session_id,
+            liveness_lookup=_liveness_lookup,
+        )
+    finally:
+        _mod._session_status_cache.pop(session_id, None)
+
+    assert snapshot.status == live_status
+    assert snapshot.blocked_on == expected
+
+
+@pytest.mark.asyncio
 async def test_session_snapshot_defaults_idle_when_runner_unreachable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
