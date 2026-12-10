@@ -299,6 +299,23 @@ describe("space tabs in the tabs sidebar", () => {
     expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("report");
   });
 
+  it("keeps the viewer's pick of another space after a request for the selected one", async () => {
+    shown = [BOARD, REPORT];
+    renderPanel();
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(2));
+    const { store } = workspaceTabsSession(SESSION);
+    const spaceTab = (key: string) =>
+      store.tabs().find((each) => "place" in each && spaceKeyOfTab(each) === key)!;
+    act(() => store.select(spaceTab("space:board").id));
+    // Board asks to be seen while it's already selected; its request stays live for a while.
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: false }));
+    expect(useSpaceRailRequest.getState().requested).not.toBeNull();
+    act(() => store.select(spaceTab("space:report").id));
+    // The viewer's pick ends the request, and the pick stays.
+    await waitFor(() => expect(useSpaceRailRequest.getState().requested).toBeNull());
+    expect(store.selectedTabId()).toBe(spaceTab("space:report").id);
+  });
+
   it("keeps the viewer's pick of another tab right after a link's space shows", async () => {
     shown = [BOARD, REPORT];
     const { store } = workspaceTabsSession(SESSION);

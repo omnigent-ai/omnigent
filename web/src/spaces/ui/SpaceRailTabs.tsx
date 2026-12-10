@@ -572,14 +572,16 @@ export function useSpaceRailTabState(
     if (requested === null || requested.conversationId !== conversationId) return undefined;
     if (!tabs.some((tab) => tab.key === requested.key)) return undefined;
     // Another owner selects the tab first; the request goes on after that. It's asked once per
-    // request: it waits for a tab still opening, and a later pick of another tab is the viewer's.
+    // request, or not at all when its tab is already selected: it waits for a tab still opening,
+    // and a later pick of another tab is the viewer's.
     const requestSelect = requestSelectRef.current;
-    if (requestSelect && chosenKey !== requested.key) {
-      if (askedOwnerRef.current !== requested) {
-        askedOwnerRef.current = requested;
-        requestSelect(requested.key);
+    if (requestSelect) {
+      const asked = askedOwnerRef.current === requested;
+      askedOwnerRef.current = requested;
+      if (chosenKey !== requested.key) {
+        if (!asked) requestSelect(requested.key);
+        return undefined;
       }
-      return undefined;
     }
     if (attemptsRef.current.request !== requested)
       attemptsRef.current = { request: requested, count: 0, maximized: false };
