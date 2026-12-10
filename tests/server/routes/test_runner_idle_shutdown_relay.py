@@ -122,8 +122,10 @@ class _DropRunnerClient:
     def __init__(self, gate: asyncio.Event) -> None:
         self._gate = gate
 
-    def stream(self, method: str, path: str, *, timeout: Any) -> _DropStreamResponse:
-        del method, path, timeout
+    def stream(
+        self, method: str, path: str, *, headers: object = None, timeout: Any
+    ) -> _DropStreamResponse:
+        del method, path, timeout, headers
         return _DropStreamResponse(self._gate)
 
 

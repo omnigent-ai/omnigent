@@ -292,8 +292,8 @@ async def test_delete_session_when_runner_offline(
 class _DroppedRunnerClient:
     """Runner client whose stream fails as if its tunnel had just closed."""
 
-    def stream(self, method: str, path: str, *, timeout: object) -> object:
-        del method, path, timeout
+    def stream(self, method: str, path: str, *, headers: object = None, timeout: object) -> object:
+        del method, path, timeout, headers
         raise ConnectionError("tunnel closed before request completed")
 
 
