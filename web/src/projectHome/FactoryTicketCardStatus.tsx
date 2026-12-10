@@ -166,11 +166,18 @@ function sessionName(row: { name?: string | null; redacted?: boolean }): string 
   return row.name || (row.redacted === false ? "Untitled session" : null);
 }
 
-/** A linked session with no name, and so no role: a neutral bot in place of initials. */
-function UntitledSessionAvatar() {
+/**
+ * A linked session that isn't a role's: a neutral bot, not initials its title would make up.
+ * The filled, opaque disc still reads as an avatar when the stack half-covers it.
+ */
+function SessionPlaceholderAvatar() {
   return (
-    <Avatar aria-hidden data-testid="factory-untitled-session" className="size-5 after:hidden">
-      <AvatarFallback className="border border-border bg-card-solid text-muted-foreground">
+    <Avatar
+      aria-hidden
+      data-testid="factory-session-placeholder"
+      className="size-5 bg-card-solid after:hidden"
+    >
+      <AvatarFallback className="bg-muted-foreground/15 text-muted-foreground">
         <BotIcon aria-hidden className="size-3" />
       </AvatarFallback>
     </Avatar>
@@ -292,7 +299,9 @@ export function TicketCardAgents({
   const agents = status.agents;
   const named = (agents ?? []).flatMap((agent) => {
     const name = sessionName(agent);
-    return name !== null ? [{ ...agent, name, untitled: !agent.name }] : [];
+    // Only a role's current session has initials; older servers leave out its role.
+    const roleless = agent.identity_id === null || !agent.name;
+    return name !== null ? [{ ...agent, name, roleless }] : [];
   });
   const stale = isStale(status, now);
   return (
@@ -311,8 +320,8 @@ export function TicketCardAgents({
             items={named.map((agent) => ({
               id: agent.session_id,
               name: agent.name,
-              avatar: agent.untitled ? (
-                <UntitledSessionAvatar />
+              avatar: agent.roleless ? (
+                <SessionPlaceholderAvatar />
               ) : (
                 <FactoryAvatar
                   name={agent.name}
