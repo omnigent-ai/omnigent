@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING
 import yaml
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_aliases import canonicalize_harness, harness_account_key
 from omnigent.harness_plugins import (
     accepted_harnesses,
     missing_install_packages,
@@ -191,6 +191,14 @@ def validate_omnigent_executor(
         if harness not in ("pi", "pi-native"):
             result.add(
                 "executor.config.context_files", "only supported with harness 'pi' or 'pi-native'"
+            )
+    if spec.executor.config.get("minimal_config") is not None:
+        if not isinstance(spec.executor.config["minimal_config"], bool):
+            result.add("executor.config.minimal_config", "must be a boolean")
+        if harness_account_key(harness) != "codex":
+            result.add(
+                "executor.config.minimal_config",
+                "only supported with harness 'codex' or 'codex-native'",
             )
     if "system_prompt_mode" in spec.executor.config:
         if spec.executor.config["system_prompt_mode"] not in ("append", "replace"):

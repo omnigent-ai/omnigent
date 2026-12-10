@@ -25,7 +25,9 @@ from omnigent.inner.codex_executor import (
     merge_codex_user_hooks,
     write_codex_router_hooks_file,
 )
+from omnigent.inner.codex_worker import CodexWorkerLaunch
 from omnigent.inner.hook_scripts.subagent_router import REQUEST_TIMEOUT_S
+from omnigent.inner.model_signer import SignerReadiness
 
 _USER_HOOKS = {
     "hooks": {
@@ -235,6 +237,7 @@ def _start_app_server(
     env: dict[str, str],
     probes: list[str] | None = None,
     codex_version: str = "0.145.0",
+    signer_factory: Any = None,  # type: ignore[explicit-any]
 ) -> tuple[tuple[str, ...], _HomeSnapshot]:
     source = _write_user_home(tmp_path, hooks=_USER_HOOKS)
     workspace = tmp_path / "work"
@@ -270,6 +273,7 @@ def _start_app_server(
         cwd=str(workspace),
         env=env,
         tool_executor=None,
+        signer_factory=signer_factory,
     )
     with contextlib.suppress(RuntimeError):
         asyncio.run(session.start())
@@ -298,6 +302,61 @@ def test_app_server_argv_carries_no_hook_trust_flag(
     payload = hooks.payload
     assert len(payload["hooks"]["PreToolUse"]) == 2
     assert "--session-id conv_abc" in payload["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+
+
+class _ReadySigner:
+    async def start(self) -> SignerReadiness:
+        return SignerReadiness(
+            relay_port=43123,
+            socket_path=Path("/private/signer/relay.sock"),
+            ca_bundle_path=Path("/private/signer/ca.pem"),
+            placeholder="oa_cred_session",
+        )
+
+    async def wait(self) -> int:
+        await asyncio.sleep(3600)
+        return 0
+
+    async def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("minimal_source", ["runner_env", "signer"])
+def test_minimal_config_routing_session_omits_user_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, minimal_source: str
+) -> None:
+    bridge = tmp_path / "bridge"
+    bridge.mkdir()
+    signer_factory = None
+    if minimal_source == "runner_env":
+        monkeypatch.setenv("HARNESS_CODEX_MINIMAL_CONFIG", "true")
+    else:
+        signer_factory = _ReadySigner
+        monkeypatch.setattr(
+            codex_executor,
+            "prepare_codex_worker",
+            lambda **kwargs: CodexWorkerLaunch("/bin/echo", sandboxed=True),
+        )
+
+    _argv, hooks = _start_app_server(
+        tmp_path,
+        monkeypatch,
+        env={
+            CODEX_ROUTER_DIR_ENV_VAR: str(bridge),
+            CODEX_ROUTER_SESSION_ID_ENV_VAR: "conv_abc",
+        },
+        signer_factory=signer_factory,
+    )
+
+    assert hooks.payload is not None
+    commands = {
+        hook["command"]
+        for entries in hooks.payload["hooks"].values()
+        for entry in entries
+        for hook in entry["hooks"]
+    }
+    assert commands
+    assert not commands & {"user-pre", "user-stop"}
 
 
 def test_app_server_keeps_symlinked_hooks_when_routing_off(

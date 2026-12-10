@@ -2588,6 +2588,10 @@ class CodexNativeAppServer:
         trust keeps that interactive screen from stranding a resumed web
         session (see :func:`trust_all_codex_hooks`). Interactive CLI
         sessions leave it disabled so a human reviews their own hooks.
+    :param minimal_config: Whether the private home omits the user's ambient
+        Codex MCPs, plugins, hooks and instructions, keeping only login and
+        provider routing. The runner-wide ``HARNESS_CODEX_MINIMAL_CONFIG``
+        request still applies when this is ``False``.
     :param policy_notice_pending: One-shot flag: ``True`` once a degrade
         reason is recorded, until the runner's terminal-ensure handler
         surfaces it to Omnigent (which posts a single durable banner). Prevents
@@ -2628,6 +2632,7 @@ class CodexNativeAppServer:
     codex_cli_version: tuple[int, int, int] | None = None
     trust_project: bool = False
     trust_all_hooks: bool = False
+    minimal_config: bool = False
     router_hooks_registered: bool = False
     reconcile_process_registry: bool = True
     config_profile: str | None = None
@@ -2797,7 +2802,7 @@ class CodexNativeAppServer:
                 router_bridge_dir = None
         self.router_hooks_registered = router_bridge_dir is not None and policy_hooks_supported
         routed_spawns = router_bridge_dir is not None
-        minimal_config = codex_minimal_config_requested()
+        minimal_config = self.minimal_config or codex_minimal_config_requested()
         mcp_servers = read_codex_mcp_servers(
             config_source,
             self.config_profile,
@@ -2915,7 +2920,7 @@ class CodexNativeAppServer:
                 self.python_executable,
                 router_bridge_dir=router_bridge_dir,
                 router_session_id=codex_router_session_id(self.env),
-                user_hooks_source=config_source / _CODEX_HOOKS_FILE,
+                user_hooks_source=None if minimal_config else config_source / _CODEX_HOOKS_FILE,
                 # The runner only advertises a route-turn endpoint for a
                 # session that launched with Smart Routing on, so its presence
                 # is the switch for the first-message routing hook. Same
@@ -4351,6 +4356,7 @@ def build_codex_native_server(
     bypass_sandbox: bool = False,
     trust_project: bool = False,
     trust_all_hooks: bool = False,
+    minimal_config: bool = False,
     reasoning_effort: str | None = None,
     model_catalog_rows: list[_JsonObject] | None = None,
     reconcile_process_registry: bool = True,
@@ -4401,6 +4407,9 @@ def build_codex_native_server(
         startup hook-review screen on a persistent ``resume`` attach (see
         :func:`trust_all_codex_hooks`). Interactive CLI sessions leave it
         disabled so a human reviews their own new or changed hooks.
+    :param minimal_config: Omit the user's ambient Codex MCPs, plugins, hooks
+        and instructions from the private home, e.g. for an agent spec that
+        sets ``executor.config.minimal_config: true``.
     :param reasoning_effort: Session-persisted reasoning effort to pin into
         the private ``config.toml`` at start (see
         :func:`_pin_codex_config_effort`), e.g. ``"ultra"``. ``None`` keeps
@@ -4488,6 +4497,7 @@ def build_codex_native_server(
         model_catalog_rows=model_catalog_rows,
         trust_project=trust_project,
         trust_all_hooks=trust_all_hooks,
+        minimal_config=minimal_config,
         reconcile_process_registry=reconcile_process_registry,
         writable_roots=tuple(codex_workspace_roots(terminal_launch_args, cwd)[1]),
         app_server_command=_configured_app_server_command(),

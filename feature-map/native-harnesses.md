@@ -28,7 +28,8 @@ implements them separately, so a fix for one harness does not reach the others.
   saved selections on edit. Project-settings pickers are unchanged.
 - `agent-instructions`: supported native startup paths preserve authored instructions
   and add shared guidance for showing workspace screenshots; Pi authors can keep
-  or replace its base prompt and disable automatic context files.
+  or replace its base prompt and disable automatic context files; Codex authors
+  can leave out the host user's ambient `~/.codex` configuration.
 - `long-term-memory`: on a server with memory on, Claude Code, Codex, Pi and Antigravity
   sessions start with a note on the `memory_*` tools and a quoted index of up to
   100 saved memories (path, short description, last-updated date; the session's
@@ -290,6 +291,14 @@ check the same authored role is present once. For a custom Pi-native agent,
 `executor.system_prompt_mode: replace` replaces Pi's base prompt. Explicit agent
 instructions remain; these options do not restrict file access or extensions.
 The `omnigent pi` wrapper also appends its own startup instructions.
+
+For a custom `codex` or `codex-native` agent, `executor.config.minimal_config: true`
+starts new sessions without the host user's `~/.codex` MCP servers, plugins,
+hooks, `AGENTS.md` and rules. The login, provider routing and an explicitly
+selected Codex profile still apply. For a `codex-native` agent, type `/mcp` in its
+Codex terminal: a personal server from `~/.codex/config.toml` is absent and
+Omnigent's server is listed. A session that already started keeps its earlier
+private Codex home.
 
 **Long-term memory:** on a server started with `OMNIGENT_FEATURES=memory`, start
 a Claude Code session from New Chat or with `omnigent claude` and ask it to
@@ -801,6 +810,15 @@ Cross-harness journeys:
   covers the CLI fallback, child-agent selection, missing children and missing
   legacy bundles.
   These component checks do not prove a native CLI consumed the rule.
+- **`agent-instructions`, Codex minimal config:**
+  `tests/harnesses/codex_native/app_server/test_mcp_config.py::test_cold_start_minimal_config_preserves_explicit_profile_mcps`
+  checks the codex-native private home for the runner-wide and per-agent
+  requests: no ambient MCP servers, `AGENTS.md`, rules or user hooks, while
+  selected-profile MCP servers and Omnigent's hooks remain.
+  `tests/inner/test_codex_hooks_generation.py::test_minimal_config_routing_session_omits_user_hooks`
+  and `tests/runtime/test_provider_spawn_env.py::test_codex_spec_tool_switches_reach_ordinary_spawn_env`
+  cover the Codex SDK hooks file and spawn environment. These do not run a live
+  Codex terminal or model.
 - **`long-term-memory`, Claude, Codex, Pi and Antigravity native:** start the instance's
   server with `OMNIGENT_FEATURES=memory`. The shared startup composer used by
   these launches is covered by
