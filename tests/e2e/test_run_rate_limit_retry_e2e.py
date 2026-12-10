@@ -71,6 +71,8 @@ class _Door:
     :param times: Answer only the first this many matching requests, then forward them;
         ``None`` answers every one.
     :param route: Method and path pattern of the route to answer.
+    :param after: Forward this many matching requests before answering any, e.g. to
+        let an earlier lookup of the same route through.
     """
 
     backend_url: str
@@ -79,12 +81,14 @@ class _Door:
     body: dict[str, object]
     times: int | None
     route: tuple[str, str] = ("POST", _SEND_ROUTE)
+    after: int = 0
     rejected: list[float] = field(default_factory=list)
     forwarded: list[float] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._backend = httpx.Client(timeout=None, trust_env=False)
         self._lock = threading.Lock()
+        self._matched = 0
         door = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -109,7 +113,10 @@ class _Door:
         path = handler.path.split("?", 1)[0]
         if handler.command == self.route[0] and re.fullmatch(self.route[1], path):
             with self._lock:
-                reject = self.times is None or len(self.rejected) < self.times
+                self._matched += 1
+                reject = self._matched > self.after and (
+                    self.times is None or len(self.rejected) < self.times
+                )
                 (self.rejected if reject else self.forwarded).append(time.monotonic())
             if reject:
                 payload = json.dumps(self.body).encode()
