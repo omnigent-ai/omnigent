@@ -508,6 +508,7 @@ export function SideChatPane({
   const allQueuedMessages = useChatStore((s) => s.queuedMessages);
   const steerQueuedMessage = useChatStore((s) => s.steerMessage);
   const dequeueQueuedMessage = useChatStore((s) => s.dequeueMessage);
+  const editQueuedMessage = useChatStore((s) => s.editQueuedMessage);
   const bubbles = useMemo<Bubble[]>(() => {
     const committed = stripGatedSubagentRoutingChips(
       reorderCommittedRequestElicitations(
@@ -537,7 +538,7 @@ export function SideChatPane({
       ...buildRateLimitedBubbles(
         allQueuedMessages.filter((m) => m.conversationId === childId),
         author,
-        { retry: steerQueuedMessage, remove: dequeueQueuedMessage },
+        { retry: steerQueuedMessage, edit: editQueuedMessage, remove: dequeueQueuedMessage },
       ),
     ];
   }, [
@@ -551,6 +552,7 @@ export function SideChatPane({
     allQueuedMessages,
     childId,
     steerQueuedMessage,
+    editQueuedMessage,
     dequeueQueuedMessage,
     subagentRoutingOverride,
     sessionStatus,

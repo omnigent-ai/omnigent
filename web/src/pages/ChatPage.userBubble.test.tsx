@@ -962,7 +962,7 @@ describe("UserBubble rate-limited note", () => {
     conversationId: "conv_x",
     ...overrides,
   });
-  const actions = () => ({ retry: vi.fn(), remove: vi.fn() });
+  const actions = () => ({ retry: vi.fn(), edit: vi.fn(), remove: vi.fn() });
 
   it("keeps a refused send in the transcript, counting down to its resend", () => {
     vi.useFakeTimers({ now: 1_000_000 });
@@ -976,6 +976,10 @@ describe("UserBubble rate-limited note", () => {
       expect(screen.getByText("ship it")).toBeInTheDocument();
       const note = screen.getByTestId("message-rate-limited");
       expect(note).toHaveTextContent("Rate limited, retrying in 3s");
+      // While it waits it can be taken back or dropped, but there's nothing to retry yet.
+      expect(screen.getByRole("button", { name: "Edit this unsent message" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Remove this unsent message" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "Retry sending this message" })).toBeNull();
       act(() => vi.advanceTimersByTime(1_000));
       expect(note).toHaveTextContent("Rate limited, retrying in 2s");
       act(() => vi.advanceTimersByTime(2_000));
@@ -1003,6 +1007,8 @@ describe("UserBubble rate-limited note", () => {
     expect(note).not.toHaveClass("text-destructive");
     fireEvent.click(screen.getByRole("button", { name: "Retry sending this message" }));
     expect(handlers.retry).toHaveBeenCalledWith("q_1");
+    fireEvent.click(screen.getByRole("button", { name: "Edit this unsent message" }));
+    expect(handlers.edit).toHaveBeenCalledWith("q_1");
     fireEvent.click(screen.getByRole("button", { name: "Remove this unsent message" }));
     expect(handlers.remove).toHaveBeenCalledWith("q_1");
   });
@@ -1025,14 +1031,30 @@ describe("UserBubble rate-limited note", () => {
   });
 
   it("shows a send held behind a refused one as sending", () => {
-    const [bubble] = buildRateLimitedBubbles(
-      [queued({ rateLimit: { retries: 0, resendAt: null, order: 2 } })],
+    const bubbles = buildRateLimitedBubbles(
+      [
+        queued({
+          queueId: "q_a",
+          rateLimit: { retries: 1, since: 1, resendAt: Date.now() + 5_000, order: 1 },
+        }),
+        queued({
+          queueId: "q_b",
+          text: "after it",
+          rateLimit: { retries: 0, resendAt: null, order: 2 },
+        }),
+      ],
       null,
       actions(),
     );
-    renderBubble(bubble!);
+    expect(bubbles).toHaveLength(2);
+    renderBubble(bubbles[1]!);
     expect(screen.getByTestId("message-rate-limited")).toHaveTextContent("Sending…");
     expect(screen.getByTestId("message-rate-limited")).not.toHaveTextContent("Rate limited");
+  });
+
+  it("leaves a send that was held behind a refused one to the queue once that one went", () => {
+    const held = queued({ rateLimit: { retries: 0, resendAt: null, order: 2 } });
+    expect(buildRateLimitedBubbles([held], null, actions())).toEqual([]);
   });
 
   it("leaves a message queued behind a running turn to the composer's queue", () => {

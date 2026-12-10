@@ -27,7 +27,7 @@ import { ARROW_UP_KEY, KeyboardShortcutTooltip } from "@/components/KeyboardShor
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import type { QueuedMessage } from "@/store/chatStore";
+import { isRateLimitHeld, isRateLimitRefused, type QueuedMessage } from "@/store/chatStore";
 import { attachmentFilename } from "@/lib/attachments";
 import { cn } from "@/lib/utils";
 
@@ -105,9 +105,7 @@ function refusedEarlier(messages: QueuedMessage[], message: QueuedMessage): bool
   const order = message.rateLimit?.order;
   return messages.some(
     (m) =>
-      m !== message &&
-      m.rateLimit !== undefined &&
-      (order === undefined || m.rateLimit.order < order),
+      m !== message && isRateLimitRefused(m) && (order === undefined || m.rateLimit!.order < order),
   );
 }
 
@@ -318,7 +316,7 @@ export function QueuedMessagesStrip({
   );
 
   // A send a rate limit refused stays in the transcript, as a pending message, until it goes.
-  const shown = messages.filter((m) => m.rateLimit === undefined);
+  const shown = messages.filter((m) => !isRateLimitHeld(m, messages));
   if (shown.length === 0) return null;
 
   const handleDragEnd = (event: DragEndEvent) => {

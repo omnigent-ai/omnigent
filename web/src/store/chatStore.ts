@@ -1466,6 +1466,8 @@ export interface ChatActions {
   releaseHostHeldMessages: (conversationId: string) => void;
   /** Remove a queued message by id (the strip's per-row delete). */
   dequeueMessage: (queueId: string) => void;
+  /** Take a queued message back into its conversation's composer, text and attachments. */
+  editQueuedMessage: (queueId: string) => void;
   /**
    * Reorder a queued message within its own conversation (the strip's
    * drag-to-reorder). Moves `queueId` so it sits before `beforeQueueId`, or to
@@ -2140,6 +2142,18 @@ function pendingFileIdOf(file: File): string {
   return `${PENDING_FILE_PREFIX}${attachmentKey(file)}`;
 }
 
+const RATE_LIMITED_BUBBLE_PREFIX = "rate-limited:";
+
+/** The transcript bubble of a rate-limited send, the same while it waits and while it goes again. */
+export function rateLimitedBubbleId(stableId: string): string {
+  return `${RATE_LIMITED_BUBBLE_PREFIX}${stableId}`;
+}
+
+/** Whether a pending bubble is a rate-limited send, already on screen before it went again. */
+export function isRateLimitedBubbleId(itemId: string): boolean {
+  return itemId.startsWith(RATE_LIMITED_BUBBLE_PREFIX);
+}
+
 /** A message's content before the server has it: its text, and placeholder attachment chips. */
 export function pendingMessageContent(text: string, files?: File[]): MessageContentBlock[] {
   const pendingFileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
@@ -2766,6 +2780,23 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }));
   },
 
+  editQueuedMessage: (queueId) => {
+    const target = get().queuedMessages.find((m) => m.queueId === queueId);
+    if (target === undefined) return;
+    get().dequeueMessage(queueId);
+    // Back to its composer, the way a failed send's text is: after any newer input there.
+    const conversationId = target.conversationId;
+    (conversationId === get().conversationId ? setActive : setterFor(conversationId))({
+      failedSendDraft: {
+        conversationId,
+        text: target.text,
+        files: target.files ?? [],
+        ...(target.replyDraft ? { replyDraft: target.replyDraft } : {}),
+        recovered: true,
+      },
+    });
+  },
+
   releaseHostHeldMessages: (conversationId) => {
     setActive((s) => {
       if (!waitsForHost(s.queuedMessages, conversationId)) return {};
@@ -3296,6 +3327,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     let tempId: string;
     if (reuseTempId !== null) {
       tempId = reuseTempId;
+    } else if (opts?.rateLimitRetries?.order !== undefined) {
+      // A rate-limited message going again keeps its transcript bubble rather than remounting it.
+      tempId = rateLimitedBubbleId(stableId);
     } else {
       pendingSeq += 1;
       tempId = `pend_${pendingSeq}`;
@@ -4959,8 +4993,36 @@ function rateLimitHoldsQueue(
   return queuedMessages.some(
     (m) =>
       m.conversationId === conversationId &&
-      m.rateLimit !== undefined &&
-      (order === undefined || m.rateLimit.order < order),
+      isRateLimitRefused(m) &&
+      (order === undefined || m.rateLimit!.order < order),
+  );
+}
+
+/**
+ * Whether a rate limit refused this message itself (it waits to go again, or for Retry),
+ * not only held it behind one that was.
+ */
+export function isRateLimitRefused(message: QueuedMessage): boolean {
+  return (
+    message.rateLimit !== undefined &&
+    (message.rateLimit.retries > 0 || message.requiresRetry === true)
+  );
+}
+
+/**
+ * Whether a queued message is a send a rate limit is holding: refused itself, or waiting
+ * behind a refused one sent before it. It shows in the transcript, not the composer's queue.
+ */
+export function isRateLimitHeld(message: QueuedMessage, queue: QueuedMessage[]): boolean {
+  const order = message.rateLimit?.order;
+  if (order === undefined) return false;
+  if (isRateLimitRefused(message)) return true;
+  return queue.some(
+    (m) =>
+      m !== message &&
+      m.conversationId === message.conversationId &&
+      isRateLimitRefused(m) &&
+      m.rateLimit!.order < order,
   );
 }
 
