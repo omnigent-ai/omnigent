@@ -24,7 +24,7 @@ import asyncio
 import contextlib
 import logging
 import threading
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any, Literal
 
 import pytest
@@ -133,20 +133,28 @@ async def test_single_subscriber_receives_events_in_order() -> None:
     )
 
 
+def _add_stale_subscriber(conversation_id: str) -> Any:
+    """Register a mailbox whose event loop has already closed, as a dead consumer leaves one."""
+    topic = session_stream._Topic()
+    session_stream._subscribers[conversation_id] = topic
+    stale_loop = asyncio.new_event_loop()
+    stale_subscriber = session_stream._Subscriber(stale_loop, topic)
+    stale_loop.close()
+    topic.subscribers.add(stale_subscriber)
+    return stale_subscriber
+
+
 @pytest.mark.asyncio
 async def test_publish_drops_closed_loop_without_disturbing_healthy_subscriber() -> None:
     """A closed subscriber loop is removed while healthy peers still receive events."""
     conversation_id = "conv_closed_loop"
-    stale_loop = asyncio.new_event_loop()
-    stale_subscriber = session_stream._Subscriber(stale_loop)
-    stale_loop.close()
-    session_stream._subscribers.setdefault(conversation_id, set()).add(stale_subscriber)
+    stale_subscriber = _add_stale_subscriber(conversation_id)
 
     task = asyncio.create_task(_collect(conversation_id, expected=1))
     await asyncio.sleep(0)
 
     assert session_stream.publish(conversation_id, {"type": "event"}) == 1
-    assert stale_subscriber not in session_stream._subscribers[conversation_id]
+    assert stale_subscriber not in session_stream._subscribers[conversation_id].subscribers
     assert await asyncio.wait_for(task, timeout=2.0) == [{"type": "event"}]
 
 
@@ -154,10 +162,7 @@ async def test_publish_drops_closed_loop_without_disturbing_healthy_subscriber()
 async def test_close_drops_closed_loop_and_terminates_healthy_subscriber() -> None:
     """Closing ignores a stale loop and still terminates healthy subscribers."""
     conversation_id = "conv_close_closed_loop"
-    stale_loop = asyncio.new_event_loop()
-    stale_subscriber = session_stream._Subscriber(stale_loop)
-    stale_loop.close()
-    session_stream._subscribers.setdefault(conversation_id, set()).add(stale_subscriber)
+    _add_stale_subscriber(conversation_id)
 
     task = asyncio.create_task(_collect(conversation_id, expected=0))
     await asyncio.sleep(0)
@@ -168,15 +173,24 @@ async def test_close_drops_closed_loop_and_terminates_healthy_subscriber() -> No
     assert conversation_id not in session_stream._subscribers
 
 
+def test_publish_to_only_a_closed_loop_retires_the_topic() -> None:
+    """A conversation whose only mailbox belongs to a closed loop ends up unsubscribed."""
+    conversation_id = "conv_only_stale"
+    _add_stale_subscriber(conversation_id)
+
+    assert session_stream.publish(conversation_id, {"type": "event"}) == 0
+    assert conversation_id not in session_stream._subscribers
+    assert not session_stream.has_subscribers(conversation_id)
+
+
 def test_schedule_delivery_does_not_count_already_removed_subscriber() -> None:
     """A slot removed after a publisher snapshot is no longer deliverable."""
-    conversation_id = "conv_removed_before_schedule"
     loop = asyncio.new_event_loop()
-    subscriber = session_stream._Subscriber(loop)
+    topic = session_stream._Topic()
+    subscriber = session_stream._Subscriber(loop, topic)
     try:
-        assert not session_stream._schedule_delivery(
-            conversation_id, subscriber, {"type": "event"}
-        )
+        with topic.lock:
+            assert not session_stream._deliver_locked(topic, subscriber, (1, {"type": "event"}))
         assert not subscriber.pending
     finally:
         loop.close()
@@ -399,7 +413,7 @@ async def test_slow_subscriber_overflow_is_bounded_and_disconnects(
     else:
         publish_burst()
 
-    (subscriber,) = session_stream._subscribers[conv_id]
+    (subscriber,) = session_stream._subscribers[conv_id].subscribers
     assert len(subscriber.pending) == 1, "overflow must replace the entire stale backlog"
     assert subscriber.overflowed
     assert wakeups == 1, "pending loop callbacks must be bounded along with the mailbox"
@@ -432,6 +446,245 @@ async def test_overflowed_subscriber_does_not_disturb_healthy_peer(
     finally:
         await slow.aclose()
         await fast.aclose()
+
+
+# ── Stream positions ─────────────────────────────────────────────────
+
+
+def _token_and_seq(position: session_stream.StreamPosition) -> tuple[str, int]:
+    """Split a position into its token and sequence number."""
+    wire = position.wire()
+    assert wire is not None, "expected a stream position"
+    token, _, seq = wire.rpartition("-")
+    assert (token, int(seq)) == (position.token, position.seq)
+    return token, int(seq)
+
+
+@pytest.mark.asyncio
+async def test_positions_start_at_the_joining_position_and_number_each_event() -> None:
+    """The ready event and pre-ready snapshot carry the joining position; events the next ones."""
+    conv_id = "conv_positions"
+    snapshot = {"type": "test.snapshot"}
+
+    async def on_subscribed() -> list[dict[str, Any]]:
+        return [snapshot]
+
+    position = session_stream.StreamPosition()
+    sub = session_stream.subscribe(
+        conv_id,
+        ready_event={"type": "test.ready"},
+        pre_ready_snapshot=lambda: [{"type": "test.replay"}],
+        on_subscribed=on_subscribed,
+        position=position,
+    )
+    try:
+        assert await anext(sub) == {"type": "test.ready"}
+        token, joined = _token_and_seq(position)
+        assert joined == 0
+        assert await anext(sub) == {"type": "test.replay"}
+        assert position.wire() == f"{token}-0"
+        assert await anext(sub) == snapshot
+        assert position.wire() is None, "a snapshot gathered after joining has no single position"
+        for index in range(3):
+            session_stream.publish(conv_id, {"type": "test.event", "i": index})
+        for index in range(3):
+            event = await asyncio.wait_for(anext(sub), timeout=1.0)
+            assert event == {"type": "test.event", "i": index}
+            assert position.wire() == f"{token}-{index + 1}"
+    finally:
+        await sub.aclose()
+
+
+@pytest.mark.asyncio
+async def test_heartbeats_carry_no_position() -> None:
+    """An interval heartbeat is local to one subscriber, so it takes no position."""
+    position = session_stream.StreamPosition()
+    sub = session_stream.subscribe(
+        "conv_heartbeat_position", heartbeat_interval_s=0.01, position=position
+    )
+    try:
+        assert await asyncio.wait_for(anext(sub), timeout=1.0) == {"type": "session.heartbeat"}
+        assert position.token is not None
+        assert position.wire() is None
+    finally:
+        await sub.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_subscriber_joins_an_open_topic_at_its_current_position() -> None:
+    """A second subscriber shares the first's token and starts after the events already sent."""
+    conv_id = "conv_join"
+    first_at, second_at = session_stream.StreamPosition(), session_stream.StreamPosition()
+    first = session_stream.subscribe(
+        conv_id, ready_event={"type": "test.ready"}, position=first_at
+    )
+    second = session_stream.subscribe(
+        conv_id, ready_event={"type": "test.ready"}, position=second_at
+    )
+    try:
+        await anext(first)
+        token, _ = _token_and_seq(first_at)
+        session_stream.publish(conv_id, {"type": "test.event", "i": 1})
+        session_stream.publish(conv_id, {"type": "test.event", "i": 2})
+        await anext(second)
+        assert second_at.wire() == f"{token}-2"
+        session_stream.publish(conv_id, {"type": "test.event", "i": 3})
+        assert await asyncio.wait_for(anext(second), timeout=1.0) == {"type": "test.event", "i": 3}
+        assert second_at.wire() == f"{token}-3"
+        seen = [await asyncio.wait_for(anext(first), timeout=1.0) for _ in range(3)]
+        assert [event["i"] for event in seen] == [1, 2, 3]
+        assert first_at.wire() == f"{token}-3"
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_token_lasts_while_any_subscriber_stays_and_is_new_after_the_last_leaves() -> None:
+    """Positions compare within one topic; a conversation nobody watched gets a new token."""
+    conv_id = "conv_token_lifetime"
+    a_at, b_at, c_at, d_at = (session_stream.StreamPosition() for _ in range(4))
+    a = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=a_at)
+    b = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=b_at)
+    await anext(a)
+    token, _ = _token_and_seq(a_at)
+    await anext(b)
+    session_stream.publish(conv_id, {"type": "test.event"})
+    await asyncio.wait_for(anext(a), timeout=1.0)
+    await a.aclose()
+
+    c = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=c_at)
+    await anext(c)
+    assert c_at.wire() == f"{token}-1", "b kept the topic open, so c joins it"
+    await b.aclose()
+    await c.aclose()
+    assert conv_id not in session_stream._subscribers
+
+    d = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=d_at)
+    try:
+        await anext(d)
+        new_token, joined = _token_and_seq(d_at)
+        assert new_token != token
+        assert joined == 0
+    finally:
+        await d.aclose()
+
+
+@pytest.mark.asyncio
+async def test_viewer_scoped_events_take_no_position() -> None:
+    """A child-session summary, which the route may withhold, leaves no hole in the sequence."""
+    conv_id = "conv_viewer_scoped"
+    child_update = {"type": "session.child_session.updated", "child_session_id": "conv_child"}
+    position = session_stream.StreamPosition()
+    sub = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=position)
+    try:
+        await anext(sub)
+        token, _ = _token_and_seq(position)
+        assert "session.child_session.updated" in session_stream.VIEWER_SCOPED_EVENT_TYPES
+        session_stream.publish(conv_id, child_update)
+        session_stream.publish(conv_id, {"type": "test.event"})
+        assert await asyncio.wait_for(anext(sub), timeout=1.0) == child_update
+        assert position.wire() is None
+        assert await asyncio.wait_for(anext(sub), timeout=1.0) == {"type": "test.event"}
+        assert position.wire() == f"{token}-1"
+    finally:
+        await sub.aclose()
+
+
+@pytest.mark.asyncio
+async def test_publisher_threads_racing_a_join_leave_no_gap_between_subscribers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The proof a planned stream handoff relies on, under concurrent publishers.
+
+    Several threads publish to one conversation while a second subscriber joins.
+    Every subscriber receives events in position order; the one subscribed
+    throughout receives every event; the one that joined receives exactly the
+    events after its joining position, the same ones. So a stream that has
+    delivered through the joining position leaves nothing for the other to miss.
+    """
+    monkeypatch.setattr(session_stream, "_SUBSCRIBER_QUEUE_MAX_EVENTS", 100_000)
+    conv_id = "conv_publisher_race"
+    threads, per_thread = 6, 2000
+    old_at, new_at = session_stream.StreamPosition(), session_stream.StreamPosition()
+    old = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=old_at)
+    new = session_stream.subscribe(conv_id, ready_event={"type": "test.ready"}, position=new_at)
+    await anext(old)
+    token, start_seq = _token_and_seq(old_at)
+    gate = threading.Barrier(threads + 1)
+
+    def publish_burst(thread_index: int) -> None:
+        gate.wait()
+        for index in range(per_thread):
+            session_stream.publish(conv_id, {"type": "test.event", "t": thread_index, "i": index})
+
+    async def drain(
+        sub: AsyncIterator[dict[str, Any]], at: session_stream.StreamPosition, count: int
+    ) -> list[tuple[int, Any]]:
+        out = []
+        for _ in range(count):
+            event = await asyncio.wait_for(anext(sub), timeout=10.0)
+            out.append((_token_and_seq(at)[1], event))
+        return out
+
+    workers = [threading.Thread(target=publish_burst, args=(t,)) for t in range(threads)]
+    total = threads * per_thread
+    try:
+        for worker in workers:
+            worker.start()
+        gate.wait()
+        # Join while the threads publish: after the burst has started.
+        head = await drain(old, old_at, 10)
+        await anext(new)
+        new_token, joined_seq = _token_and_seq(new_at)
+        assert new_token == token
+        from_old = head + await drain(old, old_at, total - len(head))
+        from_new = await drain(new, new_at, start_seq + total - joined_seq)
+    finally:
+        for worker in workers:
+            worker.join(timeout=10.0)
+        await old.aclose()
+        await new.aclose()
+
+    assert start_seq < joined_seq < start_seq + total, "the join must land mid-burst"
+    assert [seq for seq, _ in from_old] == list(range(start_seq + 1, start_seq + total + 1))
+    assert [seq for seq, _ in from_new] == list(range(joined_seq + 1, start_seq + total + 1))
+    assert [event for seq, event in from_old if seq > joined_seq] == [e for _, e in from_new]
+    for thread_index in range(threads):
+        published_order = [e["i"] for _, e in from_old if e["t"] == thread_index]
+        assert published_order == list(range(per_thread)), "a publisher's events stay in order"
+
+
+@pytest.mark.asyncio
+async def test_publishes_wait_only_on_their_own_conversations_lock() -> None:
+    """A publisher holding one conversation's lock never delays a publish to another."""
+    busy = session_stream.subscribe("conv_busy", ready_event={"type": "test.ready"})
+    quiet = session_stream.subscribe("conv_quiet", ready_event={"type": "test.ready"})
+    await anext(busy)
+    await anext(quiet)
+    busy_lock = session_stream._subscribers["conv_busy"].lock
+    blocked = threading.Thread(
+        target=session_stream.publish, args=("conv_busy", {"type": "test.event"})
+    )
+    try:
+        with busy_lock:
+            published = await asyncio.wait_for(
+                asyncio.to_thread(session_stream.publish, "conv_quiet", {"type": "test.event"}),
+                timeout=2.0,
+            )
+            assert published == 1
+            blocked.start()
+            # A fixed window: the publish must still be blocked when it ends.
+            await asyncio.sleep(0.2)  # custom-lint: disable=sleep-then-assert -- a held window
+            assert blocked.is_alive(), "a publish to the held conversation must wait for its lock"
+        blocked.join(timeout=2.0)
+        assert not blocked.is_alive()
+        assert await asyncio.wait_for(anext(busy), timeout=1.0) == {"type": "test.event"}
+        assert await asyncio.wait_for(anext(quiet), timeout=1.0) == {"type": "test.event"}
+    finally:
+        await busy.aclose()
+        await quiet.aclose()
 
 
 # ── Side-channel: pending-elicitations index ─────────────────────────

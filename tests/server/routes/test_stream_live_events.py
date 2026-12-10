@@ -12,9 +12,11 @@ from typing import Any
 
 import pytest
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import session_stream
 from omnigent.server import presence, shutdown_state
-from omnigent.server.routes.sessions import _stream_live_events
+from omnigent.server.routes._sessions import helpers as session_helpers
+from omnigent.server.routes.sessions import _format_sse, _stream_live_events
 
 pytestmark = pytest.mark.asyncio
 
@@ -139,9 +141,11 @@ async def test_shared_sse_encodings_encode_a_published_event_once_for_all_viewer
     encoded: list[str] = []
     real_format_sse = helpers._format_sse
 
-    def counting_format_sse(event_type: str, data: dict[str, Any]) -> str:
+    def counting_format_sse(
+        event_type: str, data: dict[str, Any], event_id: str | None = None
+    ) -> str:
         encoded.append(event_type)
-        return real_format_sse(event_type, data)
+        return real_format_sse(event_type, data, event_id)
 
     monkeypatch.setattr(helpers, "_format_sse", counting_format_sse)
     cache = helpers._SharedSseEncodings(max_entries=8, max_chars=1024 * 1024)
@@ -163,6 +167,13 @@ async def test_shared_sse_encodings_encode_a_published_event_once_for_all_viewer
     )
     assert len(encoded) == 2
 
+    # A positioned event carries its id in the shared string; another id encodes anew.
+    positioned = cache.encode(event, "response.output_text.delta", "abc-7")
+    assert cache.encode(event, "response.output_text.delta", "abc-7") == positioned
+    assert "\nid: abc-7\n" in positioned
+    assert cache.encode(event, "response.output_text.delta", "abc-8") != positioned
+    assert len(encoded) == 4
+
 
 async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
     """Oldest entries go first past either bound; an over-size event is encoded but not kept."""
@@ -178,4 +189,149 @@ async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
     wire = cache.encode(big, "response.output_text.delta")
     assert "x" * 1000 in wire
     assert all(entry[0] is not big for entry in cache._entries.values())
-    assert cache._chars == sum(len(entry[1]) for entry in cache._entries.values()) <= 400
+    assert cache._chars == sum(len(entry[2]) for entry in cache._entries.values()) <= 400
+
+
+def _frame_id(frame: str) -> str | None:
+    """The SSE ``id:`` of one frame, or ``None`` when it has none."""
+    ids = [line[len("id: ") :] for line in frame.splitlines() if line.startswith("id: ")]
+    assert len(ids) <= 1, frame
+    return ids[0] if ids else None
+
+
+async def test_format_sse_sends_an_id_line_only_when_given_one() -> None:
+    """The ``id:`` sits between ``event:`` and ``data:``; without an id the frame is unchanged."""
+    assert _format_sse("session.status", {"a": 1}) == 'event: session.status\ndata: {"a": 1}\n\n'
+    assert (
+        _format_sse("session.status", {"a": 1}, "abc-7")
+        == 'event: session.status\nid: abc-7\ndata: {"a": 1}\n\n'
+    )
+
+
+async def test_frames_carry_stream_positions_except_snapshot_and_viewer_scoped_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The ready heartbeat carries the joining position and each published event its own.
+    Snapshot-on-connect frames and child-session summaries carry none, so the summary
+    the route withholds from a viewer who can't read that child leaves no hole.
+    """
+
+    async def scope(_request: Any, session_id: str, _level: str, **_kwargs: Any) -> None:
+        if session_id == "conv_hidden_child":
+            raise OmnigentError("no such session", code=ErrorCode.NOT_FOUND)
+
+    async def snapshot() -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "session.changed_files.invalidated",
+                "session_id": SESSION_ID,
+                "environment_id": "default",
+            }
+        ]
+
+    def child_update(child_id: str) -> dict[str, Any]:
+        return {
+            "type": "session.child_session.updated",
+            "conversation_id": SESSION_ID,
+            "child_session_id": child_id,
+            "child": {"id": child_id, "status": "idle"},
+        }
+
+    monkeypatch.setattr(session_helpers, "require_session_scope", scope)
+    gen = _stream_live_events(_ConnectedRequest(), SESSION_ID, snapshot)  # type: ignore[arg-type]
+    try:
+        ready = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert ready.startswith("event: session.heartbeat\n")
+        token, _, joined = (_frame_id(ready) or "").rpartition("-")
+        assert token and joined == "0"
+        snapshot_frame = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert "session.changed_files.invalidated" in snapshot_frame
+        assert _frame_id(snapshot_frame) is None
+
+        status = {"type": "session.status", "conversation_id": SESSION_ID, "status": "idle"}
+        session_stream.publish(SESSION_ID, status)
+        session_stream.publish(SESSION_ID, child_update("conv_hidden_child"))
+        session_stream.publish(SESSION_ID, child_update("conv_visible_child"))
+        session_stream.publish(SESSION_ID, status)
+        frames = [await asyncio.wait_for(gen.__anext__(), timeout=2.0) for _ in range(3)]
+    finally:
+        await gen.aclose()
+
+    assert frames[0].startswith("event: session.status\n")
+    assert _frame_id(frames[0]) == f"{token}-1"
+    assert "conv_visible_child" in frames[1]
+    assert _frame_id(frames[1]) is None
+    assert frames[2].startswith("event: session.status\n")
+    assert _frame_id(frames[2]) == f"{token}-2", "the withheld summary must not take a position"
+
+
+class _ViewerRequest(_ConnectedRequest):
+    """A connected viewer that can or can't read the hidden child session."""
+
+    def __init__(self, *, reads_hidden_child: bool) -> None:
+        self.reads_hidden_child = reads_hidden_child
+
+
+async def test_two_viewers_share_one_encoding_of_each_positioned_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Two viewers of one conversation get each published event as the same frame, ``id:``
+    included, and the event is encoded once, not once per viewer. A child summary only one
+    of them may read reaches only that one, with no ``id:``, and holes neither sequence.
+    """
+
+    async def scope(request: Any, session_id: str, _level: str, **_kwargs: Any) -> None:
+        if session_id == "conv_hidden_child" and not request.reads_hidden_child:
+            raise OmnigentError("no such session", code=ErrorCode.NOT_FOUND)
+
+    encoded: list[str] = []
+    real_format_sse = session_helpers._format_sse
+
+    def counting_format_sse(
+        event_type: str, data: dict[str, Any], event_id: str | None = None
+    ) -> str:
+        encoded.append(event_type)
+        return real_format_sse(event_type, data, event_id)
+
+    monkeypatch.setattr(session_helpers, "require_session_scope", scope)
+    monkeypatch.setattr(session_helpers, "_format_sse", counting_format_sse)
+    owner = _stream_live_events(_ViewerRequest(reads_hidden_child=True), SESSION_ID)  # type: ignore[arg-type]
+    other = _stream_live_events(_ViewerRequest(reads_hidden_child=False), SESSION_ID)  # type: ignore[arg-type]
+    try:
+        readies = [await asyncio.wait_for(gen.__anext__(), timeout=2.0) for gen in (owner, other)]
+        tokens = {(_frame_id(ready) or "").rpartition("-")[0] for ready in readies}
+        assert len(tokens) == 1 and "" not in tokens, readies
+        (token,) = tokens
+
+        first = {"type": "session.status", "conversation_id": SESSION_ID, "status": "running"}
+        second = {"type": "session.status", "conversation_id": SESSION_ID, "status": "idle"}
+        encoded.clear()
+        session_stream.publish(SESSION_ID, first)
+        session_stream.publish(
+            SESSION_ID,
+            {
+                "type": "session.child_session.updated",
+                "conversation_id": SESSION_ID,
+                "child_session_id": "conv_hidden_child",
+                "child": {"id": "conv_hidden_child", "status": "idle"},
+            },
+        )
+        session_stream.publish(SESSION_ID, second)
+        owner_frames = [await asyncio.wait_for(owner.__anext__(), timeout=2.0) for _ in range(3)]
+        other_frames = [await asyncio.wait_for(other.__anext__(), timeout=2.0) for _ in range(2)]
+    finally:
+        await owner.aclose()
+        await other.aclose()
+
+    assert [_frame_id(f) for f in owner_frames] == [f"{token}-1", None, f"{token}-2"]
+    assert "conv_hidden_child" in owner_frames[1]
+    assert [_frame_id(f) for f in other_frames] == [f"{token}-1", f"{token}-2"]
+    assert all("conv_hidden_child" not in f for f in other_frames)
+    # The same string, not just an equal one: the second viewer reused the first's encoding.
+    assert other_frames[0] is owner_frames[0]
+    assert other_frames[1] is owner_frames[2]
+    assert '"status": "running"' in owner_frames[0] and '"status": "idle"' in owner_frames[2]
+    assert encoded.count("session.status") == 2, encoded
+    assert encoded.count("session.child_session.updated") == 1, encoded

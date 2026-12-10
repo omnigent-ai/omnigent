@@ -1399,16 +1399,20 @@ def _signal_harness_elicitation_resolved_by_id(
     parked.resolved_elsewhere.set()
 
 
-def _format_sse(event_type: str, data: dict[str, Any]) -> str:
+def _format_sse(event_type: str, data: dict[str, Any], event_id: str | None = None) -> str:
     """
     Format an SSE event string for the wire.
 
     :param event_type: SSE event name, e.g.
         ``"response.output_text.delta"``.
     :param data: The event payload dict.
+    :param event_id: The SSE ``id:`` field, e.g. a session stream position
+        ``"9f86d081884c7d65-42"``; ``None`` sends no ``id:`` line.
     :returns: A formatted SSE message string ending in two newlines.
     """
-    return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    if event_id is None:
+        return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    return f"event: {event_type}\nid: {event_id}\ndata: {json.dumps(data)}\n\n"
 
 
 class _SharedSseEncodings:
@@ -1417,10 +1421,10 @@ class _SharedSseEncodings:
     ``session_stream.publish`` hands every subscriber of a session the same
     event dict, so without this each viewer's stream validated and JSON-encoded
     the same event again on the event loop: a large item cost milliseconds per
-    megabyte per viewer. Entries are keyed by the event object's identity and
-    keep the event alive, so an id can't be reused while its entry is cached.
-    Viewers already share the published dict, so it isn't changed after
-    publish. Bounded by entry count and by the size of
+    megabyte per viewer. Entries are keyed by the event object's identity, hit
+    only for the same SSE ``id:``, and keep the event alive, so an id can't be
+    reused while its entry is cached. Viewers already share the published dict,
+    so it isn't changed after publish. Bounded by entry count and by the size of
     the cached strings, oldest first; a miss just encodes again. Only the event
     loop uses it.
     """
@@ -1429,28 +1433,32 @@ class _SharedSseEncodings:
         self._max_entries = max_entries
         self._max_chars = max_chars
         self._chars = 0
-        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+        self._entries: OrderedDict[int, tuple[dict[str, Any], str | None, str]] = OrderedDict()
 
-    def encode(self, event: dict[str, Any], event_type: str) -> str:
+    def encode(self, event: dict[str, Any], event_type: str, event_id: str | None = None) -> str:
         """Validate and format *event* once; return the cached string after that.
 
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
+        :param event_id: The frame's SSE ``id:``, e.g. ``"9f86d081884c7d65-42"``,
+            or ``None`` for none. A published event has the same stream position
+            for every viewer, so its id is part of the shared string; a cached
+            string with another id is not reused.
         :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
         """
         key = id(event)
         entry = self._entries.get(key)
-        if entry is not None and entry[0] is event:
-            return entry[1]
+        if entry is not None and entry[0] is event and entry[1] == event_id:
+            return entry[2]
         validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-        wire = _format_sse(event_type, validated.model_dump())
+        wire = _format_sse(event_type, validated.model_dump(), event_id)
         if len(wire) <= self._max_chars:
             if entry is not None:
-                self._chars -= len(self._entries.pop(key)[1])
-            self._entries[key] = (event, wire)
+                self._chars -= len(self._entries.pop(key)[2])
+            self._entries[key] = (event, event_id, wire)
             self._chars += len(wire)
             while len(self._entries) > self._max_entries or self._chars > self._max_chars:
-                self._chars -= len(self._entries.popitem(last=False)[1][1])
+                self._chars -= len(self._entries.popitem(last=False)[1][2])
         return wire
 
 
@@ -11468,6 +11476,15 @@ async def _stream_live_events(
     that publishes an unmodelled ``type`` fails loud rather than
     serializing an unknown event verbatim.
 
+    Each frame with a stream position (see
+    :mod:`omnigent.runtime.session_stream`) carries it as its SSE ``id:``:
+    published events their own, the ready heartbeat and the in-flight
+    replay the position this stream joined at. Snapshot-on-connect frames,
+    interval heartbeats and viewer-scoped events carry none. A client that
+    replaces a stream can compare the replacement's ready ``id:`` with the
+    last ``id:`` the old stream delivered to tell whether anything fell
+    between them.
+
     The subscribe call passes a ``ready_event`` heartbeat plus
     ``heartbeat_interval_s``. The ready heartbeat is yielded
     immediately after the live-tail subscriber slot is registered,
@@ -11526,6 +11543,8 @@ async def _stream_live_events(
         presence_token = presence.connect(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
+    # Each event's stream position, sent as its SSE ``id:``.
+    position = session_stream.StreamPosition()
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11541,6 +11560,7 @@ async def _stream_live_events(
                 # awaits and is not dedup-sensitive.
                 pre_ready_snapshot=lambda: inflight_text.snapshot_for(session_id),
                 on_subscribed=on_subscribed,
+                position=position,
             )
         ) as live_events:
             async for event in live_events:
@@ -11549,10 +11569,10 @@ async def _stream_live_events(
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
-                # Validated and encoded once per published event, then shared
-                # by every viewer of the session.
-                wire = _shared_sse_encodings.encode(event, event_type)
-                if event_type == "session.child_session.updated":
+                # Viewer-scoped events take no stream position, so withholding
+                # one leaves no hole in this viewer's sequence. The only such
+                # type is a child-session summary, checked against the child.
+                if event_type in session_stream.VIEWER_SCOPED_EVENT_TYPES:
                     try:
                         await require_session_scope(
                             request, event["child_session_id"], "read", fresh_source=True
@@ -11561,7 +11581,10 @@ async def _stream_live_events(
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                yield wire
+                # Validated and encoded once per published event, then shared
+                # by every viewer of the session; a published event's position
+                # is the same for all of them.
+                yield _shared_sse_encodings.encode(event, event_type, position.wire())
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",

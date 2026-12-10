@@ -15,6 +15,21 @@ This module owns no per-conversation lifecycle. There is no
 lazily creates a subscriber slot, and the last ``subscribe`` to
 exit removes the slot in its ``finally`` block.
 
+Stream positions
+----------------
+Each conversation's subscribers share a *topic*: a random token
+minted with its first subscriber, plus a count of the events
+published to them. Every event takes the next number, so its
+position is ``"<token>-<seq>"``, and a subscriber's first events
+carry the position it joined at. Positions compare only within one
+token, and a topic lives exactly as long as it has a subscriber.
+So a client holding a stream that has delivered through position
+``p`` can open a second stream, read the position that stream
+joined at, and know nothing fell between the two when the tokens
+match and ``p`` reaches it. Event types the stream route may
+withhold from some viewers (:data:`VIEWER_SCOPED_EVENT_TYPES`) take
+no position, so no viewer's sequence has holes.
+
 Producer (workflow thread, sync):
     publish(conversation_id, event)  — thread-safe broadcast
     close(conversation_id)           — broadcasts end-of-stream
@@ -31,6 +46,7 @@ import contextlib
 import hashlib
 import logging
 import math
+import secrets
 import threading
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
@@ -63,7 +79,43 @@ class SubscriberOverflowError(RuntimeError):
     """Raised when a subscriber falls behind the bounded live-event queue."""
 
 
+#: Event types the stream route may withhold from some viewers: it delivers a
+#: child-session summary only to viewers who can read that child. They take no
+#: stream position, so a viewer who never receives one still sees a gap-free
+#: sequence. Each carries the full state it updates, so the copy a client
+#: holding two streams of one session can receive twice is harmless.
+VIEWER_SCOPED_EVENT_TYPES = frozenset({"session.child_session.updated"})
+
+# Guards the conversation → topic map. Each topic has its own lock for its
+# subscribers, its count and their mailboxes, so publishes to one
+# conversation never wait on another's. Take this lock before a topic's.
 _lock = threading.Lock()
+
+# A mailbox item: an event with its sequence number (``None`` for an event
+# without a stream position), or a terminal sentinel.
+_Item = tuple[int | None, dict[str, Any]] | object
+
+
+@dataclass(eq=False)
+class _Topic:
+    """
+    One conversation's live subscribers, and how many events they have been sent.
+
+    :param token: Random per topic, so positions from different topics never
+        compare: a conversation whose last subscriber left starts a new topic.
+    :param lock: Guards ``subscribers``, ``seq``, ``closed`` and every subscriber's
+        mailbox.
+    :param subscribers: The subscribers' mailboxes.
+    :param seq: Sequence number of the last event sent to them; ``0`` before any.
+    :param closed: Set when the last subscriber left; a closed topic takes no more
+        subscribers or events, and is dropped from the map.
+    """
+
+    token: str = field(default_factory=lambda: secrets.token_hex(8))
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    subscribers: set[_Subscriber] = field(default_factory=set)
+    seq: int = 0
+    closed: bool = False
 
 
 @dataclass(eq=False)
@@ -71,13 +123,14 @@ class _Subscriber:
     """A bounded mailbox shared by producer threads and one async consumer."""
 
     loop: asyncio.AbstractEventLoop
-    pending: deque[dict[str, Any] | object] = field(default_factory=deque)
+    topic: _Topic
+    pending: deque[_Item] = field(default_factory=deque)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     notified: bool = False
     overflowed: bool = False
 
-    def enqueue(self, item: dict[str, Any] | object) -> None:
-        """Append under ``_lock``; retain at most one loop wakeup per backlog."""
+    def enqueue(self, item: _Item) -> None:
+        """Append under ``topic.lock``; retain at most one loop wakeup per backlog."""
         if self.overflowed:
             return
         if len(self.pending) >= _SUBSCRIBER_QUEUE_MAX_EVENTS:
@@ -90,10 +143,10 @@ class _Subscriber:
             self.loop.call_soon_threadsafe(self.ready.set)
             self.notified = True
 
-    async def receive(self) -> dict[str, Any] | object:
+    async def receive(self) -> _Item:
         """Wait for a producer notification and consume the oldest item."""
         await self.ready.wait()
-        with _lock:
+        with self.topic.lock:
             item = self.pending.popleft()
             if not self.pending:
                 self.ready.clear()
@@ -101,31 +154,44 @@ class _Subscriber:
             return item
 
 
-_subscribers: WorkspaceScopedCache[str, set[_Subscriber]] = WorkspaceScopedCache()
+_subscribers: WorkspaceScopedCache[str, _Topic] = WorkspaceScopedCache()
 
 
-def _schedule_delivery(
-    conversation_id: str,
-    subscriber: _Subscriber,
-    item: dict[str, Any] | object,
-) -> bool:
-    """Schedule one delivery, dropping a slot whose loop has closed."""
-    # Re-check membership under the same lock subscribe cleanup uses. A slot
-    # removed after the caller's snapshot must not count as a live recipient.
+def _deliver_locked(topic: _Topic, subscriber: _Subscriber, item: _Item) -> bool:
+    """
+    Enqueue one item, dropping a slot whose loop has closed. The caller holds ``topic.lock``.
+
+    :returns: Whether the item was enqueued: ``False`` for a slot no longer
+        subscribed, or one whose loop has closed.
+    """
+    # A slot removed after the caller's snapshot must not count as a live recipient.
+    if subscriber not in topic.subscribers:
+        return False
+    try:
+        if subscriber.loop.is_closed():
+            raise RuntimeError("subscriber loop is closed")
+        subscriber.enqueue(item)
+    except RuntimeError:
+        topic.subscribers.discard(subscriber)
+        if not topic.subscribers:
+            topic.closed = True
+        return False
+    return True
+
+
+def _drop_if_closed(conversation_id: str, topic: _Topic) -> None:
+    """Remove *topic* from the map once its last subscriber is gone."""
+    if not topic.closed:
+        return
     with _lock:
-        subs = _subscribers.get(conversation_id)
-        if subs is None or subscriber not in subs:
-            return False
-        try:
-            if subscriber.loop.is_closed():
-                raise RuntimeError("subscriber loop is closed")
-            subscriber.enqueue(item)
-        except RuntimeError:
-            subs.discard(subscriber)
-            if not subs:
-                _subscribers.pop(conversation_id, None)
-            return False
-        return True
+        if _subscribers.get(conversation_id) is topic:
+            _subscribers.pop(conversation_id, None)
+
+
+def _current_topic(conversation_id: str) -> _Topic | None:
+    """The conversation's topic, or ``None`` when nothing is subscribed."""
+    with _lock:
+        return _subscribers.get(conversation_id)
 
 
 # ── SSE-event debug logging (ZeroBus table and/or local file; see
@@ -364,14 +430,20 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
     """
     Broadcast an event to every active subscriber of the given
     conversation (called from sync workflow thread). The event
-    payload is delivered verbatim — no sequence number or other
-    ordering field is added on the wire. Events emitted while no
-    subscriber is connected are dropped silently; reconnecting
-    clients use the snapshot endpoint, not replay.
+    payload is delivered verbatim; its stream position (see the
+    module docstring) travels beside it, never inside it. Events
+    emitted while no subscriber is connected are dropped silently;
+    reconnecting clients use the snapshot endpoint, not replay.
 
     No-op when ``_subscribers`` has no entry for this
     ``conversation_id`` (typical between turns when nothing is
     listening).
+
+    The event's position is assigned and the event is enqueued for every
+    subscriber in one hold of the conversation's own lock, the lock a new
+    subscriber registers under. So each subscriber receives a conversation's
+    events in position order, and every event after the position a subscriber
+    joined at reaches it.
 
     :param conversation_id: The conversation to publish to,
         e.g. ``"conv_abc123"``.
@@ -407,13 +479,26 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
     pending_elicitations.record_publish(conversation_id, event)
     if live_event is None:
         return 0
-    with _lock:
-        subs = list(_subscribers.get(conversation_id, ()))
-    scheduled = 0
-    for subscriber in subs:
-        if _schedule_delivery(conversation_id, subscriber, live_event):
-            scheduled += 1
-    return scheduled
+    positioned = live_event.get("type") not in VIEWER_SCOPED_EVENT_TYPES
+    while (topic := _current_topic(conversation_id)) is not None:
+        scheduled = 0
+        with topic.lock:
+            # A topic whose last subscriber left after the lookup takes no
+            # events; a new subscriber may have started the next one.
+            retired = topic.closed
+            if not retired:
+                if positioned:
+                    topic.seq += 1
+                    item: _Item = (topic.seq, live_event)
+                else:
+                    item = (None, live_event)
+                for subscriber in list(topic.subscribers):
+                    if _deliver_locked(topic, subscriber, item):
+                        scheduled += 1
+        _drop_if_closed(conversation_id, topic)
+        if not retired:
+            return scheduled
+    return 0
 
 
 def has_subscribers(conversation_id: str) -> bool:
@@ -431,8 +516,11 @@ def has_subscribers(conversation_id: str) -> bool:
         e.g. ``"conv_abc123"``.
     :returns: ``True`` when at least one subscriber slot is registered.
     """
-    with _lock:
-        return bool(_subscribers.get(conversation_id))
+    topic = _current_topic(conversation_id)
+    if topic is None:
+        return False
+    with topic.lock:
+        return bool(topic.subscribers)
 
 
 def close(conversation_id: str) -> None:
@@ -446,10 +534,13 @@ def close(conversation_id: str) -> None:
     :param conversation_id: The conversation whose subscribers
         should be signalled, e.g. ``"conv_abc123"``.
     """
-    with _lock:
-        subs = list(_subscribers.get(conversation_id, ()))
-    for subscriber in subs:
-        _schedule_delivery(conversation_id, subscriber, _DONE)
+    topic = _current_topic(conversation_id)
+    if topic is None:
+        return
+    with topic.lock:
+        for subscriber in list(topic.subscribers):
+            _deliver_locked(topic, subscriber, _DONE)
+    _drop_if_closed(conversation_id, topic)
 
 
 def shutdown_all() -> None:
@@ -467,10 +558,34 @@ def shutdown_all() -> None:
     with _lock:
         # Shutdown spans every workspace and runs context-free, so sweep the
         # whole backing rather than the current workspace's slice.
-        all_subs = [entry for subs in _subscribers.all_values() for entry in subs]
-        for subscriber in all_subs:
-            with contextlib.suppress(RuntimeError):
-                subscriber.enqueue(_DONE)
+        topics = list(_subscribers.all_values())
+    for topic in topics:
+        with topic.lock:
+            for subscriber in topic.subscribers:
+                with contextlib.suppress(RuntimeError):
+                    subscriber.enqueue(_DONE)
+
+
+@dataclass
+class StreamPosition:
+    """
+    Where the event a subscription just yielded sits in its conversation's stream.
+
+    Pass one to :func:`subscribe` to have it updated before each yield (see the
+    module docstring). ``token`` is set when the subscriber joins. ``seq`` is the
+    event's sequence number: the joining one for the ready event and the pre-ready
+    snapshot, and ``None`` for an event without a position (a heartbeat, the
+    ``on_subscribed`` snapshot, or one of :data:`VIEWER_SCOPED_EVENT_TYPES`).
+    """
+
+    token: str | None = None
+    seq: int | None = None
+
+    def wire(self) -> str | None:
+        """The SSE ``id:`` form, e.g. ``"9f86d081884c7d65-42"``, or ``None`` without a position."""
+        if self.token is None or self.seq is None:
+            return None
+        return f"{self.token}-{self.seq}"
 
 
 async def subscribe(
@@ -480,6 +595,7 @@ async def subscribe(
     ready_event: dict[str, Any] | None = None,
     pre_ready_snapshot: Callable[[], Iterable[dict[str, Any]]] | None = None,
     on_subscribed: Callable[[], Awaitable[Iterable[dict[str, Any]]]] | None = None,
+    position: StreamPosition | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     Subscribe to live events for a conversation.
@@ -544,6 +660,8 @@ async def subscribe(
         first guarantees no delta is dropped between snapshot and tail.
         Best-effort: exceptions are swallowed so a slow/failing snapshot
         never blocks live delivery. ``None`` skips the snapshot.
+    :param position: Updated with each yielded event's stream position just
+        before it is yielded; ``None`` (default) skips that bookkeeping.
     :returns: An async iterator of event dicts. Each event is
         yielded verbatim as it was passed to :func:`publish`,
         plus synthetic heartbeat dicts when *heartbeat_interval_s*
@@ -551,9 +669,9 @@ async def subscribe(
     :raises SubscriberOverflowError: If this subscriber falls behind the
         bounded event queue.
     """
-    entry = _Subscriber(asyncio.get_running_loop())
-    with _lock:
-        _subscribers.setdefault(conversation_id, set()).add(entry)
+    entry, joined_seq = _join(conversation_id, asyncio.get_running_loop())
+    if position is not None:
+        position.token = entry.topic.token
     # Read the pre-ready snapshot synchronously here — after slot
     # registration, before the ``yield`` below suspends. On the Omnigent event
     # loop (where the relay calls ``publish``) nothing runs in between, so
@@ -573,6 +691,10 @@ async def subscribe(
         )
         pre_ready_events = []
     try:
+        # The ready event and the pre-ready snapshot describe the stream as of
+        # joining, so they carry that position.
+        if position is not None:
+            position.seq = joined_seq
         if ready_event is not None:
             yield ready_event
         for pre_ready_event in pre_ready_events:
@@ -592,6 +714,9 @@ async def subscribe(
                     exc_info=True,
                 )
                 snapshot_events = ()
+            # Gathered after joining, so not pinned to one position.
+            if position is not None:
+                position.seq = None
             for snapshot_event in snapshot_events:
                 yield snapshot_event
         while True:
@@ -607,6 +732,8 @@ async def subscribe(
                     # SSE read-timeout something to fire against if
                     # the socket has gone half-open (e.g. after a
                     # laptop sleep).
+                    if position is not None:
+                        position.seq = None
                     yield {"type": "session.heartbeat"}
                     continue
             if item is _DONE:
@@ -616,12 +743,38 @@ async def subscribe(
                     f"session stream subscriber for {conversation_id!r} "
                     f"exceeded {_SUBSCRIBER_QUEUE_MAX_EVENTS} queued events"
                 )
-            assert isinstance(item, dict)
-            yield item
+            assert isinstance(item, tuple)
+            seq, event = item
+            if position is not None:
+                position.seq = seq
+            yield event
     finally:
-        with _lock:
-            subs = _subscribers.get(conversation_id)
-            if subs is not None:
-                subs.discard(entry)
-                if not subs:
-                    _subscribers.pop(conversation_id, None)
+        _leave(conversation_id, entry)
+
+
+def _join(conversation_id: str, loop: asyncio.AbstractEventLoop) -> tuple[_Subscriber, int]:
+    """Register a new mailbox on the conversation's topic; return it and the joining seq."""
+    with _lock:
+        topic = _subscribers.get(conversation_id)
+        while True:
+            if topic is None:
+                topic = _Topic()
+                _subscribers[conversation_id] = topic
+            with topic.lock:
+                if not topic.closed:
+                    entry = _Subscriber(loop, topic)
+                    topic.subscribers.add(entry)
+                    return entry, topic.seq
+            topic = None
+
+
+def _leave(conversation_id: str, entry: _Subscriber) -> None:
+    """Unregister a mailbox; the conversation's last one retires its topic."""
+    topic = entry.topic
+    with _lock:
+        with topic.lock:
+            topic.subscribers.discard(entry)
+            if not topic.subscribers:
+                topic.closed = True
+        if topic.closed and _subscribers.get(conversation_id) is topic:
+            _subscribers.pop(conversation_id, None)
