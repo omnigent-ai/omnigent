@@ -1879,10 +1879,15 @@ const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 export async function postEvent(
   sessionId: string,
   event: SessionEventInput,
-  opts?: { holdWhenHostOffline?: boolean },
+  opts?: {
+    holdWhenHostOffline?: boolean;
+    /** Off where the caller resends a rate-limited event itself. */
+    retryRateLimited?: boolean;
+  },
 ): Promise<PostEventResponse> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: "POST",
+    retryRateLimited: opts?.retryRateLimited,
     headers: {
       "Content-Type": "application/json",
       ...backgroundSessionTitlesRequestHeaders(),

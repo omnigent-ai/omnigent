@@ -16,6 +16,11 @@
  */
 
 import { observeServerResponse } from "./serverRestart";
+import {
+  RATE_LIMITED_RETRIES_MAX,
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitWaitMs,
+} from "./throttleWindow";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { WRONG_REPLICA_CODE } from "./apiError";
@@ -691,20 +696,72 @@ export interface AuthenticatedRequestInit extends RequestInit {
   onUploadProgress?: UploadProgressListener;
   /** Leave routing refusals to a caller that owns its replay-safety policy. */
   retryRouting?: boolean;
+  /**
+   * Send the request again when a rate limiter refuses it (429), after the page's
+   * rate-limit window: at most {@link RATE_LIMITED_RETRIES_MAX} times, within
+   * {@link RATE_LIMITED_WAIT_MAX_MS} of the first refusal, then return the last 429.
+   * A 429 means the request wasn't taken, so sending it again can't apply it twice.
+   * On by default for writes (every method but GET and HEAD); turn it off where the
+   * caller retries 429s itself.
+   */
+  retryRateLimited?: boolean;
 }
 
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
-  return observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
+  const send = () =>
+    observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
+  const method = (options?.method ?? "GET").toUpperCase();
+  const retries = options?.retryRateLimited ?? (method !== "GET" && method !== "HEAD");
+  return retries ? sendRetryingRateLimits(send, options?.signal) : send();
+}
+
+/** Send, and while a rate limiter refuses it, send again once the page's window passes. */
+async function sendRetryingRateLimits(
+  send: () => Promise<Response>,
+  signal: AbortSignal | null | undefined,
+): Promise<Response> {
+  let response = await send();
+  const since = Date.now();
+  for (let retry = 0; response.status === 429 && retry < RATE_LIMITED_RETRIES_MAX; retry += 1) {
+    const waitMs = rateLimitWaitMs();
+    // A wait that ends past the budget gives up now rather than after it.
+    if (Date.now() + waitMs - since > RATE_LIMITED_WAIT_MAX_MS) break;
+    // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
+    await waitUnlessAborted(waitMs, signal);
+    signal?.throwIfAborted();
+    // A timer that fired late (a hidden tab, a sleeping laptop) doesn't stretch the budget.
+    if (Date.now() - since > RATE_LIMITED_WAIT_MAX_MS) break;
+    // eslint-disable-next-line no-await-in-loop -- the retry itself
+    response = await send();
+  }
+  return response;
+}
+
+/** Resolve after `ms`, or as soon as `signal` aborts. */
+function waitUnlessAborted(ms: number, signal: AbortSignal | null | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
 }
 
 async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
-  const { onUploadProgress, retryRouting = true, ...init } = options ?? {};
+  const { onUploadProgress, retryRouting = true, retryRateLimited: _, ...init } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);

@@ -57,6 +57,7 @@ import {
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import {
   beginMuteSave,
   clearSessionMuteState,
@@ -3085,7 +3086,12 @@ export function useMoveToProject() {
       markSessionMoving(id, move);
       return { ...previous, move };
     },
-    onError: (_err, { id }, previous) => {
+    onError: (err, { id, project }, previous) => {
+      // No caller shows its own failure, and the session snaps back to where it was.
+      showActionFailed(
+        project === "" ? "remove the session from its project" : `move the session to ${project}`,
+        err,
+      );
       if (previous === undefined) return;
       unmarkSessionMoving(id, previous.move);
       for (const [key, data] of [...previous.conversations, ...previous.projectSessions]) {

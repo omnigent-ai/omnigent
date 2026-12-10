@@ -3807,6 +3807,25 @@ describe("useMoveToProject", () => {
     expect(queryClient.getQueryData(openRowKey)).toBeNull();
   });
 
+  it("says so when a move fails, since no caller shows its own failure", async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(mockResponse({ error: "boom" }, { ok: false, status: 500 }));
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useMoveToProject(), { wrapper });
+
+    result.current.mutate({ id: "conv_move", project: "" });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(toasts).toEqual(["Couldn't remove the session from its project."]);
+  });
+
   it("unfiles optimistically without needing the projects cache", async () => {
     // "" needs no name→id resolution, so the held-open PATCH is the only call.
     let resolvePatch: (value: Response) => void = () => {};

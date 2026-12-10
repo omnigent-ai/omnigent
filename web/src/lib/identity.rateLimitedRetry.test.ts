@@ -1,0 +1,147 @@
+// `authenticatedFetch` sends a write that a rate limiter refused (429) again
+// once the page's rate-limit window passes, within the shared retry budget.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const fetchMock = vi.fn();
+/** When each request went out, in fake-clock ms. */
+let sentAt: number[] = [];
+
+function refused(retryAfter: string | null = "1"): Response {
+  return new Response(JSON.stringify({ error_code: "REQUEST_LIMIT_EXCEEDED" }), {
+    status: 429,
+    headers: retryAfter === null ? {} : { "Retry-After": retryAfter },
+  });
+}
+
+function answers(...responses: (() => Response)[]): void {
+  fetchMock.mockImplementation(() => {
+    sentAt.push(Date.now());
+    const next = responses.length > 1 ? responses.shift()! : responses[0]!;
+    return Promise.resolve(next());
+  });
+}
+
+const ok = () => new Response("{}", { status: 200 });
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  sentAt = [];
+  vi.stubGlobal("fetch", fetchMock);
+  vi.resetModules();
+  vi.useFakeTimers({ now: 0 });
+  // No jitter spread: each backoff is its base, each wait the window plus 12.5%.
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+async function send(init: Parameters<typeof import("./identity").authenticatedFetch>[1]) {
+  const { authenticatedFetch } = await import("./identity");
+  const pending = authenticatedFetch("/v1/sessions/s1", init);
+  await vi.runAllTimersAsync();
+  return pending;
+}
+
+describe("authenticatedFetch rate-limited writes", () => {
+  it("sends a refused write again after each window, and returns the answer that got through", async () => {
+    answers(refused, refused, ok);
+
+    const res = await send({ method: "PATCH", body: '{"title":"x"}' });
+
+    expect(res.status).toBe(200);
+    // Windows of 1 s, then 2 s once the retry is refused too, each waited out plus jitter.
+    expect(sentAt).toEqual([0, 1_125, 3_375]);
+    const bodies = fetchMock.mock.calls.map(([, init]) => (init as RequestInit).body);
+    expect(bodies).toEqual(['{"title":"x"}', '{"title":"x"}', '{"title":"x"}']);
+  });
+
+  it("returns the last 429 after four retries", async () => {
+    answers(refused);
+
+    const res = await send({ method: "POST", body: "{}" });
+
+    expect(res.status).toBe(429);
+    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875]);
+  });
+
+  it("gives up rather than wait past the minute", async () => {
+    // A 40 s hint: the first retry goes at 45 s, and the next would wait until 90 s.
+    answers(() => refused("40"));
+
+    const res = await send({ method: "DELETE" });
+
+    expect(res.status).toBe(429);
+    expect(sentAt).toEqual([0, 45_000]);
+  });
+
+  it("doesn't resend after a timer that fired late, past the minute", async () => {
+    answers(refused, ok);
+    const { authenticatedFetch } = await import("./identity");
+    const pending = authenticatedFetch("/v1/sessions/s1", { method: "PUT", body: "{}" });
+    await vi.advanceTimersByTimeAsync(0);
+    // The laptop slept through the wait.
+    vi.setSystemTime(61_000);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(429);
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("stops waiting when the caller aborts", async () => {
+    answers(refused, ok);
+    const controller = new AbortController();
+    const { authenticatedFetch } = await import("./identity");
+    const pending = authenticatedFetch("/v1/sessions/s1", {
+      method: "POST",
+      body: "{}",
+      signal: controller.signal,
+    });
+    const settled = pending.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    controller.abort();
+    await vi.runAllTimersAsync();
+
+    expect(await settled).toMatchObject({ name: "AbortError" });
+    expect(sentAt).toEqual([0]);
+  });
+
+  it.each(["GET", "HEAD", undefined])("doesn't retry a read (%s)", async (method) => {
+    answers(refused, ok);
+
+    const res = await send(method === undefined ? undefined : { method });
+
+    expect(res.status).toBe(429);
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("leaves a write to a caller that retries 429s itself", async () => {
+    answers(refused, ok);
+
+    const res = await send({ method: "POST", body: "{}", retryRateLimited: false });
+
+    expect(res.status).toBe(429);
+    expect(sentAt).toEqual([0]);
+  });
+
+  it.each([403, 500, 503])("retries only a 429, not a %i", async (status) => {
+    answers(() => new Response("{}", { status }), ok);
+
+    const res = await send({ method: "POST", body: "{}" });
+
+    expect(res.status).toBe(status);
+    expect(sentAt).toEqual([0]);
+  });
+
+  it("doesn't pass its own option to fetch", async () => {
+    answers(ok);
+
+    await send({ method: "POST", body: "{}", retryRateLimited: true });
+
+    expect(fetchMock.mock.calls[0]![1]).not.toHaveProperty("retryRateLimited");
+  });
+});

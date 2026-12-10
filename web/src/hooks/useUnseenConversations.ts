@@ -24,6 +24,7 @@ import {
   readHoldNotificationsForBackgroundWork,
   subscribeHoldNotificationsForBackgroundWork,
 } from "@/lib/backgroundWorkNotifications";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { authenticatedFetch } from "@/lib/identity";
 
 // Bumped whenever the local mirror is written, so in-tab subscribers (the
@@ -120,17 +121,22 @@ export function nowSeconds(): number {
  * mirror in place, which the next mutation or a reload reconciles. Skips the
  * call when there's no baseline to report (nothing meaningful to sync).
  */
-async function syncReadState(conversationId: string): Promise<void> {
+async function syncReadState(conversationId: string, failedAction?: string): Promise<void> {
   const lastSeen = lastSeenMap[conversationId];
   if (lastSeen === undefined) return;
   try {
-    await authenticatedFetch(`/v1/sessions/${encodeURIComponent(conversationId)}/read-state`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ last_seen: lastSeen, unread: explicitlyUnread.has(conversationId) }),
-    });
-  } catch {
+    const res = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(conversationId)}/read-state`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ last_seen: lastSeen, unread: explicitlyUnread.has(conversationId) }),
+      },
+    );
+    if (!res.ok && failedAction) showActionFailed(failedAction, res);
+  } catch (error) {
     // Network/auth errors must not break the UI; local state stays.
+    if (failedAction) showActionFailed(failedAction, error);
   }
 }
 
@@ -324,7 +330,7 @@ export function markConversationUnread(conversationId: string, updatedAt: number
   lastSeenMap[conversationId] = updatedAt - 1;
   persistToStorage();
   notifySubscribers();
-  void syncReadState(conversationId);
+  void syncReadState(conversationId, "sync the unread mark");
 }
 
 /**
@@ -345,7 +351,7 @@ export function markConversationRead(conversationId: string, updatedAt: number):
   if (!hadOverride && !advanced) return;
   persistToStorage();
   notifySubscribers();
-  void syncReadState(conversationId);
+  void syncReadState(conversationId, "sync the read mark");
 }
 
 /**

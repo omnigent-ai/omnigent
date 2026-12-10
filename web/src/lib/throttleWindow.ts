@@ -16,6 +16,11 @@ export const RATE_LIMIT_WAIT_JITTER = 0.25;
 /** 429s in a row, with no success between them, before the page counts as rate limited. */
 export const RATE_LIMITED_AFTER_REFUSALS = 3;
 
+/** Most automatic retries of one rate-limited action. */
+export const RATE_LIMITED_RETRIES_MAX = 4;
+/** Longest a rate-limited action waits, from its first refusal, before it gives up. */
+export const RATE_LIMITED_WAIT_MAX_MS = 60_000;
+
 let limitedUntil = 0;
 // How long the latest window was; the backoff decays only after that long quiet.
 let lastWindowMs = 0;

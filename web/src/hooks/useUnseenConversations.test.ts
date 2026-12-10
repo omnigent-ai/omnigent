@@ -7,8 +7,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // round-trips without a server (the read path is the conversation list, fed
 // directly via seedReadState). Declared via vi.hoisted so the (hoisted)
 // vi.mock factory can reference it.
-const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn() }));
+const { authFetch, showToast } = vi.hoisted(() => ({ authFetch: vi.fn(), showToast: vi.fn() }));
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: authFetch }));
+vi.mock("@/components/ui/toast", () => ({ showToast }));
 
 type Mod = typeof UseUnseenConversationsModule;
 
@@ -251,6 +252,22 @@ describe("markConversationUnread", () => {
     mod.seedReadState([]);
     mod.markConversationUnread("conv-1", 5_000);
     expect(mod.isConversationUnseen("conv-1", 5_000, "running")).toBe(false);
+  });
+
+  it("says so when the server refuses it; an automatic mark-seen stays quiet", async () => {
+    const mod = await loadFresh();
+    mod.seedReadState([]);
+    showToast.mockReset();
+    authFetch.mockResolvedValue({ ok: false, status: 429, json: async () => ({}) });
+
+    mod.markConversationSeen("conv-2", 6_000);
+    mod.markConversationUnread("conv-1", 5_000);
+    await vi.waitFor(() => expect(authFetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(showToast).toHaveBeenCalled());
+
+    expect(showToast.mock.calls).toEqual([
+      ["Couldn't sync the unread mark: rate limited. Try again shortly."],
+    ]);
   });
 
   it("survives an automatic mark-seen (the active-thread clobber guard)", async () => {

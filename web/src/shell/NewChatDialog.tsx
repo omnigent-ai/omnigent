@@ -6876,6 +6876,8 @@ function NewChatLandingContent({
           () =>
             authenticatedFetch("/v1/sessions", {
               method: "POST",
+              // createWithRateLimitRetries resends a 429 itself, with its countdown.
+              retryRateLimited: false,
               headers: {
                 ...(createForm === null ? { "Content-Type": "application/json" } : {}),
                 ...backgroundSessionTitlesRequestHeaders(),
