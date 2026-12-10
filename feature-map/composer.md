@@ -318,7 +318,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   "Sessions" row. Opening it (click, Enter, Tab or →) shows a "Subagents" row
   for the current session's subagents, then every other session the sidebar
   has loaded; Back or Esc goes up one level. For native coding agents and custom
-  ACP agents explicitly enabled on the selected host, workspace files and folders
+  ACP agents explicitly enabled on the selected host (`workspace_file_mentions: true`
+  in the agent's config; restart the host to advertise changes), workspace files and folders
   sit below the Sessions row. Typing lists the top matching sessions inline above
   the files and, after a short pause, searches session titles and the
   workspace. Picking a row puts a

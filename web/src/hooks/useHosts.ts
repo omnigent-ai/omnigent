@@ -128,11 +128,20 @@ export function useHostFileMentions(hostId: string | null) {
     select: (hosts: Host[]) =>
       hosts.find((host) => host.host_id === hostId && host.status === "online")
         ?.workspace_file_mentions ?? null,
-    staleTime: Infinity,
+    staleTime: 60_000,
+    refetchInterval: ({ state }) =>
+      state.status === "success" &&
+      state.data?.some(
+        (host) =>
+          host.status === "online" &&
+          Object.values(host.workspace_file_mentions ?? {}).includes(true),
+      )
+        ? 60_000
+        : false,
     retry: false,
     retryOnMount: false,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
   });
   return hostId && query.isSuccess && !query.isFetching ? query.data : null;
 }

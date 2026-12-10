@@ -242,6 +242,36 @@ describe("useHosts", () => {
     ]);
   });
 
+  it("expires a missed file-mention opt-out and rechecks unknown metadata on focus", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const advertised = { "acp:demo": true };
+      const detail = { host_id: "host-1", status: "online" };
+      const enabled = mockResponse({ ...detail, workspace_file_mentions: advertised });
+      fetchMock
+        .mockResolvedValueOnce(enabled)
+        .mockResolvedValueOnce(mockResponse(detail))
+        .mockResolvedValueOnce(enabled)
+        .mockResolvedValueOnce(mockResponse({}, 503));
+      const { result } = renderHook(() => useHostFileMentions(detail.host_id), { wrapper });
+      await waitFor(() => expect(result.current).toEqual(advertised));
+      await act(async () => vi.advanceTimersByTimeAsync(60_001));
+      await waitFor(() => expect(result.current).toBeNull());
+      await act(async () => vi.advanceTimersByTimeAsync(60_001));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      await waitFor(() => expect(result.current).toEqual(advertised));
+      await act(async () => vi.advanceTimersByTimeAsync(60_001));
+      await waitFor(() => expect(result.current).toBeNull());
+      await act(async () => vi.advanceTimersByTimeAsync(120_000));
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      focusManager.setFocused(undefined);
+      vi.useRealTimers();
+    }
+  });
+
   it("does not fetch while disabled", async () => {
     renderHook(() => useHosts({ enabled: false }), { wrapper });
     await Promise.resolve();
