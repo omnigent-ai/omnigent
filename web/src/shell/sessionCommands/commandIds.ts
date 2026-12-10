@@ -8,6 +8,7 @@ export const SESSION_COMMAND_IDS = [
   "pin",
   "unpin",
   "share",
+  "copy-link",
   "fork",
   "rename",
   "mute",

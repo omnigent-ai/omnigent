@@ -6,12 +6,15 @@ import contextlib
 import os
 import sys
 import threading
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from omnigent.process_logging import harness_stderr_capture_enabled, logs_root
+from omnigent.process_logging import (
+    create_process_log_path,
+    harness_stderr_capture_enabled,
+    logs_root,
+)
 
 Phase = Literal[
     "process_start",
@@ -44,9 +47,8 @@ class McpStartupTrace:
         self._enabled = harness_stderr_capture_enabled()
         if self._enabled:
             with contextlib.suppress(OSError, RuntimeError):
-                self._path = (
-                    logs_root() / "mcp-bridge" / f"bridge-{os.getpid()}-{time.time_ns()}.log"
-                )
+                (logs_root() / "mcp-bridge").mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._path = create_process_log_path("mcp-bridge", prefix=f"bridge-{os.getpid()}-")
             self.record("process_start")
 
     def record(self, phase: Phase) -> bool:

@@ -3,7 +3,7 @@
 // shares one record and cap while it shows that session; a side chat has a scope of its own.
 
 import { useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useState } from "react";
 
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import {
@@ -13,7 +13,10 @@ import {
 import {
   createSessionReferenceLookups,
   followSharedReferenceAnswers,
+  seedSessionReferences,
+  sessionPullRequestSeeds,
 } from "@/lib/pullRequestReferences/sessionLookups";
+import { useKnownSessionPullRequests } from "@/shell/pullRequestLinks/useKnownSessionPullRequests";
 
 export function ChatPullRequestReferenceScope({
   sessionId,
@@ -43,6 +46,14 @@ export function ChatPullRequestReferenceScope({
     () => (pullRequestsV2 ? followSharedReferenceAnswers(queryClient, lookups.record) : undefined),
     [pullRequestsV2, queryClient, lookups],
   );
+  // The PRs the session already knows show their status and card without a lookup. Seeded before
+  // paint and before any link below subscribes, and again as the session's PR data changes.
+  const known = useKnownSessionPullRequests(pullRequestsV2 ? (sessionId ?? undefined) : undefined);
+  useLayoutEffect(() => {
+    if (!pullRequestsV2 || !sessionId) return;
+    const seeds = sessionPullRequestSeeds(known, Date.now());
+    seedSessionReferences(queryClient, lookups.record, sessionId, seeds);
+  }, [pullRequestsV2, sessionId, queryClient, lookups, known]);
   const value = useMemo(
     () => (pullRequestsV2 ? sessionReferenceScope(null, lookups, sessionId ?? undefined) : null),
     [pullRequestsV2, lookups, sessionId],

@@ -10,7 +10,6 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch as mock_patch
 
 import httpx
 import pytest
@@ -38,7 +37,6 @@ from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthPro
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
-    factory_enabled,
     resolve_feature_flags,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -152,9 +150,45 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
 
 
 @pytest.mark.asyncio
+async def test_factory_off_server_construction_defers_number_schema_detection(
+    client_for: Any, db_uri: str
+) -> None:
+    engine = get_or_create_engine(db_uri)
+    with recorded_statements(engines=[engine]) as statements:
+        client_for("")
+    assert not any(
+        marker in sql
+        for sql in statements
+        for marker in ("project_tickets", "project_ticket_counters", "pg_index")
+    )
+
+
+@pytest.mark.asyncio
+async def test_deletion_scope_shares_number_readiness_across_worker_threads(db_uri: str) -> None:
+    reads: list[bool] = []
+    now = [0.0]
+
+    def numbers_ready() -> bool:
+        ready = bool(reads)
+        reads.append(ready)
+        return ready
+
+    projects = SqlAlchemyProjectStore(db_uri, ticket_numbers_ready=numbers_ready)
+    projects._monotonic = lambda: now[0]
+    with projects.project_deletion_scope():
+        assert not await asyncio.to_thread(projects.ticket_numbers_ready)
+        now[0] = 60.0
+        assert not await asyncio.to_thread(projects.ticket_numbers_ready)
+    assert await asyncio.to_thread(projects.ticket_numbers_ready)
+    assert reads == [False, True]
+
+
+@pytest.mark.asyncio
 async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
-    _app, client = client_for("")
+    projects = SqlAlchemyProjectStore(db_uri)
+    _app, client = client_for("", project_store=projects)
     project_id = await _create_project(client)
+    assert projects.ticket_numbers_ready()
     engine = get_or_create_engine(db_uri)
     with engine.begin() as connection:
         connection.execute(
@@ -186,6 +220,7 @@ async def test_project_delete_reads_table_readiness_once(
 ) -> None:
     reads: list[bool] = []
     sql_reads: list[bool] = []
+    number_reads: list[bool] = []
 
     def ready() -> bool:
         value = initially_ready if not reads else not initially_ready
@@ -197,8 +232,16 @@ async def test_project_delete_reads_table_readiness_once(
         sql_reads.append(value)
         return value
 
+    def numbers_ready() -> bool:
+        value = not number_reads
+        number_reads.append(value)
+        return value
+
     projects = SqlAlchemyProjectStore(
-        db_uri, factory_tables_ready=ready, sql_grants_ready=sql_ready
+        db_uri,
+        factory_tables_ready=ready,
+        sql_grants_ready=sql_ready,
+        ticket_numbers_ready=numbers_ready,
     )
     provider = DefaultProjectAccessProvider()
     notified: list[str] = []
@@ -229,6 +272,7 @@ async def test_project_delete_reads_table_readiness_once(
     assert notified == [project_id]
     assert reads == [initially_ready]
     assert sql_reads == [initially_sql_ready]
+    assert number_reads == ([True] if initially_ready else [])
     assert cleaned == ([project_id] if initially_ready else [])
     assert statements
     tables = {
@@ -380,33 +424,6 @@ async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     assert app.state.factory.seen.get("member@example.com", other_id).read_past(marker, 1)
 
 
-def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
-    allowed: set[str | None] = {"pilot@example.com"}
-    runtime = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda owner: owner in allowed,
-        access_provider=DefaultProjectAccessProvider(),
-    )
-
-    def project(owner: str, config: dict[str, Any]) -> Project:
-        return Project(id=uuid.uuid4().hex, name="P", user_id=owner, created_at=0, config=config)
-
-    on = {"factory": {"enabled": True}}
-    assert not runtime.project_active(project("other@example.com", on))
-    assert runtime._stores == {}
-    with mock_patch.object(SqlAlchemyProjectIdentityStore, "get_identity") as lookup:
-        assert not runtime.project_active(project("pilot@example.com", {"factory": {}}))
-        assert not runtime.project_active(project("pilot@example.com", {}))
-        lookup.assert_not_called()
-        assert runtime._stores == {}
-        opted_in = project("pilot@example.com", on)
-        lookup.return_value = None
-        assert not runtime.project_active(opted_in)
-        lookup.return_value = object()
-        assert runtime.project_active(opted_in)
-        assert lookup.call_count == 2
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("residual_shares", "external_provider"),
@@ -530,83 +547,131 @@ class _PilotOnlyFlags(FeatureFlags):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("flags", "started"),
-    [
-        (resolve_feature_flags({"OMNIGENT_FEATURES": ""}), False),
-        (_PilotOnlyFlags(), False),
-        (resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}), True),
-    ],
-    ids=["flag-off", "per-user-flag", "deployment-wide"],
-)
-async def test_beta_retention_starts_only_where_factory_is_on_deployment_wide(
-    db_uri: str, flags: FeatureFlags, started: bool
-) -> None:
-    runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
-    )
-    task = runtime.start_beta_retention(enabled=lambda: factory_enabled(flags))
-    assert (task is not None) is started and runtime._stores == {}
-    if task is not None:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("features", "started"), [("", False), ("factory", True), ("pilot", True)]
-)
+@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed"])
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
-    runtime_init: None, db_uri: str, tmp_path: Path, features: str, started: bool
+    runtime_init: None, db_uri: str, tmp_path: Path, features: str
 ) -> None:
-    app = _app(db_uri, tmp_path, "" if features == "pilot" else features)
+    from omnigent.server import session_hooks
+
+    app = _app(
+        db_uri,
+        tmp_path,
+        "" if features == "pilot" else "factory" if features == "background-closed" else features,
+    )
     if features == "pilot":
         app.state.feature_flags = _PilotOnlyFlags()
         app.state.factory_background_gate = lambda: True
+    elif features == "background-closed":
+        app.state.factory_background_gate = lambda: False
     async with app.router.lifespan_context(app):
         task = app.state.factory_retention_task
-        assert (task is not None) is started
-    assert task is None or task.done()
+        assert task is not None and not task.done()
+        assert app.state.factory in session_hooks._hooks
+    assert task.cancelled()
+    assert app.state.factory not in session_hooks._hooks
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opens_later", [False, True], ids=["closed", "opens-later"])
 async def test_retention_asks_the_gate_before_each_run(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, beta_doc_kind: str, opens_later: bool
 ) -> None:
-    from omnigent.factory.beta import workers
+    # Real retention must gate every pass and retire managers before their bindings vanish.
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
-    runs: list[str] = []
-    gate_checked, swept = asyncio.Event(), asyncio.Event()
-    loop = asyncio.get_running_loop()
-    gate = {"on": False}
+    expired, orphan = uuid.uuid4().hex, uuid.uuid4().hex
+    # Only purge can remove the live project's expired document; sweep owns the orphan.
+    SqlAlchemyProjectStore(db_uri).create(expired, "Live retention project", None)
+    store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
+    for project in (expired, orphan):
+        assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    binding, manager = uuid.uuid4().hex, uuid.uuid4().hex
+    tasks.create(
+        manager,
+        "Slack manager",
+        **manager_configuration(orphan, binding, "C0RETENTION"),
+        user_id=OWNER,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+    )
+    store.put_with_claim(
+        orphan,
+        "slack_binding",
+        binding,
+        {
+            "v": 1,
+            "channel_id": "C0RETENTION",
+            "manager_task_id": manager,
+            "created_manager_task_id": manager,
+            "linked_by": OWNER,
+        },
+        claim_kind="slack_channel",
+    )
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == expired)
+            .values(expires_day=0)
+        )
+    store.close()
 
-    def enabled() -> bool:
-        loop.call_soon_threadsafe(gate_checked.set)
-        return gate["on"]
-
-    def sweep(store: Any, holder: str) -> int:
-        runs.append("sweep")
-        loop.call_soon_threadsafe(swept.set)
-        return 0
-
-    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", sweep)
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
-    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
+    runtime.slack_manager_tasks = lambda: tasks
+    runtime.slack_manager_permissions = SqlAlchemyPermissionStore(db_uri)
+    closed_ticks, pass_finished = asyncio.Event(), asyncio.Event()
+    gate_open, ran, checks = False, False, 0
+
+    def enabled() -> bool:
+        nonlocal checks, ran
+        checks += 1
+        if checks >= 3:
+            closed_ticks.set()
+        if gate_open and not ran:
+            ran = True
+            return True
+        if ran:
+            pass_finished.set()
+        return False
+
+    task = runtime.start_beta_retention(enabled=enabled, interval_seconds=0.01)
     try:
-        await asyncio.wait_for(gate_checked.wait(), 2)
-        assert runs == [] and runtime._stores == {}
-        gate["on"] = True
-        await asyncio.wait_for(swept.wait(), 2)
+        assert task is not None
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await asyncio.wait_for(closed_ticks.wait(), 5)
+            assert statements == [] and runtime._stores == {} and not ran
+            if opens_later:
+                gate_open = True
+                await asyncio.wait_for(pass_finished.wait(), 5)
+                assert any("beta_factory_docs" in sql for sql in statements)
     finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         runtime.close()
-    assert runs[:2] == ["purge", "sweep"]
+    with get_or_create_engine(db_uri).connect() as connection:
+        remaining = connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.project_id.in_([expired, orphan]),
+                SqlBetaFactoryDoc.kind.in_(
+                    [kinds.DOC_KINDS[beta_doc_kind].code, kinds.DOC_KINDS["slack_binding"].code]
+                ),
+            )
+        )
+    assert remaining == (0 if opens_later else 3)
+    saved = tasks.get(manager)
+    if opens_later:
+        assert saved is None
+    else:
+        assert saved is not None and saved.state == "active"
+    assert task is not None and task.cancelled()
 
 
 @pytest.mark.asyncio
@@ -714,8 +779,12 @@ async def test_role_continuations_detach_only_deleted_identities(
     command: str,
     identity_state: str,
 ) -> None:
-    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.factory.role_launch import (
+        ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+        role_requires_approval,
+    )
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -754,6 +823,8 @@ async def test_role_continuations_detach_only_deleted_identities(
     elif identity_state == "deleted_project":
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
+        if command == "native":
+            store.set_conversation_project(source_id, None)
     elif identity_state == "globally_disabled":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     elif identity_state == "stale":
@@ -763,11 +834,21 @@ async def test_role_continuations_detach_only_deleted_identities(
     source = store.get_conversation(source_id)
     assert source is not None
 
+    filed_peer = None
     with recorded_statements(db_uri) as statements:
         async with install_live_runner(app, monkeypatch):
             if command == "native":
                 token = f"runner-{uuid.uuid4().hex}"
                 store.replace_runner_id(source_id, token_bound_runner_id(token))
+                if identity_state == "deleted_project":
+                    assert source.project_id is None and role_requires_approval(source.labels)
+                    assert _TURN_LEVEL_CAP_LABEL not in source.labels
+                    other_project = await _create_project(client)
+                    filed_peer = store.create_conversation(
+                        agent_id=source.agent_id,
+                        project_id=other_project,
+                        runner_id=token_bound_runner_id(token),
+                    )
                 response = await client.post(
                     "/v1/sessions",
                     json={
@@ -795,6 +876,10 @@ async def test_role_continuations_detach_only_deleted_identities(
     assert successor is not None
     assert successor.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
     assert successor.project_id == (None if identity_state == "deleted_project" else project_id)
+    if filed_peer is not None:
+        assert response.json()["project_id"] is None
+        assert _TURN_LEVEL_CAP_LABEL not in successor.labels
+        assert store.get_conversation(filed_peer.id).project_id == filed_peer.project_id
     if identity_state == "live":
         assert active is not None and active.active_session_id == successor.id
         assert successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id

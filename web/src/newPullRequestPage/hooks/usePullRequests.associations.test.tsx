@@ -301,3 +301,36 @@ it("does not restore an unlinked GitLab MR from an older host's stale selection"
     expect(response.selected_pr_url).toBeUndefined();
   });
 });
+
+it.each(["attach", "remove"] as const)(
+  "asks for only the session's PRs back on %s, and reads the details again",
+  async (action) => {
+    const url = "https://github.com/example/one/pull/42";
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            object: "session.github.info",
+            reply: "association",
+            tracking_available: true,
+            ...(action === "attach" ? { selected_pr_url: url, prs: [{ url }] } : { prs: [] }),
+          }),
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const before = { selected_pr_url: url, prs: [{ url }], pr: { url, title: "Kept" } };
+    client.setQueryData(["pr-page-github-info", "conv"], before);
+    const { result } = renderHook(() => useUpdateSessionPr("conv"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await act(() => result.current.mutateAsync({ url, action }));
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+    expect(JSON.parse(String(init?.body))).toEqual({ url, action, reply: "association" });
+    expect(client.getQueryData(["pr-page-github-info", "conv"])).toBe(before);
+    expect(client.getQueryState(["pr-page-github-info", "conv"])?.isInvalidated).toBe(true);
+  },
+);

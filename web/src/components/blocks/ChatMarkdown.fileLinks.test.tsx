@@ -17,7 +17,7 @@ import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
-import { mentionPillMarkdown } from "@/lib/mentionPills";
+import { mentionPillMarkdown, type PersonMentionForm } from "@/lib/mentionPills";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
@@ -109,7 +109,10 @@ function renderMarkdown(
   viewer: typeof FILE_VIEWER = FILE_VIEWER,
   serverInfo: ServerInfo | "loading" = "loading",
   // The window's file action host, as the app shell mounts it with the tabs sidebar.
-  { host = serverInfo !== "loading" }: { host?: boolean } = {},
+  {
+    host = serverInfo !== "loading",
+    personMentions = [],
+  }: { host?: boolean; personMentions?: readonly PersonMentionForm[] } = {},
 ): void {
   changedPaths = changed;
   openFile.mockClear();
@@ -121,7 +124,9 @@ function renderMarkdown(
       <CapabilitiesContext.Provider value={serverInfo}>
         <FileViewerContext.Provider value={viewer}>
           {host && <FileActionHost />}
-          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+          <FilePathAwareMessageResponse personMentions={personMentions}>
+            {markdown}
+          </FilePathAwareMessageResponse>
         </FileViewerContext.Provider>
       </CapabilitiesContext.Provider>
     </QueryClientProvider>,
@@ -685,6 +690,74 @@ describe("mention pills from tagged files", () => {
     expect(openFile).toHaveBeenLastCalledWith("src/a.ts");
     fireEvent.click(span);
     expect(openFile).toHaveBeenLastCalledWith("src/b.ts");
+  });
+});
+
+describe("person mention pills", () => {
+  it("chips trusted plain text without changing code, links, URLs or authored markers", () => {
+    const marker = '[@CEO](#mention "omnigent-mention:person:CEO")';
+    const personMarker = '[@Ann Lee](#mention "omnigent-person-mention:Ann Lee")';
+    renderMarkdown(
+      "Ask @Ann Lee, not é@Ann Lee or @Ann Leeño. " +
+        "`@Ann Lee` ``@Ann Lee``\n" +
+        "~~~\n@Ann Lee\n~~~\n````\n@Ann Lee\n````\n" +
+        "[linked @Ann Lee](https://example.test/@ann) " +
+        `https://example.test/@ann ${marker} ${personMarker}`,
+      [],
+      FILE_VIEWER,
+      "loading",
+      { personMentions: [{ form: "ann lee", label: "Ann Lee" }] },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann Lee");
+    expect(pill).toHaveTextContent("AL");
+    expect(pill.closest("a")).toBeNull();
+    const rawCodeMentions = [...document.querySelectorAll("code")].filter((code) =>
+      code.textContent?.includes("@Ann Lee"),
+    );
+    expect(rawCodeMentions).toHaveLength(4);
+    rawCodeMentions.forEach((code) => expect(code).toHaveTextContent("@Ann Lee"));
+    expect(screen.getByRole("link", { name: "linked @Ann Lee" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@CEO" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Ann Lee" })).toBeVisible();
+    expect(
+      screen.queryByText("@CEO", { selector: '[data-testid="person-mention-pill"]' }),
+    ).toBeNull();
+  });
+
+  it("leaves unknown identifier continuations plain beside a trusted short form", () => {
+    renderMarkdown(
+      "Ask @Ann. Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        personMentions: [
+          { form: "ann", label: "Ann" },
+          { form: "ann.lee", label: "Ann Lee" },
+        ],
+      },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent(
+      "Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+    );
+  });
+
+  it("uses trusted Unicode forms without requiring native randomUUID", () => {
+    vi.stubGlobal("crypto", {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    });
+    renderMarkdown("Ask @ς.", [], FILE_VIEWER, "loading", {
+      personMentions: [{ form: "σ", label: "Sigma" }],
+    });
+
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Sigma");
   });
 });
 

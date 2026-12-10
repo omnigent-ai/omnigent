@@ -58,6 +58,15 @@ def test_the_skill_names_only_tools_that_exist_and_the_exact_watch_signatures() 
     assert "watch: OmnigentWatch;" in SDK_REFERENCE.read_text()
 
 
+def test_the_template_reference_uses_only_options_the_tools_take() -> None:
+    text = (SKILL_DIR / "references" / "templates.md").read_text()
+    schemas = {tool.name(): tool().get_schema() for tool in SPACE_TOOLS}
+    create = schemas["sys_space_create"]["function"]["parameters"]["properties"]
+    assert "`as_template`" in text and create["as_template"]["type"] == "boolean"
+    assert "`sys_space_publish`" in text  # Named to say the agent doesn't call it.
+    assert set(re.findall(r"sys_space_[a-z_]+", text)) <= SPACE_TOOL_NAMES
+
+
 def test_every_reference_the_skill_names_exists() -> None:
     named = set(re.findall(r"references/[A-Za-z0-9_.-]+", SKILL.read_text()))
     assert named == {
@@ -65,6 +74,7 @@ def test_every_reference_the_skill_names_exists() -> None:
         "references/revisions.md",
         "references/design.md",
         "references/example-page.html",
+        "references/templates.md",
     }
     for name in named:
         assert (SKILL_DIR / name).is_file(), name

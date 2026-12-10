@@ -220,7 +220,7 @@ def wait_for_server(base_url: str, timeout: float = 20.0) -> None:
             resp = httpx.get(f"{base_url}/health", timeout=2.0)
             if resp.status_code == 200:
                 return
-        except httpx.ConnectError:
+        except httpx.TransportError:
             pass
         time.sleep(POLL_INTERVAL_S)
     raise RuntimeError(f"Server did not respond within {timeout}s")
@@ -743,6 +743,8 @@ def live_server(
         "--artifact-location",
         str(artifact_dir),
     ]
+    if request.config.getoption("--two-process-server"):
+        server_args.append("--two-process")
     if using_mock_llm and mock_llm_server_url is not None:
         server_cfg = tmp_path_factory.mktemp("e2e_server_cfg") / "server.yaml"
         server_cfg.write_text(

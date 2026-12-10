@@ -202,6 +202,30 @@ env). See the [sandbox-runners config
 table](../kubernetes/overlays/sandbox-runners/README.md#configuration-sandbox-configyaml)
 for the shape.
 
+### Launch from a registered snapshot
+
+To skip the image build on the first managed launch, register a snapshot in the
+Daytona organization and region used by the server. Set `HOST_SHA` to the short
+commit hash from a published Omnigent host image tag.
+
+```sh
+daytona-v0 snapshot create "omnigent-host-${HOST_SHA}" \
+  --image "ghcr.io/omnigent-ai/omnigent-host:sha-${HOST_SHA}" \
+  --cpu 2 --memory 4 --disk 10
+```
+
+Set `sandbox.daytona.snapshot` to the registered name in your server config,
+for example `snapshot: omnigent-host-a1b2c3d`. The snapshot supplies the image
+and resources, so omit `image`, `cpu`, `memory`, and `disk` from the Daytona
+block. When upgrading, register a new snapshot from the new image tag and
+update the configured name for future launches. Daytona deactivates a snapshot
+after two weeks without use. By default Omnigent creates directly from the
+snapshot; if it is inactive, reactivate it in Daytona before retrying. To
+enable automatic reactivation, add `daytona_snapshot_reactivation` to the
+server's `OMNIGENT_FEATURES` and grant its API key `write:snapshots`.
+Omnigent then checks once per launch and polls at most once per second while
+waiting. Activation and sandbox creation share a 15-minute budget.
+
 ## Credentials for the sandbox (LLM keys, git tokens)
 
 For credentials the sandbox must read directly, `sandbox.daytona.env`
@@ -236,7 +260,9 @@ recipes](../modal/README.md#llm-credentials-for-managed-sandboxes) and
 [git credentials](../modal/README.md#git-credentials-private-repositories).
 The in-sandbox host forwards the same standard set to its runners, and
 `OMNIGENT_RUNNER_ENV_PASSTHROUGH` (as an injected variable) names any
-extras.
+extras. With `DAYTONA_OUTBOUND_PROXY_URL` set, runners inherit the sandbox's
+proxy and CA variables. `HTTP_PROXY` and `HTTPS_PROXY` point to Daytona's gateway,
+which connects to the upstream proxy using the credentials in the configured URL.
 
 The same env-injection also carries **credentials for connecting to
 the server itself**, for a host that authenticates its dial-back with
@@ -319,6 +345,6 @@ the Modal guide.
 | `DAYTONA_API_KEY` | CLI machine / server | Daytona API credentials (required) |
 | `DAYTONA_API_URL` | CLI machine / server | Non-default Daytona API endpoint |
 | `DAYTONA_TARGET` | CLI machine / server | Target region for new sandboxes |
-| `DAYTONA_OUTBOUND_PROXY_URL` | CLI machine / server | Proxy URL new sandboxes route HTTP(S) traffic through (may embed credentials; set at sandbox creation only, as resuming keeps the original proxy) |
+| `DAYTONA_OUTBOUND_PROXY_URL` | CLI machine / server | Upstream HTTP(S) proxy for new sandboxes and their runners. The URL may embed credentials. Resumed sandboxes keep their original proxy |
 | `OMNIGENT_DAYTONA_HOST_IMAGE` | CLI machine / server | Override the host image ref (`sandbox.daytona.image` takes precedence) |
 | `OMNIGENT_DAYTONA_SANDBOX_ENV` | CLI machine / server | Comma-separated launcher-side env var names to inject (`sandbox.daytona.env` takes precedence for managed) |

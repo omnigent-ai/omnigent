@@ -1,9 +1,18 @@
 // Ticket text as Markdown. File paths in it open in the given session's file viewer;
 // callers pass a session only once the viewer can read it, else paths stay plain text.
 
-import { useId, useMemo, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useId,
+  useMemo,
+  useState,
+  type ReactNode,
+  type ComponentProps,
+} from "react";
 import { parseMarkdownIntoBlocks } from "streamdown";
 import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
+import { WORKSPACE_IMAGE_ATTR } from "@/components/ai-elements/streamdown-security";
 import { Button } from "@/components/ui/button";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { markdownPreviewText } from "@/lib/markdownPreviewText";
@@ -12,6 +21,10 @@ import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { citedFilePosition } from "@/shell/filePositionState";
+import type { PersonMentionForm } from "@/lib/mentionPills";
+
+import { FactoryTicketMedia } from "./FactoryTicketMedia";
+import { ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
 /** Text longer than either bound folds to an excerpt behind "Show more". */
@@ -60,20 +73,53 @@ function TicketFileLinks({
   return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
 }
 
+const TicketMediaProjectContext = createContext<string | undefined>(undefined);
+function TicketMarkdownImage({
+  alt,
+  [WORKSPACE_IMAGE_ATTR]: path,
+}: ComponentProps<"img"> & { [WORKSPACE_IMAGE_ATTR]?: string }) {
+  const projectId = useContext(TicketMediaProjectContext);
+  const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(path ?? "");
+  return projectId && match?.[1] === projectId ? (
+    <FactoryTicketMedia projectId={projectId} fileId={match[2]} alt={alt || "Attachment"} />
+  ) : (
+    <span>{alt || "Attachment unavailable"}</span>
+  );
+}
+const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage };
+
 /** Ticket Markdown whose file paths open in *sessionId*'s file viewer. */
 export function TicketMarkdown({
   children,
   sessionId,
+  projectId,
   className,
+  personMentions,
 }: {
   children: string;
   sessionId?: string | null;
+  projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
 }) {
   return (
-    <TicketFileLinks sessionId={sessionId}>
-      <ProseMarkdown className={cn("text-sm wrap-anywhere", className)}>{children}</ProseMarkdown>
-    </TicketFileLinks>
+    <TicketMediaProjectContext.Provider value={projectId}>
+      <TicketFileLinks sessionId={sessionId}>
+        {(projectId ? ticketMediaDocuments(children, projectId) : [children]).map(
+          (document, index) => (
+            <ProseMarkdown
+              key={index === 0 ? "prose" : "attachments"}
+              className={cn("text-sm wrap-anywhere", className)}
+              components={projectId ? TICKET_MEDIA_COMPONENTS : undefined}
+              allowWorkspaceImages={Boolean(projectId)}
+              personMentions={personMentions}
+            >
+              {document}
+            </ProseMarkdown>
+          ),
+        )}
+      </TicketFileLinks>
+    </TicketMediaProjectContext.Provider>
   );
 }
 
@@ -162,11 +208,15 @@ export function markdownExcerpt(body: string): { text: string; markdown: boolean
 export function FoldedTicketMarkdown({
   children,
   sessionId,
+  projectId,
   className,
+  personMentions,
 }: {
   children: string;
   sessionId?: string | null;
+  projectId?: string;
   className?: string;
+  personMentions?: readonly PersonMentionForm[];
 }) {
   const [expanded, setExpanded] = useState(false);
   const contentId = useId();
@@ -180,7 +230,9 @@ export function FoldedTicketMarkdown({
           <TicketMarkdown
             key={expanded ? "whole" : "excerpt"}
             sessionId={sessionId}
+            projectId={projectId}
             className={className}
+            personMentions={personMentions}
           >
             {shown.text}
           </TicketMarkdown>

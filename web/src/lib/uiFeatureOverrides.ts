@@ -76,14 +76,20 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Pull Requests v2",
     description: "Open pull requests on the new page and list, in the workspace sidebar's tabs.",
   },
+  {
+    feature: "terminal_theme_colors",
+    label: "Terminal theme colors",
+    description: "Color terminal panes from the active theme, including custom themes.",
+  },
 ];
 
 /**
  * Features that take another's override, as they follow it on the server: `floating_panes`
- * comes with Workspace sidebar v2. Each mirrors a server `follows`; a server test checks.
+ * comes with Workspace sidebar v2, and `pull_request_open_in_omnigent` with Pull Requests v2. Each mirrors a server `follows`; a server test checks.
  */
 export const UI_FEATURE_FOLLOWS: Readonly<Partial<Record<FeatureKey, FeatureKey>>> = {
   floating_panes: "workspace_sidebar_v2",
+  pull_request_open_in_omnigent: "pull_requests_v2",
 };
 
 export type UiFeatureOverrides = Readonly<Partial<Record<FeatureKey, boolean>>>;

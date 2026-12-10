@@ -11,9 +11,12 @@ import {
 import { SelectionPopupActions } from "@/components/chat/SelectionPopup";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { XIcon } from "lucide-react";
+
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -28,11 +31,11 @@ import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
-import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
   requestSpaceCreateSessionMenu,
   type SpacePromptReview,
   spaceFillsScreen,
@@ -45,7 +48,8 @@ import type {
   SpacePendingInputShowRequest,
   SpaceSelection,
 } from "./spaceBridge";
-import { BridgeError, startSpaceBridge } from "./spaceBridge";
+import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
+import { createSpaceTicketReader } from "./spaceTickets";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -53,12 +57,13 @@ import {
   spaceNewSessionUrl,
   spaceSessionUrl,
 } from "./spacePages";
-import { createPreviewRpc } from "./previewRpc";
+import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
 import {
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
   type PendingInputTarget,
+  pendingInputSessionTitle,
 } from "./spacePendingInput";
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
@@ -77,9 +82,15 @@ import {
   spaceSelectionQuote,
 } from "./spaceSession";
 import type { Space, SpaceContent } from "../api/spaceApi";
-import { callSpaceRpc, getSpaceActionProgress, listViewerSessions } from "../api/spaceApi";
+import {
+  callSpaceRpc,
+  getSpaceActionProgress,
+  listViewerSessions,
+  reportSpaceFrameError,
+} from "../api/spaceApi";
 import type {
   SpaceCapability,
+  SpaceFrameErrorCategory,
   SpaceInitContext,
   SpaceMethod,
   SpaceSessionListRequest,
@@ -87,10 +98,17 @@ import type {
 } from "../sdk/spaceProtocol";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
+  SPACE_ERROR_CODES,
   SPACE_HELLO_MESSAGE_TYPE,
   SPACE_LEAVING_MESSAGE_TYPE,
+  SPACE_LIMITS,
   SPACE_PROTOCOL_VERSION,
 } from "../sdk/spaceProtocol";
+import {
+  createFrameErrorReporter,
+  isFrameErrorReportFor,
+  type FrameErrorReporter,
+} from "./spaceFrameErrors";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
@@ -240,6 +258,7 @@ const KNOWN_CAPABILITIES: ReadonlySet<string> = new Set<SpaceCapability>([
   "data.read",
   "data.write",
   "sessions.read",
+  "tickets.read",
 ]);
 
 function grantedCapabilities(content: SpaceContent): SpaceCapability[] {
@@ -308,6 +327,8 @@ export interface SpaceFrameProps {
   onRevisionChanged: () => void;
   /** A template preview: data lives in memory, and actions, navigation and selections are off. */
   preview?: boolean;
+  /** A preview's starting records. Remount the frame (by `key`) to start it with other records. */
+  previewRecords?: PreviewRecords;
   /**
    * The session the space shows beside, in that session's side panel. Its actions and quotes go
    * there; without it they go to the viewer's space session.
@@ -317,6 +338,24 @@ export interface SpaceFrameProps {
   onAddComment?: (selection: SpaceSelection) => void;
   /** The comments panel stacks below it on small screens, so the frame may shrink to fit. */
   commentsStacked?: boolean;
+  /**
+   * The Factory project whose Home tab shows this space. Its tickets are readable by the space's
+   * `tickets.v1.*` calls; without it (a space opened on its own) those calls are refused.
+   */
+  ticketsProject?: { id: string; name: string };
+  /** The signed-in viewer's Factory user id, so ticket reads can say which tickets are theirs. */
+  ticketsViewerId?: string | null;
+  /** Whether the project's Home tab is on screen; ticket reads are refused while it is not. */
+  ticketsActive?: boolean;
+  /**
+   * Kept running off screen by the frame cache, to show again later. Its polls wait, and
+   * nothing of it shows over the page the viewer is on.
+   */
+  parked?: boolean;
+  /** Told when the frame's page can't be kept: it stopped, or never connected. */
+  onStopped?: () => void;
+  /** Told when the frame's page has connected, from when it can be kept. */
+  onStarted?: () => void;
 }
 
 interface PendingConfirmation {
@@ -401,6 +440,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 
 // How long a read of the sessions waiting for input waits for their prompts' kinds to load.
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
+// How long the space gets to re-render the control that opened an answer sheet before focus returns.
+const PENDING_INPUT_FOCUS_RETURN_MS = 100;
 
 interface FrameMount {
   frameId: string;
@@ -420,12 +461,22 @@ export function SpaceFrame({
   content,
   onRevisionChanged,
   preview = false,
+  previewRecords,
   sessionId,
   onAddComment,
   commentsStacked = false,
+  ticketsProject,
+  ticketsViewerId = null,
+  ticketsActive = false,
+  parked = false,
+  onStopped,
+  onStarted,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
-  const previewRpc = useMemo(() => createPreviewRpc(), []);
+  // One reader per mount, so identical ticket reads within its window share one request.
+  const [ticketReader] = useState(() => createSpaceTicketReader());
+  // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
+  const [previewRpc] = useState(() => createPreviewRpc(undefined, previewRecords));
   const colorScheme = useResolvedThemeMode();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const frameWindowRef = useRef<Window | null>(null);
@@ -439,6 +490,13 @@ export function SpaceFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
+  // The viewer's answer to letting this mount read the project's tickets, asked once per page load.
+  const [ticketsAccess, setTicketsAccess] = useState<PendingConfirmation | null>(null);
+  const ticketsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
+  // The consent decisions open now; the calls they hold wait while any is open.
+  const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -446,8 +504,45 @@ export function SpaceFrame({
   );
 
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
-  const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
-  latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+  const latestRef = useRef({
+    app,
+    content,
+    onRevisionChanged,
+    colorScheme,
+    sessionId,
+    ticketsProject,
+    ticketsViewerId,
+    ticketsActive,
+  });
+  latestRef.current = {
+    app,
+    content,
+    onRevisionChanged,
+    colorScheme,
+    sessionId,
+    ticketsProject,
+    ticketsViewerId,
+    ticketsActive,
+  };
+  const onStoppedRef = useRef(onStopped);
+  onStoppedRef.current = onStopped;
+  const onStartedRef = useRef(onStarted);
+  onStartedRef.current = onStarted;
+  // Aborted when the frame is parked, and replaced for the next time it shows.
+  const leavingRef = useRef(new AbortController());
+
+  // Errors this mount reports to the server, checked and throttled. A new mount gets a new
+  // reporter (see the effect below); a preview reports nothing.
+  const reporterRef = useRef<FrameErrorReporter | null>(null);
+  const parkedRef = useRef(parked);
+  parkedRef.current = parked;
+  // A parked frame sends nothing, its error reports included.
+  const reportFrameError = useCallback(
+    (category: SpaceFrameErrorCategory, detail?: string) => {
+      if (!preview && !parkedRef.current) reporterRef.current?.report(category, detail);
+    },
+    [preview],
+  );
 
   // A change of the app's scheme or palette reaches the frame live, without reloading it.
   useEffect(() => watchSpaceTheme(() => bridgeRef.current?.setTheme(currentSpaceTheme())), []);
@@ -528,6 +623,9 @@ export function SpaceFrame({
             ...(request.schedule ? { schedule: request.schedule } : {}),
           });
           return true;
+        case "openUrl":
+          window.open(request.url, "_blank", "noopener,noreferrer");
+          return true;
         case "openSession":
           if (request.display === "panel") {
             // The session opens with this space in its side panel, linked there first (the
@@ -562,13 +660,26 @@ export function SpaceFrame({
           "Omnigent runs an action only right after a click in the space.",
         );
       }
-      return requestSpaceAction(
-        latestRef.current.app,
-        request,
-        goTo,
-        latestRef.current.sessionId,
-        signal,
-      );
+      // Parking ends what the request would do next on screen (open New session and its menu),
+      // as leaving the space always did. The request itself stays queued for its session.
+      const leaving = leavingRef.current;
+      const whileShown = new AbortController();
+      const stop = () => whileShown.abort();
+      signal.addEventListener("abort", stop, { once: true });
+      leaving.signal.addEventListener("abort", stop, { once: true });
+      if (signal.aborted || leaving.signal.aborted) stop();
+      try {
+        return await requestSpaceAction(
+          latestRef.current.app,
+          request,
+          goTo,
+          latestRef.current.sessionId,
+          whileShown.signal,
+        );
+      } finally {
+        signal.removeEventListener("abort", stop);
+        leaving.signal.removeEventListener("abort", stop);
+      }
     },
     [claimGesture, goTo],
   );
@@ -628,14 +739,35 @@ export function SpaceFrame({
     return items.map((item) => ({ ...item }));
   }, []);
 
+  // Pauses the deadlines of the calls a consent decision holds, while any decision is open.
+  const setConsentWaiting = useCallback((kind: "sessions" | "tickets", waiting: boolean) => {
+    const waits = consentWaitsRef.current;
+    if (waiting) waits.add(kind);
+    else waits.delete(kind);
+    bridgeRef.current?.setConsentPending(waits.size > 0);
+  }, []);
+
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first.
+  // viewer's sessions where its author can read them, so the viewer decides first. Allow and
+  // Don't allow last for this page load; Not now asks again.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setSessionsAccess({ resolve });
+      setConsentWaiting("sessions", true);
     });
     return sessionsAccessRef.current;
-  }, []);
+  }, [setConsentWaiting]);
+
+  // Space code that reads the project's tickets could copy them where others who can reach the
+  // space see them, and only the server knows who can, so the viewer always decides first. Allow
+  // and Don't allow last for this page load; Not now asks again.
+  const askTicketsAccess = useCallback(() => {
+    ticketsAccessRef.current ??= new Promise<boolean>((resolve) => {
+      setTicketsAccess({ resolve });
+      setConsentWaiting("tickets", true);
+    });
+    return ticketsAccessRef.current;
+  }, [setConsentWaiting]);
 
   const listSessions = useCallback(
     async (request: SpaceSessionListRequest, signal: AbortSignal) => {
@@ -669,6 +801,9 @@ export function SpaceFrame({
   const snapshotVersionKey = pendingApprovals.versionKey;
   // The server's counts, before answers in flight are subtracted: a confirmed answer.
   const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
+  const serverPendingInputKey = JSON.stringify(
+    spacePendingInputItems(serverPendingRows, retainedItems),
+  );
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,
@@ -688,9 +823,6 @@ export function SpaceFrame({
     kindsWaitersRef.current = [];
     for (const resolve of waiters) resolve();
   });
-  useEffect(() => {
-    if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
-  }, [pendingInputActive, pendingInputKey]);
 
   // Whether a session waits, with answers in flight subtracted or (`confirmed`) by the server's
   // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
@@ -725,6 +857,34 @@ export function SpaceFrame({
     (waitingSessionId: string) => sessionState(waitingSessionId) === "waiting",
     [sessionState],
   );
+  // Sessions observed waiting while subscribed. A session is reported as answered only once the
+  // server's count confirms it (not while an answer is still in flight), and `unknown` (evicted
+  // from the loaded rows) drops it without reporting an answer.
+  const observedWaitingRef = useRef(new Set<string>());
+  useEffect(() => {
+    // A parked frame hears what changed once it shows again.
+    if (!pendingInputActive || parked) return;
+    const latest = pendingLatestRef.current;
+    // Record which parent row mirrors each waiting child before it leaves, so answering it outside
+    // the space's popover still resolves as answered instead of unknown.
+    for (const [targetId, target] of pendingInputTargets(latest.serverRows, latest.bySession)) {
+      if (target.rowId !== targetId) mirroredUnderRef.current.set(targetId, target.rowId);
+    }
+    const items = latest.items;
+    const observed = observedWaitingRef.current;
+    for (const item of items) observed.add(item.sessionId);
+    const answered: string[] = [];
+    for (const waitingId of [...observed]) {
+      const state = sessionState(waitingId, { confirmed: true });
+      if (state === "answered") {
+        answered.push(waitingId);
+        observed.delete(waitingId);
+      } else if (state === "unknown") {
+        observed.delete(waitingId);
+      }
+    }
+    bridgeRef.current?.setPendingInput(items, answered);
+  }, [pendingInputActive, parked, pendingInputKey, serverPendingInputKey, sessionState]);
 
   const readPendingInput = useCallback(
     async (signal: AbortSignal) => {
@@ -753,18 +913,29 @@ export function SpaceFrame({
 
   const [shownPendingInput, setShownPendingInput] = useState<ShownPendingInput | null>(null);
   const shownPendingInputRef = useRef<ShownPendingInput | null>(null);
-  const closePendingInput = useCallback(() => {
-    const shown = shownPendingInputRef.current;
-    if (!shown) return;
-    shownPendingInputRef.current = null;
-    setShownPendingInput(null);
-    // Answered only once the server's count says so: a failed answer still waits, and a session
-    // no longer loaded may still wait.
-    bridgeRef.current?.pendingInputClosed(
-      shown.token,
-      sessionState(shown.sessionId, { confirmed: true }) === "answered",
-    );
-  }, [sessionState]);
+  // `returnFocus` asks the space to focus the element that opened the answer UI again.
+  const closePendingInput = useCallback(
+    (returnFocus = false) => {
+      const shown = shownPendingInputRef.current;
+      if (!shown) return;
+      shownPendingInputRef.current = null;
+      setShownPendingInput(null);
+      // Answered only once the server's count says so: a failed answer still waits, and a session
+      // no longer loaded may still wait.
+      const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
+      // Resolve showPendingInput right away so the space redraws before focus is restored.
+      bridgeRef.current?.pendingInputClosed(shown.token, answered);
+      if (!returnFocus) return;
+      // After the space's close redraw settles, restore focus only if focus stayed in the space frame.
+      window.setTimeout(() => {
+        const spaceFrame = frameHostRef.current?.querySelector("iframe");
+        if (spaceFrame != null && document.activeElement === spaceFrame) {
+          bridgeRef.current?.returnPendingInputFocus(shown.token);
+        }
+      }, PENDING_INPUT_FOCUS_RETURN_MS);
+    },
+    [sessionState],
+  );
 
   const showPendingInput = useCallback(
     async (request: SpacePendingInputShowRequest, signal: AbortSignal) => {
@@ -807,7 +978,9 @@ export function SpaceFrame({
     shownPendingInput !== null &&
     sessionState(shownPendingInput.sessionId, { confirmed: true }) === "waiting";
   useEffect(() => {
-    if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
+    if (shownPendingInput !== null && !shownSessionWaits) {
+      closePendingInput(false);
+    }
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
   // The open card follows the server's counts, so an answer in flight keeps its card until confirmed.
@@ -816,15 +989,56 @@ export function SpaceFrame({
       ? undefined
       : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
-  const settleSessionsAccess = useCallback((allowed: boolean) => {
-    setSessionsAccess((pending) => {
-      pending?.resolve(allowed);
-      return null;
-    });
-  }, []);
+  // Focus goes to the dialog's first button on every open: Radix focuses only when it mounts, and a
+  // reopen during the close animation reuses the mounted dialog.
+  useEffect(() => {
+    if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
+  }, [sessionsAccess]);
+  useEffect(() => {
+    if (ticketsAccess !== null) declineTicketsAccessRef.current?.focus();
+  }, [ticketsAccess]);
+
+  // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
+  // button only dismiss the dialog ("Not now"), so the next call asks again.
+  const settleSessionsAccess = useCallback(
+    (allowed: boolean, remembered = false) => {
+      if (!allowed) {
+        reportFrameError("consent_declined", "sessions_read");
+        if (!remembered) sessionsAccessRef.current = null;
+      }
+      setConsentWaiting("sessions", false);
+      setSessionsAccess((pending) => {
+        pending?.resolve(allowed);
+        return null;
+      });
+    },
+    [reportFrameError, setConsentWaiting],
+  );
+
+  // The same semantics as the sessions decision, for the project's tickets.
+  const settleTicketsAccess = useCallback(
+    (allowed: boolean, remembered = false) => {
+      if (!allowed) {
+        reportFrameError("consent_declined", "tickets_read");
+        if (!remembered) ticketsAccessRef.current = null;
+      }
+      setConsentWaiting("tickets", false);
+      setTicketsAccess((pending) => {
+        pending?.resolve(allowed);
+        return null;
+      });
+    },
+    [reportFrameError, setConsentWaiting],
+  );
 
   const connect = useCallback(
     (frameWindow: Window) => {
+      // A page that starts while parked would have its first reads refused, and nothing asks
+      // again: it is not kept, and the viewer's return starts a fresh one.
+      if (parkedRef.current) {
+        onStoppedRef.current?.();
+        return;
+      }
       handshakeDoneRef.current = true;
       // A new document starts without the answer UI the last one opened.
       closePendingInput();
@@ -855,6 +1069,13 @@ export function SpaceFrame({
         colorScheme: latest.colorScheme === "dark" ? "dark" : "light",
         ...(preview ? { preview: true } : {}),
       };
+      // A preview has no project; its ticket calls are refused like any unbound space.
+      const ticketsBoundTo = preview ? undefined : latest.ticketsProject;
+      // The frame learns only that tickets can be read here, and only with the capability: the
+      // project's id and name stay in the host, since any frame code can read this context.
+      if (ticketsBoundTo && context.capabilities.includes("tickets.read")) {
+        context.ticketsAvailable = true;
+      }
       // A preview's data is in memory and a different one each time, so it is never kept.
       const watchCache = preview
         ? undefined
@@ -897,14 +1118,54 @@ export function SpaceFrame({
         actionProgress: preview ? async () => [] : actionProgress,
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
+        tickets: ticketsBoundTo
+          ? {
+              read: async (request, signal) => {
+                // Home stays mounted while Board is shown; a hidden Home reads nothing.
+                if (!latestRef.current.ticketsActive || parkedRef.current) {
+                  throw new BridgeError(
+                    "UNAVAILABLE",
+                    "Open the project's Home tab to read its tickets.",
+                  );
+                }
+                if (!(await askTicketsAccess())) {
+                  throw new BridgeError(
+                    "PERMISSION_DENIED",
+                    "The viewer did not allow this space to read this project's tickets.",
+                  );
+                }
+                // The viewer may have left Home, or the call ended, while the prompt was open.
+                if (!latestRef.current.ticketsActive || parkedRef.current) {
+                  throw new BridgeError(
+                    "UNAVAILABLE",
+                    "Open the project's Home tab to read its tickets.",
+                  );
+                }
+                signal.throwIfAborted();
+                return ticketReader.read(
+                  // Read when asked: the viewer's identity can resolve after the frame connects.
+                  { projectId: ticketsBoundTo.id, viewerId: latestRef.current.ticketsViewerId },
+                  request,
+                  signal,
+                );
+              },
+            }
+          : undefined,
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
-        onRevisionChanged: () => latestRef.current.onRevisionChanged(),
+        onRevisionChanged: () => {
+          reportFrameError("revision_changed", "REVISION_CHANGED");
+          latestRef.current.onRevisionChanged();
+        },
+        onRpcFailed: (code) =>
+          reportFrameError("rpc_failed", SPACE_ERROR_CODES.has(code) ? code : "other"),
         onClosed: (reason) => {
           if (reason === "protocol_violations") {
             setClosedReason("protocol_violations");
+            reportFrameError("protocol_violations", "protocol_violations");
           }
         },
       });
+      onStartedRef.current?.();
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
         noteSpaceFrameConnected(latest.app.id);
@@ -925,9 +1186,12 @@ export function SpaceFrame({
       preview,
       previewRpc,
       readPendingInput,
+      reportFrameError,
       requestAction,
       showPendingInput,
       showSelection,
+      ticketReader,
+      askTicketsAccess,
     ],
   );
 
@@ -935,9 +1199,12 @@ export function SpaceFrame({
   const stopLeavingFrame = useCallback(() => {
     bridgeRef.current?.dispose();
     bridgeRef.current = null;
-    // A reloaded space asks again before it reads the viewer's sessions.
+    // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
+    ticketsAccessRef.current = null;
+    setTicketsAccess(null);
+    consentWaitsRef.current.clear();
     closePendingInput();
     setClosedReason("navigated");
   }, [closePendingInput]);
@@ -946,6 +1213,11 @@ export function SpaceFrame({
     (data: unknown) => {
       if (isLeavingFor(data, mount.frameId, mount.nonce)) {
         stopLeavingFrame();
+        return;
+      }
+      if (isFrameErrorReportFor(data, mount)) {
+        // Only enumerated values pass; the reporter checks them and the throttle.
+        if (!preview && !parkedRef.current) reporterRef.current?.report(data.category, data.detail);
         return;
       }
       if (handshakeDoneRef.current || !isHelloFor(data, mount.frameId, mount.nonce)) {
@@ -959,7 +1231,7 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       connect(frameWindow);
     },
-    [connect, mount, stopLeavingFrame],
+    [connect, mount, preview, stopLeavingFrame],
   );
 
   const handleFrameLoad = useCallback(
@@ -988,13 +1260,38 @@ export function SpaceFrame({
     });
   }, [appId, preview]);
 
-  // A new mount is a new document: start its handshake from scratch.
+  // A new mount is a new document: start its handshake from scratch, with its own reports.
   useEffect(() => {
     handshakeDoneRef.current = false;
     loadsRef.current = 0;
     frameWindowRef.current = HostFrame ? null : (iframeRef.current?.contentWindow ?? null);
     pendingHelloRef.current = undefined;
-  }, [HostFrame, mount]);
+    // A preview's frame reports nothing: its space is a template's, not a viewer's.
+    reporterRef.current = preview
+      ? null
+      : createFrameErrorReporter({
+          send: ({ category, detail }) => {
+            void reportSpaceFrameError(latestRef.current.app.id, {
+              category,
+              ...(detail !== undefined ? { detail } : {}),
+            }).catch(() => undefined);
+          },
+        });
+  }, [HostFrame, mount, preview]);
+
+  // A document whose hello never arrives within the connect budget: its SDK did not connect. An
+  // opening screen waiting on the frame gives way (see `beginSpaceOpening`); a later hello still
+  // completes a handoff, which only a failed start ends.
+  useEffect(() => {
+    if (preview) return undefined;
+    const timer = window.setTimeout(() => {
+      if (handshakeDoneRef.current) return;
+      reportFrameError("connect_timeout");
+      noteSpaceFrameTimedOut(latestRef.current.app.id);
+      onStoppedRef.current?.();
+    }, SPACE_LIMITS.connectTimeoutMs);
+    return () => window.clearTimeout(timer);
+  }, [mount, preview, reportFrameError]);
 
   // The default frame's messages; a host frame reports its own through `onMessage`.
   useEffect(() => {
@@ -1023,6 +1320,27 @@ export function SpaceFrame({
     [],
   );
 
+  // Parked, the frame's polls wait and what it showed over the page closes. Shown again while
+  // connected, it counts as a frame of its space coming up, for a page waiting for one.
+  const wasParkedRef = useRef(parked);
+  useEffect(() => {
+    const wasParked = wasParkedRef.current;
+    wasParkedRef.current = parked;
+    bridgeRef.current?.setHidden(parked);
+    if (parked) {
+      leavingRef.current.abort();
+      leavingRef.current = new AbortController();
+      setSelection(null);
+      setAutomationDraft(null);
+      closePendingInput();
+    } else if (wasParked && !preview && bridgeRef.current !== null) {
+      noteSpaceFrameConnected(latestRef.current.app.id);
+    }
+  }, [parked, preview, closePendingInput]);
+  useEffect(() => {
+    if (closedReason !== null) onStoppedRef.current?.();
+  }, [closedReason]);
+
   const title = `Space: ${app.name}`;
   return (
     <div
@@ -1031,14 +1349,16 @@ export function SpaceFrame({
         commentsStacked && "max-md:min-h-0",
       )}
     >
-      {sessionId !== undefined && !preview && (
+      {sessionId !== undefined && !preview && !parked && (
         <SpaceComposerPopover spaceId={app.id} sessionId={sessionId} areaRef={frameHostRef} />
       )}
-      {pendingInputActive && !preview && sidebar && (
+      {/* A parked frame fetches nothing: its sessions' prompts load again once it shows. */}
+      {pendingInputActive && !preview && !parked && sidebar && (
         <PendingApprovalsSource rows={sidebar.serverInboxRows} onChange={setPendingApprovals} />
       )}
       {shownPendingInput && (
         <ShownPendingInputPopover
+          spaceName={app.name}
           shown={shownPendingInput}
           rows={pendingRows}
           target={shownTarget}
@@ -1058,6 +1378,11 @@ export function SpaceFrame({
           onReply={() => quoteSelection("reply")}
           onAskInSideChat={() => quoteSelection("side_chat")}
           onAddComment={onAddComment && selection ? () => onAddComment(selection) : undefined}
+          note={
+            selection !== null && selection.text.length >= SELECTION_TEXT_LIMIT
+              ? "Quoted up to 4,000 characters; the end of a longer selection is left out."
+              : undefined
+          }
         />
       )}
       {closedReason === "protocol_violations" && (
@@ -1109,6 +1434,8 @@ export function SpaceFrame({
               ref={iframeRef}
               id={mount.frameId}
               title={title}
+              // A preview's frame is not a tab stop, so Tab moves on from the dialog's controls.
+              tabIndex={preview ? -1 : undefined}
               sandbox={SPACE_FRAME_SANDBOX}
               allow=""
               referrerPolicy="no-referrer"
@@ -1131,10 +1458,85 @@ export function SpaceFrame({
         />
       )}
       <Dialog
-        open={sessionsAccess !== null}
+        // Away from Home the question waits, as a parked frame's does.
+        open={ticketsAccess !== null && !parked && ticketsActive}
+        onOpenChange={(open) => !open && settleTicketsAccess(false)}
+      >
+        <DialogContent
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineTicketsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.tickets_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
+          <DialogHeader>
+            <DialogTitle>Let this space read this project’s tickets?</DialogTitle>
+            <DialogDescription>
+              {app.name} wants to read the tickets of {ticketsProject?.name ?? "this project"} while
+              this page is open, with your access to that project: each ticket’s title, stage, and
+              whether it needs your input or is yours. The people this space is shared with may be
+              able to see what it reads: its code could save ticket details where they can see them,
+              or send them out of Omnigent. Whether you allow this or not, space code can also send
+              out records and other data it reads.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              ref={declineTicketsAccessRef}
+              variant="outline"
+              className="mobile-touch-target"
+              componentId="spaces.tickets_access.decline"
+              onClick={() => settleTicketsAccess(false, true)}
+            >
+              Don’t allow
+            </Button>
+            <Button
+              className="mobile-touch-target"
+              componentId="spaces.tickets_access.allow"
+              onClick={() => settleTicketsAccess(true)}
+            >
+              Allow
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        // A parked frame's question waits, still open, for the viewer to come back to it.
+        open={sessionsAccess !== null && !parked}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
-        <DialogContent>
+        <DialogContent
+          // Stay above DialogOverlay (z-50) if reopened while the close animation is still mounted.
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineSessionsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.sessions_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
           <DialogHeader>
             <DialogTitle>Let this space see your sessions?</DialogTitle>
             <DialogDescription>
@@ -1147,10 +1549,22 @@ export function SpaceFrame({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => settleSessionsAccess(false)}>
+            <Button
+              ref={declineSessionsAccessRef}
+              variant="outline"
+              className="mobile-touch-target"
+              componentId="spaces.sessions_access.decline"
+              onClick={() => settleSessionsAccess(false, true)}
+            >
               Don’t allow
             </Button>
-            <Button onClick={() => settleSessionsAccess(true)}>Allow</Button>
+            <Button
+              className="mobile-touch-target"
+              componentId="spaces.sessions_access.allow"
+              onClick={() => settleSessionsAccess(true)}
+            >
+              Allow
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1160,6 +1574,7 @@ export function SpaceFrame({
 
 /** The answer UI for the session the frame named, with its title and waiting prompts. */
 function ShownPendingInputPopover({
+  spaceName,
   shown,
   rows,
   target,
@@ -1168,6 +1583,7 @@ function ShownPendingInputPopover({
   areaRef,
   onClose,
 }: {
+  spaceName: string;
   shown: ShownPendingInput;
   rows: Conversation[];
   /** Where the session's own waiting prompts are: its row, or the parent row mirroring them. */
@@ -1176,7 +1592,7 @@ function ShownPendingInputPopover({
   failed: readonly string[];
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
+  onClose: (returnFocus: boolean) => void;
 }) {
   // A child session is titled by the row that mirrors its prompts.
   const row =
@@ -1185,7 +1601,8 @@ function ShownPendingInputPopover({
   return (
     <SpacePendingInputPopover
       key={shown.token}
-      title={row ? conversationDisplayLabel(row) : "Session"}
+      spaceName={spaceName}
+      title={row ? pendingInputSessionTitle(row) : "Session"}
       items={[...(target?.items ?? [])]}
       failed={failed.includes(target?.rowId ?? shown.sessionId)}
       snapshotVersionKey={snapshotVersionKey}

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -25,6 +26,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -34,25 +36,28 @@ from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
-from omnigent.server.routes.scheduled_task_permissions import display_names_or_ids
+from omnigent.server.routes.scheduled_task_permissions import (
+    display_names_or_ids,
+    request_from_agent,
+)
 from omnigent.server.routes.space_permissions import register_space_permissions_routes
 from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_owned_session,
 )
 from omnigent.spaces.access import (
-    PermissionStoreSpaceAccess,
     SpaceAccess,
     workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import WriteOutcome
+from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.spaces.telemetry import note
 from omnigent.stores import ConversationStore
-from omnigent.stores.permission_store import PermissionStore, space_sharing_unsupported
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -77,6 +82,10 @@ from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_RPC_BYTES = 64 * 1024
+# In-frame error reports one viewer may send per minute, across all their spaces, and how many
+# viewers the limit tracks at once. A viewer beyond those is refused while the table is full.
+MAX_FRAME_ERROR_REPORTS_PER_MINUTE = 120
+MAX_FRAME_ERROR_TRACKED_VIEWERS = 4096
 # ``GET /spaces/{id}/revisions/published``: revision IDs are hex, so this never names one.
 PUBLISHED_REVISION = "published"
 _NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -320,17 +329,9 @@ def create_spaces_router(
         agent's call from a shared session, and names grantees; ``None`` skips those.
     """
     router = APIRouter(route_class=_SpaceRoute)
-
-    def _require_template_sharing(request: Request) -> None:
-        """Refuse template routes where spaces can't be shared, as the share routes do."""
-        del request
-        # Grants kept here, or a deployment's own access rules (such as folder permissions)
-        # that decide template use themselves.
-        custom_access = not isinstance(space_access, PermissionStoreSpaceAccess)
-        if not custom_access and (
-            permission_store is None or not permission_store.supports_space_grants
-        ):
-            raise space_sharing_unsupported()
+    frame_error_limiter = ReportRateLimiter(
+        MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, MAX_FRAME_ERROR_TRACKED_VIEWERS
+    )
 
     def _viewer(user_id: str) -> SpaceViewer:
         # Spaces belong to the account's registration, which a password change keeps. A
@@ -439,18 +440,25 @@ def create_spaces_router(
     @router.post(
         "/spaces",
         status_code=201,
-        openapi_extra=_json_body({"name": _STRING, "description": _STRING}, ["name"]),
+        openapi_extra=_json_body(
+            {"name": _STRING, "description": _STRING, "as_template": {"type": "boolean"}},
+            ["name"],
+        ),
     )
     async def create_space(request: Request) -> Response:
-        """Create a private space from ``{"name", "description"?}``; answers the space with 201.
+        """Create a private space from ``{"name", "description"?, "as_template"?}``; answers the
+        space with 201.
 
         A ``description`` is the build the viewer means to start: the space is an unbuilt
-        draft, listed as one until a session builds it (see ``draft`` on the space).
+        draft, listed as one until a session builds it (see ``draft`` on the space). With
+        ``as_template`` true, the space is a template from the start, and stays one.
         """
         body = await _body(request)
         result = await run(
             request,
-            lambda service: service.create(body.get("name"), body.get("description")),
+            lambda service: service.create(
+                body.get("name"), body.get("description"), body.get("as_template", False)
+            ),
         )
         draft = result.get("draft")
         note(space_id=result.get("id"), space_draft=draft is not None)
@@ -474,30 +482,30 @@ def create_spaces_router(
 
     @router.get("/spaces/templates", openapi_extra={"parameters": _PAGE_PARAMETERS})
     async def space_templates(request: Request) -> Response:
-        """A page of templates shared with the caller, ``{"items", "next_cursor"}``, each as
-        ``GET /spaces/templates/{template_id}`` answers it, with ``shared_via``. A page can be
-        short and continue."""
-        _require_template_sharing(request)
+        """A page of the caller's own published templates (``shared_via`` ``"owner"``), then
+        templates shared with the caller, ``{"items", "next_cursor"}``, each with ``shared_via``
+        and a summary of its published revision; ``GET /spaces/templates/{template_id}`` adds
+        the revision's page and defaults. A page can be short and continue."""
         limit, cursor = _page(request, 100)
         return _json(await run(request, lambda service: service.templates(limit, cursor)))
 
     @router.get("/spaces/templates/{template_id}")
     async def space_template(template_id: str, request: Request) -> Response:
         """A template by the ID its link carries: ``{"template_id", "name", "owner_id",
-        "owner_email", "browse_url", "revision"}``, read from the space's code alone. Records
-        the link on the caller's shelf."""
-        _require_template_sharing(request)
+        "owner_email", "browse_url", "revision"}``, where ``revision`` also has the published
+        ``html``, ``sdk_version`` and ``collection_defaults``, read from the space's code alone.
+        Records the link on the caller's shelf."""
         return _json(await run(request, lambda service: service.template(template_id)))
 
     @router.post(
         "/spaces/templates/{template_id}/use",
         status_code=201,
-        openapi_extra=_json_body({"name": _STRING}, []),
+        openapi_extra=_json_body({"name": _STRING, "sample_data": {"type": "boolean"}}, []),
     )
     async def use_space_template(template_id: str, request: Request) -> Response:
-        """Make a space the caller owns from a template, from ``{"name"?}``: its published
-        code, with the revision's defaults as records. Answers the new space with 201."""
-        _require_template_sharing(request)
+        """Make a space the caller owns from a template, from ``{"name"?, "sample_data"?}``: its
+        published code, with the revision's defaults as records unless ``sample_data`` is
+        false. Answers the new space with 201."""
         body = await _body(request)
         result = await run(request, lambda service: service.use_template(template_id, body))
         note(space_id=result.get("id"))
@@ -604,7 +612,8 @@ def create_spaces_router(
     async def copy_space(app_id: str, request: Request) -> Response:
         """Make a copy the caller owns of a published space they can read, from
         ``{"name"?, "include_data"?}``: its published code and, with ``include_data``, its
-        records. Answers the copy with 201."""
+        records. With ``include_data`` the space must also approve ``data.read``, else 403.
+        Answers the copy with 201."""
         body = await _body(request)
         result = await run(request, lambda service: service.copy(app_id, body))
         note(space_id=result.get("id"))
@@ -622,8 +631,8 @@ def create_spaces_router(
         ),
     )
     async def set_share_mode(app_id: str, request: Request) -> Response:
-        """Share the space as a space or as a template (``{"mode"}``); needs manage, and is
-        refused (409) while it is shared with anyone. Answers the space."""
+        """Answer the space's share mode (``{"mode"}``), which is fixed at creation: naming
+        another mode is refused (409 ``mode_fixed``). Needs manage. Answers the space."""
         body = await _body(request)
         return _json(await run(request, lambda service: service.set_share_mode(app_id, body)))
 
@@ -658,10 +667,15 @@ def create_spaces_router(
         ),
     )
     async def publish(app_id: str, request: Request) -> Response:
-        """Publish ``{"revision_id", "if_version"}``; answers the space."""
+        """Publish ``{"revision_id", "if_version"}``; answers the space. An agent cannot publish
+        a template (403): its owner does."""
         body = await _body(request)
         outcome = WriteOutcome()
-        result = await run(request, lambda service: service.publish(app_id, body, outcome=outcome))
+        from_agent = request_from_agent(request)
+        result = await run(
+            request,
+            lambda service: service.publish(app_id, body, outcome=outcome, from_agent=from_agent),
+        )
         # A replay of an earlier identical publish publishes nothing new.
         if outcome.created:
             kind = "first" if body.get("if_version") is None else "republish"
@@ -874,6 +888,28 @@ def create_spaces_router(
         if method == "data.v1.changes":
             mark_request_audit_suppressed()
         return Response(encoded, media_type="application/json", headers=_NO_STORE)
+
+    @router.post("/spaces/{app_id}/frame-errors", status_code=204)
+    async def report_frame_error(app_id: str, request: Request) -> Response:
+        """A space frame's error report, ``{"category", "detail"?}``: enumerated values only.
+
+        Answers 204 and records the category and detail on the request's audit row. A space the
+        viewer can't read answers 404, and reports beyond the per-minute limit answer 429.
+        """
+        category, detail = frame_error_fields(await _body(request, MAX_RPC_BYTES))
+        user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        key = json.dumps((current_workspace_id(), user_id))
+        if not frame_error_limiter.allow(key, time.monotonic()):
+            raise SpaceError(
+                "RESOURCE_EXHAUSTED", "Too many error reports; try again shortly", 429
+            )
+        await run(request, lambda service: service.get(app_id))
+        add_audit_attrs(
+            space_id=app_id,
+            space_frame_error_category=category,
+            space_frame_error_detail=detail,
+        )
+        return Response(status_code=204, headers=_NO_STORE)
 
     register_space_permissions_routes(
         router,

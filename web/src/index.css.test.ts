@@ -1,7 +1,7 @@
 /// <reference types="node" />
 // Node types via explicit reference: the app tsconfig is browser-only, and
 // importing index.css?raw instead yields "" under vitest's CSS stubbing.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 // lightningcss is the minifier @tailwindcss/vite runs during `vite build`
 // (resolved from its dependency tree, so we test the version the build uses).
 import { transform } from "lightningcss";
@@ -1967,5 +1967,37 @@ describe("space Create session dimming", () => {
       },
     );
     sidebar.remove();
+  });
+});
+
+/** The body of the first top-level `selector {` rule in index.css, up to its closing brace. */
+function topLevelRuleBody(selector: string): string {
+  const start = indexCssSource.indexOf(`\n${selector} {\n`);
+  if (start === -1) return "";
+  const end = indexCssSource.indexOf("\n}\n", start);
+  return indexCssSource.slice(start, end);
+}
+
+describe("named status hues", () => {
+  // Every `status-<hue>` the app's sources name, such as merged pull requests' purple.
+  const usedHues = new Set(
+    (readdirSync("src", { recursive: true }) as string[])
+      .filter((file) => /\.(tsx?|css)$/.test(file) && !/\.test\.|(^|\/)index\.css$/.test(file))
+      .flatMap((file) => [
+        ...readFileSync(`src/${file}`, "utf8").matchAll(
+          /\b(?:text|bg|border|fill|stroke|ring|outline|decoration|from|to|via)-status-([a-z]+)\b|var\(--status-([a-z]+)\)/g,
+        ),
+      ])
+      .map((match) => match[1] ?? match[2]!),
+  );
+
+  it("finds the hues the pull request states use", () => {
+    expect([...usedHues]).toEqual(expect.arrayContaining(["green", "red", "purple"]));
+  });
+
+  it.each([...usedHues])("defines %s for light and dark, with its utility color", (hue) => {
+    expect(indexCssSource).toContain(`--color-status-${hue}: var(--status-${hue});`);
+    expect(topLevelRuleBody(":root")).toMatch(new RegExp(`--status-${hue}: [^;]+;`));
+    expect(topLevelRuleBody(".dark")).toMatch(new RegExp(`--status-${hue}: [^;]+;`));
   });
 });

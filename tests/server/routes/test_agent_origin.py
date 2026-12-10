@@ -13,8 +13,10 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import update
 from starlette.requests import HTTPConnection, Request
 
+from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -28,6 +30,7 @@ from omnigent.server.routes._agent_origin import (
     require_agent_origin,
     resolve_agent_origin,
 )
+from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -265,6 +268,221 @@ def test_require_agent_origin_refuses_what_does_not_verify(
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loopback", [True, False], ids=["local", "remote"])
+@pytest.mark.parametrize("prefix", ["", "proxy"], ids=["root", "bare-prefix"])
+@pytest.mark.parametrize("caller", ["owner", "missing", "invalid", "other"])
+async def test_forwarding_preserves_agent_origin(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool, prefix: str, caller: str
+) -> None:
+    # Peer propagation must preserve legacy local access without trusting public spoofed headers.
+    import httpx
+    from fastapi import FastAPI
+    from starlette.responses import JSONResponse
+
+    from omnigent.planes.listeners import install_forwarding
+    from omnigent.planes.supervisor import ChildTransport
+    from omnigent.server.accounts_config import AccountsConfig
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.app import BasePathMiddleware, _normalize_base_path
+    from omnigent.server.auth import AccountAuthenticationMiddleware
+    from omnigent.server.oidc import mint_session_token
+    from omnigent.server.routes._auth_helpers import require_user
+
+    # Real signed credentials and generation checks keep transport auth distinct from caller auth.
+    accounts = SqlAlchemyAccountStore(db_uri)
+    users = {
+        user: accounts.create_user_with_password(user, "unused-for-bearer-auth")
+        for user in (_ALICE, _BOB)
+    }
+    cookie_key = b"real-test-cookie-signing-key-32-bytes"
+    auth = UnifiedAuthProvider(
+        source="accounts",
+        accounts_config=AccountsConfig(cookie_key, 8, "http://planes", None, 3600, 600),
+    )
+    auth.set_account_check(accounts.accepts_generation)
+    case = Case("legacy-forwarded", bound="stable", token=None, loopback=loopback)
+    connection, arguments, ids = arrange(case, db_uri)
+    arguments["auth_provider"] = auth
+    arguments.pop("owner")
+    project = FastAPI()
+    project.state.runner_tunnel_tokens = None
+
+    @project.get("/v1/projects/project/factory")
+    async def protected(request: Request):
+        try:
+            owner = require_user(request, auth)
+            result = require_agent_origin(
+                request, action="Read settings", owner=owner, **arguments
+            )
+            return {"session": result, "caller": owner}
+        except OmnigentError as exc:
+            return JSONResponse({"detail": exc.message}, status_code=exc.http_status)
+
+    routes = tuple(project.routes[-1:])
+    normalized = _normalize_base_path(prefix)
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", prefix)
+    project.state.base_path = normalized
+    public = FastAPI()
+    public.state.base_path = normalized
+    public.state.project_served_routes = routes
+    transport = ChildTransport(
+        "plane-test-token", "unused-session.sock", "unused-project.sock", -1, None
+    )
+    project.add_middleware(BasePathMiddleware, base_path=normalized)
+    project.add_middleware(AccountAuthenticationMiddleware, auth_provider=auth)
+    # Compare direct caller authorization before installing the private transport wrapper.
+    direct_stack = project.build_middleware_stack()
+
+    async def direct(scope, receive, send):
+        scope["app"] = project
+        await direct_stack(scope, receive, send)
+
+    install_forwarding(project, "project", transport)
+    install_forwarding(public, "session", transport)
+    captured = []
+
+    async def private(scope, receive, send):
+        captured.append((scope["raw_path"], scope["query_string"]))
+        await project(scope, receive, send)
+
+    # The outside HTTP transport supplies the same missing peer as a Unix socket.
+    monkeypatch.setattr(
+        httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.ASGITransport(app=private, client=None)
+    )
+    headers = dict(connection.headers)
+    if caller != "missing":
+        user = _BOB if caller == "other" else _ALICE
+        signing_key = (
+            b"wrong-test-cookie-signing-key-32-bytes" if caller == "invalid" else cookie_key
+        )
+        credential = mint_session_token(
+            user, signing_key, 3600, "accounts", account_generation=users[user].account_generation
+        )
+        headers["Authorization"] = "Bearer " + credential
+    headers.update(
+        {
+            "X-Omnigent-Plane-Peer": '["127.0.0.1",1234]',
+            "X-Omnigent-Plane-Token": "public-spoof",
+        }
+    )
+    path = normalized + "/v1/projects/%70roject/factory"
+    query = "probe=raw%2Fquery&repeat=a&repeat=b"
+    for app in (direct, public):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=connection.scope["client"]),
+            base_url="http://planes",
+        ) as client:
+            response = await client.get(path + "?" + query, headers=headers)
+        expected = (
+            401
+            if caller in {"missing", "invalid"}
+            else 200
+            if loopback and caller == "owner"
+            else 403
+        )
+        assert response.status_code == expected, response.text
+        if expected == 200:
+            assert response.json() == {"session": ids["source"], "caller": _ALICE}
+
+    assert captured == [(path.encode(), query.encode())]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=private, client=None), base_url="http://private"
+    ) as client:
+        if caller == "owner" and loopback and not prefix:
+            # Real project wiring must reject the transport token before caller authorization.
+            forged = dict(headers, Authorization="Bearer invalid-caller-credential")
+            forged["X-Omnigent-Plane-Token"] = "wrong"
+            response = await client.get(path, headers=forged)
+            assert response.status_code == 401 and response.content == b""
+        # A valid token without an original peer must not invent loopback privileges.
+        unknown = {key: value for key, value in headers.items() if key != "X-Omnigent-Plane-Peer"}
+        unknown["X-Omnigent-Plane-Token"] = "plane-test-token"
+        expected_unknown = 401 if caller in {"missing", "invalid"} else 403
+        assert (await client.get(path, headers=unknown)).status_code == expected_unknown
+
+
+async def test_private_transport_rejects_forged_credentials_and_malformed_peers():
+    # A single ASGI boundary grid guards malformed private input without caller/store setup.
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.planes.api import PLANE_TOKEN_HEADER
+    from omnigent.planes.forwarding import PLANE_PEER_HEADER, ProjectRoutesOnly
+    from omnigent.planes.handlers import SharedTokenAuth
+
+    app = FastAPI()
+
+    @app.get("/v1/projects/example/factory")
+    async def echo(request: Request):
+        return {"client": request.scope["client"], "headers": dict(request.headers)}
+
+    path = "/v1/projects/example/factory"
+    guarded = ProjectRoutesOnly(
+        app, routes=tuple(app.routes[-1:]), auth=SharedTokenAuth("private-token")
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=guarded, client=None), base_url="http://private"
+    ) as client:
+        for token in (None, "wrong"):
+            headers = {PLANE_TOKEN_HEADER: token} if token is not None else {}
+            response = await client.get(path, headers=headers)
+            assert response.status_code == 401
+        for peer in (
+            "{",
+            "{}",
+            '["127.0.0.1"]',
+            '["not-an-ip",1234]',
+            '["127.0.0.1","1234"]',
+            '["127.0.0.1",-1]',
+            '["127.0.0.1",65536]',
+        ):
+            response = await client.get(
+                path, headers={PLANE_TOKEN_HEADER: "private-token", PLANE_PEER_HEADER: peer}
+            )
+            assert response.status_code == 400, peer
+        response = await client.get(
+            path,
+            headers={
+                PLANE_TOKEN_HEADER: "private-token",
+                PLANE_PEER_HEADER: '["127.0.0.1",1234]',
+                "Connection": "x-hop",
+                "X-Hop": "remove",
+                "Keep-Alive": "timeout=5",
+                "Authorization": "Bearer caller-credential",
+            },
+        )
+        response.raise_for_status()
+        body = response.json()
+        assert body["client"] == ["127.0.0.1", 1234]
+        assert body["headers"]["authorization"] == "Bearer caller-credential"
+        assert (
+            not {
+                PLANE_TOKEN_HEADER.lower(),
+                PLANE_PEER_HEADER.lower(),
+                "connection",
+                "x-hop",
+                "keep-alive",
+            }
+            & body["headers"].keys()
+        )
+
+    messages = []
+
+    async def receive_websocket():
+        return {"type": "websocket.connect"}
+
+    async def send_websocket(message):
+        messages.append(message)
+
+    await guarded(
+        {"type": "websocket", "path": path, "headers": [], "query_string": b""},
+        receive_websocket,
+        send_websocket,
+    )
+    assert messages == [{"type": "websocket.close", "code": 1008}]
+
+
 def test_a_websocket_resolves_like_a_request(db_uri: str) -> None:
     for case in (CASES[0], _refused("unowned-source", _OWNED, grant=None)):
         connection, arguments, ids = arrange(case, db_uri, websocket=True)
@@ -387,3 +605,98 @@ def test_a_shared_runner_verifies_the_callers_filed_session_without_overflow(db_
     assert resolve_agent_origin(connection, **arguments) == AgentOrigin(
         is_agent=True, session_ids=frozenset({ids["source"]}), runner_id=_RUNNERS["token"]
     )
+
+
+@pytest.mark.parametrize(
+    ("ancestry", "main_selects", "memo_selects", "verified", "overflow"),
+    [
+        ("rejected", 17, 14, False, False),
+        ("owned", 14, 14, True, False),
+        ("missing", 12, 11, False, True),
+        ("cycle", 22, 13, False, True),
+        ("at_cap", 104, 104, True, False),
+        ("overlong", 202, 106, False, True),
+        ("shared_foreign", 219, 66, False, False),
+        ("shared_owned", 117, 66, True, False),
+    ],
+)
+def test_token_origins_memoize_ancestor_reads(
+    db_uri: str,
+    ancestry: str,
+    main_selects: int,
+    memo_selects: int,
+    verified: bool,
+    overflow: bool,
+) -> None:
+    # This real-store grid guards query amplification without changing fail-closed scope decisions.
+    from tests._helpers.statements import recorded_statements
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    survivor = conversations.create_conversation(
+        conversation_id="0" * 31 + "1", runner_id=_RUNNERS["token"]
+    )
+    permissions.grant(_ALICE, survivor.id, LEVEL_OWNER)
+    depth = {"at_cap": 32, "overlong": 33}.get(
+        ancestry, 18 if ancestry.startswith("shared_") else 2
+    )
+    parent = None
+    for index in range(depth):
+        node = conversations.create_conversation(
+            parent_conversation_id=parent,
+            conversation_id="f" * 32 if index == depth - 1 else uuid4().hex,
+            runner_id=_RUNNERS["token"] if index == depth - 1 else None,
+        )
+        if index == 0:
+            root = node
+            permissions.grant(_ALICE if verified else _BOB, root.id, LEVEL_OWNER)
+        if index == depth - 2:
+            shared_parent = node.id
+        parent = node.id
+    expected = {survivor.id, node.id} if verified else {survivor.id}
+    if ancestry.startswith("shared_"):
+        sibling = conversations.create_conversation(
+            parent_conversation_id=shared_parent,
+            conversation_id="e" * 32,
+            runner_id=_RUNNERS["token"],
+        )
+        if verified:
+            expected.add(sibling.id)
+    if ancestry in {"missing", "cycle"}:
+        with conversations._conv_engine.begin() as db_connection:
+            db_connection.execute(
+                update(SqlConversation)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == (node.id if ancestry == "missing" else root.id),
+                )
+                .values(parent_conversation_id=_UNKNOWN if ancestry == "missing" else node.id)
+            )
+    if not verified:
+        with pytest.raises(OmnigentError) as refused:
+            require_owned_session(node.id, _ALICE, conversations, permissions)
+        assert (refused.value.message, refused.value.code) == (
+            "Session is not owned or available",
+            ErrorCode.FORBIDDEN,
+        )
+    with recorded_statements(db_uri) as statements:
+        origin = resolve_agent_origin(
+            _connection({RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}),
+            owner=_ALICE,
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            conversation_store=conversations,
+            permission_store=permissions,
+        )
+    assert origin == (
+        AgentOrigin(is_agent=True, overflow=True)
+        if overflow
+        else AgentOrigin(
+            is_agent=True, session_ids=frozenset(expected), runner_id=_RUNNERS["token"]
+        )
+    )
+    selects = sum(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+    print(f"{ancestry}: SELECTs {selects}, main {main_selects}, memo {memo_selects}")
+    assert selects == memo_selects
+    assert selects <= main_selects
+    if ancestry.startswith("shared_"):
+        assert selects < main_selects
