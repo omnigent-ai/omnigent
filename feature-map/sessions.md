@@ -777,7 +777,8 @@ the header menu), and each place is a separate entry point.
   Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
   board controls row, or choose **New ticket**. The same row holds view navigation
   and, beside **Group**, the **Filter tickets** funnel. Its menu filters by
-  **Owner** (**Yours**) and **Ticket action** (**Needs you** or **Needs input**);
+  up to 100 **Owner** selections (**Yours**, other owners, or **No owner**) and
+  **Ticket action** (**Needs you** or **Needs input**);
   with nothing checked the board shows every ticket, and **Clear filters** unchecks
   them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty

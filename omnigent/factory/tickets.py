@@ -108,6 +108,7 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_EVENT_CAP,
     TICKET_PAGE_MAX,
+    OwnerSelection,
     Ticket,
     TicketChange,
     TicketEvent,
@@ -1518,7 +1519,10 @@ def _require_exact(factory: FactoryRuntime, field: str) -> None:
 
 def _filter_fingerprint(lane: TicketFilter, stage_id: str | None) -> str:
     """A short digest of one filtered listing, so its cursors resume only that listing."""
-    listing = json.dumps([lane.field, lane.value, stage_id], separators=(",", ":"))
+    listing = json.dumps(
+        [lane.field, lane.values if lane.values is not None else lane.value, stage_id],
+        separators=(",", ":"),
+    )
     return hashlib.sha256(listing.encode()).hexdigest()[:16]
 
 
@@ -1567,7 +1571,7 @@ def _board_mark(
     selected: _BoardFilter,
     mode: str,
     stage_id: str | None,
-    owner: str | None,
+    owner: OwnerSelection,
     kind: str | None = None,
 ) -> str:
     scope = [
@@ -1583,6 +1587,14 @@ def _board_mark(
     if kind is not None:
         scope.extend(["kind", kind])
     return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+def _owner_contains(owner: OwnerSelection, value: str | None) -> bool:
+    return (
+        owner is None
+        or owner == ()
+        or (value or "") in ((owner,) if isinstance(owner, str) else owner)
+    )
 
 
 def _board_hit(
@@ -1613,7 +1625,7 @@ def _board_scan(
     selected: _BoardFilter,
     *,
     stage_id: str | None,
-    owner: str | None,
+    owner: OwnerSelection,
     after: str | None,
     limit: int,
     budget: list[int],
@@ -1651,7 +1663,7 @@ def _board_scan(
         more = page.next_cursor is not None
         for index, ticket in enumerate(page.items):
             cursor = ticket_cursor(ticket)
-            if kind is not None and owner is not None and ticket.owner_id != (owner or None):
+            if kind is not None and not _owner_contains(owner, ticket.owner_id):
                 continue
             hit = _board_hit(ticket, caller, selected, asks)
             if hit is not None:
@@ -1668,7 +1680,7 @@ def _board_listing(
     selected: _BoardFilter,
     *,
     stage_id: str | None,
-    owner: str | None,
+    owner: OwnerSelection,
     after: str | None,
     limit: int,
     mode: str,
@@ -1707,17 +1719,19 @@ def _board_counts(
     factory: FactoryRuntime,
     caller: FactoryCaller,
     selected: _BoardFilter,
-    owners: Sequence[str | None],
+    owners: Sequence[OwnerSelection],
     *,
-    owner_filter: str | None = None,
+    owner_filter: OwnerSelection = None,
     field: str = "owner",
-) -> dict[tuple[str | None, str], dict[str, Any]]:
+) -> dict[tuple[OwnerSelection, str], dict[str, Any]]:
     """Count cells with one shared candidate budget; unknown is never zero or a guess."""
     budget = [SCAN_MAX]
-    result: dict[tuple[str | None, str], dict[str, Any]] = {}
+    result: dict[tuple[OwnerSelection, str], dict[str, Any]] = {}
     for owner in owners:
         for stage in _stages(caller.project).stages:
-            if field == "owner" and owner_filter is not None and owner != owner_filter:
+            if field == "owner" and not _owner_contains(
+                owner_filter, owner if isinstance(owner, str) else None
+            ):
                 n, exhausted = 0, True
             elif budget[0] > 1:
                 found, cursor = _board_scan(
@@ -1726,7 +1740,7 @@ def _board_counts(
                     selected,
                     stage_id=stage.id,
                     owner=owner if field == "owner" else owner_filter,
-                    kind=owner if field == "kind" else None,
+                    kind=owner if field == "kind" and isinstance(owner, str) else None,
                     after=None,
                     limit=FILTER_COUNT_MAX + 1,
                     budget=budget,
@@ -1748,7 +1762,7 @@ def list_tickets(
     caller: FactoryCaller,
     *,
     stage_id: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
     kind: str | None = None,
     after: str | None = None,
     limit: int = 50,
@@ -1953,7 +1967,7 @@ def ticket_summary(
     caller: FactoryCaller,
     *,
     needs: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
     query: str | None = None,
 ) -> dict[str, Any]:
     """How many tickets each of the project's stages holds, counted up to
@@ -2074,7 +2088,7 @@ def ticket_counts(
     values: Sequence[str],
     *,
     needs: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
     query: str | None = None,
 ) -> dict[str, Any]:
     """How many tickets each of *values* (lanes of filter *field*) holds in each of the
@@ -2249,7 +2263,7 @@ def search_tickets(
     after: str | None = None,
     limit: int = SEARCH_PAGE_DEFAULT,
     needs: str | None = None,
-    owner: str | None = None,
+    owner: OwnerSelection = None,
 ) -> dict[str, Any]:
     """Tickets whose title or description holds every word of *query*, newest first.
 

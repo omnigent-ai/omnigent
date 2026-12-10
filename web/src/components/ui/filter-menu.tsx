@@ -36,6 +36,7 @@ export interface FilterMenuOption {
   /** How many items it matches; omitted where nothing is counted. */
   count?: number;
   checked: boolean;
+  disabled?: boolean;
   /** Extra classes for its label, such as the color the value is known by. */
   labelClassName?: string;
 }
@@ -101,6 +102,7 @@ function OptionItem({
       {...(marked ? MENU_FILTER_TARGET_PROPS : {})}
       className={cn(ITEM, marked && MENU_FILTER_TARGET_PROPS.className)}
       checked={option.checked}
+      disabled={option.disabled}
       onCheckedChange={onToggle}
       // Checking keeps the menu open, so several can be picked.
       onSelect={(event) => event.preventDefault()}
