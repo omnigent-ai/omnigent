@@ -10627,6 +10627,7 @@ async def _auto_create_claude_terminal(
     # Seed trust and onboarding in the config selected by the terminal's launch environment.
     try:
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
+        from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
         launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
         launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
@@ -10637,7 +10638,8 @@ async def _auto_create_claude_terminal(
         )
         shell_launch_env = (
             launch_env
-            if launch_env_resolved
+            if resolve_feature_flags().enabled(Feature.CLAUDE_EMPTY_STDIN_SHELL)
+            and launch_env_resolved
             and (agent_os_env is None or agent_os_env.type == "caller_process")
             else None
         )

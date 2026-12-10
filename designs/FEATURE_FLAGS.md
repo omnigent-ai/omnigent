@@ -81,6 +81,7 @@ when people should be able to try it before it ramps;
 | `chrome_browser` | Off | Server | 0.28.0 | A workspace Chrome browser tab that shows a Chrome running on the session's host as a live picture the session's owner can click and type in. The host's runner must also be given that Chrome's DevTools address; see `docs/chrome-browser.md`. |
 | `terminal_theme_colors` | Off | Web | 0.30.0 | Terminal panes (the session terminal, split panes and terminal-styled shell output in chat) take their background, text, border and selection colors from the active theme, custom themes included, in the appearance the terminal theme setting picks, and update when the theme or a custom theme's colors change, without reconnecting. Off keeps the fixed terminal palette. The cursor and ANSI colors are the same either way. Overridable per browser from ⌘K → **Override UI feature flag…**. |
 | `claude_osc_status` | On | Runner | 0.20.0 | Uses Claude OSC 7501 reports for working status, with legacy file/pane fallback. Set on the host/runner; applies to newly launched Claude-native terminals after restart. Not exposed in `/v1/info`. |
+| `claude_empty_stdin_shell` | Off | Runner | 0.33.0 | Gives Bash commands empty stdin in automatically created Claude-native terminals. Read from the current runner environment at every launch; changes apply to the next terminal launch, and existing terminals keep their selection. Off keeps the normal shell without wrapper settings reads. Not exposed in `/v1/info`. |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -95,6 +96,14 @@ configuration. See the [native-harness feature map](../feature-map/native-harnes
 for Claude working-status acceptance and kill-switch verification.
 
 ## Rollout and rollback
+
+`claude_empty_stdin_shell` is checked from the current runner process's
+`OMNIGENT_FEATURES` at each auto-created Claude terminal launch, rather than from
+its registry's startup snapshot. Enabling or disabling it affects the next
+launch; existing terminals retain their chosen shell. Keep the new flag name out
+of older process configurations, which reject unknown names. Enable it only for
+upgraded runners; old runners and new runners with the flag off keep the prior
+behavior. This adds no database work or shared-state format changes.
 
 Nested agents are enabled by default. Set `OMNIGENT_FEATURES=-sibling_sessions`
 to disable them. Both `features.sibling_sessions` and the `sibling_sessions`
