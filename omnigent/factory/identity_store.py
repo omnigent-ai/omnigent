@@ -9,9 +9,9 @@ The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUI
 shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
 project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
-Callers check the levels below the owner before calling it. The first reviewer stays
-in a scalar setting; extra reviewers are bound to it in a separate setting and must
-be roles created by people, so older servers also protect them from agent edits.
+Callers check Manager and Editor levels before calling it. The first reviewer stays in
+a scalar setting; extra reviewers are bound to it in a separate setting and must be
+roles created by people, so older servers also protect them from agent edits.
 """
 
 from __future__ import annotations
@@ -70,7 +70,8 @@ LEAD_NAME = "Lead"
 #: (``{identity_id: {"retired_at": ..., "reason": ...}}``).
 ROUTER_SETTING = "router_identity"
 #: The identities whose sessions sign off changes for the owner (``approved``), chosen
-#: by the owner in person; their names and instructions are the owner's to change.
+#: by the owner or a Manager in person. Their names and instructions follow the usual
+#: identity editing rules.
 #: The first reviewer stays a scalar id so older servers keep recognizing it.
 REVIEWER_SETTING = "reviewer_identity"
 #: Other reviewers, bound to the first: {"first": identity_id, "ids": [identity_id, ...]}.

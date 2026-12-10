@@ -450,6 +450,7 @@ function useIdentityWriteState(projectId: string, identityId: string) {
 }
 
 export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
+const REVIEWER_EDIT_ACCESS_MESSAGE = "Only project owners and Managers can edit reviewers.";
 
 export function reviewerAssignmentSupported(page: IdentityPage | undefined): boolean {
   return (
@@ -1355,7 +1356,7 @@ function RoutingChoices({
           projectId={projectId}
           identities={identities}
           identityIds={reviewerIdentityIds}
-          owner={access.owner}
+          canManage={access.canManage}
           reviewWorkflow={reviewWorkflow}
         />
       ) : (
@@ -1369,7 +1370,7 @@ function RoutingChoices({
                 data-reviewer-picker
                 className="rounded-md border bg-background p-2"
                 value={reviewerIdentityId ?? ""}
-                disabled={!access.owner || reviewerBusy}
+                disabled={!access.canManage || reviewerBusy}
                 onChange={(event) => {
                   if (queryClient.isMutating(reviewerFilter) === 0)
                     reviewer.mutate(event.target.value);
@@ -1383,6 +1384,8 @@ function RoutingChoices({
                 ))}
               </select>
             </label>
+            {!access.canManage && <p role="status">{REVIEWER_EDIT_ACCESS_MESSAGE}</p>}
+            {access.canManage && reviewerBusy && <p role="status">Saving reviewer…</p>}
           </div>
         )
       )}
@@ -1395,13 +1398,13 @@ function ReviewerChoices({
   projectId,
   identities,
   identityIds,
-  owner,
+  canManage,
   reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   identityIds: string[];
-  owner: boolean;
+  canManage: boolean;
   reviewWorkflow: boolean;
 }) {
   const { refresh, cacheReviewers } = useTeamCache(projectId);
@@ -1419,7 +1422,7 @@ function ReviewerChoices({
   });
   function choose(ids: string[]) {
     if (
-      owner &&
+      canManage &&
       ids.length <= FACTORY_REVIEWERS_MAX &&
       queryClient.isMutating(mutationFilter) === 0
     ) {
@@ -1432,8 +1435,17 @@ function ReviewerChoices({
       !identityIds.includes(identity.id) &&
       (identityIds.length === 0 || identity.created_by_session_id === null),
   );
+  const unavailableReason = !canManage
+    ? REVIEWER_EDIT_ACCESS_MESSAGE
+    : busy
+      ? "Saving reviewers…"
+      : identityIds.length >= FACTORY_REVIEWERS_MAX
+        ? "Reviewer limit reached. Remove a reviewer before adding another."
+        : available.length === 0
+          ? "No eligible roles are available to add."
+          : null;
   return (
-    <fieldset className="flex flex-col gap-2" disabled={!owner || busy}>
+    <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviews changes</legend>
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to the first role. Choose
@@ -1489,7 +1501,7 @@ function ReviewerChoices({
           ))}
         </select>
       </label>
-      {busy && <p role="status">Saving reviewers…</p>}
+      {unavailableReason && <p role="status">{unavailableReason}</p>}
       <InlineError error={reviewer.error} />
     </fieldset>
   );
