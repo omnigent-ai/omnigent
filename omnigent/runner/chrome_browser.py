@@ -8,9 +8,15 @@ frames, and sends back pointer, keyboard and navigation messages.
 Wire protocol, viewer side:
 
 - Binary, runner to viewer: one frame, see :func:`encode_frame`.
-- Text JSON, runner to viewer: ``ready``, ``state``, ``notice``, ``profile``.
+- Text JSON, runner to viewer: ``ready``, ``state``, ``notice``, ``profile``. A
+  ``notice`` about a ``select_tab``, ``new_tab`` or ``close_tab`` the runner
+  couldn't carry out says so in ``failed_tab_action``, with the tab's ``tab_id``.
 - Text JSON, viewer to runner: ``frame_ack``, ``resize``, ``mouse``, ``key``,
-  ``text``, ``navigate``, ``back``, ``forward``, ``reload``, ``select_tab``.
+  ``text``, ``navigate``, ``back``, ``forward``, ``reload``, ``select_tab``,
+  ``new_tab``, ``close_tab``.
+
+``ready`` carries ``tab_controls: true`` so a viewer knows this runner opens and
+closes tabs; an older runner omits it and ignores those messages.
 
 A read-only viewer gets frames and state; everything it sends except
 ``frame_ack`` is dropped.
@@ -18,8 +24,8 @@ A read-only viewer gets frames and state; everything it sends except
 When the host owns Chrome it also sets ``OMNIGENT_CHROME_BROWSER_STATE_FILE``,
 and each session works in its own tabs, recorded in that file: a session
 claims the tabs no session owns when it attaches, opens a blank tab when it
-has none, and gets the tabs its own tabs open. Its picker lists only its tabs.
-Without a state file every viewer sees every tab.
+has none, and gets the tabs its own tabs open. It lists, opens and closes only
+its own tabs. Without a state file every viewer sees every tab.
 """
 
 from __future__ import annotations
@@ -105,6 +111,9 @@ _HIDDEN_TAB_URL_PREFIXES: Final[tuple[str, ...]] = ("devtools://", "chrome-exten
 _NAVIGABLE_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 # Chrome's answer to attaching to a page that policy blocks from debugging.
 _ATTACH_NOT_ALLOWED: Final[str] = "Not allowed"
+_WEB_ADDRESSES_ONLY: Final[str] = "Only http and https addresses can be opened."
+# Viewer messages whose failure notice names the action, so a viewer can tell it apart.
+_TAB_ACTIONS: Final[frozenset[str]] = frozenset({"select_tab", "new_tab", "close_tab"})
 
 
 class ChromeBrowserError(Exception):
@@ -117,6 +126,22 @@ class ChromeBrowserError(Exception):
 
 class CdpCommandError(Exception):
     """Chrome refused one command; the connection itself is still usable."""
+
+
+@dataclass(frozen=True)
+class _FailedTabAction:
+    """A tab action the runner couldn't carry out, as its notice names it."""
+
+    action: str
+    tab_id: str | None = None
+
+    @classmethod
+    def of(cls, kind: object, payload: Mapping[str, Any]) -> _FailedTabAction | None:
+        """The action a viewer message asks for, when it is a tab action."""
+        if not isinstance(kind, str) or kind not in _TAB_ACTIONS:
+            return None
+        tab_id = payload.get("id")
+        return cls(kind, tab_id if isinstance(tab_id, str) else None)
 
 
 class ViewerSocket(Protocol):
@@ -595,6 +620,8 @@ class ChromeBrowserSession:
         self._tabs: dict[str, dict[str, Any]] = {}
         # Tabs Chrome refused to attach to, with the URL they showed then.
         self._refused: dict[str, str] = {}
+        # Tabs this viewer asked Chrome to close; gone from the viewer's list at once.
+        self._closing: set[str] = set()
         self._target_id: str | None = None
         self._session_id: str | None = None
         self._main_frame_id: str | None = None
@@ -615,19 +642,22 @@ class ChromeBrowserSession:
             self._owned = await self._ownership.claim(targets, recorded_before=recorded)
         await self._attach_first_usable()
         # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
-        await self._send_json({"type": "ready", "read_only": self._read_only})
+        await self._send_json(
+            {"type": "ready", "read_only": self._read_only, "tab_controls": True}
+        )
 
         events = asyncio.create_task(self._pump_events())
         inputs = asyncio.create_task(self._pump_viewer())
         profile = asyncio.create_task(self._watch_profile_state())
+        owned = asyncio.create_task(self._watch_owned())
         try:
             done, _pending = await asyncio.wait(
-                {events, inputs, profile}, return_when=asyncio.FIRST_COMPLETED
+                {events, inputs, profile, owned}, return_when=asyncio.FIRST_COMPLETED
             )
             for task in done:
                 task.result()
         finally:
-            for task in (events, inputs, profile):
+            for task in (events, inputs, profile, owned):
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
@@ -659,9 +689,17 @@ class ChromeBrowserSession:
 
     def _shown_tab_ids(self) -> list[str]:
         """The tabs this viewer may pick: its session's, or all without ownership."""
-        if self._ownership is None:
-            return list(self._tabs)
-        return [target_id for target_id in self._tabs if target_id in self._owned]
+        return [
+            target_id
+            for target_id in self._tabs
+            if target_id not in self._closing
+            and (self._ownership is None or target_id in self._owned)
+        ]
+
+    async def _pickable_tab(self, tab_id: object) -> str | None:
+        """*tab_id* when it names one of the tabs this viewer may pick, else ``None``."""
+        await self._sync_owned()
+        return tab_id if isinstance(tab_id, str) and tab_id in self._shown_tab_ids() else None
 
     async def _attach_first_usable(self) -> None:
         """Show the first tab Chrome lets the bridge attach to, or a new blank one."""
@@ -687,6 +725,9 @@ class ChromeBrowserSession:
         for _attempt in range(_CREATE_TAB_ATTEMPTS):
             created = await self._cdp.command("Target.createTarget", params)
             created_id = str(created["targetId"])
+            # Listed now, so the state sent on attach has it before Chrome announces it.
+            if created_id not in self._tabs:
+                self._note_tab({"targetId": created_id, "type": "page", "url": "about:blank"})
             if self._ownership is None:
                 return created_id
             if await self._ownership.add(created_id):
@@ -809,12 +850,14 @@ class ChromeBrowserSession:
         async with self._send_lock:
             await self._viewer.send_text(json.dumps(payload, separators=(",", ":")))
 
-    async def _send_state(self) -> None:
+    async def _send_state(self) -> bool:
+        """Send the shown tab's state; False when it couldn't be read, for a later try."""
         try:
             history = await self._page("Page.getNavigationHistory")
-        except CdpCommandError:
-            # The page is between documents; the navigation's next event sends state.
-            return
+        except (CdpCommandError, TimeoutError):
+            # The page is between documents, or slow to say; its next event sends state. A
+            # report failing after an action took effect mustn't read as the action failing.
+            return False
         entries = history.get("entries", [])
         index = history.get("currentIndex", 0)
         current = entries[index] if 0 <= index < len(entries) else {}
@@ -832,6 +875,7 @@ class ChromeBrowserSession:
             }
         )
         await self._report_profile()
+        return True
 
     async def _report_profile(self) -> None:
         """Send a ``profile`` message when the page or the host's setup state changed it."""
@@ -853,14 +897,27 @@ class ChromeBrowserSession:
                 # read() above consumed the change; report from the cached state.
                 await self._report_profile()
 
+    async def _watch_owned(self) -> None:
+        """Pick up tabs other viewers or agents record for this session, on a clock.
+
+        A page streaming frames keeps the event pump busy, so waiting for a quiet
+        moment would never pick them up.
+        """
+        # A tab picked up stays to publish until a state report goes out: no other event may
+        # come to send one.
+        unpublished = False
+        while True:
+            await asyncio.sleep(_OWNERSHIP_SYNC_S)
+            try:
+                unpublished = await self._sync_owned() or unpublished
+                if unpublished:
+                    unpublished = not await self._send_state()
+            except (CdpCommandError, TimeoutError) as exc:
+                _logger.debug("Chrome browser tab sync failed: %s", exc)
+
     async def _pump_events(self) -> None:
         while True:
-            try:
-                event = await asyncio.wait_for(self._cdp.events.get(), timeout=_OWNERSHIP_SYNC_S)
-            except TimeoutError:
-                if await self._sync_owned():
-                    await self._send_state()
-                continue
+            event = await self._cdp.events.get()
             if event is None:
                 raise ChromeBrowserError(
                     "Chrome browser disconnected",
@@ -885,6 +942,7 @@ class ChromeBrowserSession:
             target_id = str(params.get("targetId", ""))
             self._tabs.pop(target_id, None)
             self._refused.pop(target_id, None)
+            self._closing.discard(target_id)
             if self._ownership is not None and target_id in self._owned:
                 self._owned.discard(target_id)
                 await self._ownership.remove(target_id)
@@ -986,18 +1044,15 @@ class ChromeBrowserSession:
             return
         if self._read_only:
             return
+        failed = _FailedTabAction.of(kind, payload)
         try:
             await self._handle_control(kind, payload)
         except CdpCommandError:
             # Chrome refuses commands while a page is being replaced; the viewer can retry.
-            await self._send_json(
-                {"type": "notice", "message": "The browser didn't accept that. Try again."}
-            )
+            await self._send_notice("The browser didn't accept that. Try again.", failed)
         except TimeoutError:
             # A slow page answers a navigation late; the stream keeps going meanwhile.
-            await self._send_json(
-                {"type": "notice", "message": "The browser is taking a while to respond."}
-            )
+            await self._send_notice("The browser is taking a while to respond.", failed)
 
     async def _handle_control(self, kind: object, payload: Mapping[str, Any]) -> None:
         if kind == "mouse":
@@ -1021,9 +1076,7 @@ class ChromeBrowserSession:
         elif kind == "navigate":
             url = navigable_url(payload.get("url"))
             if url is None:
-                await self._send_json(
-                    {"type": "notice", "message": "Only http and https addresses can be opened."}
-                )
+                await self._send_notice(_WEB_ADDRESSES_ONLY)
             else:
                 await self._page("Page.navigate", {"url": url})
         elif kind in {"back", "forward"}:
@@ -1031,18 +1084,122 @@ class ChromeBrowserSession:
         elif kind == "reload":
             await self._page("Page.reload")
         elif kind == "select_tab":
-            tab_id = payload.get("id")
-            await self._sync_owned()
-            if (
-                isinstance(tab_id, str)
-                and tab_id in self._shown_tab_ids()
-                and tab_id != self._target_id
-            ):
+            tab_id = await self._pickable_tab(payload.get("id"))
+            if tab_id is not None and tab_id != self._target_id:
                 if not await self._attach(tab_id):
-                    await self._send_json(
-                        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
-                    )
-                    await self._send_state()
+                    await self._send_refused_notice(_FailedTabAction("select_tab", tab_id))
+        elif kind == "new_tab":
+            await self._open_new_tab(payload.get("url"))
+        elif kind == "close_tab":
+            await self._close_tab(payload.get("id"))
+
+    async def _send_notice(self, message: str, failed: _FailedTabAction | None = None) -> None:
+        notice: dict[str, Any] = {"type": "notice", "message": message}
+        if failed is not None:
+            notice["failed_tab_action"] = failed.action
+            if failed.tab_id is not None:
+                notice["tab_id"] = failed.tab_id
+        await self._send_json(notice)
+
+    async def _send_refused_notice(self, failed: _FailedTabAction) -> None:
+        await self._send_notice("Chrome doesn't allow showing that tab.", failed)
+        await self._send_state()
+
+    async def _open_new_tab(self, raw_url: object) -> None:
+        """Open a tab of this session's, blank or at *raw_url*, and show it."""
+        url = None
+        if raw_url is not None:
+            url = navigable_url(raw_url)
+            if url is None:
+                await self._send_notice(_WEB_ADDRESSES_ONLY, _FailedTabAction("new_tab"))
+                return
+        if not await self._show_new_tab():
+            await self._send_refused_notice(_FailedTabAction("new_tab"))
+            return
+        # Only once the tab is this session's: another session may claim a new tab first.
+        if url is None:
+            return
+        try:
+            await self._page("Page.navigate", {"url": url})
+        except CdpCommandError:
+            # The tab is open and shown; only loading its page failed.
+            await self._send_notice("The browser didn't open that page. Try again.")
+        except TimeoutError:
+            await self._send_notice("The browser is taking a while to respond.")
+
+    async def _show_new_tab(self) -> bool:
+        """Open a blank tab of this session's and show it; False when Chrome won't show it.
+
+        :raises CdpCommandError: When other sessions keep claiming the new tabs; the
+            shown tab stays as it is.
+        """
+        try:
+            created_id = await self._create_own_tab()
+        except ChromeBrowserError as exc:
+            # Fatal while a viewer attaches; during its action the shown tab is still fine.
+            raise CdpCommandError(str(exc)) from exc
+        try:
+            if await self._attach(created_id):
+                return True
+        except Exception:
+            # Once the stream moved to it, only reporting its state failed; it stays open.
+            if self._target_id != created_id:
+                await self._close_quietly(created_id)
+            raise
+        # A tab no viewer can show would stay open until the runner stops.
+        await self._close_quietly(created_id)
+        return False
+
+    async def _close_quietly(self, target_id: str) -> None:
+        with contextlib.suppress(CdpCommandError, TimeoutError):
+            await self._cdp.command("Target.closeTarget", {"targetId": target_id})
+
+    async def _close_tab(self, raw_id: object) -> None:
+        """Close one of this session's tabs; closing the shown one shows a neighbor first.
+
+        A burst of closes, such as Close all tabs, arrives before Chrome reports the
+        earlier ones gone, so a tab being closed is never picked as the next one.
+        """
+        tab_id = await self._pickable_tab(raw_id)
+        if tab_id is None:
+            return
+        order = self._shown_tab_ids()
+        self._closing.add(tab_id)
+        try:
+            if tab_id == self._target_id:
+                await self._show_instead_of(tab_id, order)
+            await self._cdp.command("Target.closeTarget", {"targetId": tab_id})
+        except Exception:
+            # The tab stays open, so it goes back on the viewer's list.
+            self._closing.discard(tab_id)
+            with contextlib.suppress(Exception):
+                await self._send_state()
+            raise
+        await self._send_state()
+
+    async def _show_instead_of(self, closing_id: str, order: list[str]) -> None:
+        """Move the stream off *closing_id*: to the tab before it, else after it, else a new one.
+
+        Before first, as the workspace's Browser pages do.
+
+        :raises CdpCommandError: When Chrome won't show even a new blank tab; the
+            stream stays on *closing_id*.
+        """
+        index = order.index(closing_id) if closing_id in order else len(order)
+        for target_id in [*reversed(order[:index]), *order[index + 1 :]]:
+            if target_id not in self._shown_tab_ids():
+                continue
+            try:
+                if await self._attach(target_id):
+                    return
+            except (CdpCommandError, TimeoutError):
+                # Shown already, and only what followed failed: it stays.
+                if self._target_id == target_id:
+                    return
+                # E.g. the tab closed meanwhile; the next one may still do.
+                continue
+        if not await self._show_new_tab():
+            raise CdpCommandError("Chrome refused the new tab")
 
     async def _step_history(self, offset: int) -> None:
         history = await self._page("Page.getNavigationHistory")
