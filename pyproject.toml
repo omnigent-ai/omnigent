@@ -38,7 +38,8 @@ dependencies = [
     # >=14: the `e2b` extra's SDK (>=2.26) needs rich>=14 (was >=13,<14).
     "rich>=14,<16",
     "prompt_toolkit>=3.0,<4",
-    "mcp>=1.0,<2",
+    # >=1.30: the MCP OAuth client relies on its OAuth flow and issuer checks.
+    "mcp>=1.30,<2",
     # Space collection schemas and action params (omnigent/spaces/); mcp already needs >=4.20.
     "jsonschema>=4.20,<5",
     "starlette>=1.0.1,<2",
