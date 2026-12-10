@@ -125,7 +125,9 @@ from omnigent.native.input_diagnostics import input_attributes, log_input_event
 # Active pending work expires after ten minutes. Forwarded shell correlation
 # survives that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
-_SENDER_CORRELATION_TTL_S: float = 7 * 24 * 3600.0
+# Sender-context entries outlive the lease so a delayed echo keeps its author.
+# Held ones expire too, so an entry stranded by a runner crash can't linger.
+_SENDER_CORRELATION_TTL_S: float = 3600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
 # :func:`record`: the oldest unheld entries are evicted when a new one would
@@ -402,7 +404,6 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
         for pid, entry in entries.items()
         if now - entry.created_at
         > (_SENDER_CORRELATION_TTL_S if entry.delivered_content is not None else _TTL_S)
-        and not (entry.held and entry.delivered_content is not None)
         and not _awaits_shell_mirror(entry)
     ]
     for pid in stale:

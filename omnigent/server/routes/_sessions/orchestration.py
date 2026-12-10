@@ -137,6 +137,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.prompt import message_text_from_sender_envelope
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -3762,6 +3763,26 @@ async def _persist_external_conversation_item_unlocked(
                 # The mirror's true owner may be any entry still queued, so none
                 # of them can be declared undelivered later.
                 pending_inputs.mark_uncertain(session_id)
+        # A terminal echo of the model-only sender envelope stores the user's text,
+        # never the envelope; its sender line is not evidence of authorship.
+        echoed_text = message_text_from_sender_envelope(text)
+        if echoed_text is not None:
+            item = item.model_copy(
+                update={
+                    "data": item.data.model_copy(
+                        update={
+                            "content": [
+                                *(
+                                    block
+                                    for block in item.data.content
+                                    if block.get("type") not in {"input_text", "text"}
+                                ),
+                                {"type": "input_text", "text": echoed_text},
+                            ]
+                        }
+                    )
+                }
+            )
         if drained is not None:
             cleared_pending_id = drained.pending_id
             if drained.delivered_content is not None and match_method != "fifo_fallback":
@@ -3795,6 +3816,7 @@ async def _persist_external_conversation_item_unlocked(
                 item = item.model_copy(update={"stable_id": drained.stable_id})
         elif (
             match_method != "ambiguous_sender_context"
+            and echoed_text is None
             and item.created_by is None
             and created_by is not None
         ):

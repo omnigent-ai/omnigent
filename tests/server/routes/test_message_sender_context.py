@@ -511,3 +511,39 @@ async def test_identical_sends_by_one_person_still_settle_in_order(sender_sessio
     saved = store.list_items(conv.id, type="message").data
     assert [item.created_by for item in saved] == [BOB, BOB]
     assert [item.data.content for item in saved] == [typed, typed]
+
+
+# The mirror must store the typed text, not the envelope, even when no queued entry
+# matches the echo; easy to miss because the exact-match path already does it.
+@pytest.mark.parametrize("pending", ["fifo", "none"])
+async def test_unmatched_envelope_echo_stores_typed_text_without_sender_credit(
+    sender_session: Any, pending: str
+) -> None:
+    _app, store, conv, _runner, _sent = sender_session
+    typed = [{"type": "input_text", "text": "hello there"}]
+    if pending == "fifo":
+        pending_inputs.record(
+            conv.id, typed, created_by=BOB, delivered_content=message_with_sender(typed, BOB)
+        )
+    [envelope] = message_with_sender(typed, BOB)
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": envelope["text"] + " (edited in terminal)"}
+                ],
+            },
+            "response_id": "native-turn",
+            "source_id": "claude:native-turn:0",
+        },
+    )
+    await _persist_external_conversation_item(conv.id, conv, body, store, created_by=ALICE)
+    [saved] = store.list_items(conv.id, type="message").data
+    assert saved.data.content == [
+        {"type": "input_text", "text": "hello there (edited in terminal)"}
+    ]
+    # Neither the envelope's sender line nor the forwarder proves who typed it.
+    assert saved.created_by is None
