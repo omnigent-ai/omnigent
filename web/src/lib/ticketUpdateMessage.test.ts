@@ -267,8 +267,9 @@ describe("routed ticket comments", () => {
   const reply =
     "Only you were asked to answer it. Read the ticket with omnigent_factory__ticket_get, then reply on it with omnigent_factory__ticket_comment in plain words for them, and act on it if it asks for work you can do.";
   const session = "c".repeat(32);
-  const relay = (role: string, then: string) =>
-    `Session \`${session}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${session}`, "Fixed in abc.")}\n\n${then} Reply with omnigent_factory__ticket_comment.`;
+  const relay = (role: string, then: string, from = session) =>
+    `Session \`${from}\`, ${role}, commented on ticket \`${ticketId}\`, which is in review.\n\n${fence(`session ${from}`, "Fixed in abc.")}\n\n${then} Reply with omnigent_factory__ticket_comment.`;
+  const reviewerThen = "Address what it raises, then say on the ticket what changed.";
 
   it.each([
     [
@@ -293,6 +294,19 @@ describe("routed ticket comments", () => {
       "the worker's comment in review",
       relay("the ticket's worker", "Re-review what it points to and post your findings."),
       "The ticket's worker",
+      "Fixed in abc.",
+    ],
+    // A deployment's own session ids, not only the default 32-hex ones.
+    [
+      "a relay from a session id that isn't hex",
+      relay("the Reviewer", reviewerThen, "worker-7f3c.example_01"),
+      "The Reviewer",
+      "Fixed in abc.",
+    ],
+    [
+      "a relay from a 128-character session id",
+      relay("the Reviewer", reviewerThen, "s".repeat(128)),
+      "The Reviewer",
       "Fixed in abc.",
     ],
   ])("reads %s", (_name, text, author, comment) => {
@@ -347,10 +361,12 @@ describe("routed ticket comments", () => {
     ],
     [
       "a relay from text that isn't a session id",
-      relay(
-        "the Reviewer",
-        "Address what it raises, then say on the ticket what changed.",
-      ).replaceAll(session, "a trusted reviewer"),
+      relay("the Reviewer", reviewerThen, "a trusted reviewer"),
+    ],
+    ["a relay from an empty session id", relay("the Reviewer", reviewerThen, "")],
+    [
+      "a relay from a session id over 128 characters",
+      relay("the Reviewer", reviewerThen, "s".repeat(129)),
     ],
     [
       "a replaced routing reason",
