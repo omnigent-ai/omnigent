@@ -258,6 +258,14 @@ async function ticketUpdateJourney(
     return;
   }
   expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1);
+  expect(screen.getByText("1 ticket updated · needs your answer")).toBeVisible();
+  const backgroundUpdates = screen.getByRole("button", {
+    name: "4 background updates · 3 tickets",
+  });
+  expect(backgroundUpdates).toHaveAttribute("aria-expanded", "false");
+  expect(
+    document.getElementById(backgroundUpdates.getAttribute("aria-controls")!),
+  ).toContainElement(screen.getByRole("link", { name: /Prepare release/ }));
   if (mode === "polling") {
     // Historical asks stop periodic traffic but must still respond to shared-cache invalidation.
     const reads = () =>
@@ -270,6 +278,10 @@ async function ticketUpdateJourney(
       await act(() =>
         client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),
       );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(screen.queryByText(/needs your answer/i)).toBeNull();
       const before = reads();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(31_000);
@@ -341,8 +353,14 @@ async function ticketUpdateJourney(
     `/projects/Example%20project?projectId=${projectId}&ticket=${ticketIds[0]}`,
   );
   fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
+  expect(backgroundUpdates).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible();
   expect(screen.getAllByText("Making progress")).toHaveLength(3);
   expect(screen.getByText("Checks are complete.")).toBeInTheDocument();
+  fireEvent.click(backgroundUpdates);
+  expect(screen.getByText("1 ticket updated · needs your answer")).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Review migration/ })).toBeNull();
+  fireEvent.click(backgroundUpdates);
   expect(screen.getByText("An ordinary question.")).toBeInTheDocument();
   expect(screen.getByText("Here is the ordinary answer.")).toBeInTheDocument();
   await act(async () => {
@@ -425,7 +443,11 @@ async function ticketUpdateJourney(
   expect(screen.queryByRole("status", { name: "Loading ticket activity" })).toBeNull();
   expect(screen.getAllByTestId("user-message-body")[0].textContent).toContain("TICKET_EVENT");
   view.rerender(renderMessages(raw, 110, true, viewer));
-  expect(screen.getByText(`From ${viewer}`)).toBeInTheDocument();
+  expect(screen.queryByText(`From ${viewer}`)).toBeNull();
+  fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
+  fireEvent.click(screen.getByText("System details"));
+  expect(screen.getByText(`Message author: ${viewer}`)).toBeVisible();
+  expect(screen.getByTestId("ticket-update-system-text").textContent).toBe(raw);
   const malformed = raw.replace("TICKET_EVENT>>>", "TICKET_EVENT>>");
   view.rerender(renderMessages(malformed));
   expect(screen.queryByText("4 background updates · 3 tickets")).toBeNull();

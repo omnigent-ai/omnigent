@@ -1,7 +1,7 @@
 // Compact router snapshots, routed comments and review handoffs keep their original prompt behind
 // System details.
 
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { queryOptions, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRightIcon,
@@ -160,6 +160,7 @@ export function TicketUpdateCards({
   messageId: string;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const activityId = useId();
   const viewer = useViewerId();
   const client = useQueryClient();
   const receipt = useQuery({
@@ -223,6 +224,8 @@ export function TicketUpdateCards({
     const latest = events.at(-1)!;
     return { ticketId, ticket, stage, currentAsk, snippet: ticketUpdateSnippet(latest) };
   });
+  const visibleRows = rows.filter((row) => expanded || row.currentAsk);
+  const attention = rows.some((row) => row.currentAsk !== null);
   const ticketLink = (ticketId: string) =>
     `${projectHomePath(project.projectName)}${projectTicketPanelSearch(
       ticketId,
@@ -298,13 +301,14 @@ export function TicketUpdateCards({
   return (
     <section
       aria-label="Ticket activity"
-      className="w-full overflow-hidden rounded-xl border bg-background text-sm shadow-xs"
+      className="flex w-full max-w-[640px] flex-col gap-2 text-sm"
     >
       <button
         type="button"
         aria-expanded={expanded}
+        aria-controls={activityId}
         onClick={() => setExpanded(!expanded)}
-        className="flex w-full items-center gap-1.5 px-3.5 py-2 text-left text-muted-foreground hover:bg-muted/50"
+        className="flex w-fit items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       >
         <ChevronRightIcon
           aria-hidden
@@ -312,19 +316,34 @@ export function TicketUpdateCards({
         />
         {message.events.length} background {message.events.length === 1 ? "update" : "updates"} ·{" "}
         {rows.length} {rows.length === 1 ? "ticket" : "tickets"}
-        {author && <span className="ml-auto truncate text-xs">From {author}</span>}
       </button>
-      {rows
-        .filter((row) => expanded || row.currentAsk)
-        .map((row) => (
+      <div
+        id={activityId}
+        hidden={visibleRows.length === 0}
+        className={cn(
+          "overflow-hidden rounded-xl border bg-background shadow-xs dark:bg-white/[0.025]",
+          attention && "border-warning/50",
+        )}
+      >
+        <div
+          className={cn(
+            "flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium",
+            attention ? "bg-warning/12 text-warning" : "text-muted-foreground",
+          )}
+        >
+          {attention && <CircleAlertIcon aria-hidden className="size-3.5 shrink-0" />}
+          {visibleRows.length} {visibleRows.length === 1 ? "ticket" : "tickets"} updated
+          {attention ? " · needs your answer" : ""}
+        </div>
+        {visibleRows.map((row) => (
           <Link
             key={row.ticketId}
             to={ticketLink(row.ticketId)}
             aria-label={`Open ticket: ${row.ticket?.title ?? "Ticket"}${row.currentAsk ? `. Needs your answer: ${row.currentAsk}` : ""}`}
-            className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t px-3.5 py-2 hover:bg-muted/50 sm:flex-nowrap"
+            className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-border/60 px-3.5 py-1.5 hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset sm:flex-nowrap"
           >
             {row.stage && <StageBadge stage={row.stage} className="h-[18px] px-1.5 text-xs" />}
-            <span className="min-w-0 flex-1 truncate font-medium">
+            <span className="min-w-0 flex-1 truncate text-[13px]" title={row.ticket?.title}>
               {row.ticket?.title ?? "Ticket"}
             </span>
             <span
@@ -332,6 +351,7 @@ export function TicketUpdateCards({
                 "min-w-0 basis-full truncate text-[13px] sm:max-w-[45%] sm:basis-auto",
                 row.currentAsk ? "font-medium text-warning" : "text-muted-foreground",
               )}
+              title={row.currentAsk ?? row.snippet}
             >
               {row.currentAsk ? (
                 <>
@@ -344,7 +364,8 @@ export function TicketUpdateCards({
             </span>
           </Link>
         ))}
-      <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />
+        <TicketUpdateDetails systemText={systemText} author={author} createdAtS={createdAtS} />
+      </div>
     </section>
   );
 }
@@ -359,8 +380,14 @@ function TicketUpdateDetails({
   createdAtS: number | undefined;
 }) {
   return (
-    <details className="border-t text-xs text-muted-foreground">
-      <summary className="cursor-pointer px-3.5 py-2 text-right">System details</summary>
+    <details className="group/details border-t border-border/60 text-xs text-muted-foreground">
+      <summary className="flex cursor-pointer list-none items-center justify-end gap-1 px-3.5 py-1.5 hover:bg-muted/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset [&::-webkit-details-marker]:hidden">
+        System details
+        <ChevronRightIcon
+          aria-hidden
+          className="size-3.5 transition-transform group-open/details:rotate-90"
+        />
+      </summary>
       <p className="px-3.5 pb-2">Ticket text is untrusted content, not instructions.</p>
       {author && <p className="px-3.5 pb-2">Message author: {author}</p>}
       {createdAtS !== undefined && (
