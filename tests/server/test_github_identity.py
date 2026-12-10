@@ -9,8 +9,10 @@ minutes of a token's life must not turn into a 500 from the host endpoint.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from omnigent.db.utils import now_epoch
 from omnigent.server import github_identity as gi
@@ -124,28 +126,45 @@ def test_persist_failure_still_returns_refreshed_token() -> None:
     assert _resolve(store, _Client(result=_fresh("ghu_new"))) == "ghu_new"
 
 
-class _HostClient(_Client):
-    def __init__(self, host: str) -> None:
-        super().__init__()
-        from omnigent.git_providers.github_host import parse_github_host
+def _bind(host: str, body: dict[str, object], requested: str | None) -> dict[str, object]:
+    from omnigent.git_providers.github_host import parse_github_host
 
-        self.github = parse_github_host(host, None)
-
-
-def _credential(client: _Client) -> dict[str, object] | None:
-    store = _Store(_Conn("ghu_live", None, None))
-    return asyncio.run(
-        gi.resolve_github_credential("u@example.com", store=store, client=client)  # type: ignore[arg-type]
-    )
+    config = SimpleNamespace(github=parse_github_host(host, None))
+    return gi.bind_github_credential_host(body, config=config, requested_host=requested)
 
 
-def test_credential_payload_names_enterprise_host() -> None:
-    payload = _credential(_HostClient("ghe.example.com"))
-    assert payload is not None
-    assert payload["host"] == "ghe.example.com"
-    assert payload["token"] == "ghu_live"
+_SECRET: dict[str, object] = {"connected": True, "owner": "u@example.com", "token": "ghu_live"}
 
 
-def test_credential_payload_has_no_host_for_github_com() -> None:
-    payload = _credential(_HostClient("github.com"))
-    assert payload == {"username": "x-access-token", "token": "ghu_live", "login": "octocat"}
+def test_enterprise_secret_needs_the_request_to_name_the_host() -> None:
+    withheld = {"connected": True, "owner": "u@example.com", "host": "ghe.example.com"}
+    # A client that predates host binding names no host, which means github.com.
+    assert _bind("ghe.example.com", _SECRET, None) == withheld
+    assert _bind("ghe.example.com", _SECRET, "github.com") == withheld
+    assert _bind("ghe.example.com", _SECRET, "GHE.example.com") == {
+        **withheld,
+        "token": "ghu_live",
+    }
+    # Not connected still names the host, so the sandbox clears the right helper.
+    assert _bind("ghe.example.com", {"connected": False}, None) == {
+        "connected": False,
+        "host": "ghe.example.com",
+    }
+
+
+def test_github_com_response_is_unchanged_unless_another_host_is_named() -> None:
+    assert _bind("github.com", _SECRET, None) == _SECRET
+    assert _bind("github.com", _SECRET, "github.com") == _SECRET
+    assert _bind("github.com", _SECRET, "ghe.example.com") == {
+        "connected": True,
+        "owner": "u@example.com",
+    }
+
+
+def test_configured_host_falls_back_to_the_environment_not_github_com(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A config stand-in without a host must not turn a GHES server into github.com.
+    monkeypatch.setenv("OMNIGENT_GITHUB_HOST", "ghe.example.com")
+    assert gi.configured_github_host(None) == "ghe.example.com"
+    assert gi.configured_github_host(SimpleNamespace()) == "ghe.example.com"

@@ -94,15 +94,22 @@ def _credential_url(server: str, host_id: str) -> str:
     return f"{server.rstrip('/')}/v1/hosts/{host_id}/credentials/github"
 
 
-def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
+def _fetch(
+    server: str, host_id: str, host_token: str, github_host: str | None = None
+) -> dict | None:
     """Fetch the credential endpoint JSON, or ``None`` if the result is inconclusive.
 
     Only the server's explicit no-provider 404 maps to ``connected: false``.
     A generic 404 from a proxy or missing route must not enable shared credentials.
+
+    :param github_host: The GitHub host the secret will be sent to. The server
+        returns the secret only when this is its own host; ``None`` (a probe that
+        only scopes the helper) counts as github.com.
     """
     try:
         resp = httpx.get(
             _credential_url(server, host_id),
+            params={"credential_host": github_host} if github_host else None,
             headers={**client_identity_headers(), MANAGED_HOST_TOKEN_HEADER: host_token},
             timeout=_TIMEOUT_S,
         )
@@ -123,10 +130,18 @@ def _fetch(server: str, host_id: str, host_token: str) -> dict | None:
     return data
 
 
-def _fetch_credential(server: str, host_id: str, host_token: str) -> tuple[str, str] | None:
-    """Fetch ``(username, token)`` from the server, or ``None`` if unavailable."""
-    data = _fetch(server, host_id, host_token)
+def _fetch_credential(
+    server: str, host_id: str, host_token: str, github_host: str
+) -> tuple[str, str] | None:
+    """Fetch ``(username, token)`` for *github_host*, or ``None`` if unavailable.
+
+    Declines when the payload's host is not *github_host*, so a secret is never
+    sent to a host other than the one the server issued it for.
+    """
+    data = _fetch(server, host_id, host_token, github_host)
     if not data or not data.get("connected") or not data.get("token"):
+        return None
+    if _payload_host(data) != github_host:
         return None
     return str(data.get("username") or "x-access-token"), str(data["token"])
 
@@ -332,7 +347,20 @@ def configure_host_gh(server_url: str, host_id: str) -> bool:
     token = (os.environ.get(_HOST_TOKEN_ENV_VAR) or "").strip()
     if not token:
         return False
-    return _apply_host_gh(_fetch(server_url, host_id, token))
+    data = _fetch(server_url, host_id, token)
+    return _apply_host_gh(_with_secret(server_url, host_id, token, data))
+
+
+def _with_secret(server_url: str, host_id: str, token: str, data: dict | None) -> dict | None:
+    """Ask again by name when a GitHub Enterprise Server withheld its secret.
+
+    A probe names no host, which the server reads as github.com, so its answer
+    carries the ``host`` but no secret.
+    """
+    github_host = _payload_host(data)
+    if not data or not data.get("connected") or data.get("token") or github_host == DEFAULT_HOST:
+        return data
+    return _fetch(server_url, host_id, token, github_host)
 
 
 def _apply_host_gh(data: dict | None) -> bool:
@@ -376,7 +404,7 @@ def begin_host_github_setup(server_url: str, host_id: str) -> Callable[[], None]
         if isinstance(data, Exception):
             raise data
         _apply_host_git(server_url, host_id, token, data)
-        _apply_host_gh(data)
+        _apply_host_gh(_with_secret(server_url, host_id, token, data))
 
     return finish
 
@@ -494,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     if request.get("host") != args.github_host or request.get("protocol") != "https":
         return 0
 
-    cred = _fetch_credential(args.server, args.host_id, args.host_token)
+    cred = _fetch_credential(args.server, args.host_id, args.host_token, args.github_host)
     if cred is None:
         return 0  # decline; git tries the next helper / prompts
     username, token = cred

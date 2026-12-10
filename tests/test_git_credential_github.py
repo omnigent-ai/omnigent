@@ -135,7 +135,7 @@ def test_fetch_sends_launch_token_as_header_not_url(monkeypatch: pytest.MonkeyPa
         def json(self) -> dict:
             return {"connected": True, "token": "T", "username": "x-access-token"}
 
-    def fake_get(url: str, headers: dict, timeout: float) -> _Resp:
+    def fake_get(url: str, headers: dict, timeout: float, params: None) -> _Resp:
         seen["url"], seen["headers"] = url, headers
         return _Resp()
 
@@ -484,6 +484,7 @@ def test_get_vends_only_for_the_configured_enterprise_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cred = {"connected": True, "username": "x-access-token", "token": "T"}
+    cred["host"] = "ghe.example.com"
     monkeypatch.setattr(h, "_fetch", lambda *a, **k: cred)
     argv = ["--server", "http://s", "--host-id", "hid", "--host-token", "tok"]
     argv += ["--github-host", "ghe.example.com", "get"]
@@ -557,3 +558,91 @@ def test_configure_clone_credentials_scopes_enterprise_host(
     )
     assert h.configure_clone_credentials("http://srv", "host1") is True
     assert installed == [("http://srv", "host1", "launch-tok", "ghe.example.com")]
+
+
+def test_github_com_helper_never_vends_an_enterprise_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An inconclusive probe scopes the helper to github.com. Once the broker
+    # answers again, its GitHub Enterprise Server secret must not go to github.com.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
+    monkeypatch.setattr(h, "_fetch", lambda *a, **k: None)
+    h.configure_host_git("http://srv", "host1")
+    key = "credential.https://github.com.helper"
+    assert [c[3:5] for c in calls] == [["--replace-all", key], ["--add", key]]
+
+    asked: list[str | None] = []
+
+    def recovered(
+        _server: str, _host_id: str, _token: str, github_host: str | None = None
+    ) -> dict:
+        asked.append(github_host)
+        return {"connected": True, "token": "ghes-secret", "host": "ghe.example.com"}
+
+    monkeypatch.setattr(h, "_fetch", recovered)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("protocol=https\nhost=github.com\n\n"))
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    assert h.main(["--server", "http://s", "--host-id", "hid", "--host-token", "tok", "get"]) == 0
+    assert out.getvalue() == ""
+    # The server is told which host the secret would go to, so it can withhold it too.
+    assert asked == ["github.com"]
+
+
+def test_fetch_names_the_host_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict] = []
+
+    def fake_get(url: str, **kwargs: object) -> httpx.Response:
+        seen.append(kwargs)
+        return httpx.Response(200, json={"connected": False})
+
+    monkeypatch.setattr(h.httpx, "get", fake_get)
+    h._fetch("http://s", "hid", "launch-tok")
+    h._fetch("http://s", "hid", "launch-tok", "ghe.example.com")
+    assert seen[0]["params"] is None
+    assert seen[1]["params"] == {"credential_host": "ghe.example.com"}
+
+
+def test_configure_host_git_clears_enterprise_broker_when_unlinked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A linked owner had the broker on the enterprise host; after unlinking, the
+    # server still names the host, so that helper (and its chain reset) is removed.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(h.subprocess, "run", lambda args, **k: calls.append(args) or None)
+    linked = {"connected": True, "host": "ghe.example.com"}
+    monkeypatch.setattr(h, "_fetch", lambda *a, **k: linked)
+    h.configure_host_git("http://srv", "host1")
+    key = "credential.https://ghe.example.com.helper"
+    assert [c[3:5] for c in calls] == [["--replace-all", key], ["--add", key]]
+
+    calls.clear()
+    unlinked = {"connected": False, "host": "ghe.example.com"}
+    monkeypatch.setattr(h, "_fetch", lambda *a, **k: unlinked)
+    h.configure_host_git("http://srv", "host1")
+    assert calls == [["git", "config", "--global", "--unset-all", key]]
+
+
+def test_configure_host_gh_asks_an_enterprise_server_again_by_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    # The hostless probe learns the host but gets no secret; gh needs the secret.
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-tok")
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh"))
+    asked: list[str | None] = []
+
+    def fetch(_server: str, _host_id: str, _token: str, github_host: str | None = None) -> dict:
+        asked.append(github_host)
+        described = {"connected": True, "login": "octo", "host": "ghe.example.com"}
+        return (
+            {**described, "token": "gho_user"} if github_host == "ghe.example.com" else described
+        )
+
+    monkeypatch.setattr(h, "_fetch", fetch)
+    assert h.configure_host_gh("http://srv", "host1") is True
+    assert asked == [None, "ghe.example.com"]
+    written = yaml.safe_load((tmp_path / "gh" / "hosts.yml").read_text())
+    assert written["ghe.example.com"]["oauth_token"] == "gho_user"

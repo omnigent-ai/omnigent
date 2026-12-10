@@ -198,6 +198,10 @@ configuration then all use that host. Only the server needs the setting: it
 tells each sandbox the host through the credential broker. A malformed value
 fails server startup. Unset, everything targets github.com exactly as before.
 
+Sandbox images and hosts must run a release that supports this setting. The
+server returns the GitHub Enterprise Server token only to a client that names
+that host, so an older image or host gets no GitHub credential at all.
+
 > The at-rest encryption of stored tokens is the credential store's concern
 > (`OMNIGENT_CREDENTIAL_*` / KMS), not GitHub's — see
 > [`designs/CREDENTIAL_STORE.md`](../designs/CREDENTIAL_STORE.md).
