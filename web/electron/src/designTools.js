@@ -461,22 +461,22 @@ function createDesignTools({
     // Nothing in an app that reloaded or went will stop this opening, so it ends at once,
     // and keys meant for the tool don't go on to the page.
     const owner = watchOwner(app.owner, () => endSession(entry, id, { toPage: false }));
+    // The view can lose its webContents before its destruction event reaches the watcher.
+    const { webContents } = entry.view;
     // A tool belongs to the page it opened on; a notice isn't the page's, but ends with it.
     const page =
-      session.mode === "tool"
-        ? watchPage(entry.view.webContents, (reason) => session.ended(reason))
-        : null;
+      session.mode === "tool" ? watchPage(webContents, (reason) => session.ended(reason)) : null;
     const destroyed = () => session.ended("gone");
     if (!page) {
-      entry.view.webContents.on?.("destroyed", destroyed);
-      entry.view.webContents.on?.("render-process-gone", destroyed);
+      webContents.on?.("destroyed", destroyed);
+      webContents.on?.("render-process-gone", destroyed);
     }
     const bounds = () => fit(session);
     entry.view.on?.("bounds-changed", bounds);
     // DevTools opening or closing in the page's view moves the page's part of it.
     const devTools = () => void remeasure(session);
-    entry.view.webContents.on?.("devtools-opened", devTools);
-    entry.view.webContents.on?.("devtools-closed", devTools);
+    webContents.on?.("devtools-opened", devTools);
+    webContents.on?.("devtools-closed", devTools);
     // A zoom set on the page while it's open: its overlay follows.
     const zoomWatch = setInterval(() => {
       // A page destroyed under it ends it; its getters throw once it's gone.
@@ -495,10 +495,10 @@ function createDesignTools({
       page?.detach();
       clearInterval(zoomWatch);
       entry.view.removeListener?.("bounds-changed", bounds);
-      entry.view.webContents.removeListener?.("devtools-opened", devTools);
-      entry.view.webContents.removeListener?.("devtools-closed", devTools);
-      entry.view.webContents.removeListener?.("destroyed", destroyed);
-      entry.view.webContents.removeListener?.("render-process-gone", destroyed);
+      webContents.removeListener?.("devtools-opened", devTools);
+      webContents.removeListener?.("devtools-closed", devTools);
+      webContents.removeListener?.("destroyed", destroyed);
+      webContents.removeListener?.("render-process-gone", destroyed);
     };
     views.set(entry, session);
     sessions.set(id, session);
