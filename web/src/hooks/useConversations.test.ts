@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
 import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
+import { actionFailedMessage } from "@/lib/actionFailedToast";
+import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
@@ -36,6 +38,7 @@ import {
   useRenameProject,
   useUpdateProjectConfig,
   useSyncMutedProjects,
+  moveConversationToProject,
   useMoveToProject,
   useMoveToNest,
   withMoveTombstone,
@@ -3805,6 +3808,29 @@ describe("useMoveToProject", () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
 
     expect(queryClient.getQueryData(openRowKey)).toBeNull();
+  });
+
+  it("rejects a move the limiter keeps refusing with its status, so its toast names the limit", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+      // The refusals opened the page's rate-limit window; later tests' retries mustn't wait it out.
+      resetRateLimitWindowForTests();
+    });
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(
+      mockResponse(
+        { error: { code: "rate_limited", message: "slow down" } },
+        { ok: false, status: 429 },
+      ),
+    );
+
+    const moved = moveConversationToProject("conv_move", "").catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+
+    expect(actionFailedMessage("move the session", await moved)).toBe(
+      "Couldn't move the session: rate limited. Try again shortly.",
+    );
   });
 
   it("says so when a move fails, since no caller shows its own failure", async () => {

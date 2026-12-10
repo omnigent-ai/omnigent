@@ -17,7 +17,8 @@
 
 import { observeServerResponse } from "./serverRestart";
 import {
-  RATE_LIMITED_RETRIES_MAX,
+  RATE_LIMIT_BASE_MS,
+  RATE_LIMIT_MAX_MS,
   RATE_LIMITED_WAIT_MAX_MS,
   rateLimitWaitMs,
 } from "./throttleWindow";
@@ -698,8 +699,8 @@ export interface AuthenticatedRequestInit extends RequestInit {
   retryRouting?: boolean;
   /**
    * Send the request again when a rate limiter refuses it (429), after the page's
-   * rate-limit window: at most {@link RATE_LIMITED_RETRIES_MAX} times, within
-   * {@link RATE_LIMITED_WAIT_MAX_MS} of the first refusal, then return the last 429.
+   * rate-limit window and a backoff that doubles with each retry, until
+   * {@link RATE_LIMITED_WAIT_MAX_MS} from the first refusal, then return the last 429.
    * A 429 means the request wasn't taken, so sending it again can't apply it twice.
    * On by default for writes (every method but GET and HEAD); turn it off where the
    * caller retries 429s itself.
@@ -725,9 +726,10 @@ async function sendRetryingRateLimits(
 ): Promise<Response> {
   let response = await send();
   const since = Date.now();
-  for (let retry = 0; response.status === 429 && retry < RATE_LIMITED_RETRIES_MAX; retry += 1) {
+  // The minute's budget ends the retries; the doubling backoff fits at most 7 in it.
+  for (let retry = 0; response.status === 429; retry += 1) {
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
-    if (!(await waitOutRateLimitWindow(since, signal))) break;
+    if (!(await waitOutRateLimitWindow(since, retry, signal))) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
     response = await send();
   }
@@ -735,21 +737,29 @@ async function sendRetryingRateLimits(
 }
 
 /**
- * Wait out the page's rate-limit window. If another response's 429 lengthened
- * it meanwhile, wait that out too, but only once, like the session-updates
- * socket's redial: other panels' 429s keep lengthening it, and waiting on each
- * one could spend the whole budget without ever retrying.
+ * Wait out the page's rate-limit window, or the write's own backoff if that's
+ * longer. The backoff doubles with each retry (about 1, 2, 4, 8, 16 then 30 s),
+ * so the retries reach through the minute: the window's own backoff starts over
+ * whenever another request gets through, which would spend them in its first
+ * seconds. If another response's 429 lengthened the window meanwhile, wait that
+ * out too, but only once, like the session-updates socket's redial: other
+ * panels' 429s keep lengthening it, and waiting on each one could spend the
+ * whole budget without ever retrying.
  *
  * @param since - When the budget started: the first refusal.
+ * @param retry - How many retries came before this one.
  * @param signal - Stops the wait, rejecting with its reason.
  * @returns `false` when a wait would end past the budget, which a timer that
  *   fired late (a hidden tab, a sleeping laptop) can't stretch either.
  */
 async function waitOutRateLimitWindow(
   since: number,
+  retry: number,
   signal: AbortSignal | null | undefined,
 ): Promise<boolean> {
-  if (!(await waitWithinBudget(rateLimitWaitMs(), since, signal))) return false;
+  const backoff = Math.min(RATE_LIMIT_BASE_MS * 2 ** retry, RATE_LIMIT_MAX_MS);
+  const waitMs = Math.max(rateLimitWaitMs(), backoff / 2 + Math.random() * backoff);
+  if (!(await waitWithinBudget(waitMs, since, signal))) return false;
   const deferMs = rateLimitWaitMs();
   if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signal))) return false;
   return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;

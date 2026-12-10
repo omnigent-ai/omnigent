@@ -2815,7 +2815,8 @@ export async function moveConversationToProject(
     // Clear the legacy label either way so the two representations don't diverge.
     body: JSON.stringify({ project_id: projectId, labels: { [PROJECT_LABEL_KEY]: "" } }),
   });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  // Typed, so a failure message can tell a rate limit from other refusals.
+  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
 }
 

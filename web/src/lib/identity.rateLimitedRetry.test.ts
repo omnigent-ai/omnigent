@@ -1,8 +1,9 @@
 // `authenticatedFetch` sends a write that a rate limiter refused (429) again
 // once the page's rate-limit window passes, within the shared retry budget.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AuthenticatedRequestInit } from "./identity";
+import type * as ThrottleWindow from "./throttleWindow";
 
 const fetchMock = vi.fn();
 /** When each request went out, in fake-clock ms. */
@@ -61,13 +62,33 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(bodies).toEqual(['{"title":"x"}', '{"title":"x"}', '{"title":"x"}']);
   });
 
-  it("returns the last 429 after four retries", async () => {
+  it("keeps retrying until the minute's budget is spent, then returns the last 429", async () => {
     answers(refused);
 
     const res = await send({ method: "POST", body: "{}" });
 
     expect(res.status).toBe(429);
-    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875]);
+    // The window doubles from 1 s, so the retries reach into the minute; the next
+    // wait (30 s more) would end past it.
+    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875]);
+  });
+
+  it("keeps doubling its own wait when other requests' successes reset the page's window", async () => {
+    // Another request getting through starts the window's backoff over; the write's own keeps growing.
+    vi.doMock("./throttleWindow", async (importOriginal) => ({
+      ...(await importOriginal<typeof ThrottleWindow>()),
+      rateLimitWaitMs: () => 0,
+    }));
+    onTestFinished(() => {
+      vi.doUnmock("./throttleWindow");
+    });
+    answers(refused);
+
+    const res = await send({ method: "POST", body: "{}" });
+
+    expect(res.status).toBe(429);
+    // 1, 2, 4, 8 and 16 s apart; the next 30 s would end past the minute.
+    expect(sentAt).toEqual([0, 1_000, 3_000, 7_000, 15_000, 31_000]);
   });
 
   it("gives up rather than wait past the minute", async () => {
