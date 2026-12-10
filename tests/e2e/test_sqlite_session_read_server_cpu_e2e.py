@@ -71,10 +71,8 @@ IDLE_WINDOW_S = 2.0
 # The asserted request, its control, then the reported-only requests.
 ENDPOINTS = ("session", "health", "poll", "info")
 
-# Median across the batches of every server start of server instructions per session
-# read over instructions per bare ``GET /health``, measured in the same batches. Set
-# before any proof run, from calibration runs on separate server starts: the geometric
-# midpoint of the lowest base run and the highest fixed run.
+# Median session-read / bare /health instruction ratio over the batches of every server
+# start, calibrated across independent server starts.
 INSTRUCTION_RATIO_BUDGET = 13.70
 
 
