@@ -811,7 +811,8 @@ _TOP_ROW_JS = """() => {
 }"""
 
 
-@pytest.mark.parametrize("scheme", ["light", "dark"])
+# Light only: every check is geometry, which the color scheme doesn't change.
+@pytest.mark.parametrize("scheme", ["light"])
 @pytest.mark.parametrize("zoom", [None, 1.0, 1.25], ids=["older-preload", "zoom-100", "zoom-125"])
 def test_the_mac_top_row_is_the_title_bar_beside_the_window_buttons(
     page: Page, seeded_session: tuple[str, str], zoom: float | None, scheme: str
@@ -940,7 +941,7 @@ def test_a_sidebar_shell_split_floats_as_pane_cards_on_the_backdrop(
 
     keyboard = panes.first.locator("textarea.xterm-helper-textarea")
     keyboard.focus()
-    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split Right shows then.
+    # ⌘D splits once the pane has the keyboard and its shells have loaded; Split right shows then.
     expect(keyboard).to_be_focused()
     workspace = page.get_by_role("complementary", name="Workspace")
     expect(workspace.get_by_test_id("pane-strip-split-right").first).to_be_attached(timeout=60_000)

@@ -37,6 +37,7 @@ from omnigent.inner.datamodel import (
 )
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
 from omnigent.inner.sandbox import containment_prefix
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     MEMORY_TOOL_NAMES,
@@ -3700,6 +3701,7 @@ def _parse_label_defs(
             f"guardrails.labels: must be a mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    reject_level_cap_labels(str(key) for key in raw)
     defs: dict[str, LabelDef] = {}
     for key, entry in raw.items():
         defs[str(key)] = _parse_single_label_def(str(key), entry)

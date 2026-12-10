@@ -3,7 +3,8 @@
 A feature adds its tools to :data:`TOOLS`. The runtime registers
 :class:`BetaToolProvider` once, and only when some feature listed a tool, so a
 server without beta tools offers sessions none. A tool runs on a worker thread in
-the caller's context, only while the session's project is a Factory project. A
+the caller's context, only while the session's project is a Factory project, at the
+turn's level: the user's own, lowered to the session's level cap when it has one. A
 store refusal comes back as a tool error and is never retried: a cap names its
 limit, and a rate limit says when to try again.
 """
@@ -20,6 +21,15 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
+from omnigent.errors import OmnigentError
+from omnigent.factory.beta.kpi_models import SetProjectKpis
+from omnigent.factory.beta.kpi_values import (
+    AttributionOptions,
+    ValueOptions,
+    attribution_tool,
+    read_tool,
+)
+from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.memory import (
     MemoryList,
@@ -31,11 +41,23 @@ from omnigent.factory.beta.memory import (
     in_prefix,
     validate_path,
 )
+from omnigent.factory.beta.pr_metrics import RecordLineStats, record_tool
+from omnigent.factory.beta.slack_threads import (
+    ReplyRecord,
+    ReplySlot,
+)
+from omnigent.factory.beta.slack_threads import (
+    record_tool as record_slack_reply,
+)
+from omnigent.factory.beta.slack_threads import (
+    slot_tool as reserve_slack_reply,
+)
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.factory.notifications import tool_turn, turn_level
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -81,6 +103,69 @@ class BetaTool:
 
 #: Beta tools by the name sessions call them by.
 TOOLS: dict[str, BetaTool] = {
+    "slack_thread_reply_slot": BetaTool(
+        "Reserve one Slack reply for a ticket's slack-thread label. Only the current "
+        "router session may call. Give the ticket UUID and exact text to post. "
+        "No slot, no post: post once to the returned channel_id and thread_ts only. "
+        "Duplicates and hourly limits are refused. Then call slack_thread_reply_record.",
+        ReplySlot.model_json_schema(),
+        reserve_slack_reply,
+        min_level=LEVEL_EDIT,
+    ),
+    "slack_thread_reply_record": BetaTool(
+        "Record a reserved Slack post's outcome. Only the current router session may call. "
+        "Pass reservation, ok, and Slack's slack_ts when successful. "
+        "Never retry a failed or uncertain posting attempt.",
+        ReplyRecord.model_json_schema(),
+        record_slack_reply,
+        min_level=LEVEL_EDIT,
+    ),
+    "line_stats_record": BetaTool(
+        "Record line counts computed on your checkout for up to 50 full commit SHAs. "
+        "Existing counts are kept. A rate limit may leave a committed prefix: honor "
+        "Retry-After and resend the same batch. Needs Editor access.",
+        RecordLineStats.model_json_schema(),
+        record_tool,
+        min_level=LEVEL_EDIT,
+    ),
+    "kpis_get": BetaTool(
+        "Read this project's KPI definitions, or a role's with identity_id.",
+        {
+            "type": "object",
+            "properties": {"identity_id": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        get_tool,
+    ),
+    "kpi_values_get": BetaTool(
+        "Read KPI values, daily series and target trends over completed UTC days. "
+        "Optionally read a role with identity_id. Needs Viewer access.",
+        ValueOptions.model_json_schema(),
+        read_tool,
+    ),
+    "spend_attribution_get": BetaTool(
+        "Read one page of approximate spend; dimension=role|ticket is required. "
+        "Use limit (default 50, maximum 100) and pass next_cursor as after. "
+        "Every page includes the finished generation's complete totals and unattributed amounts. "
+        "An Editor refresh builds the snapshot; no finished snapshot is an error. "
+        "Uses daily activity and links; no per-turn costs are recorded. Needs Viewer access.",
+        AttributionOptions.model_json_schema(),
+        attribution_tool,
+    ),
+    "kpis_set": BetaTool(
+        "Replace KPI definitions with a new revision. Only the current Lead acting for "
+        "the owner may call, when the owner asked. Read first and pass base_revision. "
+        "Needs Manager access. A role cannot set its own KPIs.",
+        {
+            **SetProjectKpis.model_json_schema(),
+            "properties": {
+                **SetProjectKpis.model_json_schema()["properties"],
+                "identity_id": {"type": "string"},
+            },
+        },
+        set_tool,
+        min_level=LEVEL_MANAGE,
+    ),
     "mandate_propose": BetaTool(
         "Propose a replacement project mandate for a person to review and accept. "
         "Needs Editor access.",
@@ -155,15 +240,21 @@ class BetaToolProvider:
         project_id = conversation.project_id
         project = None
         user_id = actor.get("run_as") if actor is not None else current_account_user()
+        try:
+            turn = tool_turn(user_id, actor)
+        except OmnigentError as exc:
+            return _result(exc.message, error=True)
         if project_id is not None and runtime.may_be_enabled() and runtime.beta_ready():
             project = runtime.project(project_id)
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)
-        level = runtime.project_level(project, user_id)
+        level = turn_level(runtime, project, turn)
         if level is None or level < tool.min_level:
             return _result("You need more access to the project for this tool", error=True)
         try:
             output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
+        except OmnigentError as exc:
+            return _result(f"Refused: {exc.message}", error=True)
         except MemorySizeError as exc:
             return _result(f"Refused: {exc}", error=True)
         except BetaCapError as exc:
@@ -247,6 +338,7 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
 _PATH_HELP = (
     "Shared notes are under /project/, and each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
+    " Save a checkpoint at working-state to restore it in your role's next session."
 )
 _PAGING_HELP = (
     "path_prefix must be an absolute path, such as /project for shared notes or "

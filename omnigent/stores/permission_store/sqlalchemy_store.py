@@ -37,9 +37,11 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import (
     Account,
@@ -49,6 +51,7 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -282,7 +285,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
     is compared in SQL, so a variant the column's collation matches is refused too.
     """
     row = session.execute(
-        select(SqlScheduledTask.state, SqlScheduledTask.user_id == grantee)
+        select(
+            SqlScheduledTask.state, SqlScheduledTask.user_id == grantee, SqlScheduledTask.prompt
+        )
         .where(
             SqlScheduledTask.workspace_id == current_workspace_id(),
             SqlScheduledTask.id == scheduled_task_id,
@@ -296,6 +301,7 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
+    manager_marker_policy(row[2], "share")
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:
@@ -666,14 +672,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
     # Grants deleted per transaction; tests shrink it to span several batches.
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """Initialize the SQLAlchemy permission store.
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///omnigent.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.permission_store",
@@ -1053,6 +1059,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
         with self._session("read_target_account") as session:
             row = session.get(SqlUser, (current_workspace_id(), user_id))
             return _to_account(row) if row is not None and row.deleted_at is None else None
+
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Validate the captured actor under the same account lock as grant writes."""
+        run_write_transaction(
+            self._session_immediate,
+            "validate_account_authority",
+            lambda session: require_active_account(session, user_id),
+        )
 
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:
         """Return the given IDs a deleted account's key matches. See base class.

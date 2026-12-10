@@ -15,6 +15,23 @@ export function askAudience(ask: TicketAsk, viewerId: string | null): AskAudienc
   return { kind: "others", names: responders.map(personName) };
 }
 
+/** Whether the card's open question waits on the viewer, which its hand mark says. */
+export function askNeedsViewer(
+  ask: TicketAsk | null | undefined,
+  viewerId: string | null,
+): boolean {
+  return ask ? askAudience(ask, viewerId).kind === "you" : false;
+}
+
+/** A ticket ask's kind and actual audience; this offers no sign-off or permission action. */
+export function askAttentionText(ask: TicketAsk, viewerId: string | null): string {
+  const audience = askAudience(ask, viewerId);
+  if (audience.kind === "you")
+    return ask.reason === "question" ? "Question for you" : "Your sign-off is needed";
+  const kind = ask.reason === "question" ? "Question" : "Sign-off";
+  return `${kind} · ${waitingOnText(audience)}`;
+}
+
 /** "Waiting on Ann Lee", "Waiting on Ann Lee and 2 others", or the generic line. */
 export function waitingOnText(audience: AskAudience): string {
   if (audience.kind === "you") return "Waiting on you";

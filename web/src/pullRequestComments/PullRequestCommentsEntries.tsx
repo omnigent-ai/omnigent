@@ -30,6 +30,7 @@ import {
   useReviewCommentCard,
 } from "./PullRequestCommentActions";
 import { CommentReactionsBar } from "./CommentReactionsBar";
+import { CommentTimeLink } from "./CommentTimeLink";
 import { PullRequestCommentEditSurface } from "./PullRequestCommentEditSurface";
 import {
   ReviewThreadMenu,
@@ -59,13 +60,13 @@ function CommentAvatar({ login, host }: { login: string | null; host: string | u
   );
 }
 
-/** Age as GitHub reads it, "2w ago", with the full date on hover; ⌘-click opens the comment. */
+/** Age as GitHub reads it, "2w ago", with the full date on hover, linking to the comment. */
 function CommentTime({
   value,
-  onClick,
+  actions,
 }: {
   value: string | null;
-  onClick: PullRequestCommentActions["onTimeClick"];
+  actions: PullRequestCommentActions;
 }) {
   const timestamp = value ? Date.parse(value) : NaN;
   if (!Number.isFinite(timestamp)) return null;
@@ -73,9 +74,14 @@ function CommentTime({
   // Short ages read "2w ago"; past five weeks the age is a calendar date, read as it is.
   const label = age === "now" ? "just now" : /^\d+[mhdw]$/.test(age) ? `${age} ago` : age;
   return (
-    <time className="review-time" dateTime={value!} title={fullDate(timestamp)} onClick={onClick}>
+    <CommentTimeLink
+      actions={actions}
+      dateTime={value!}
+      title={fullDate(timestamp)}
+      className="review-time"
+    >
       {label}
-    </time>
+    </CommentTimeLink>
   );
 }
 
@@ -110,7 +116,7 @@ function CommentHeader({
           <span className="sr-only">: {PENDING_DESCRIPTION}</span>
         </span>
       )}
-      <CommentTime value={createdAt} onClick={actions.onTimeClick} />
+      <CommentTime value={createdAt} actions={actions} />
       {actions.rows.length > 0 && (
         <span className="review-comment-actions">
           <PullRequestCommentMenu actions={actions} className="review-icon-button" />
@@ -303,8 +309,8 @@ function ThreadLocation({
     <button
       type="button"
       className="comments-location comments-location-button"
-      title={`Show ${thread.path} in Changes`}
-      aria-label={`Show ${thread.path}, ${lineLabel}, in Changes`}
+      title={`Show ${thread.path} in changes`}
+      aria-label={`Show ${thread.path}, ${lineLabel}, in changes`}
       onClick={() => showInChanges(thread)}
     >
       {content}

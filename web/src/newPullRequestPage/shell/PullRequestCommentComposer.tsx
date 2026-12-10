@@ -25,7 +25,11 @@ import {
 import { MarkdownComposer } from "@/markdownEditor/MarkdownComposer";
 import { usePullRequestAttachmentsAvailability } from "@/pullRequestPage/PullRequestAttachmentsAvailability";
 import { usePullRequestImagePage } from "@/pullRequestPage/PullRequestPageImage";
-import { useCommentBoxOpenRequests } from "@/lib/commentBoxOpenRequests";
+import {
+  useAddCommentCommand,
+  useCommentBoxOpenRequests,
+  useShareAddCommentCommand,
+} from "@/lib/commentBoxOpenRequests";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
 import { createLastFocusedScope } from "@/hooks/lastFocusedScope";
 import {
@@ -42,7 +46,7 @@ import { foldedSummary, foldsAfterPost, opensExpanded } from "../../shell/commen
 import { PullRequestMarkdownPreview, rememberUploadedImage } from "./PullRequestDetails";
 
 const NO_PALETTE_COMMANDS: PaletteCommand[] = [];
-// The open comment boxes; only the one worked in last offers ⌘K's Cancel Comment.
+// The open comment boxes; only the one worked in last offers ⌘K's Cancel comment.
 const commentBoxes = createLastFocusedScope();
 const GITHUB_COPY = gitProviderCopy("github");
 
@@ -64,7 +68,7 @@ export function PullRequestCommentComposer({
   onPosted?: (comment: PullRequestComment) => void;
   /** Whether this box's panel is the one shown, so only it offers ⌘K rows. */
   active?: boolean;
-  /** The PR's state as the panel read it, for Close and Reopen Pull Request. */
+  /** The PR's state as the panel read it, for Close and reopen pull request. */
   prState?: string | null;
   /** Neither this Mac nor the session's machine can post here now; the box explains why. */
   writesBlocked?: boolean;
@@ -96,6 +100,27 @@ export function PullRequestCommentComposer({
         recovery && <PullRequestCommentWritesNotice recovery={recovery} prUrl={prUrl} />
       }
     />
+  );
+}
+
+/**
+ * Activity's way to the PR's comment box: runs ⌘K's Add a comment, which opens the pinned box
+ * and puts the caret in it. Disabled while that box offers nothing to run.
+ */
+export function PullRequestAddCommentButton() {
+  const addComment = useAddCommentCommand();
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="my-3 self-start"
+      disabled={!addComment}
+      onClick={() => addComment?.run()}
+    >
+      <MessageSquarePlusIcon aria-hidden />
+      Add a comment
+    </Button>
   );
 }
 
@@ -151,9 +176,9 @@ export function PullRequestCommentForm({
   markdown?: CommentMarkdownBinding;
   /** Offer the folding box's ⌘K rows; only the shown panel's box does. */
   paletteActive?: boolean;
-  /** The bottom box's Close / Reopen Pull Request, with its comment posted first. */
+  /** The bottom box's Close / reopen pull request, with its comment posted first. */
   stateAction?: PullRequestStateAction;
-  /** The draft's name, by which Quote Reply asks this box to open. */
+  /** The draft's name, by which Quote reply asks this box to open. */
   boxName?: string;
   /** Posting can't work here now; the draft stays editable and `writesNotice` says why. */
   postBlocked?: boolean;
@@ -235,7 +260,7 @@ export function PullRequestCommentForm({
     setExpanded(true);
     setFocusRequest((request) => request + 1);
   };
-  // Quote Reply: open on Write with the caret after the quote. A copy the page hides stays put.
+  // Quote reply: open on Write with the caret after the quote. A copy the page hides stays put.
   useCommentBoxOpenRequests(boxName, () => {
     if (formRef.current?.checkVisibility?.() === false) return;
     setTab("write");
@@ -283,8 +308,8 @@ export function PullRequestCommentForm({
           : "Reopening…"
         : withComment
           ? offer.operation === "pull_request_close"
-            ? "Close with Comment"
-            : "Reopen with Comment"
+            ? "Close with comment"
+            : "Reopen with comment"
           : offer.label;
   const runStateChange = () => {
     if (!stateAction || disabled || stateHeld || draft.pending || uploading) return;
@@ -309,7 +334,7 @@ export function PullRequestCommentForm({
   // The rows run whatever the box offers when chosen, never a callback from an older render.
   const latest = useRef({ expand, collapse, runStateChange, cancel });
   latest.current = { expand, collapse, runStateChange, cancel };
-  // Of the open comment boxes, the one worked in last offers ⌘K's Cancel Comment; before any
+  // Of the open comment boxes, the one worked in last offers ⌘K's Cancel comment; before any
   // is, the page's own box does.
   const focus = commentBoxes.useLastFocused();
   const { release: releaseFocus } = focus;
@@ -324,7 +349,7 @@ export function PullRequestCommentForm({
         ? [
             {
               id: `pull-request-comment-box:${paletteRowsOwner}:cancel`,
-              label: "Cancel Comment",
+              label: "Cancel comment",
               icon: XIcon,
               keywords: ["close", "fold", "hide", "comment", "review"],
               // A box that folds focuses its row; a new conversation's box goes away.
@@ -344,20 +369,27 @@ export function PullRequestCommentForm({
     !uploading &&
     !stateHeld &&
     !(withComment && tooLong);
+  // A box the page hides (while the description is edited) offers nothing to run.
+  const runnable = foldingBox && !disabled && displayed && !chainRunning;
+  // ⌘K's row, and Activity's Add a comment button, which runs the same command.
+  const addComment = useMemo<PaletteCommand | undefined>(
+    () =>
+      runnable
+        ? {
+            id: `pull-request-comment-box:${rowOwner}:add`,
+            label: "Add a comment",
+            icon: MessageSquarePlusIcon,
+            keywords: ["comment", "reply", "conversation", "pull request", "write"],
+            movesFocus: true,
+            run: () => latest.current.expand(),
+          }
+        : undefined,
+    [runnable, rowOwner],
+  );
+  useShareAddCommentCommand(addComment);
   const paletteCommands = useMemo<PaletteCommand[]>(() => {
-    // A box the page hides (while the description is edited) offers nothing to run.
-    if (!foldingBox || !paletteActive || disabled || !displayed || chainRunning)
-      return NO_PALETTE_COMMANDS;
-    const rows: PaletteCommand[] = [
-      {
-        id: `pull-request-comment-box:${rowOwner}:add`,
-        label: "Add a Comment",
-        icon: MessageSquarePlusIcon,
-        keywords: ["comment", "reply", "conversation", "pull request", "write"],
-        movesFocus: true,
-        run: () => latest.current.expand(),
-      },
-    ];
+    if (!addComment || !paletteActive) return NO_PALETTE_COMMANDS;
+    const rows: PaletteCommand[] = [addComment];
     rows.push(...cancelRows);
     // Closing or reopening alone is the page's own row, on every tab; the box adds its comment.
     if (offerOperation && stateRunnable && withComment)
@@ -377,12 +409,9 @@ export function PullRequestCommentForm({
       });
     return rows;
   }, [
-    foldingBox,
+    addComment,
     paletteActive,
-    disabled,
     cancelRows,
-    displayed,
-    chainRunning,
     offerOperation,
     stateLabel,
     withComment,
@@ -461,7 +490,7 @@ export function PullRequestCommentForm({
           onChange={setBody}
           onSubmit={submit}
           onCancel={cancel}
-          submitLabel={pendingReview?.primary.label ?? (compactReply ? "Reply" : "Post Comment")}
+          submitLabel={pendingReview?.primary.label ?? (compactReply ? "Reply" : "Post comment")}
           submitVerb={
             pendingReview
               ? sentenceVerb(pendingReview.primary.label)

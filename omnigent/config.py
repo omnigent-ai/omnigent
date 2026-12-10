@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import tempfile
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -265,11 +267,20 @@ def save_global_config(
         else:
             cfg[key] = value
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic replace so a crash mid-write can't truncate the user's config.
-    tmp = resolved.with_name(resolved.name + ".tmp")
-    with tmp.open("w") as config_file:
-        yaml.safe_dump(cfg, config_file, default_flow_style=False, sort_keys=True)
-    os.replace(tmp, resolved)
+    # Atomic replace so a crash mid-write can't truncate the user's config. The
+    # temporary file is unique, so concurrent writers never share an open file.
+    fd, tmp_name = tempfile.mkstemp(dir=resolved.parent, prefix=f"{resolved.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as config_file:
+            yaml.safe_dump(cfg, config_file, default_flow_style=False, sort_keys=True)
+        with contextlib.suppress(FileNotFoundError):
+            # mkstemp creates the file owner-only; keep the config's own mode.
+            os.chmod(tmp, resolved.stat().st_mode & 0o777)
+        os.replace(tmp, resolved)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _github_accounts(cfg: _Config) -> dict[str, object]:

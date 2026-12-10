@@ -513,16 +513,9 @@ describe("Sidebar shift-click selection", () => {
     const mine = conv("mine", { owner: "viewer" });
     const theirs = conv("theirs", { owner: "someone_else" });
     mockConversations([mine, theirs]);
+    // This journey tests ownership-aware selection in a saved both-owner view.
+    localStorage.setItem("omnigent:sidebar-owner", "all");
     renderSidebar();
-
-    // Mixed ownership only shows on "All sessions"; the default "My sessions"
-    // filter hides the shared row, so switch to All before selecting.
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByTestId("session-filter-all"));
 
     fireEvent.click(screen.getByRole("button", { name: /select/i }));
 

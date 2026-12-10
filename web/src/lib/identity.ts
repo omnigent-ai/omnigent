@@ -15,8 +15,10 @@
  * into a login redirect.
  */
 
+import { observeServerResponse } from "./serverRestart";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
+import { WRONG_REPLICA_CODE } from "./apiError";
 import { getCachedServerInfo } from "./capabilities";
 import {
   getOmnigentHostConfig,
@@ -42,9 +44,7 @@ const RESERVED_USER_LOCAL = "local";
 
 let currentUserId: string | null = null;
 
-// The request is valid but reached a replica without its host tunnel.
-// Unlike runner_unavailable, wrong_replica can recover by re-addressing.
-export const WRONG_REPLICA_CODE = "wrong_replica";
+export { WRONG_REPLICA_CODE };
 
 /**
  * Classify a request URL for slice-key routing. A host-scoped request must key
@@ -458,7 +458,9 @@ function isTransientIdentityStatus(status: number): boolean {
  */
 async function probeIdentity(): Promise<boolean> {
   try {
-    const res = await hostFetch("/v1/me", undefined, { hostless: true });
+    const res = await observeServerResponse(() =>
+      hostFetch("/v1/me", undefined, { hostless: true }),
+    );
     if (res.status === 401) {
       identityStatus = { kind: "signedOut" };
       // OIDC / accounts mode: server requires authentication.
@@ -602,7 +604,10 @@ export async function fetchSignedInUserId(): Promise<string | null | undefined> 
     }, SIGNED_IN_TIMEOUT_MS);
   });
   const answer = (async () => {
-    const res = await hostFetch("/v1/me", { signal: controller.signal }, { hostless: true });
+    const res = await observeServerResponse(
+      () => hostFetch("/v1/me", { signal: controller.signal }, { hostless: true }),
+      controller.signal,
+    );
     if (res.status === 401) return null;
     if (!res.ok) return undefined;
     const data = (await res.json()) as { user_id?: string | null };
@@ -684,13 +689,22 @@ async function _wrongReplicaResendKey(res: Response): Promise<string | null> {
 export interface AuthenticatedRequestInit extends RequestInit {
   /** Told how much of the body each request this call sends has uploaded. */
   onUploadProgress?: UploadProgressListener;
+  /** Leave routing refusals to a caller that owns its replay-safety policy. */
+  retryRouting?: boolean;
 }
 
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
-  const { onUploadProgress, ...init } = options ?? {};
+  return observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
+}
+
+async function fetchWithIdentity(
+  input: RequestInfo | URL,
+  options?: AuthenticatedRequestInit,
+): Promise<Response> {
+  const { onUploadProgress, retryRouting = true, ...init } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
@@ -776,6 +790,7 @@ export async function authenticatedFetch(
   // neither that key nor the default replica reaches; follow the host the refusal
   // names. A managed launch stays keyed by the new host it launches.
   const resendKey =
+    retryRouting &&
     isDatabricksWorkspace() &&
     !callerKeyed &&
     recoverySessionId !== null &&
@@ -811,7 +826,7 @@ export async function authenticatedFetch(
   // the host registered under, so we can't know up front — try keyed, then fall
   // back). Only when WE stamped the key; a genuinely-offline runner returns
   // runner_unavailable and is not re-addressed here.
-  if (isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
+  if (retryRouting && isDatabricksWorkspace() && stampedSliceKey && (await _isWrongReplica(res))) {
     // Fresh Headers for the retry — mutating the first request's `headers`
     // object in place would also clear the key on the already-sent request
     // (callers/tests hold it by reference).
@@ -831,6 +846,7 @@ export async function authenticatedFetch(
       markHostKeyless(derivedHostId);
     }
   } else if (
+    retryRouting &&
     derivedHostId === null &&
     !hostless &&
     !callerKeyed &&
@@ -874,6 +890,7 @@ export async function authenticatedFetch(
       }
     }
   } else if (
+    retryRouting &&
     isDatabricksWorkspace() &&
     derivedHostId &&
     unkeyed &&
@@ -931,10 +948,14 @@ const SIGN_IN_PROBE_PATH = "/v1/me";
  */
 export async function isSignInExpired(signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await hostFetch(
-      SIGN_IN_PROBE_PATH,
-      { redirect: "manual", cache: "no-store", signal },
-      { hostless: true },
+    const res = await observeServerResponse(
+      () =>
+        hostFetch(
+          SIGN_IN_PROBE_PATH,
+          { redirect: "manual", cache: "no-store", signal },
+          { hostless: true },
+        ),
+      signal,
     );
     return res.type === "opaqueredirect" || res.status === 401 || res.status === 403;
   } catch {

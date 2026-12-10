@@ -6,7 +6,8 @@ Only the owner changes the overrides that choose what runs with their credential
 Only the owner, and agents on the owner's account, see those overrides and an
 identity's agent; everyone else sees only which of them are set.
 A Manager in person edits protected identities (the Lead, and the chosen router
-and Reviewer), deletes, retires and restores identities, and chooses the router.
+and reviewers), deletes, retires and restores identities, and chooses the router
+and reviewers.
 An agent acts at its user's level, may edit only unprotected identities an agent
 created, and never sets owner-only overrides.
 
@@ -16,8 +17,10 @@ level it needs, so routes and tools share one set of rules.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
+
+from sqlalchemy.orm import Session
 
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Project
@@ -27,7 +30,6 @@ from omnigent.factory.agent_rules import require_identity_agent
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     OWNER_ONLY_OVERRIDE_KEYS,
-    REVIEWER_SETTING,
     ROUTER_SETTING,
     UNCHANGED_AGENT,
     ProjectIdentity,
@@ -36,9 +38,10 @@ from omnigent.factory.identity_store import (
     identity_agent_input,
     identity_key,
     retired_identities,
-    reviewer_identity,
+    reviewer_identities,
+    reviewer_settings,
 )
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import LEVEL_MANAGE
@@ -59,6 +62,7 @@ def _require_level(
 
     if human_only and (
         caller.source_session_id is not None
+        or caller.level_cap is not None
         or (caller.user_id is None and caller.project.user_id is not None)
     ):
         raise OmnigentError(f"{action} needs a Manager acting in person", code=ErrorCode.FORBIDDEN)
@@ -129,7 +133,7 @@ def identity_view(
         "created_at": identity.created_at,
         "updated_at": identity.updated_at,
         "router": identity.id == router_id,
-        "reviewer": identity.id == reviewer_identity(settings),
+        "reviewer": identity.id in reviewer_identities(settings),
         "retired": retired,
     }
 
@@ -161,21 +165,43 @@ def list_identities(
     project = caller.project
     page = factory.identities.list_identities(project.id, after=after, limit=limit)
     complete = after is None and page.next_cursor is None
-    router_id = router_identity(factory, project, page.items if complete else None)
+    all_identities = (
+        page.items if complete else factory.identities.list_identities(project.id).items
+    )
+    router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
     return {
         "object": "list",
         "data": [
-            identity_view(item, settings, router_id, owner=caller.is_owner) for item in page.items
+            identity_view(
+                item,
+                settings,
+                router_id,
+                owner=caller.is_owner,
+            )
+            for item in page.items
         ],
         "next_cursor": page.next_cursor,
         "router_identity_id": api_identity_id(router_id) if router_id else None,
-        "reviewer_identity_id": _api_id(reviewer_identity(settings)),
+        **_reviewers_view(
+            settings,
+            "reviewer_identity_id",
+            "reviewer_identity_ids",
+            present=[item.id for item in all_identities],
+        ),
     }
 
 
-def _api_id(identity_id: str | None) -> str | None:
-    return api_identity_id(identity_id) if identity_id else None
+def _reviewers_view(
+    settings: Mapping[str, Any], first: str, every: str, *, present: Sequence[str] | None = None
+) -> dict[str, Any]:
+    """The project's reviewers as the API shows them: *first* holds the first one, or
+    ``None``, as before a project could name several, and *every* holds them all."""
+    reviewers = [
+        api_identity_id(identity_id)
+        for identity_id in reviewer_identities(settings, present=present)
+    ]
+    return {first: reviewers[0] if reviewers else None, every: reviewers}
 
 
 def get_identity(
@@ -361,20 +387,51 @@ def set_router(
 
 
 def set_reviewer(
-    factory: FactoryRuntime, caller: FactoryCaller, identity_id: str | None
+    factory: FactoryRuntime, caller: FactoryCaller, identity_ids: str | Sequence[str] | None
 ) -> dict[str, Any]:
-    """Choose the identity whose sessions may approve changes for the owner; ``None``
-    leaves approving to the owner in person. The owner only, in person."""
-    _require_owner_in_person(caller, "choose who reviews the project's changes")
-    key = identity_key(identity_id) if identity_id is not None else None
-    if identity_id is not None and key is None:
-        raise _identity_not_found()
+    """Choose the identities whose sessions may approve changes: one id, or a list of
+    them. ``None`` or an empty list leaves approving to the owner in person. A Manager
+    or the owner may choose them, in person.
+
+    Work that goes to one reviewer, such as a ticket that moves into review, goes to
+    the first one listed.
+    """
+    _require_level(
+        caller,
+        LEVEL_MANAGE,
+        "Choosing who reviews the project's changes",
+        human_only=True,
+    )
+    chosen = [identity_ids] if isinstance(identity_ids, str) else list(identity_ids or ())
+    keys: list[str] = []
+    for identity_id in chosen:
+        key = identity_key(identity_id)
+        if key is None:
+            raise _identity_not_found()
+        keys.append(key)
+
+    def authorize(project: Project, session: Session) -> None:
+        if project.user_id == caller.user_id:
+            return
+        level = factory.project_level(project, caller.user_id, session=session)
+        if level is None:
+            raise not_found()
+        if level < LEVEL_MANAGE:
+            raise OmnigentError(
+                "Choosing who reviews the project's changes needs Manager access to the project",
+                code=ErrorCode.FORBIDDEN,
+            )
+
     project = factory.settings.update(
-        caller.project.id, actor_user_id=caller.user_id, changes={REVIEWER_SETTING: key}
+        caller.project.id,
+        actor_user_id=caller.user_id,
+        changes=reviewer_settings(validate_reviewers(keys)),
+        actor_level=caller.level,
+        authorize=authorize,
     )
     if project is None:
         raise not_found()
     return {
         "object": "project.reviewer",
-        "identity_id": _api_id(reviewer_identity(factory_settings(project.config))),
+        **_reviewers_view(factory_settings(project.config), "identity_id", "identity_ids"),
     }
