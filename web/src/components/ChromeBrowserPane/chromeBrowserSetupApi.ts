@@ -25,8 +25,10 @@ export interface ChromeBrowserSetupResult {
   startedBySession?: string;
   /** When the host's profile last finished setup; a newer value means a setup succeeded. */
   setupCompletedAt?: string;
-  /** The host can open a sign-in window at a start page the owner chooses. */
+  /** The host can open a sign-in window at a chosen start page. */
   signInAvailable?: boolean;
+  /** The started setup ends when its window closes signed in. */
+  closeWhenDone?: boolean;
 }
 
 const UNREACHABLE = "Couldn't reach the server. Try again.";
@@ -92,6 +94,7 @@ async function callSetupRoute(
     result.setupCompletedAt = fields.setup_completed_at;
   }
   if (fields.sign_in_available === true) result.signInAvailable = true;
+  if (fields.close_when_done === true) result.closeWhenDone = true;
   return result;
 }
 
@@ -112,9 +115,23 @@ export function startChromeBrowserSetup(
   );
 }
 
-/** Whether the session's host can open a sign-in window at a page the owner chooses. */
-export async function chromeBrowserSignInAvailable(sessionId: string): Promise<boolean> {
-  return (await callSetupRoute(sessionId, "setup", "GET")).signInAvailable === true;
+/** Statuses that say the host can't open a sign-in window, as opposed to not answering. */
+const NO_SIGN_IN_STATUSES: ReadonlySet<ChromeBrowserSetupStatus> = new Set([
+  "not_supported",
+  "unavailable",
+]);
+
+/**
+ * Whether the session's host can open a sign-in window at a chosen start page, or null when
+ * it couldn't be told, such as while the host is offline or the call failed.
+ */
+export async function chromeBrowserSignInAvailable(sessionId: string): Promise<boolean | null> {
+  const result = await callSetupRoute(sessionId, "setup", "GET");
+  if (result.signInAvailable === true) return true;
+  if (result.status === "running" || result.status === "idle" || result.status === "failed") {
+    return false;
+  }
+  return NO_SIGN_IN_STATUSES.has(result.status) ? false : null;
 }
 
 /** The host's setup state: `running`, `idle` or `failed`, read from the host. */

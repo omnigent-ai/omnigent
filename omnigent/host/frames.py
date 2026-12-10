@@ -1801,12 +1801,14 @@ class HostChromeProfileSetupResultFrame:
     :param status: ``"started"``, ``"already_running"`` (*setup_id* names the
         running one), ``"rate_limited"`` or ``"unavailable"``.
     :param error: A fixed, user-facing reason when it didn't start.
+    :param close_when_done: The running setup ends when its window closes signed in.
     """
 
     request_id: str
     status: str
     setup_id: str | None = None
     error: str | None = None
+    close_when_done: bool = False
 
 
 @dataclass
@@ -1858,7 +1860,7 @@ class HostChromeProfileSetupStatusResultFrame:
     :param state: ``"idle"``, ``"setting_up"`` or ``"setup_failed"``.
     :param message: The fixed, user-facing text for *state*, if any.
     :param setup_completed_at: ISO-8601 UTC time setup last finished.
-    :param can_sign_in: Whether the host can open a sign-in window, so the tab
+    :param sign_in_available: Whether the host can open a sign-in window, so the tab
         may offer one; always false from a host without :data:`CAP_CHROME_MANUAL_SIGN_IN`.
     """
 
@@ -1870,7 +1872,7 @@ class HostChromeProfileSetupStatusResultFrame:
     message: str | None = None
     setup_completed_at: str | None = None
     error: str | None = None
-    can_sign_in: bool = False
+    sign_in_available: bool = False
 
 
 @dataclass
@@ -2804,6 +2806,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
                 "setup_id": frame.setup_id,
                 "error": frame.error,
+                "close_when_done": frame.close_when_done,
             }
         )
     if isinstance(frame, HostChromeProfileSetupCancelFrame):
@@ -2852,7 +2855,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "message": frame.message,
                 "setup_completed_at": frame.setup_completed_at,
                 "error": frame.error,
-                "can_sign_in": frame.can_sign_in,
+                "sign_in_available": frame.sign_in_available,
             }
         )
     if isinstance(frame, HostChromeProfileResetFrame):
@@ -3385,6 +3388,7 @@ def _decode_known_host_frame(
                 status=_required_str(msg, "status"),
                 setup_id=_optional_nullable_str(msg, "setup_id"),
                 error=_optional_nullable_str(msg, "error"),
+                close_when_done=_optional_bool(msg, "close_when_done"),
             )
         case HostFrameKind.CHROME_PROFILE_SETUP_CANCEL:
             return HostChromeProfileSetupCancelFrame(
@@ -3416,7 +3420,7 @@ def _decode_known_host_frame(
                 message=_optional_nullable_str(msg, "message"),
                 setup_completed_at=_optional_nullable_str(msg, "setup_completed_at"),
                 error=_optional_nullable_str(msg, "error"),
-                can_sign_in=_optional_bool(msg, "can_sign_in"),
+                sign_in_available=_optional_bool(msg, "sign_in_available"),
             )
         case HostFrameKind.CHROME_PROFILE_RESET:
             return HostChromeProfileResetFrame(

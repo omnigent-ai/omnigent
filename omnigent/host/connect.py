@@ -4024,6 +4024,7 @@ class HostProcess:
                 status=started.status,
                 setup_id=started.setup_id,
                 error=started.error,
+                close_when_done=started.close_when_done,
             )
         if isinstance(frame, HostChromeProfileSetupStatusFrame):
             if setup is None:
@@ -4039,7 +4040,7 @@ class HostProcess:
                 started_by_session=state.setup.started_by_session,
                 message=state.setup.message,
                 setup_completed_at=state.setup_completed_at,
-                can_sign_in=await asyncio.to_thread(setup.can_sign_in),
+                sign_in_available=await asyncio.to_thread(setup.sign_in_available),
             )
         if isinstance(frame, HostChromeProfileSetupCancelFrame):
             if setup is None or not await setup.cancel(frame.setup_id):

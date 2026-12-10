@@ -1185,6 +1185,107 @@ describe("ChromeBrowserPane", () => {
       "conv_1",
       "https://sso.example.com/start",
     ]);
+    expect(
+      screen.queryByText("Browser setup stopped: the Chrome window closed before sign-in ended."),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+  });
+
+  it("asks again on reconnect when the first sign-in availability check got no answer", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValueOnce(null).mockResolvedValue(true);
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    expect(chromeBrowserSignInAvailable).toHaveBeenCalledTimes(1);
+
+    // The host restarts with the tab open: the stream drops and comes back.
+    act(() => socket(0).drop(1006));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    await goLiveOn(1);
+    vi.useRealTimers();
+
+    await waitFor(() => expect(chromeBrowserSignInAvailable).toHaveBeenCalledTimes(2));
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    expect(await screen.findByRole("menuitem", { name: "Add sign-ins…" })).toBeInTheDocument();
+  });
+
+  it("shows the close-the-window steps as soon as a chosen-page setup starts", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(startChromeBrowserSetup).mockResolvedValue({
+      status: "started",
+      closeWhenDone: true,
+    });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
+    await user.click(screen.getByRole("button", { name: "Open sign-in window" }));
+
+    // Before the runner's own setting-up message arrives.
+    expect(
+      await screen.findByText("Close the Chrome window when you're done."),
+    ).toBeInTheDocument();
+  });
+
+  it("drops a chosen-page failure once another setup runs", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    const failed = {
+      status: "failed" as const,
+      error: "Browser setup stopped: the Chrome window closed before sign-in ended.",
+    };
+    vi.mocked(getChromeBrowserSetup)
+      .mockResolvedValueOnce({ status: "idle" })
+      .mockResolvedValueOnce(failed)
+      .mockResolvedValue({ status: "idle" });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
+    await user.click(screen.getByRole("button", { name: "Open sign-in window" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await showProfile({ status: "ready" });
+    expect(await screen.findByText(failed.error)).toBeInTheDocument();
+
+    // Another session's setup runs and then fails on a page that needs signing in.
+    await showProfile({ status: "setting_up", started_by_session: "conv_2" });
+    await showProfile({ status: "setup_failed", message: "Browser setup was cancelled." });
+    expect(screen.queryByText(failed.error)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    // Try again runs the host's own setup, not the earlier chosen page.
+    await waitFor(() => expect(startChromeBrowserSetup).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(startChromeBrowserSetup).mock.calls[1]).toEqual(["conv_1"]);
+  });
+
+  it("clears a chosen-page failure when the browser is reset", async () => {
+    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(getChromeBrowserSetup)
+      .mockResolvedValueOnce({ status: "idle" })
+      .mockResolvedValueOnce({ status: "failed", error: "Browser setup was cancelled." })
+      .mockResolvedValue({ status: "idle" });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
+    await user.click(screen.getByRole("button", { name: "Open sign-in window" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await showProfile({ status: "ready" });
+    expect(await screen.findByText("Browser setup was cancelled.")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reset browser…" }));
+    await user.click(screen.getByRole("button", { name: "Reset browser" }));
+
+    expect(
+      await screen.findByText("The browser was signed out and its profile deleted."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Browser setup was cancelled.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
   it("hides the browser menu while the session isn't running", async () => {

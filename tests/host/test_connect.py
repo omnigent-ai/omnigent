@@ -1317,7 +1317,7 @@ class _RecordingProfileSetup:
 
         return None, ChromeBrowserState()
 
-    def can_sign_in(self) -> bool:
+    def sign_in_available(self) -> bool:
         return True
 
 
@@ -1341,7 +1341,7 @@ async def test_chrome_profile_setup_frames_carry_the_start_page_and_sign_in_avai
     assert started.status == "started"
     assert setup.starts == [("s1", "conv_1", "https://sso.example.com/")]
     assert isinstance(status, HostChromeProfileSetupStatusResultFrame)
-    assert (status.status, status.state, status.can_sign_in) == ("ok", "idle", True)
+    assert (status.status, status.state, status.sign_in_available) == ("ok", "idle", True)
 
 
 @pytest.mark.parametrize(

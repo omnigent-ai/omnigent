@@ -118,9 +118,12 @@ describe("chromeBrowserSetupApi", () => {
   });
 
   it("sends a chosen start page as the setup's body", async () => {
-    answer(200, { status: "started", setup_id: "s1" });
+    answer(200, { status: "started", setup_id: "s1", close_when_done: true });
 
-    await startChromeBrowserSetup("conv_1", "https://sso.example.com/");
+    expect(await startChromeBrowserSetup("conv_1", "https://sso.example.com/")).toEqual({
+      status: "started",
+      closeWhenDone: true,
+    });
 
     expect(vi.mocked(authenticatedFetch).mock.calls).toEqual([
       [
@@ -139,7 +142,12 @@ describe("chromeBrowserSetupApi", () => {
     expect(await chromeBrowserSignInAvailable("conv_1")).toBe(true);
     answer(200, { status: "idle" });
     expect(await chromeBrowserSignInAvailable("conv_1")).toBe(false);
-    answer(403, { error: { code: "forbidden" } });
+    answer(409, { status: "not_supported", error: "This session's host is too old." });
     expect(await chromeBrowserSignInAvailable("conv_1")).toBe(false);
+    // No answer is not a no: the pane asks again on the next connection.
+    answer(409, { status: "offline", error: "This session's host isn't connected." });
+    expect(await chromeBrowserSignInAvailable("conv_1")).toBeNull();
+    answer(504, { detail: "host did not report Chrome browser setup within 15s" });
+    expect(await chromeBrowserSignInAvailable("conv_1")).toBeNull();
   });
 });

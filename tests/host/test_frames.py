@@ -3308,6 +3308,9 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
         lambda frames: frames.HostChromeProfileSetupResultFrame(
             request_id="r1", status="already_running", setup_id="s0"
         ),
+        lambda frames: frames.HostChromeProfileSetupResultFrame(
+            request_id="r1", status="started", setup_id="s1", close_when_done=True
+        ),
         lambda frames: frames.HostChromeProfileSetupCancelFrame(request_id="r1", setup_id="s1"),
         lambda frames: frames.HostChromeProfileSetupCancelResultFrame(
             request_id="r1", status="not_found", error="no such setup"
@@ -3326,7 +3329,7 @@ def test_chrome_profile_setup_settings_frame_round_trips() -> None:
             setup_completed_at="2026-01-01T00:00:00+00:00",
         ),
         lambda frames: frames.HostChromeProfileSetupStatusResultFrame(
-            request_id="r1", status="ok", state="idle", can_sign_in=True
+            request_id="r1", status="ok", state="idle", sign_in_available=True
         ),
         lambda frames: frames.HostChromeProfileResetFrame(request_id="r1", session_id="conv_1"),
         lambda frames: frames.HostChromeProfileResetResultFrame(request_id="r1", status="ok"),

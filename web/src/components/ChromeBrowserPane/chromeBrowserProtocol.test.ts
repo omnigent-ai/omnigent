@@ -219,6 +219,9 @@ describe("keyMessage", () => {
       "https://sso.example.com/start?x=1",
     );
     expect(navigableStartUrl("http://localhost:8080/")).toBe("http://localhost:8080/");
+    // Loose forms the URL parser fills in are sent normalized, as the server reads them.
+    expect(navigableStartUrl("https:sso.example.com")).toBe("https://sso.example.com/");
+    expect(navigableStartUrl("https:/sso.example.com/a")).toBe("https://sso.example.com/a");
     for (const refused of [
       "",
       "sso.example.com",

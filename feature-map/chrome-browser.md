@@ -21,6 +21,7 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 
 - Workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
 - Session grid: a grid cell's workspace has the same **+** > **Chrome browser** entry.
+- Add sign-ins: the tab's toolbar **⋯** > **Add sign-ins…** > **Sign in in a Chrome window** > **Open sign-in window**, for the owner of a host that can open the window. The tab then shows the setting-up card with the close-the-window steps; a window closed without an account shows the reason with **Try again** at the same start page.
 - Settings: **General** > **Links** > **Default browser**, only with the feature on.
 - Reopen: the tab stays in the rail's tab strip until closed, including after a reload.
 - Panel picker: when the rail is too narrow for its tab strip, the panel picker lists **Chrome browser** among the open tabs.

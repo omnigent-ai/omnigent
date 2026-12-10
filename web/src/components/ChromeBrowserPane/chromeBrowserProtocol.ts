@@ -311,12 +311,13 @@ export function keyMessage(
 const MAX_START_URL_CHARS = 8192;
 
 /**
- * The start page to send, or null when it isn't an http(s) address with a host;
- * the runner's `navigable_url` applies the same rule.
+ * The start page to send, normalized, or null when it isn't an http(s) address with a host.
+ * Normalizing turns loose forms such as `https:example.com` into `https://example.com/`,
+ * which the runner's `navigable_url` also accepts.
  */
 export function navigableStartUrl(raw: string): string | null {
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_START_URL_CHARS) return null;
+  if (trimmed.length === 0) return null;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -324,5 +325,6 @@ export function navigableStartUrl(raw: string): string | null {
     return null;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-  return parsed.host ? trimmed : null;
+  if (!parsed.host) return null;
+  return parsed.href.length > MAX_START_URL_CHARS ? null : parsed.href;
 }

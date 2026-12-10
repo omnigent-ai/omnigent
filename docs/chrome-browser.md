@@ -157,11 +157,16 @@ window** then runs the same setup as below at that page: sign in, accept the
 work-profile prompt if Chrome shows one, and close the Chrome window when you
 are done. Setup finishes when the window closes and Chrome shows a signed-in
 account. When the deployment has a profile setup setting, the page you chose
-replaces its `setup_start_url`, and its `setup_done_pattern`, if any, still
-decides when setup ends.
+replaces its `setup_start_url`. Its `setup_done_pattern`, if any, also ends
+setup when that page loads, but closing the signed-in window ends it too,
+because the page you chose may be on another site.
 
 If the window closes before Chrome shows an account, the tab says why and
-offers **Try again**, which opens the same start page.
+offers **Try again**, which opens the same start page. Only the tab that
+started the sign-in says why it failed; after a reload, or in another window,
+the tab shows the page as usual. The menu item appears once the host answers
+that it can open the window, and the tab asks again each time it reconnects,
+for example after the host restarts.
 
 ### Set up the browser from the tab
 

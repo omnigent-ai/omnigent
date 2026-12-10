@@ -280,15 +280,18 @@ _MANUAL_SIGN_IN_HOST = [
 
 
 async def _status_reply(
-    client: AsyncClient, host: ApplicationCommunicator, path: str, *, can_sign_in: bool
+    client: AsyncClient, host: ApplicationCommunicator, path: str, *, sign_in_available: bool
 ) -> dict[str, object]:
-    """GET the setup state while the host answers idle with *can_sign_in*."""
+    """GET the setup state while the host answers idle with *sign_in_available*."""
     status_request = asyncio.create_task(client.get(path, headers=_OWNER))
     asked = await _next_frame(host, HostChromeProfileSetupStatusFrame)
     await _reply(
         host,
         HostChromeProfileSetupStatusResultFrame(
-            request_id=asked.request_id, status="ok", state="idle", can_sign_in=can_sign_in
+            request_id=asked.request_id,
+            status="ok",
+            state="idle",
+            sign_in_available=sign_in_available,
         ),
     )
     return (await status_request).json()
@@ -300,11 +303,13 @@ async def test_owner_starts_sign_in_at_a_start_page_they_choose(db_uri: str) -> 
     path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
     body = {"start_url": " https://sso.example.com/start?next=%2F "}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        assert await _status_reply(client, host, path, can_sign_in=True) == {
+        assert await _status_reply(client, host, path, sign_in_available=True) == {
             "status": "idle",
             "sign_in_available": True,
         }
-        assert await _status_reply(client, host, path, can_sign_in=False) == {"status": "idle"}
+        assert await _status_reply(client, host, path, sign_in_available=False) == {
+            "status": "idle"
+        }
 
         for headers in (_VIEWER, _ADMIN):
             assert (await client.post(path, json=body, headers=headers)).status_code == 403
@@ -323,12 +328,19 @@ async def test_owner_starts_sign_in_at_a_start_page_they_choose(db_uri: str) -> 
         await _reply(
             host,
             HostChromeProfileSetupResultFrame(
-                request_id=sent.request_id, status="started", setup_id=sent.setup_id
+                request_id=sent.request_id,
+                status="started",
+                setup_id=sent.setup_id,
+                close_when_done=True,
             ),
         )
-        assert (await start).json() == {"status": "started", "setup_id": sent.setup_id}
+        assert (await start).json() == {
+            "status": "started",
+            "setup_id": sent.setup_id,
+            "close_when_done": True,
+        }
 
-        # Without a body, setup runs on the host's setting, as before.
+        # Without a body, setup runs on the host's setting.
         start = asyncio.create_task(client.post(path, headers=_OWNER))
         sent = await _next_frame(host, HostChromeProfileSetupFrame)
         assert sent.start_url is None
@@ -350,7 +362,9 @@ async def test_a_host_without_manual_sign_in_offers_none_and_refuses_a_start_pag
     )
     path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        assert await _status_reply(client, host, path, can_sign_in=True) == {"status": "idle"}
+        assert await _status_reply(client, host, path, sign_in_available=True) == {
+            "status": "idle"
+        }
         response = await client.post(
             path, json={"start_url": "https://sso.example.com/"}, headers=_OWNER
         )

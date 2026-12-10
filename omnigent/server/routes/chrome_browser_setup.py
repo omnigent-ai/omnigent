@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.host.chrome_profile_setup import INVALID_START_PAGE
 from omnigent.host.frames import (
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP_FLOW,
@@ -154,10 +155,7 @@ def create_chrome_browser_setup_router(
         if start_url is not None:
             start_url = navigable_url(start_url)
             if start_url is None:
-                raise OmnigentError(
-                    "The start page must be an http:// or https:// address",
-                    code=ErrorCode.INVALID_INPUT,
-                )
+                raise OmnigentError(INVALID_START_PAGE, code=ErrorCode.INVALID_INPUT)
             if CAP_CHROME_MANUAL_SIGN_IN not in conn.hello.capabilities:
                 return _response(
                     "not_supported",
@@ -184,7 +182,10 @@ def create_chrome_browser_setup_router(
             action="start Chrome browser setup",
         )
         return _response(
-            str(result.get("status")), setup_id=result.get("setup_id"), error=result.get("error")
+            str(result.get("status")),
+            setup_id=result.get("setup_id"),
+            error=result.get("error"),
+            close_when_done=result.get("close_when_done") is True,
         )
 
     @router.get("/sessions/{session_id}/resources/chrome_browser/setup")
@@ -220,7 +221,7 @@ def create_chrome_browser_setup_router(
             setup_completed_at=result.get("setup_completed_at"),
             sign_in_available=(
                 CAP_CHROME_MANUAL_SIGN_IN in conn.hello.capabilities
-                and result.get("can_sign_in") is True
+                and result.get("sign_in_available") is True
             ),
             # A running setup's message is progress, not an error.
             **{"message" if status == "running" else "error": result.get("message")},
