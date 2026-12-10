@@ -58,6 +58,7 @@ from omnigent.runner.chrome_browser_state import (
     CLOSING_TAB_OWNER,
     SETUP_RUNNING,
     ChromeBrowserState,
+    host_chrome_turned_off,
     read_state,
     update_state,
 )
@@ -1262,6 +1263,11 @@ async def bridge_chrome_browser_to_websocket(
             )
         profile_setup = configured_profile_setup()
         if state_path is not None:
+            if await asyncio.to_thread(host_chrome_turned_off, state_path):
+                raise ChromeBrowserError(
+                    "the host's Chrome browser is turned off",
+                    close_code=WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+                )
             state = await asyncio.to_thread(read_state, state_path)
             if state.setup.state == SETUP_RUNNING:
                 # Setup holds Chrome, and reopens and records each session's tabs

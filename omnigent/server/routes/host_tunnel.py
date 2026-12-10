@@ -43,6 +43,7 @@ from omnigent.host.frames import (
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
+    HostChromeBrowserConfigResultFrame,
     HostChromeCopySignInsResultFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelResultFrame,
@@ -1255,7 +1256,8 @@ async def _receive_loop(
             | HostChromeProfileSetupStatusResultFrame
             | HostChromeProfileResetResultFrame
             | HostChromeProfileSetupConfigResultFrame
-            | HostChromeCopySignInsResultFrame,
+            | HostChromeCopySignInsResultFrame
+            | HostChromeBrowserConfigResultFrame,
         ):
             if isinstance(frame, HostChromeProfileSetupResultFrame):
                 pending = conn.pending_chrome_profile_setup_starts
@@ -1267,6 +1269,8 @@ async def _receive_loop(
                 pending = conn.pending_chrome_profile_setup_configs
             elif isinstance(frame, HostChromeCopySignInsResultFrame):
                 pending = conn.pending_chrome_copy_sign_ins
+            elif isinstance(frame, HostChromeBrowserConfigResultFrame):
+                pending = conn.pending_chrome_browser_configs
             else:
                 pending = conn.pending_chrome_profile_resets
             chrome_future = pending.pop(frame.request_id, None)
