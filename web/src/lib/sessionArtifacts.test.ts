@@ -95,6 +95,11 @@ describe("collectSessionArtifacts", () => {
         output:
           "Fetched https://registry.example.com/pkg\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: http://0.0.0.0:3004/",
       }),
+      tools({
+        name: "Bash",
+        output:
+          "Serving on http://[::]:8080/ and [preview](http://[::1]:3000/), docs http://[::1].",
+      }),
       {
         type: "tool_result",
         ctx,
@@ -107,6 +112,9 @@ describe("collectSessionArtifacts", () => {
     expect(links.map((link) => link.url)).toEqual([
       "http://127.0.0.1:8000/docs",
       "http://127.0.1.1:9000/",
+      "http://localhost:8080/",
+      "http://[::1]:3000/",
+      "http://[::1]/",
       "http://localhost:5173/",
       "http://localhost:3004/",
     ]);
@@ -115,7 +123,10 @@ describe("collectSessionArtifacts", () => {
 
   it("ignores non-web schemes and trailing punctuation", () => {
     const { links } = collectSessionArtifacts([
-      reply("See (https://example.com/a), ftp://example.com/b and javascript:alert(1)."),
+      reply(
+        "See (https://example.com/a), ftp://example.com/b, javascript:alert(1) " +
+          "and https://user:secret@example.com/c.",
+      ),
     ]);
     expect(links.map((link) => link.url)).toEqual(["https://example.com/a"]);
   });
@@ -197,7 +208,7 @@ describe("collectSessionArtifacts", () => {
     expect(files.map((file) => file.path)).toEqual(["/ws/reloaded.md"]);
   });
 
-  it("drops a file a later patch deleted or moved away", () => {
+  it("drops a file a later patch deleted and lists a renamed one under its new name", () => {
     const { files } = collectSessionArtifacts([
       tools(
         {
@@ -232,7 +243,23 @@ describe("collectSessionArtifacts", () => {
         output: "File change applied.\nadd gone.md",
       }),
     ]);
-    expect(files.map((file) => file.path)).toEqual(["gone.md", "kept.md"]);
+    expect(files.map((file) => file.path)).toEqual(["gone.md", "kept.md", "new.md"]);
+  });
+
+  it("names files that share a name by their path", () => {
+    const write = (path: string): Call => ({
+      name: "Write",
+      arguments: { file_path: path, content: "x" },
+      output: "Wrote file successfully",
+    });
+    const { files } = collectSessionArtifacts([
+      tools(write("/ws/src/index.ts"), write("/ws/test/index.ts"), write("/ws/README.md")),
+    ]);
+    expect(files.map((file) => file.label)).toEqual([
+      "README.md",
+      "/ws/test/index.ts",
+      "/ws/src/index.ts",
+    ]);
   });
 
   it("lists a file once however its path is spelled", () => {

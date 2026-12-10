@@ -70,7 +70,16 @@ const PR = {
   url: "https://github.com/example-org/app/pull/12",
   title: "Add the dashboard",
   provider: "github",
+  state: "OPEN",
 } as ComposerPullRequest;
+const pullRequest = (number: number, state: string, title: string) =>
+  ({
+    ...PR,
+    number,
+    url: `https://github.com/example-org/app/pull/${number}`,
+    state,
+    title,
+  }) as ComposerPullRequest;
 
 function renderBar(conversationId = "conv-1", prs: ComposerPullRequest[] = []) {
   return render(
@@ -98,9 +107,13 @@ afterEach(() => {
 });
 
 describe("ComposerSessionLinksMenu", () => {
-  it("lists the session's links, files and pull requests", async () => {
+  it("lists the session's links, files and open pull requests", async () => {
     const user = userEvent.setup();
-    renderBar("conv-1", [PR]);
+    renderBar("conv-1", [
+      PR,
+      pullRequest(13, "MERGED", "Ship the old dashboard"),
+      pullRequest(14, "CLOSED", "Try another dashboard"),
+    ]);
     await user.click(menuButton());
     const links = within(menu()).getByRole("region", { name: "Links" });
     expect(within(links).getByRole("link", { name: /dashboard/ })).toHaveAttribute(
@@ -114,6 +127,7 @@ describe("ComposerSessionLinksMenu", () => {
       "href",
       PR.url,
     );
+    expect(within(prs).getAllByRole("link")).toHaveLength(1);
   });
 
   it("pins a listed link as a chip that opens it, and unpins it", async () => {
@@ -151,7 +165,7 @@ describe("ComposerSessionLinksMenu", () => {
     expect(within(chips()!).getByRole("button", { name: "plan.md" })).toBeDisabled();
   });
 
-  it("lists a file once when the agent wrote it by absolute and workspace path", async () => {
+  it("lists and pins a file once when the agent wrote it by absolute and workspace path", async () => {
     const rewrite = {
       type: "tool_group",
       ctx,
@@ -168,12 +182,15 @@ describe("ComposerSessionLinksMenu", () => {
         },
       ],
     } satisfies AnyBlock;
+    pinSessionLink("conv-1", { kind: "file", target: "/ws/docs/plan.md", label: "plan.md" });
     useChatStore.setState({ blocks: [...BLOCKS, rewrite] });
     const user = userEvent.setup();
     renderBar();
     await user.click(menuButton());
     const files = within(menu()).getByRole("region", { name: "Files" });
     expect(within(files).getAllByRole("listitem")).toHaveLength(1);
+    await user.click(within(files).getByRole("button", { name: "Unpin plan.md" }));
+    expect(chips()).toBeNull();
   });
 
   it("pins a pasted address and explains one it can't read", async () => {
@@ -224,7 +241,7 @@ describe("ComposerSessionLinksMenu", () => {
     } finally {
       setItem.mockRestore();
     }
-    expect(within(menu()).getByRole("status")).toHaveTextContent("couldn't save the pin");
+    expect(within(menu()).getByRole("status")).toHaveTextContent("couldn't save the change");
     expect(input).toHaveValue("localhost:5173");
     expect(chips()).toBeNull();
   });
@@ -268,6 +285,16 @@ describe("ComposerSessionLinksMenu", () => {
     act(() => useChatStore.setState({ blocks: [] }));
     renderBar("conv-1");
     expect(within(chips()!).getByRole("link", { name: "dashboard" })).toBeInTheDocument();
+  });
+
+  it("shows pins without saying the session has nothing yet", async () => {
+    useChatStore.setState({ blocks: [] });
+    pinSessionLink("conv-1", { kind: "url", target: "https://example.com/", label: "Example" });
+    const user = userEvent.setup();
+    renderBar();
+    await user.click(menuButton());
+    expect(within(menu()).getByRole("region", { name: "Pinned" })).toBeInTheDocument();
+    expect(menu()).not.toHaveTextContent("Links and files the agent shares");
   });
 
   it("says when older messages aren't loaded and when there is nothing yet", async () => {

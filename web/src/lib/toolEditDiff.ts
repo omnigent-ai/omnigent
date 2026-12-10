@@ -177,10 +177,11 @@ function pairsDiff(pairs: EditPair[], path: string): FileEditDiff | null {
   };
 }
 
-/** Paths a write or patch created or replaced in full, and paths a patch deleted or moved away. */
+/** Paths a write or patch created or replaced in full, deleted, or renamed. */
 export interface FileWriteEffects {
   written: string[];
   removed: string[];
+  moved: { from: string; to: string }[];
 }
 
 /**
@@ -189,7 +190,7 @@ export interface FileWriteEffects {
  */
 export function fileWriteEffects(name: string, args: Record<string, unknown>): FileWriteEffects {
   const tool = stripOmnigentPrefix(name);
-  const effects: FileWriteEffects = { written: [], removed: [] };
+  const effects: FileWriteEffects = { written: [], removed: [], moved: [] };
   if (WRITE_TOOLS.has(tool)) {
     const path = editPath(args);
     if (path && typeof args.content === "string") effects.written.push(path);
@@ -199,7 +200,9 @@ export function fileWriteEffects(name: string, args: Record<string, unknown>): F
       if (!parsed || parsed.path === "") continue;
       if (parsed.kind === "add") effects.written.push(parsed.newPath);
       else if (parsed.kind === "delete") effects.removed.push(parsed.path);
-      else if (parsed.newPath !== parsed.path) effects.removed.push(parsed.path);
+      else if (parsed.newPath !== parsed.path) {
+        effects.moved.push({ from: parsed.path, to: parsed.newPath });
+      }
     }
   }
   return effects;

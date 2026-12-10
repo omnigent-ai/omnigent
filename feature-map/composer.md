@@ -371,19 +371,23 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `session-links`: the link button in the in-session workspace bar (left of the
   task indicators) opens a Session links menu built from the loaded transcript:
   links the agent's replies shared (named by their markdown text), local
-  addresses (`localhost`, `127.x.x.x`, `0.0.0.0`, `*.localhost`) printed by tool
-  output, files the agent created or overwrote with a result saying the write
-  applied (and didn't later delete or move; Pi's and OpenCode's released write
-  tools don't say, so their files aren't listed), and the session's pull
-  requests, newest first. A file is listed once however its path is spelled. Any
-  listed link or file can be pinned; pull request rows only open the PR, which
-  already has its own chip. An address typed into "Paste a link to pin"
-  (`localhost:3000`, `example.com/path`) is pinned directly. Pins show as chips
-  after the PR link, in pin order (eight at most); a link chip opens where links
-  open and a file chip opens the file viewer. Pins are kept per session in this
-  browser's storage for the signed-in user, for the 200 sessions pinned in most
-  recently; the menu lists only loaded history and says so when older messages
-  are not loaded. Desktop only, like the rest of the workspace bar.
+  addresses (`localhost`, `127.x.x.x`, `[::1]`, `0.0.0.0`, `[::]`,
+  `*.localhost`) printed by tool output, files the agent created or overwrote
+  with a result saying the write applied (and didn't later delete; a renamed
+  file is listed under its new name; Pi's and OpenCode's released write tools
+  don't say, so their files aren't listed), and the session's open pull
+  requests, newest first. A file is listed once however its path is spelled, and
+  files that share a name are labelled by their path. Any listed link or file
+  can be pinned; pull request rows only open the PR, which already has its own
+  chip. An address typed into "Paste a link to pin" (`localhost:3000`,
+  `192.168.1.5:5173`, `example.com/path`) is pinned directly; a local or IP
+  address gets `http://`, and addresses with a user name or password are
+  refused. Pins show as chips after the PR link, in pin order (eight at most); a
+  link chip opens where links open and a file chip opens the file viewer. Pins
+  are kept per session in this browser's storage for the signed-in user, for the
+  200 sessions pinned in most recently; the menu lists only loaded history and
+  says so when older messages are not loaded. Desktop only, like the rest of the
+  workspace bar.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
   to the session composer. Hover previews the comment, click reveals it in
   Changes, and X deletes the saved comment. Failed deletion retains the chip.

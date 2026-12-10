@@ -75,7 +75,6 @@ class _LinksSession:
     session_id: str
     workspace: Path
     dashboard_url: str
-    reply: str
 
 
 @pytest.fixture
@@ -126,7 +125,7 @@ def links_session(
         session_id = _create_bundled_session(
             live_server, runner_id, yaml_text, operator_authored=True
         )
-        yield _LinksSession(live_server, session_id, workspace, dashboard_url, reply)
+        yield _LinksSession(live_server, session_id, workspace, dashboard_url)
     finally:
         try:
             if session_id is not None:

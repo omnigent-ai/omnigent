@@ -7,7 +7,7 @@ import {
   PinOffIcon,
   ServerIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,8 +24,10 @@ import {
   pinSessionLink,
   unpinSessionLink,
   usePinnedSessionLinks,
+  type FileIdentity,
   type PinnedSessionLink,
   type PinResult,
+  type UnpinResult,
 } from "@/lib/pinnedSessionLinks";
 import {
   collectSessionArtifacts,
@@ -40,6 +42,7 @@ import { COMPOSER_WORKSPACE_COLLAPSED_LABEL_CLASS } from "./ChatComposer";
 
 const NO_BLOCKS: readonly AnyBlock[] = [];
 const NO_PULL_REQUESTS: readonly ComposerPullRequest[] = [];
+const TERMINAL_PULL_REQUEST_STATES = new Set(["MERGED", "CLOSED"]);
 
 /** Opens a pinned or listed file in the session's file viewer, or null when it can't. */
 function useFileOpener(): (path: string) => (() => void) | null {
@@ -136,14 +139,14 @@ export function ComposerPinnedLinks({
   );
 }
 
-/** What to tell the user after a pin attempt, or null when it was kept. */
-function pinResultMessage(result: PinResult): string | null {
+/** What to tell the user after a pin or unpin, or null when it took effect. */
+function pinResultMessage(result: PinResult | UnpinResult): string | null {
   if (result === "full")
     return `Unpin a link to pin another (${MAX_PINNED_SESSION_LINKS} at most).`;
   if (result === "invalid") return "That link is too long to pin.";
   if (result === "unavailable") return "Pins are saved once you're signed in.";
   if (result === "unsaved")
-    return "This browser couldn't save the pin. Check its storage settings.";
+    return "This browser couldn't save the change. Check its storage settings.";
   return null;
 }
 
@@ -152,12 +155,14 @@ function PinToggle({
   link,
   pinned,
   full,
+  fileIdentity,
   onResult,
 }: {
   conversationId: string;
   link: PinnedSessionLink;
   pinned: boolean;
   full: boolean;
+  fileIdentity: FileIdentity;
   onResult: (message: string | null) => void;
 }) {
   const label = `${pinned ? "Unpin" : "Pin"} ${link.label}`;
@@ -171,12 +176,10 @@ function PinToggle({
       title={!pinned && full ? `Unpin a link to pin another` : label}
       disabled={!pinned && full}
       onClick={() => {
-        if (pinned) {
-          unpinSessionLink(conversationId, link);
-          onResult(null);
-          return;
-        }
-        onResult(pinResultMessage(pinSessionLink(conversationId, link)));
+        const result = pinned
+          ? unpinSessionLink(conversationId, link, fileIdentity)
+          : pinSessionLink(conversationId, link, fileIdentity);
+        onResult(pinResultMessage(result));
       }}
       className={cn("shrink-0", pinned ? "text-foreground" : "text-muted-foreground")}
     >
@@ -280,13 +283,19 @@ export function ComposerSessionLinksMenu({
     (s) => s.conversationId === conversationId && s.hasMoreHistory,
   );
   const { root, home } = useWorkspacePaths();
+  const fileIdentity = useCallback(
+    (path: string) => resolveChatFilePath(path, root, home)?.path ?? path,
+    [root, home],
+  );
   const artifacts = useMemo(
+    () => collectSessionArtifacts(blocks, fileIdentity),
+    [blocks, fileIdentity],
+  );
+  // The PR chip already shows a closed or merged PR; the menu lists the open ones.
+  const openPullRequests = useMemo(
     () =>
-      collectSessionArtifacts(
-        blocks,
-        (path) => resolveChatFilePath(path, root, home)?.path ?? path,
-      ),
-    [blocks, root, home],
+      pullRequests.filter((pr) => !TERMINAL_PULL_REQUEST_STATES.has(pr.state?.toUpperCase() ?? "")),
+    [pullRequests],
   );
   const fileOpener = useFileOpener();
 
@@ -317,14 +326,18 @@ export function ComposerSessionLinksMenu({
     <PinToggle
       conversationId={conversationId}
       link={link}
-      pinned={isPinned(pins, link)}
+      pinned={isPinned(pins, link, fileIdentity)}
       full={full}
+      fileIdentity={fileIdentity}
       onResult={setMessage}
     />
   );
   const linkOpener = (href: string) => (parseHttpUrl(href) ? { href, conversationId } : null);
-  const hasArtifacts =
-    artifacts.links.length > 0 || artifacts.files.length > 0 || pullRequests.length > 0;
+  const hasEntries =
+    pins.length > 0 ||
+    artifacts.links.length > 0 ||
+    artifacts.files.length > 0 ||
+    openPullRequests.length > 0;
 
   return (
     <Popover modal={false} open={open} onOpenChange={setOpen}>
@@ -422,9 +435,9 @@ export function ComposerSessionLinksMenu({
             ))}
           </Section>
         ) : null}
-        {pullRequests.length > 0 ? (
+        {openPullRequests.length > 0 ? (
           <Section title="Pull requests">
-            {pullRequests.map((pr) => {
+            {openPullRequests.map((pr) => {
               const copy = gitProviderCopy(pr.provider, undefined, pr.provider_display);
               const identity = `${pr.repository} ${copy.prNumberPrefix}${pr.number}`.trim();
               return (
@@ -440,7 +453,7 @@ export function ComposerSessionLinksMenu({
             })}
           </Section>
         ) : null}
-        {!hasArtifacts ? (
+        {!hasEntries ? (
           <p className="px-1 py-2 text-sm text-muted-foreground">
             Links and files the agent shares in this session show up here.
           </p>

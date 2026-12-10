@@ -71,16 +71,45 @@ describe("pinned session links", () => {
     expect(result.current).toEqual([]);
   });
 
-  it("says a pin wasn't kept when browser storage refuses it", () => {
-    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new DOMException("Quota exceeded", "QuotaExceededError");
-    });
+  it("says a pin or unpin wasn't kept when browser storage refuses it", () => {
+    const refuseStorage = () =>
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      });
+    let setItem = refuseStorage();
     try {
       expect(pinSessionLink("s", url("https://example.com/"))).toBe("unsaved");
     } finally {
       setItem.mockRestore();
     }
     const { result } = renderHook(() => usePinnedSessionLinks("s"));
+    expect(result.current).toEqual([]);
+
+    act(() => {
+      pinSessionLink("s", url("https://example.com/"));
+      pinSessionLink("s", url("https://example.com/kept"));
+    });
+    setItem = refuseStorage();
+    try {
+      expect(unpinSessionLink("s", url("https://example.com/"))).toBe("unsaved");
+    } finally {
+      setItem.mockRestore();
+    }
+    expect(result.current).toHaveLength(2);
+  });
+
+  it("matches a file pin however the file's path is spelled", () => {
+    const workspacePath = (path: string) => path.replace(/^\/ws\//, "");
+    const file = (target: string): PinnedSessionLink => ({
+      kind: "file",
+      target,
+      label: "plan.md",
+    });
+    pinSessionLink("s", file("/ws/docs/plan.md"));
+    expect(pinSessionLink("s", file("docs/plan.md"), workspacePath)).toBe("pinned");
+    const { result } = renderHook(() => usePinnedSessionLinks("s"));
+    expect(result.current).toHaveLength(1);
+    act(() => void unpinSessionLink("s", file("docs/plan.md"), workspacePath));
     expect(result.current).toEqual([]);
   });
 
@@ -98,6 +127,8 @@ describe("parsePinnableUrl", () => {
     ["0.0.0.0:3004", "http://localhost:3004/"],
     ["app.localhost:5173", "http://app.localhost:5173/"],
     ["127.0.1.1:9000", "http://127.0.1.1:9000/"],
+    ["192.168.1.5:5173", "http://192.168.1.5:5173/"],
+    ["[::1]:3000", "http://[::1]:3000/"],
     ["example.com/dashboard", "https://example.com/dashboard"],
     ["  https://example.com/a?b=1 ", "https://example.com/a?b=1"],
   ])("reads %s as %s", (input, expected) => {
@@ -111,6 +142,9 @@ describe("parsePinnableUrl", () => {
     "two words.com",
     "ftp://example.com",
     "javascript:alert(1)",
+    "mailto:me@example.com",
+    "admin:secret@intranet.example.com",
+    "https://admin:secret@example.com/",
   ])("rejects %j", (input) => {
     expect(parsePinnableUrl(input)).toBeNull();
   });
