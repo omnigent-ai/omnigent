@@ -520,8 +520,7 @@ class FactoryNotifications:
         owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
         with owner_scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
-                await self._settle_all(events, NOTIFICATION_SKIPPED)
-                return False
+                return await self._expire_unopened(events)
             if events[0].notification_state == NOTIFICATION_DIGEST:
                 imported = False
                 for event in events:
