@@ -228,6 +228,35 @@ async def test_disabled_scan_has_main_zero_statement_shape(scan_board, state, ga
 
 
 @pytest.mark.asyncio
+async def test_write_budget_resumes_before_repeatedly_active_tickets(scan_board):
+    # The page-level cursor bug passes every single-scan test.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    SqlAlchemyProjectStore(board.db_uri).update(
+        project.id, user_id=OWNER, config={"reliability": {"stage_minutes": {"open": 0.5}}}
+    )
+    created = [_ticket(board, project, role) for _ in range(11)]
+    ordered = sorted(
+        created, key=lambda ticket: (ticket["created_at"], ticket["id"]), reverse=True
+    )
+    clock.now += 61
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert all(len(_reminders(board, project, ticket)) == 1 for ticket in ordered[:10])
+    assert _reminders(board, project, ordered[10]) == []
+    for _ in range(3):
+        for ticket in ordered[:10]:
+            board.comment(
+                project, ticket["id"], "Investigating the import", by=role.active_session_id
+            )
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        if _reminders(board, project, ordered[10]):
+            break
+    assert len(_reminders(board, project, ordered[10])) == 1
+
+
+@pytest.mark.asyncio
 async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board, caplog):
     # A stale ticket beyond the first budget catches prefix starvation and timestamp-only cursors.
     board, clock = scan_board
@@ -293,8 +322,11 @@ async def test_rotation_over_500_tied_tickets_and_activity_query_plan(scan_board
     else:
         print(f"BOARD SCAN PLAN ({engine.dialect.name}): {plans[0]}")
     assert _reminders(board, project, oldest) == []
-    clock.now += 61
-    await board.worker._board_scan.maybe_scan(leased=False)
+    for _ in range(51):
+        clock.now += 61
+        await board.worker._board_scan.maybe_scan(leased=False)
+        if _reminders(board, project, oldest):
+            break
     assert len(_reminders(board, project, oldest)) == 1
     assert "more tickets=True" in caplog.text
 

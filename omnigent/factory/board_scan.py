@@ -127,6 +127,7 @@ class BoardScan:
             roles = await asyncio.to_thread(project_roles, self._runtime.identities, project)
             after, ceiling = self._cycles.get((workspace, project_id), (None, ""))
             attempts = deferred = 0
+            resume_after = after
             for _ in range(5):
                 if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                     break
@@ -180,6 +181,7 @@ class BoardScan:
                     if not await asyncio.to_thread(self._open) or self._monotonic() >= deadline:
                         return
                     attempts += 1
+                    resume_after = f"{ticket.created_at}:{ticket.id}"
                     await asyncio.to_thread(
                         self._runtime.tickets.append_scan_reminder,
                         ticket,
@@ -198,6 +200,9 @@ class BoardScan:
                 if after is None:
                     self._cycles.pop((workspace, project_id), None)
                     break
+                self._cycles[(workspace, project_id)] = (after, ceiling)
+            if attempts >= 10:
+                after = resume_after
                 self._cycles[(workspace, project_id)] = (after, ceiling)
             if after is not None or deferred:
                 _logger.warning(
