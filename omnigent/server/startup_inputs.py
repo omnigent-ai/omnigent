@@ -84,11 +84,20 @@ _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
 )
-# Sessions a host worker reads per page.
+# Sessions a host worker reads per page in a full sweep.
 _HOST_PAGE_SIZE = 32
+# Sessions a filtered scan examines per page; few of them have startup work.
+_HOST_STARTUP_WINDOW = 200
 # How often a host worker visits every session, not only labelled ones, in case
 # a saved input lost its startup label (e.g. a label deleted by hand).
 _FULL_SWEEP_INTERVAL_S = 600.0
+
+
+def _sweep_clock() -> float:
+    """Monotonic seconds that schedule a host worker's full sweeps."""
+    return time.monotonic()
+
+
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
@@ -961,7 +970,7 @@ class ManagedStartupInputs:
                         # Off, every scan visits every session, as before the label filter.
                         sweeping = not _feature_enabled(
                             app, Feature.HOST_SAVED_INPUT_LABEL_FILTER
-                        ) or (time.monotonic() >= next_sweep)
+                        ) or (_sweep_clock() >= next_sweep)
                     scanned = await self._scan_host_page(
                         app,
                         connection,
@@ -973,7 +982,7 @@ class ManagedStartupInputs:
                         return
                     busy, next_after = scanned
                     if sweeping and next_after is None:
-                        next_sweep = time.monotonic() + _FULL_SWEEP_INTERVAL_S
+                        next_sweep = _sweep_clock() + _FULL_SWEEP_INTERVAL_S
                     after = next_after
                     delay = 0.25 if busy or after else min(delay * 2, 30.0)
                 except Exception:
@@ -1227,7 +1236,7 @@ class ManagedStartupInputs:
                 host_id,
                 move_claim_prefix=MOVE_CLAIM_RUNNER_ID_PREFIX,
                 after=after,
-                limit=_HOST_PAGE_SIZE,
+                limit=_HOST_STARTUP_WINDOW,
             )
         page = _HostPage(
             await asyncio.to_thread(self.conversations.get_conversations, ids),

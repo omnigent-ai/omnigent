@@ -3475,37 +3475,45 @@ class SqlAlchemyConversationStore(ConversationStore):
             ),
         )
         moving = SqlConversationMetadata.runner_id.startswith(move_claim_prefix, autoescape=True)
-        query = select(SqlConversationMetadata.id).where(
+        # Examine one keyset window of the host's sessions and filter it, so an idle
+        # host's page reads at most ``limit`` rows; the cursor is the last one examined.
+        columns: list[Any] = [SqlConversationMetadata.id, moving]
+        shared = self._conv_engine is self._engine
+        if shared:
+            columns.append(
+                exists()
+                .where(
+                    has_startup_work,
+                    SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
+                )
+                .correlate(SqlConversationMetadata)
+            )
+        query = select(*columns).where(
             SqlConversationMetadata.workspace_id == workspace_id,
             SqlConversationMetadata.host_id == host_id,
         )
         if after is not None:
             query = query.where(SqlConversationMetadata.id > after)
         query = query.order_by(SqlConversationMetadata.id).limit(limit)
-        if self._conv_engine is self._engine:
-            labelled = exists().where(
-                has_startup_work,
-                SqlConversationLabel.conversation_id == SqlConversationMetadata.id,
-            )
-            with self._session("list_host_startup_conversations") as session:
-                ids = list(session.scalars(query.where(or_(moving, labelled))))
-            return ids, ids[-1] if len(ids) == limit else None
-        # Labels live in another database: page the host's sessions, then filter the page.
         with self._session("list_host_startup_conversations") as session:
-            rows = session.execute(query.add_columns(moving)).all()
-        page = [row[0] for row in rows]
-        labelled_ids: set[str] = set()
-        if page:
+            rows = session.execute(query).all()
+        window = [row[0] for row in rows]
+        if shared:
+            labelled_ids = {row[0] for row in rows if row[2]}
+        elif window:
+            # Labels live in another database: one bounded read for the window.
             with self._conv_session("list_host_startup_conversation_labels") as session:
                 labelled_ids = set(
                     session.scalars(
                         select(SqlConversationLabel.conversation_id)
-                        .where(has_startup_work, SqlConversationLabel.conversation_id.in_(page))
+                        .where(has_startup_work, SqlConversationLabel.conversation_id.in_(window))
                         .distinct()
                     )
                 )
+        else:
+            labelled_ids = set()
         selected = [row[0] for row in rows if row[1] or row[0] in labelled_ids]
-        return selected, page[-1] if len(page) == limit else None
+        return selected, window[-1] if len(window) == limit else None
 
     def list_pending_input_states(
         self, conversation_ids: list[str]
@@ -3515,27 +3523,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             return {}
         if len(unique_ids) > 200:
             raise ValueError("at most 200 conversation ids are allowed")
-        query = (
-            select(
-                SqlConversationItem.conversation_id,
-                SqlConversationItem.id,
-                SqlConversationItem.status,
-            )
-            .where(
-                SqlConversationItem.workspace_id == current_workspace_id(),
-                SqlConversationItem.conversation_id.in_(unique_ids),
-                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-            )
-            .order_by(
-                SqlConversationItem.conversation_id,
-                SqlConversationItem.position,
-                SqlConversationItem.id,
-            )
+        # Unordered, so the plan seeks the response-id index to the saved inputs alone;
+        # ordering by position would walk every item of each conversation instead.
+        query = select(
+            SqlConversationItem.conversation_id,
+            SqlConversationItem.position,
+            SqlConversationItem.id,
+            SqlConversationItem.status,
+        ).where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id.in_(unique_ids),
+            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
         )
         with self._conv_session("list_pending_input_states") as session:
-            rows = session.execute(query).all()
+            rows = sorted(session.execute(query).all())
         states: dict[str, list[PendingInputState]] = {}
-        for conversation_id, item_id, status in rows:
+        for conversation_id, _position, item_id, status in rows:
             states.setdefault(conversation_id, []).append(
                 PendingInputState(item_id, decode_item_status(status))
             )

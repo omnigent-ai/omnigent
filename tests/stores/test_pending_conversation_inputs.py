@@ -261,23 +261,60 @@ def test_saved_input_and_its_startup_label_commit_together(db_uri):
     assert store.get_labels(crashed, (STARTUP_LABEL,)) == {}
 
 
-def test_saved_inputs_racing_settlement_always_keep_the_label(db_uri):
-    """Every saved input stays findable by its label, whichever of a save and a
-    settlement (finish or cancel) commits first."""
-    store = SqlAlchemyConversationStore(db_uri)
-    session_id = store.create_conversation().id
-    for round_index in range(8):
-        cancel = round_index % 2 == 1
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            saves = [pool.submit(store.append, session_id, [_input()]) for _ in range(2)]
-            settled = pool.submit(store.settle_pending_inputs, session_id, cancel=cancel)
-            for future in [*saves, settled]:
-                future.result()
-        if store.list_pending_inputs(session_id):
-            assert STARTUP_LABEL in store.get_labels(session_id, (STARTUP_LABEL,))
-        store.settle_pending_inputs(session_id, cancel=True)
-        assert store.list_pending_inputs(session_id) == []
-        assert store.get_labels(session_id, (STARTUP_LABEL,)) == {}
+@pytest.mark.parametrize("cancel", [False, True], ids=["finish", "cancel"])
+@pytest.mark.parametrize("first", ["settle", "append"])
+def test_saved_inputs_racing_settlement_always_keep_the_label(db_uri, monkeypatch, first, cancel):
+    """A save and a settlement (finish or cancel) meet at the conversation lock: whichever
+    holds it first, a saved input that remains always keeps its startup label."""
+    settler, saver = SqlAlchemyConversationStore(db_uri), SqlAlchemyConversationStore(db_uri)
+    session_id = settler.create_conversation().id
+    holder = settler if first == "settle" else saver
+    entered, contended, release = threading.Event(), threading.Event(), threading.Event()
+    lock = holder._lock_conversation
+
+    def held_lock(transaction, conversation_id):
+        lock(transaction, conversation_id)
+        entered.set()
+        assert release.wait(10)
+
+    def observe_lock_attempt(_conn, _cursor, statement, *_args):
+        statement = statement.upper()
+        if entered.is_set() and (
+            statement.startswith("BEGIN IMMEDIATE")
+            or ("FOR UPDATE" in statement and "CONVERSATIONS" in statement)
+        ):
+            contended.set()
+
+    def settle():
+        settler.settle_pending_inputs(session_id, cancel=cancel)
+
+    def save():
+        saver.append(session_id, [_input()])
+
+    first_call, second_call = (settle, save) if first == "settle" else (save, settle)
+    monkeypatch.setattr(holder, "_lock_conversation", held_lock)
+    event.listen(settler._conv_engine, "before_cursor_execute", observe_lock_attempt)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            holding = pool.submit(first_call)
+            assert entered.wait(10)
+            waiting = pool.submit(second_call)
+            assert contended.wait(10)
+            release.set()
+            holding.result(timeout=10)
+            waiting.result(timeout=10)
+    finally:
+        release.set()
+        event.remove(settler._conv_engine, "before_cursor_execute", observe_lock_attempt)
+    remaining = settler.list_pending_inputs(session_id)
+    label = settler.get_labels(session_id, (STARTUP_LABEL,))
+    if first == "settle" or not cancel:
+        # A save that commits last, or one a finish keeps, stays labelled.
+        assert len(remaining) == 1
+        assert label == {STARTUP_LABEL: "ready"}
+    else:
+        # A cancel that commits last discards the unsent input and its label together.
+        assert (remaining, label) == ([], {})
 
 
 @pytest.mark.parametrize("separate_labels", [False, True], ids=["shared", "separate"])
@@ -291,41 +328,36 @@ def test_host_startup_pages_select_sessions_with_startup_work(db_uri, tmp_path, 
         ),
     )
     host_id = uuid4().hex
-
-    def host_session() -> str:
+    session_ids = []
+    for _ in range(8):
         session_id = store.create_conversation().id
         store.set_host_id(session_id, host_id, "/tmp/workspace")
-        return session_id
-
-    idle, saved, failed, cancelled, counted, reported, moving, lookalike = (
-        host_session() for _ in range(8)
-    )
-    store.append(saved, [_input()])
+        session_ids.append(session_id)
+    # Sorted, so the first window of three holds no startup work.
+    _idle, failed, reported, saved, cancelled, counted, moving, lookalike = sorted(session_ids)
     store.set_labels(failed, {STARTUP_LABEL: "failed"})
+    assert store.replace_automatic_expiry(reported, expected=None, value=uuid4().hex)
+    store.append(saved, [_input()])
     store.set_labels(cancelled, {STARTUP_LABEL: "cancelled"})
     assert store.replace_automatic_expiry(counted, expected=None, value='{"c":1}')
-    assert store.replace_automatic_expiry(reported, expected=None, value=uuid4().hex)
     store.set_runner_id(moving, f"{MOVE_CLAIM_RUNNER_ID_PREFIX}{uuid4().hex[:20]}")
     # "_" in the claim prefix must not match any character.
     store.set_runner_id(lookalike, f"runnerXtokenXmoveX{uuid4().hex[:20]}")
     elsewhere = store.create_conversation().id
     store.set_host_id(elsewhere, uuid4().hex, "/tmp/workspace")
     store.append(elsewhere, [_input()])
-    expected = sorted([saved, cancelled, counted, moving])
 
     def startup_page(after, limit):
         return store.list_host_startup_conversation_ids(
             host_id, move_claim_prefix=MOVE_CLAIM_RUNNER_ID_PREFIX, after=after, limit=limit
         )
 
-    assert startup_page(None, 200) == (expected, None)
-    # Pages chain by cursor; one that labels live apart from may select none.
-    selected, after = startup_page(None, 3)
-    while after is not None:
-        ids, after = startup_page(after, 3)
-        selected += ids
-    assert selected == expected
-    assert idle in store.list_host_conversation_ids(host_id)
+    assert startup_page(None, 200) == ([saved, cancelled, counted, moving], None)
+    # Each page examines at most ``limit`` sessions and resumes after the last one it
+    # examined, even when none of them was selected.
+    assert startup_page(None, 3) == ([], reported)
+    assert startup_page(reported, 3) == ([saved, cancelled, counted], counted)
+    assert startup_page(counted, 3) == ([moving], None)
 
 
 def test_batched_pending_states_match_each_sessions_inputs(db_uri):
