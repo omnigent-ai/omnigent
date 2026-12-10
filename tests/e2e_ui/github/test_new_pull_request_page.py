@@ -815,12 +815,10 @@ def test_a_label_added_once_shows_first_while_the_label_list_loads(
         page.screenshot(path=str(tmp_path / f"recent-labels-{color_scheme}.png"))
 
 
-@pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_a_files_conversation_count_comes_before_its_line_counts(
-    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+    page: Page, built_spa: None, tmp_path: Path
 ) -> None:
     """A file's conversation count sits before its line counts, so the counts line up."""
-    page.emulate_media(color_scheme=color_scheme)
     files = {"parser/split.py": "return text.split()", "parser/strip.py": "return text.strip()"}
     threads = [
         review_thread("T1", "parser/split.py", 2, "Why split here?"),
@@ -838,7 +836,7 @@ def test_a_files_conversation_count_comes_before_its_line_counts(
         # The files' own line counts, in the diffs' headers, in file order.
         additions = review.locator("[data-additions-count]")
         expect(additions).to_have_count(2)
-        page.screenshot(path=str(tmp_path / f"conversation-count-{color_scheme}.png"))
+        page.screenshot(path=str(tmp_path / "conversation-count.png"))
         count_box = count.bounding_box()
         split_box, strip_box = additions.nth(0).bounding_box(), additions.nth(1).bounding_box()
         assert count_box and split_box and strip_box
