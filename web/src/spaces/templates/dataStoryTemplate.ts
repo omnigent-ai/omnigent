@@ -843,8 +843,9 @@ ${SPACE_KIT_HELPERS}
     $('empty-custom-go').disabled = !canAct || buildBusy;
     // Once a story is built the page is that story: another story is a new space.
     var built = Boolean(story() && !story().example);
-    $('find').hidden = !canAct || !found || built;
-    $('window-label').hidden = !canAct || built || !(loaded.ideas && loaded.story);
+    var unread = !(loaded.ideas && loaded.story);
+    $('find').hidden = !canAct || !found || built || unread;
+    $('window-label').hidden = !canAct || built || unread;
     var line = find.text ? find.text + (find.working && find.since ? ' ' + elapsed(find.since) + ' · usually 1 to 3 minutes' : '') : '';
     $('empty-run').textContent = empty ? line : '';
     $('progress').hidden = !(empty && find.working);
@@ -944,7 +945,8 @@ ${SPACE_KIT_HELPERS}
   function renderIdeas(found, value, build) {
     var box = $('ideas');
     var wasHidden = box.hidden;
-    box.hidden = !found || Boolean(value && !value.example);
+    // Until the story record is read, the ideas may belong to a story already built.
+    box.hidden = !(loaded.ideas && loaded.story) || !found || Boolean(value && !value.example);
     if (box.hidden) return;
     if (wasHidden) box.open = !value;
     var list = ideaList();

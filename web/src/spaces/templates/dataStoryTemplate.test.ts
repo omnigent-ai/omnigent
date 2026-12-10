@@ -196,6 +196,12 @@ function startStory({
 
 const byId = (elementId: string) => document.getElementById(elementId) as HTMLElement;
 
+/** Lets the page draw what it queued: it renders on the next animation frame or timer. */
+const afterRender = () =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 50);
+  });
+
 /** jsdom does no layout: gives one element the width the page would measure for it. */
 function measureAs(element: HTMLElement | null, width: number) {
   expect(element).not.toBeNull();
@@ -401,6 +407,7 @@ describe("data story template", () => {
       expect(byId("guide").hidden).toBe(true);
       expect(byId("empty").hidden).toBe(true);
     };
+    await afterRender();
     builderHidden();
     emit("story", [{ id: "current", version: "v1", value: STORY }]);
     await waitFor(() => expect(byId("title").textContent).toBe(STORY.title));
@@ -410,11 +417,13 @@ describe("data story template", () => {
     builderHidden();
   });
 
-  it("keeps the picker and guide hidden when the ideas arrive before the built story", async () => {
+  it("keeps the ideas, picker and guide hidden when the ideas arrive before the built story", async () => {
     const { emit, ready } = startStory();
     await waitFor(() => expect(ready()).toBe(true));
     emit("ideas", [{ id: "current", version: "v1", value: IDEAS }]);
-    await waitFor(() => expect(byId("ideas").hidden).toBe(true));
+    await afterRender();
+    expect(byId("ideas").hidden).toBe(true);
+    expect(byId("find").hidden).toBe(true);
     expect(byId("window-label").hidden).toBe(true);
     expect(byId("guide").hidden).toBe(true);
     emit("story", [{ id: "current", version: "v1", value: STORY }]);

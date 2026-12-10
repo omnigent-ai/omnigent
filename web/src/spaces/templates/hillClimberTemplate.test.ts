@@ -593,6 +593,8 @@ describe("hill climber template", () => {
     await waitFor(() => expect(ready()).toBe(true));
     await load({ climbs: { c1: { ...PLANNED, stage } } });
     await waitFor(() => expect(document.querySelector("h2")?.textContent).toBe(PLANNED.title));
+    // The setup steps show until the climb starts.
+    expect(document.querySelector(".stepper") !== null).toBe(stage === "planned");
     expect(document.querySelector('section[aria-label="Conversation"]')).toBeNull();
   });
 
