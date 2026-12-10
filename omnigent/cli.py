@@ -6069,7 +6069,9 @@ def extensions_skill() -> None:
     """Print the agent skill for building an extension."""
     from importlib import resources
 
-    click.echo(resources.files("omnigent.extensions").joinpath("SKILL.md").read_text(), nl=False)
+    click.echo(
+        resources.files("omnigent.extensions").joinpath("skill", "SKILL.md").read_text(), nl=False
+    )
 
 
 @cli.command("diagnose")
