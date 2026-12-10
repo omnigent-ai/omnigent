@@ -39,7 +39,7 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
-import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
+import { Link, useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   LEAD_IDENTITY_ID,
@@ -66,6 +66,7 @@ import {
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
+import { TicketFilterMenu } from "./FactoryTicketFilterMenu";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -78,7 +79,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
-import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
+import { FactoryTeamDialog, reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
@@ -87,7 +88,7 @@ import {
   availableProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
-import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
+import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -96,7 +97,6 @@ import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { ProjectFilesView } from "./ProjectFilesView";
 import {
-  FactoryEditStagesButton,
   ProjectBoardSearch,
   useProjectTicketSearchNavigation,
   useProjectComposerStore,
@@ -112,18 +112,24 @@ import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
 import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
   PROJECT_ACTIONS_TRIGGER_ATTRIBUTE,
+  PROJECT_LEAD_TRIGGER_ATTRIBUTE,
   PROJECT_TOOL_PARAM,
+  projectBoardSessionPanelSearch,
   projectToolSearch,
   withLegacyFilesTool,
 } from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
+  hasReviewWorkflow,
   readFactorySettings,
   useFactoryProject,
 } from "./useFactoryProject";
 import { useFinishedFold } from "./useFinishedFold";
+import { useFactoryLead } from "./useFactoryLead";
+import { isProjectSessionPanelOpen } from "./ProjectLeadButton";
 
 const SEARCH_DEBOUNCE_MS = 250;
 
@@ -225,11 +231,28 @@ function FactoryProjectHome({
     staleTime: 30_000,
   });
   const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
   const replaceSearchParams = useReplaceSearchParams();
   const ticketId = searchParams.get(PROJECT_PANEL_TICKET_PARAM);
+  const requestedSessionId = searchParams.get(PROJECT_PANEL_SESSION_PARAM);
+  const identities = useFactoryLead(projectId, requestedSessionId !== null);
+  const sessionPanelIdentity =
+    identities.data?.data.find(
+      (identity) =>
+        !identity.retired &&
+        identity.active_session_id === requestedSessionId &&
+        requestedSessionId !== null &&
+        isProjectSessionPanelOpen(searchParams, requestedSessionId),
+    ) ?? null;
+  const sessionPanelId = sessionPanelIdentity?.active_session_id ?? null;
   const boardRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
+  const sessionPanelRef = useRef<HTMLElement>(null);
+  const toolTabs = useRef<HTMLDivElement>(null);
   const previousTicket = useRef(ticketId);
+  const previousSessionPanel = useRef<string | null>(null);
+  const previousSessionWasLead = useRef(true);
+  const teamOpenedSession = useRef<string | null>(null);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
   const chatSessionId =
@@ -252,7 +275,9 @@ function FactoryProjectHome({
     unavailableTools,
   );
   const selectedTool =
-    requestedTool === "files" && (ticketId !== null || composerOpen) ? null : requestedTool;
+    sessionPanelId !== null || (requestedTool === "files" && (ticketId !== null || composerOpen))
+      ? null
+      : requestedTool;
   // The tool the page loads with leaves focus alone; one opened afterwards takes it.
   const [loadedTool, setLoadedTool] = useState(selectedTool);
   if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
@@ -288,19 +313,40 @@ function FactoryProjectHome({
       label: "Resize ticket panel",
     },
   );
+  const sessionResize = useResizablePanel(
+    sessionPanelId !== null && !phone,
+    40,
+    TICKET_MIN_WIDTH_PX,
+    "projectSessionPanelWidthPx",
+    {
+      containerRef: boardAndTicketRef,
+      minSiblingWidthPx: BOARD_MIN_WIDTH_PX,
+      maxWidthPx: 960,
+      defaultWidthPx: 448,
+      label: "Resize session panel",
+    },
+  );
   const queryClient = useQueryClient();
   const spacesEnabled = useSpacesEnabled();
   const homeSpaceId =
     owner && spacesEnabled && settings.data?.beta_available === true
       ? (settings.data.home_space_id ?? null)
       : null;
-  const homeOpen = homeSpaceId !== null && searchParams.get("tab") === "home" && !composerOpen;
+  const homeOpen =
+    sessionPanelId === null &&
+    homeSpaceId !== null &&
+    searchParams.get("tab") === "home" &&
+    !composerOpen;
   const summaryOpen =
+    sessionPanelId === null &&
     settings.data?.beta_available === true &&
     searchParams.get("tab") === "summary" &&
     !composerOpen;
   const rulesOpen =
-    settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
+    sessionPanelId === null &&
+    settings.data?.beta_available === true &&
+    searchParams.get("tab") === "rules" &&
+    !composerOpen;
   const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   // The member the Team dialog is open on, or null while it's closed.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
@@ -352,10 +398,40 @@ function FactoryProjectHome({
         !canManageShares(settings.data.permission_level)))
   )
     setRulesDialog(null);
-  const mainAreaVisible = !expanded && !(phone && (ticketId !== null || selectedTool !== null));
+  const mainAreaVisible =
+    !expanded &&
+    !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || summaryOpen || rulesOpen;
+  const sessionPanelReturnTarget = useCallback(
+    (sessionId: string, isLead: boolean) => {
+      const teamTab = toolTabs.current?.querySelector<HTMLElement>(
+        '[role="tab"][aria-label^="Team"]',
+      );
+      const projectActions = document.querySelector<HTMLElement>(
+        `[${PROJECT_ACTIONS_TRIGGER_ATTRIBUTE}]`,
+      );
+      const lead = document.querySelector<HTMLElement>(`[${PROJECT_LEAD_TRIGGER_ATTRIBUTE}]`);
+      const returnsToTeam = teamOpenedSession.current === sessionId || !isLead;
+      if (returnsToTeam)
+        return phone ? (projectActions ?? lead) : (teamTab ?? projectActions ?? lead);
+      return lead ?? projectActions ?? teamTab;
+    },
+    [phone],
+  );
   useLayoutEffect(() => {
     const active = document.activeElement;
+    const sessionPanelTakesFocus =
+      sessionPanelId !== null &&
+      previousSessionPanel.current === null &&
+      (phone || teamOpenedSession.current === sessionPanelId);
+    if (sessionPanelTakesFocus) sessionPanelRef.current?.focus();
+    const previousSessionId = previousSessionPanel.current;
+    if (previousSessionId !== null && previousSessionId !== sessionPanelId) {
+      const returnTo = sessionPanelReturnTarget(previousSessionId, previousSessionWasLead.current);
+      // Team origin belongs only to the session that Team opened, even when focus stays elsewhere.
+      teamOpenedSession.current = null;
+      if (sessionPanelId === null && active === document.body) returnTo?.focus();
+    }
     if (
       (phone || expanded) &&
       ticketId !== null &&
@@ -364,7 +440,12 @@ function FactoryProjectHome({
     ) {
       panelRef.current?.focus();
     }
-    if (ticketId === null && previousTicket.current !== null && active === document.body) {
+    if (
+      !sessionPanelTakesFocus &&
+      ticketId === null &&
+      previousTicket.current !== null &&
+      active === document.body
+    ) {
       if (boardHidden) {
         boardRef.current
           ?.querySelector<HTMLAnchorElement>(
@@ -382,11 +463,25 @@ function FactoryProjectHome({
       }
     }
     previousTicket.current = ticketId;
-  }, [ticketId, phone, expanded, boardHidden]);
+    previousSessionPanel.current = sessionPanelId;
+    if (sessionPanelIdentity !== null)
+      previousSessionWasLead.current = sessionPanelIdentity.is_lead;
+  }, [
+    ticketId,
+    sessionPanelId,
+    sessionPanelIdentity,
+    phone,
+    expanded,
+    boardHidden,
+    sessionPanelReturnTarget,
+  ]);
   function viewHref(view: "home" | "board" | "summary" | "rules") {
     const next = new URLSearchParams(searchParams);
     if (view === "board") next.delete("tab");
-    else next.set("tab", view);
+    else {
+      next.set("tab", view);
+      next.delete(PROJECT_PANEL_SESSION_PARAM);
+    }
     return `?${next}`;
   }
   // An old `view=files` link opens the Files tool in place, keeping its folder.
@@ -400,7 +495,6 @@ function FactoryProjectHome({
     next.delete(PROJECT_TOOL_PARAM);
     replaceSearchParams(next);
   }, [ticketOpenedOverTool, searchParams, replaceSearchParams]);
-  const toolTabs = useRef<HTMLDivElement>(null);
   // Closing a tool focuses its tab first, so focus doesn't drop out with the panel.
   // The URL may still say view=files until the rewrite above lands, so tool changes start from it.
   const closeTool = useCallback(() => {
@@ -449,6 +543,21 @@ function FactoryProjectHome({
     next.delete(PROJECT_PANEL_CHAT_PARAM);
     replaceSearchParams(next);
   }, [searchParams, replaceSearchParams, ticketId]);
+  const closeSessionPanel = useCallback(() => {
+    if (sessionPanelId === null || sessionPanelIdentity === null) return;
+    const returnTo = sessionPanelReturnTarget(sessionPanelId, sessionPanelIdentity.is_lead);
+    teamOpenedSession.current = null;
+    returnTo?.focus();
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_PANEL_SESSION_PARAM);
+    replaceSearchParams(next);
+  }, [
+    searchParams,
+    replaceSearchParams,
+    sessionPanelId,
+    sessionPanelIdentity,
+    sessionPanelReturnTarget,
+  ]);
   // Closing a chat returns focus to the role card that opened it.
   const [chatReturn, setChatReturn] = useState<{ ticketId: string; sessionId: string } | null>(
     null,
@@ -482,9 +591,14 @@ function FactoryProjectHome({
     replaceSearchParams(next);
   }, [ticketId, chatSessionId, searchParams, replaceSearchParams]);
   useEffect(() => {
-    if (ticketId === null && selectedTool === null) return;
+    if (ticketId === null && selectedTool === null && sessionPanelId === null) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
+      if (sessionPanelId !== null) {
+        event.preventDefault();
+        closeSessionPanel();
+        return;
+      }
       // A tool covering the ticket and its chat closes first.
       if (ticketId === null || toolCoversTicket) {
         if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
@@ -515,7 +629,14 @@ function FactoryProjectHome({
     selectedTool,
     toolCoversTicket,
     closeTool,
+    sessionPanelId,
+    closeSessionPanel,
   ]);
+  const reviewerSetupNeeded = useReviewerSetupNeeded(
+    projectId,
+    owner,
+    hasReviewWorkflow(settings.data?.review_stage),
+  );
 
   if (settings.isPending) {
     return (
@@ -553,6 +674,7 @@ function FactoryProjectHome({
       // Covering the ticket, the tool takes Escape before a covered chat's approval can.
       coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
+      attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView
@@ -574,11 +696,20 @@ function FactoryProjectHome({
         ) : (
           <FactoryTeamPanel
             projectId={projectId}
-            owner={owner}
-            reviewWorkflow={reviewWorkflow}
+            reviewerSetupNeeded={reviewerSetupNeeded}
             focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
             onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
+            onOpenSession={(identity) => {
+              if (!identity.active_session_id) return;
+              teamOpenedSession.current = identity.active_session_id;
+              void navigate({
+                search: `?${projectBoardSessionPanelSearch(
+                  searchParams,
+                  identity.active_session_id,
+                )}`,
+              });
+            }}
           />
         )
       }
@@ -598,6 +729,9 @@ function FactoryProjectHome({
               projectId={projectId}
               projectName={projectName}
               viewerId={viewerId}
+              ownerCandidatesAvailable={
+                canManageShares(level) && settings.data.ticket_owner_handoffs === true
+              }
               actionFiltersSupported={
                 settings.data.ticket_action_filters?.unknown_counts === true &&
                 ["you", "input"].every((needs) =>
@@ -652,6 +786,8 @@ function FactoryProjectHome({
                 homeSpaceId !== null ? (
                   <FactoryProjectHomeSpace
                     key={homeSpaceId}
+                    projectId={projectId}
+                    projectName={projectName}
                     spaceId={homeSpaceId}
                     active={homeOpen && mainAreaVisible}
                     unlinking={unlinkHomeSpace.isPending}
@@ -688,24 +824,38 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
-              reviewerStatus={
-                reviewWorkflow ? (
-                  <FactoryReviewerStatus
-                    projectId={projectId}
-                    owner={owner}
-                    reviewWorkflow
-                    label="Agent review"
-                    compact
-                    fetchIdentities={false}
-                  />
-                ) : null
-              }
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
         </CardStatusProvider>
         {composer}
       </div>
+      {sessionPanelId !== null && sessionPanelIdentity !== null && (
+        <aside
+          id="project-session-panel"
+          ref={sessionPanelRef}
+          tabIndex={-1}
+          aria-label={`${sessionPanelIdentity.name} chat`}
+          data-escape-owner=""
+          className={cn(
+            "relative flex min-h-0 min-w-0 flex-col outline-none",
+            phone ? "w-full flex-1" : "shrink-0 pt-1 pr-4 pb-4",
+          )}
+          style={!phone ? { width: sessionResize.panelWidth } : undefined}
+        >
+          {!phone && (
+            <div
+              {...sessionResize.handleProps}
+              className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
+            />
+          )}
+          <ProjectSessionPanel
+            sessionId={sessionPanelId}
+            panelTitle={sessionPanelIdentity.name}
+            onClose={closeSessionPanel}
+          />
+        </aside>
+      )}
       {ticketId !== null && (
         <aside
           ref={ticketPanelRef}
@@ -851,7 +1001,6 @@ const TICKET_MIN_WIDTH_PX = 360;
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
-  reviewerStatus,
   betaViews,
   viewNavigation,
   homeOpen = false,
@@ -869,6 +1018,7 @@ export function FactoryTicketBoard({
   groupingsReported,
   actionFiltersSupported = false,
   viewerId = null,
+  ownerCandidatesAvailable = false,
   searchQuery,
   selectedTicketId,
   scrollPaused,
@@ -880,13 +1030,13 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
-  reviewerStatus?: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
   groupingsReported: boolean;
   actionFiltersSupported?: boolean;
   viewerId?: string | null;
+  ownerCandidatesAvailable?: boolean;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
   homeOpen?: boolean;
@@ -903,12 +1053,40 @@ export function FactoryTicketBoard({
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
   const onSearchChange = useProjectTicketSearchNavigation();
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
-  const [yours, setYours] = useState(false);
+  const [chosenOwner, setChosenOwner] = useState<{
+    projectId: string;
+    viewerId: string | null | undefined;
+    ids: string[];
+    limited?: boolean;
+  } | null>(null);
+  const ownerSelection = useRef(chosenOwner);
+  ownerSelection.current = chosenOwner;
   const ownerSupported = groupings.includes("owner");
-  const yoursActive = yours && ownerSupported;
+  const ownerScopeMatches =
+    chosenOwner?.projectId === projectId && chosenOwner?.viewerId === viewerId;
+  const ownerAllowed =
+    chosenOwner?.ids.every((id) => id === viewerId || id === "") || ownerCandidatesAvailable;
+  if (
+    chosenOwner &&
+    (!ownerScopeMatches || !ownerAllowed || (!ownerSupported && groupingsReported))
+  ) {
+    setChosenOwner(null);
+  }
   const actionsAvailable = actionFiltersSupported && viewerId !== null;
   const actions: TicketActions = actionsAvailable
-    ? { ...chosenActions, owner: yoursActive ? (viewerId ?? undefined) : undefined }
+    ? {
+        ...chosenActions,
+        owner:
+          ownerSupported && ownerScopeMatches && ownerAllowed
+            ? chosenOwner?.ids.slice().sort()
+            : undefined,
+        onUnsupportedOwnerFilter: () => {
+          if (!chosenOwner || ownerSelection.current !== chosenOwner) return;
+          const next = { ...chosenOwner, ids: chosenOwner.ids.slice(0, 1), limited: true };
+          ownerSelection.current = next;
+          setChosenOwner(next);
+        },
+      }
     : {};
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
@@ -1030,63 +1208,36 @@ export function FactoryTicketBoard({
         mobileProjectId={projectId}
         onQueryChange={onSearchChange}
       />
-      {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
-      {!tabOpen && actionsAvailable && (
-        <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
-          <Button
-            size="sm"
-            className="rounded-full"
-            variant={!actions.needs && !yoursActive ? "secondary" : "ghost"}
-            aria-pressed={!actions.needs && !yoursActive}
-            onClick={() => {
-              setChosenActions({});
-              setYours(false);
-            }}
-          >
-            All tickets
-          </Button>
-          {(["you", "input"] as const).map((needs) => (
-            <Button
-              key={needs}
-              className="rounded-full"
-              size="sm"
-              variant={actions.needs === needs ? "secondary" : "ghost"}
-              aria-pressed={actions.needs === needs}
-              disabled={needs === "you" && viewerId === null}
-              onClick={() =>
-                setChosenActions((current) => ({
-                  ...current,
-                  needs: current.needs === needs ? undefined : needs,
-                }))
-              }
-            >
-              {needs === "you" ? "Needs you" : "Needs input"}
-            </Button>
-          ))}
-          {ownerSupported && (
-            <Button
-              size="sm"
-              className="rounded-full"
-              variant={yoursActive ? "secondary" : "ghost"}
-              aria-pressed={yoursActive}
-              disabled={viewerId === null}
-              onClick={() => setYours((current) => !current)}
-            >
-              Yours
-            </Button>
-          )}
-        </div>
-      )}
       {!tabOpen && (
         <div className="order-last ml-auto flex items-center gap-2">
-          {canEdit && <FactoryEditStagesButton projectName={projectName} />}
+          {/* The filters apply to search results too, so they stay while Group hides. */}
+          {actionFiltersSupported && viewerId !== null && (
+            <TicketFilterMenu
+              key={`${projectId}:${viewerId}`}
+              projectId={projectId}
+              viewerId={viewerId}
+              needs={actions.needs}
+              onNeedsChange={(needs) => setChosenActions((current) => ({ ...current, needs }))}
+              ownerIds={actions.owner ? (chosenOwner?.ids ?? []) : []}
+              onOwnerChange={(ids) =>
+                setChosenOwner(ids.length ? { projectId, viewerId, ids } : null)
+              }
+              ownerAvailable={ownerSupported}
+              ownerCandidatesAvailable={ownerCandidatesAvailable}
+            />
+          )}
+          {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
           {searchTerm === "" && groupings.length > 0 && (
             <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
           )}
         </div>
       )}
-      {reviewerStatus && <div className="order-last basis-full">{reviewerStatus}</div>}
       {betaViews}
+      {ownerScopeMatches && chosenOwner?.limited && (
+        <p role="status" className="text-sm text-muted-foreground">
+          This server can filter by one owner at a time. Kept the first selected owner.
+        </p>
+      )}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}

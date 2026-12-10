@@ -999,6 +999,19 @@ export async function getSessionSpaceChoices(
   }));
 }
 
+type SpaceActionsMovingListener = (appId: string, sessionId: string) => void | (() => void);
+const actionsMovingListeners = new Set<SpaceActionsMovingListener>();
+
+/**
+ * Tells, before the request goes out, when a space is about to be shown beside a session to
+ * take its actions, whoever asks: what a tab remembers of the space's session may no longer
+ * hold. A function the listener returns is called once that request has been answered.
+ */
+export function onSpaceActionsMoving(listener: SpaceActionsMovingListener): () => void {
+  actionsMovingListeners.add(listener);
+  return () => actionsMovingListeners.delete(listener);
+}
+
 /**
  * Shows a space beside a session or stops showing it there. Showing it also sends the space's
  * actions from its own page to that session when the viewer can edit the space.
@@ -1009,13 +1022,22 @@ export async function linkSpaceToSession(
   linked: boolean,
   { handlesActions = true }: { handlesActions?: boolean } = {},
 ): Promise<Space[]> {
+  const answered =
+    linked && handlesActions
+      ? [...actionsMovingListeners].map((listener) => listener(appId, sessionId))
+      : [];
   // Showing a space beside a session also sends it the space's actions, unless the session
   // is only one the space points to.
   const body = handlesActions ? { linked } : { linked, handles_actions: false };
-  const answer = await spaceRequest(appPath(appId, `/sessions/${encodeURIComponent(sessionId)}`), {
-    method: "PUT",
-    body: JSON.stringify(body),
-  });
+  let answer: unknown;
+  try {
+    answer = await spaceRequest(appPath(appId, `/sessions/${encodeURIComponent(sessionId)}`), {
+      method: "PUT",
+      body: JSON.stringify(body),
+    });
+  } finally {
+    answered.forEach((done) => done?.());
+  }
   // The answer is the first page of the session's spaces; read the rest when there is more.
   if (isRecord(answer) && typeof answer.next_cursor === "string") {
     return getSessionSpaces(sessionId);

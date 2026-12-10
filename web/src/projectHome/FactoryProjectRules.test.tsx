@@ -43,12 +43,12 @@ function renderRules(
     pages: [{ data: [], next_cursor: null }],
     pageParams: [null],
   });
-  render(
+  const tree = (current: Partial<FactorySettings>) => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[`${projectPath}?tab=rules&${search}`]}>
         <FactoryProjectRules
           projectId={projectId}
-          settings={{ ...settings, permission_level: permissionLevel, ...extra }}
+          settings={{ ...settings, permission_level: permissionLevel, ...current }}
           active
           owner={false}
           onMandate={() => undefined}
@@ -58,9 +58,13 @@ function renderRules(
         <Location />
         <Toaster />
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return client;
+  const view = render(tree(extra));
+  // A settings refresh, as when another Manager saves; the page keeps its state.
+  const refreshSettings = (changed: Partial<FactorySettings>) =>
+    view.rerender(tree({ ...extra, ...changed }));
+  return { client, refreshSettings };
 }
 
 const sessionDefaults = {
@@ -85,7 +89,8 @@ function serveHelperLimit(refuseNextWrite: boolean) {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/factory/settings") && init?.method === "PATCH") {
-      writes.push(JSON.parse(String(init.body)));
+      const written = JSON.parse(String(init.body));
+      writes.push(written);
       if (refuse) {
         refuse = false;
         return new Response(JSON.stringify({ error: { message: "Server is busy" } }), {
@@ -93,7 +98,7 @@ function serveHelperLimit(refuseNextWrite: boolean) {
         });
       }
       return new Response(
-        JSON.stringify({ ...settings, permission_level: LEVEL_MANAGE, max_concurrent_helpers: 4 }),
+        JSON.stringify({ ...settings, permission_level: LEVEL_MANAGE, ...written }),
         { status: 200 },
       );
     }
@@ -109,7 +114,7 @@ function serveHelperLimit(refuseNextWrite: boolean) {
 // keeps the draft, and nothing is saved while the draft is invalid.
 it("saves a Manager's helper limit alone and keeps the draft when a write is refused", async () => {
   const writes = serveHelperLimit(true);
-  const client = renderRules("rules_section=advanced", LEVEL_MANAGE, {
+  const { client, refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
     max_concurrent_helpers: 10,
   });
   const input = await screen.findByRole("spinbutton", { name: "Helpers per role at once" });
@@ -129,12 +134,75 @@ it("saves a Manager's helper limit alone and keeps the draft when a write is ref
   expect(writes).toEqual([{ max_concurrent_helpers: 4 }]);
   expect(input).toHaveValue(4);
 
+  // Another Manager saves 6 meanwhile. The unsaved draft and its refused-write error stay,
+  // and the page says what changed.
+  refreshSettings({ max_concurrent_helpers: 6 });
+  // Re-query the field: a remount would reset the draft, which this assertion must catch.
+  expect(screen.getByRole("spinbutton", { name: "Helpers per role at once" })).toHaveValue(4);
+  expect(screen.getByRole("alert")).toHaveTextContent("Not saved: Server is busy");
+  expect(screen.getByText("Changed to 6 by someone else.")).toBeVisible();
+
+  // Editing again clears the refused-write error and the notice, then the new draft saves.
+  fireEvent.change(input, { target: { value: "5" } });
+  expect(screen.queryByText(/Not saved: Server is busy/)).toBeNull();
+  expect(screen.queryByText("Changed to 6 by someone else.")).toBeNull();
+  expect(screen.getByText("Not saved yet.")).toBeVisible();
+
   fireEvent.click(save);
   await waitFor(() => expect(writes).toHaveLength(2));
-  expect(writes[1]).toEqual({ max_concurrent_helpers: 4 });
+  expect(writes[1]).toEqual({ max_concurrent_helpers: 5 });
   expect(client.getQueryData(factoryKeys.settings(projectId))).toMatchObject({
-    max_concurrent_helpers: 4,
+    max_concurrent_helpers: 5,
   });
+});
+
+it("hides a refused-write error once the server reports the draft's value", async () => {
+  serveHelperLimit(true);
+  const { refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
+    max_concurrent_helpers: 10,
+  });
+  const input = await screen.findByRole("spinbutton", { name: "Helpers per role at once" });
+  fireEvent.change(input, { target: { value: "4" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Not saved: Server is busy");
+
+  // Another Manager saves the same value, so the draft now matches what the server holds.
+  refreshSettings({ max_concurrent_helpers: 4 });
+  expect(screen.getByRole("spinbutton", { name: "Helpers per role at once" })).toHaveValue(4);
+  expect(screen.queryByText(/Not saved/)).toBeNull();
+  expect(screen.queryByText(/Changed to/)).toBeNull();
+});
+
+it("follows another Manager's saved limit while the draft is untouched", async () => {
+  serveHelperLimit(false);
+  const { refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
+    max_concurrent_helpers: 10,
+  });
+  const input = await screen.findByRole("spinbutton", { name: "Helpers per role at once" });
+  expect(input).toHaveValue(10);
+
+  refreshSettings({ max_concurrent_helpers: 6 });
+  expect(input).toHaveValue(6);
+  expect(screen.queryByText(/Changed to/)).toBeNull();
+  expect(screen.queryByText("Not saved yet.")).toBeNull();
+});
+
+it("clears the notice once the draft it describes is saved", async () => {
+  const writes = serveHelperLimit(false);
+  const { refreshSettings } = renderRules("rules_section=advanced", LEVEL_MANAGE, {
+    max_concurrent_helpers: 10,
+  });
+  const input = await screen.findByRole("spinbutton", { name: "Helpers per role at once" });
+  fireEvent.change(input, { target: { value: "4" } });
+  refreshSettings({ max_concurrent_helpers: 6 });
+  expect(screen.getByText("Changed to 6 by someone else.")).toBeVisible();
+
+  fireEvent.click(screen.getByRole("button", { name: "Save helper limit" }));
+  await waitFor(() => expect(writes).toEqual([{ max_concurrent_helpers: 4 }]));
+  // The server now reports the saved draft, so the notice no longer describes anything.
+  refreshSettings({ max_concurrent_helpers: 4 });
+  expect(input).toHaveValue(4);
+  expect(screen.queryByText(/Changed to/)).toBeNull();
 });
 
 it("shows a READ member the helper limit with no field to change it", async () => {

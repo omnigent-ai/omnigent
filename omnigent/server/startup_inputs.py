@@ -237,14 +237,49 @@ class StartupInputContext:
     async def is_disconnected(self) -> bool:
         return False
 
-    async def claim(self, store: ConversationStore, session_id: str) -> bool:
+    async def factory_cap_enabled(
+        self,
+        store: ConversationStore,
+        session_id: str,
+        *,
+        conversation: Conversation | None = None,
+    ) -> bool:
+        """Use the session owner's live gates, retaining the requester as author."""
+        from omnigent.server.factory_turn_cap import deployment_enabled, enabled
+        from omnigent.server.permissions import session_owner_id
+
+        if self.factory_level_cap is None or not deployment_enabled(self.app):
+            return False
+        if conversation is None:
+            conversation = await to_thread_joined(
+                store.get_conversation, session_id, label_keys=()
+            )
+        if conversation is None:
+            raise OmnigentError(
+                "The capped session is no longer available", code=ErrorCode.FORBIDDEN
+            )
+        owner = await to_thread_joined(
+            session_owner_id,
+            store,
+            getattr(self.app.state, "permission_store", None),
+            conversation,
+        )
+        return enabled(self.app, owner)
+
+    async def claim(
+        self,
+        store: ConversationStore,
+        session_id: str,
+        *,
+        conversation: Conversation | None = None,
+    ) -> bool:
         # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
-        from omnigent.server.factory_turn_cap import enabled, inputs_closed, reserve_input
+        from omnigent.server.factory_turn_cap import inputs_closed, reserve_input
 
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
-        capped = self.factory_level_cap is not None and enabled(self.app, self.user_id)
+        capped = await self.factory_cap_enabled(store, session_id, conversation=conversation)
         won = await to_thread_joined(
             store.transition_pending_input,
             session_id,
@@ -956,14 +991,14 @@ class ManagedStartupInputs:
 
         async def serve() -> None:
             after = None
-            delay = 0.25
+            idle_delay = 0.25
+            scan_busy = False
             # The first scan visits every session, then one does every interval.
             next_sweep = 0.0
             sweeping = True
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
-                busy = False
                 try:
                     housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
                     if after is None:
@@ -981,16 +1016,27 @@ class ManagedStartupInputs:
                     if scanned is None:
                         return
                     busy, next_after = scanned
+                    scan_busy |= busy
                     if sweeping and next_after is None:
                         next_sweep = _sweep_clock() + _FULL_SWEEP_INTERVAL_S
                     after = next_after
-                    delay = 0.25 if busy or after else min(delay * 2, 30.0)
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
                     after = None
+                if after is None:
+                    # Full pages alone must not reset the backoff for an idle host.
+                    idle_delay = 0.25 if scan_busy else min(idle_delay * 2, 30.0)
+                    scan_busy = False
+                woken = False
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(wake.wait(), timeout=delay)
+                    await asyncio.wait_for(
+                        wake.wait(), timeout=0.25 if after is not None else idle_delay
+                    )
+                    woken = True
                 wake.clear()
+                if woken and after is not None:
+                    # The wake may be for a session on a page this scan already passed.
+                    scan_busy = True
 
         task = asyncio.create_task(serve(), name=f"startup-inputs-{host_id}")
         self._workers[key] = (connection, task, wake)

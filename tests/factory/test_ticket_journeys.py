@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs
 
 import pytest
 import pytest_asyncio
@@ -18,6 +19,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.project_store.access import Grant, Page
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -482,6 +484,96 @@ async def test_agent_text_is_redacted_and_audited_but_human_text_is_preserved(
     url = f"https://github.com/example/{SECRET}/pull/1"
     await call("PATCH", human_path, outputs=[{"type": "pull_request", "url": url}])
     assert (await call("GET", human_path + "/pull-requests"))["data"] == [{"url": url.lower()}]
+
+
+async def test_activity_resolves_visible_person_mentions_without_changing_stored_comments(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    ticket = await call("POST", title="Mention presentation")
+    text = f"Thanks @Bob. Keep `@Alice`, @{BOB}, and @unknown as written."
+
+    posted = await call("POST", f"/{ticket['id']}/comments", text=text)
+    expected = [
+        {"form": "bob", "label": "Bob"},
+        {"form": BOB, "label": "Bob"},
+    ]
+    assert posted["comment"]["payload"]["person_mentions"] == expected
+
+    stored = board.factory.tickets.list_events(board.project, ticket["id"]).items[-1]
+    assert stored.payload == {"text": text, "audience": "human"}
+    activity = (await call("GET", f"/{ticket['id']}/events"))["data"][-1]
+    assert activity["payload"]["person_mentions"] == expected
+
+    project = board.factory.project(board.project)
+    assert project is not None
+    hidden = "charlie@example.test"
+    board.factory.grant_project(project, hidden, LEVEL_READ, actor=ALICE)
+    hidden_comment = await call("POST", f"/{ticket['id']}/comments", text="Ask @Charlie.")
+    assert hidden_comment["comment"]["payload"]["person_mentions"] == [
+        {"form": "charlie", "label": "Charlie"}
+    ]
+    reader_activity = await call("GET", f"/{ticket['id']}/events", user=AS_BOB)
+    assert "person_mentions" not in reader_activity["data"][-1]["payload"]
+
+    reader_ticket = await call("POST", user=AS_BOB, title="Reader-owned ticket")
+    reader_comment = await call(
+        "POST", f"/{reader_ticket['id']}/comments", user=AS_BOB, text="Ask @Alice."
+    )
+    assert "person_mentions" not in reader_comment["comment"]["payload"]
+
+    control_ticket = await call("POST", title="No mention")
+    control_path = f"/{control_ticket['id']}"
+    with recorded_statements(db_uri) as baseline:
+        await call("POST", control_path + "/comments", text="No person mentioned")
+        await call("GET", control_path + "/events")
+
+    code_ticket = await call("POST", title="Code mention")
+    code_path = f"/{code_ticket['id']}"
+    with recorded_statements(db_uri) as code_statements:
+        await call("POST", code_path + "/comments", text="~~~\n@Bob\n~~~ and ``@Bob``")
+        await call("GET", code_path + "/events")
+    assert sum("project_shares" in statement for statement in code_statements) == sum(
+        "project_shares" in statement for statement in baseline
+    )
+
+    provider = board.factory._access_provider
+
+    def incomplete_grants(_project: Any, *, after: str | None, limit: int) -> Page[Grant]:
+        start = int(after or 0)
+        return Page(
+            [
+                Grant(user_id=f"member{index:03d}@example.test", level=LEVEL_READ)
+                for index in range(start, start + limit)
+            ],
+            str(start + limit),
+        )
+
+    truncated_ticket = await call("POST", title="Large membership")
+    truncated_path = f"/{truncated_ticket['id']}"
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", incomplete_grants)
+        truncated_comment = await call(
+            "POST", truncated_path + "/comments", text="Ask @member000."
+        )
+        assert "person_mentions" not in truncated_comment["comment"]["payload"]
+        truncated_activity = (await call("GET", truncated_path + "/events"))["data"][-1]
+        assert truncated_activity["payload"] == {
+            "text": "Ask @member000.",
+            "audience": "human",
+        }
+
+    def fail_grants(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("lookup unavailable")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(provider, "grants", fail_grants)
+        fallback = await call("GET", f"/{ticket['id']}/events")
+        assert fallback["data"][-1]["payload"] == {
+            "text": "Ask @Charlie.",
+            "audience": "human",
+        }
 
 
 async def test_search_and_owner_filters_page_at_the_public_maximum(board: Any) -> None:
@@ -1086,8 +1178,8 @@ async def test_list_card_status_preserves_session_privacy(
     expect_respond: bool,
 ) -> None:
     """Guards four-session truncation, independent access and Respond against the panel rules."""
-    from omnigent.db.db_models import SqlProjectTicketSession
-    from omnigent.db.utils import now_epoch
+    from omnigent.db.db_models import SqlConversation, SqlProjectTicketSession
+    from omnigent.db.utils import get_or_create_engine, now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import SharingMode
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -1117,6 +1209,13 @@ async def test_list_card_status_preserves_session_privacy(
                 .values(created_at=now + index)
             )
     sessions.touch_runner_liveness(["roster-runner"], now)
+    # A session the caller can read but that has no title, agent or role name isn't redacted.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.workspace_id == 0, SqlConversation.id == linked[1])
+            .values(title="", agent_id=None)
+        )
     role = board.factory.identities.create_identity(
         board.project, actor_user_id=ALICE, name="Builder"
     )
@@ -1146,26 +1245,29 @@ async def test_list_card_status_preserves_session_privacy(
         "running",
     ]
     assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
-    assert agents[0]["identity_id"] == role.id
+    assert agents[0]["identity_id"] == role.id and agents[0]["redacted"] is False
     assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
     assert agents[1] == {
         "session_id": linked[2],
         "name": None,
         "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
         "can_respond": False,
     }
-    assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
-    assert agents[2]["identity_id"] is None
+    assert agents[2]["name"] is None and agents[2]["redacted"] is False
+    assert agents[2]["identity_id"] is None and agents[2]["raised_ask"] is False
     # The card's tooltip reads every link's name later, under the same session access.
     named = (await board.request("GET", f"/{ticket['id']}/sessions?names=true"))["data"]
-    assert {row["session_id"]: (row["name"], row["identity_id"]) for row in named} == {
-        linked[3]: ("Builder", role.id),
-        linked[2]: (None, None),
-        linked[1]: ("test-agent", None),
-        linked[0]: ("test-agent", None),
+    assert {
+        row["session_id"]: (row["name"], row["identity_id"], row["redacted"]) for row in named
+    } == {
+        linked[3]: ("Builder", role.id, False),
+        linked[2]: (None, None, True),
+        linked[1]: (None, None, False),
+        linked[0]: ("test-agent", None, False),
     }
     plain = (await board.request("GET", f"/{ticket['id']}/sessions"))["data"]
     assert all("name" not in row for row in plain)
@@ -1260,7 +1362,7 @@ async def test_list_card_wait_contract(board: Any, reason: Any, waiting: Any, ki
 async def test_list_card_query_budget_is_constant(
     board: Any, db_uri: str, count: int, access_mode: str
 ) -> None:
-    """Guards the cold permission and page-size query budget on the actual list route."""
+    """Guards cold permission and page-size budgets after one-time schema discovery."""
     from omnigent.db.utils import now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import LEVEL_OWNER, SharingMode
@@ -1274,6 +1376,7 @@ async def test_list_card_query_budget_is_constant(
     user = AS_ALICE if access_mode == "direct" else AS_BOB
     if access_mode == "restricted":
         board.app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    await board.request("GET", "?limit=100", user=user)
     with recorded_statements(db_uri) as baseline:
         await board.request("GET", "?limit=100", user=user)
     sessions = SqlAlchemyConversationStore(db_uri)
@@ -1319,7 +1422,7 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 8, "project": 12, "restricted": 15}[access_mode], selects(observed)
+    assert extra == {"direct": 11, "project": 15, "restricted": 18}[access_mode], selects(observed)
     assert len(selects(observed)) == {"direct": 15, "project": 21, "restricted": 24}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
@@ -1393,6 +1496,7 @@ async def test_list_card_session_facts_follow_live_read_access(
         "session_id": session.id,
         "name": None,
         "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
@@ -1881,6 +1985,58 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         ] == [second["id"]]
     assert [row["id"] for row in (await call("GET", "?owner="))["data"]] == [other["id"]]
     assert (await call("GET", "/summary?owner=" + BOB))["stages"][0]["count"] == 1
+    maximum = "&".join("owner=unknown" + str(index) for index in range(100))
+    for endpoint in endpoints:
+        await call("GET", endpoint + maximum)
+        await call("GET", endpoint + "&".join(["owner=" + ALICE] * 101))
+        with recorded_statements(db_uri) as statements:
+            await call("GET", endpoint + maximum + "&owner=one-more", status=400)
+        assert not any("project_ticket" in sql for sql in statements)
+    # One shared owner set must survive list, search, lane counts and cursor paging.
+    for query, expected in (
+        ("owner=" + ALICE, [asked["id"]]),
+        ("owner=" + ALICE + "&owner=" + BOB, [second["id"], asked["id"]]),
+        ("owner=" + ALICE + "&owner=", [other["id"], asked["id"]]),
+        ("owner=unknown@example.test", []),
+        ("", [other["id"], second["id"], asked["id"]]),
+    ):
+        selected = sorted(set(parse_qs(query, keep_blank_values=True).get("owner", [])))
+        echoed = {"applied_owners": selected} if len(selected) > 1 else {}
+        for endpoint in ("?", "/search?q=needle&"):
+            listed = await call("GET", endpoint + query)
+            assert [row["id"] for row in listed["data"]] == expected
+            assert listed.keys() == {"object", "data", "next_cursor"} | echoed.keys()
+            assert listed.get("applied_owners") == echoed.get("applied_owners")
+        summary = await call("GET", "/summary?" + query)
+        assert summary["stages"][0]["count"] == len(expected)
+        assert summary.keys() == {"stages", "delivered", "cancelled"} | echoed.keys()
+        assert summary.get("applied_owners") == echoed.get("applied_owners")
+        for group, values in (("owner", [ALICE, BOB, ""]), ("kind", [""])):
+            counts = await call(
+                "GET",
+                "/counts?group="
+                + group
+                + "&"
+                + "&".join("value=" + value for value in values)
+                + "&"
+                + query,
+            )
+            assert sum(lane["stages"][0]["count"] for lane in counts["lanes"]) == len(expected)
+            assert counts.keys() == {"group", "lanes"} | echoed.keys()
+            assert counts.get("applied_owners") == echoed.get("applied_owners")
+    both = "owner=" + ALICE + "&owner=" + BOB
+    first = await call("GET", "?limit=1&" + both)
+    assert [row["id"] for row in first["data"]] == [second["id"]]
+    cursor = first["next_cursor"]
+    assert cursor is not None
+    resumed = await call("GET", "?" + both + "&after=" + cursor)
+    assert [row["id"] for row in resumed["data"]] == [asked["id"]]
+    reordered = await call("GET", "?owner=" + BOB + "&owner=" + ALICE + "&after=" + cursor)
+    for response in (resumed, reordered):
+        for row in response["data"]:
+            row["card_status"].pop("observed_at")
+    assert reordered == resumed
+    await call("GET", "?owner=" + BOB + "&after=" + cursor, status=400)
     agent_ask = await call(
         "POST",
         title="Agent needle",
@@ -1888,9 +2044,37 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         labels=[{"key": "needs-human", "value": "Please answer"}],
     )
     assert [row["id"] for row in (await call("GET", "?needs=you"))["data"]] == [agent_ask["id"]]
+    board.factory.settings.update_stages(
+        board.project,
+        actor=ticket_store.EventActor(user_id=ALICE),
+        document={
+            "stages": [
+                {"id": stage, "name": stage}
+                for stage in [
+                    "open",
+                    "in_progress",
+                    "review",
+                    *[f"stage{index}" for index in range(16)],
+                ]
+            ]
+            + [{"id": "done", "name": "Done", "is_complete": True, "outcome": "done"}]
+        },
+        moves={},
+    )
+    wide = both + "&" + "&".join("owner=unknown" + str(index) for index in range(98))
+    page = await call("GET", "?limit=1&" + wide)
+    assert [row["id"] for row in page["data"]] == [agent_ask["id"]]
+    remainder = await call("GET", "?" + wide + "&after=" + page["next_cursor"])
+    assert [row["id"] for row in remainder["data"]] == [second["id"], asked["id"]]
     assert board.factory._stores["usage_delivery"].flush()
     board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
-    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
+    for query in (
+        "needs=input",
+        "needs=you",
+        "needs=input&owner=" + ALICE,
+        both,
+        maximum + "&owner=one-more",
+    ):
         for endpoint in endpoints:
             with recorded_statements(db_uri) as statements:
                 await call("GET", endpoint + query, status=404)

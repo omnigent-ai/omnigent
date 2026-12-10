@@ -3316,6 +3316,32 @@ def augment_claude_args(
     return augment_claude_debug_args(args, bridge_dir)
 
 
+def apply_claude_launch_shell_settings(
+    bridge_dir: Path,
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    claude_args: Sequence[str],
+) -> None:
+    """Select the static shell through Claude settings without changing the terminal env."""
+    from omnigent.harnesses.claude_native.shell_stdin import (
+        claude_empty_stdin_env,
+        claude_shell_launch_env,
+    )
+
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    shell_env = claude_empty_stdin_env(
+        claude_shell_launch_env(
+            env, cwd=cwd, claude_args=claude_args, flag_env=settings.get("env", {})
+        ),
+        cwd=cwd,
+    )
+    if shell_env:
+        settings["env"] = {**settings.get("env", {}), **shell_env}
+        _write_json_file(settings_path, settings)
+
+
 def apply_claude_launch_mcp_policy(
     bridge_dir: Path,
     *,

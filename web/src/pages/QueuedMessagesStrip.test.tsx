@@ -294,6 +294,76 @@ describe("QueuedMessagesStrip", () => {
     expect(onSteer).not.toHaveBeenCalled();
   });
 
+  it("leaves a rate-limited send to the transcript and holds the queue behind it", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_1", "held"),
+              rateLimit: { retries: 1, since: 1_000_000, resendAt: Date.now() + 5_000, order: 1 },
+            },
+            msg("q_2", "after"),
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByText("held")).toBeNull();
+    expect(screen.getByText("after")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+  });
+
+  it.each([
+    ["after it", [0, 1]],
+    ["dragged above it", [1, 0]],
+  ])(
+    "keeps Send now blocked on a row %s a send waiting for its Retry",
+    (_where, [first, second]) => {
+      const rows = [
+        {
+          ...msg("q_a", "A"),
+          requiresRetry: true,
+          rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
+        },
+        msg("q_b", "B"),
+      ];
+      render(
+        <TooltipProvider>
+          <QueuedMessagesStrip
+            messages={[rows[first!]!, rows[second!]!]}
+            onDelete={vi.fn()}
+            onEdit={vi.fn()}
+            onSteer={vi.fn()}
+          />
+        </TooltipProvider>,
+      );
+      expect(screen.queryByText("A")).toBeNull();
+      expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+    },
+  );
+
+  it("shows nothing when only rate-limited sends are queued", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_1", "held"),
+              rateLimit: { retries: 1, since: 1, resendAt: null, order: 1 },
+            },
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByTestId("composer-queued-strip")).toBeNull();
+  });
+
   it("marks failed messages and offers an explicit retry", () => {
     const onSteer = vi.fn();
     render(

@@ -15,6 +15,20 @@ export const SETUP_NOT_SUPPORTED_TEXT =
 export const SERVER_SETUP_NOT_SUPPORTED_TEXT =
   "This server's Omnigent is too old to set up the browser. Update the server, then try again.";
 
+/** Steps while setup ends on the deployment's done page. */
+const DONE_PAGE_STEPS = [
+  "Sign in to your work account.",
+  "Accept when Chrome asks to make this a work profile.",
+  "Keep going in the new window until the work page loads.",
+];
+
+/** Steps while setup ends when the signed-in window closes. */
+const CLOSE_WINDOW_STEPS = [
+  "Sign in to your account.",
+  "If Chrome asks to make this a work profile, accept. It may move you to a new window.",
+  "Close the Chrome window when you're done.",
+];
+
 export interface ChromeBrowserSetupCardProps {
   profile: ChromeBrowserProfile;
   /** Whether setup was started from this pane's session. */
@@ -34,7 +48,7 @@ export interface ChromeBrowserSetupCardProps {
   focusRef?: React.Ref<HTMLElement>;
 }
 
-function CardShell({
+export function CardShell({
   children,
   label,
   focusRef,
@@ -99,9 +113,9 @@ export function ChromeBrowserSetupCard({
           {profile.message ?? "Finish signing in in the Chrome window on this session's host."}
         </p>
         <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
-          <li>Sign in to your work account.</li>
-          <li>Accept when Chrome asks to make this a work profile.</li>
-          <li>Keep going in the new window until the work page loads.</li>
+          {(profile.closeWhenDone ? CLOSE_WINDOW_STEPS : DONE_PAGE_STEPS).map((step) => (
+            <li key={step}>{step}</li>
+          ))}
         </ol>
         <div className="mt-4 flex items-center gap-3">
           <span className="text-muted-foreground text-xs">

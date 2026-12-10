@@ -7,17 +7,18 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
 purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
-whose name it copies, a conversation comment's time links to the comment, and its Activity's Add
-a comment opens the pinned comment box. A PR opened from the list shows full width, and the list
-shows beside it only once shown in that tab, which keeps it. A PR link in the chat opens a menu
-that shows the
+whose name it copies, a conversation comment's time links to the comment, its Activity's Add a
+comment opens the pinned comment box, and its label picker lists a label added before at once,
+while the repository's labels still load. A PR opened from the list shows full width, and the
+list shows beside it only once shown in that tab, which keeps it. A PR link in the chat opens a
+menu that shows the
 PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
-rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
-off, the same host's session shows the classic page in the tabs sidebar, and a checkout with
-no remote says so there instead of pointing at sign-in. On a server with sidebar v2 and Pull
-Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns
-them off again.
+rail gathers its toolbar's filters and view toggles into Diff options. With
+``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
+and a checkout with no remote says so there instead of pointing at sign-in. On a server with
+sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
+and Automatic turns them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
@@ -39,6 +40,7 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
+from tests._helpers.github_attachments import attachment_url, github_attachments
 from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui._quick_pick_palette import run_palette_command
@@ -50,6 +52,10 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
     push,
+    rate_limit_pull_request_reads,
+    review_thread,
+    slow_changes,
+    slow_label_list,
     take_pull_request_off_branch,
     write_fake_gh,
 )
@@ -96,6 +102,8 @@ _REVISIONS = {
 }
 
 
+_UPDATED_AT = "2026-12-01T00:00:00Z"
+
 _FEATURES = "workspace_api_server_access,workspace_sidebar_v2,pull_requests_v2"
 
 
@@ -117,6 +125,9 @@ def _pull_request_stack(
     head_ref: str | None = None,
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
+    size: dict[str, Any] | None = None,
+    threads: list[dict[str, Any]] | None = None,
+    host_env: dict[str, str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -134,6 +145,9 @@ def _pull_request_stack(
     :param head_ref: The head branch's name as GitHub reports it.
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments.
+    :param threads: The PR's review conversations.
+    :param size: The diff size and update time the PR's overview reports.
+    :param host_env: More environment for the host, such as a proxy for its HTTPS reads.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -171,6 +185,8 @@ def _pull_request_stack(
         head_ref=head_ref,
         body=body,
         comments=comments,
+        size=size,
+        threads=threads,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -181,7 +197,9 @@ def _pull_request_stack(
         server_runner(tmp_path / "stack", server_env=server_env) as stack,
         httpx.Client(base_url=stack.base_url, timeout=60.0, trust_env=False) as client,
     ):
-        stack.start_host(env={"PATH": f"{binary}{os.pathsep}{os.environ['PATH']}"})
+        stack.start_host(
+            env={"PATH": f"{binary}{os.pathsep}{os.environ['PATH']}", **(host_env or {})}
+        )
         agents = client.get("/v1/agents", params={"limit": 100})
         agents.raise_for_status()
         # An SDK agent needs no CLI on the host, and no turn runs here.
@@ -480,6 +498,33 @@ def test_the_overview_names_base_then_head_and_copies_the_head_branch(
 
 
 @pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_the_overview_shows_the_size_github_reports_before_the_changes_load(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """The PR's own read reports its diff size, which shows while its files and patch load."""
+    page.emulate_media(color_scheme=color_scheme)
+    size = {"additions": 120, "deletions": 7, "changedFiles": 4, "updatedAt": _UPDATED_AT}
+    with _pull_request_stack(tmp_path, size=size) as session:
+        slow_changes(session.gh_binary)
+        sidebar = _open_pull_request_list(page, session)
+        # The list's row shows the size and update time from the same read; with room, the
+        # list lays out its Diff column.
+        sidebar.get_by_role("button", name="Full screen").click()
+        row = sidebar.get_by_role("row").filter(has_text=_TITLE)
+        expect(row.get_by_text("+120").filter(visible=True).first).to_be_visible(timeout=60_000)
+        page.screenshot(path=str(tmp_path / f"list-size-{color_scheme}.png"))
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        # The files take 20 s; the size and the Changes count show well before then.
+        expect(overview.get_by_text("+120", exact=True)).to_be_visible(timeout=15_000)
+        expect(overview.get_by_text("−7", exact=True)).to_be_visible()
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes")).filter(visible=True)
+        expect(changes).to_contain_text("4")
+        page.screenshot(path=str(tmp_path / f"overview-size-{color_scheme}.png"))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_the_header_refreshes_the_pull_request_from_its_own_button(
     page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
 ) -> None:
@@ -596,6 +641,256 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         page.keyboard.type("Ship it once CI passes")
         expect(box).to_have_value("Ship it once CI passes")
         page.screenshot(path=str(tmp_path / f"activity-add-comment-open-{color_scheme}.png"))
+        # `:` and an emoji's name list GitHub's emoji; after Escape, Control+Space lists again.
+        page.keyboard.type(" :thinkin")
+        emoji = page.get_by_role("listbox", name="Emoji")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.keyboard.press("Escape")
+        expect(emoji).to_have_count(0)
+        page.keyboard.press("Control+Space")
+        expect(emoji.get_by_role("option").first).to_have_text("🤔:thinking:")
+        page.screenshot(path=str(tmp_path / f"emoji-completion-{color_scheme}.png"))
+        page.keyboard.press("Enter")
+        expect(box).to_have_value("Ship it once CI passes :thinking: ")
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_read_gh_fails_after_the_page_loads_keeps_the_pull_request_and_the_draft(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """Once the page shows the PR, a read that gh fails (rate limited) keeps the PR, the comment
+    being written and its box, and says the refresh failed, not a full-page sign-in state."""
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        activity = overview.get_by_role("region", name="Activity")
+        expect(activity).to_be_visible(timeout=60_000)
+        activity.get_by_role("button", name="Add a comment").click()
+        box = overview.get_by_role("textbox", name="New PR comment")
+        expect(box).to_be_focused()
+        page.keyboard.type("Ship it once CI passes")
+
+        rate_limit_pull_request_reads(session.gh_binary)
+        sidebar.get_by_role("button", name="Refresh pull request").filter(visible=True).click()
+
+        # A manual refresh settles on its own note, with Try again, not the poll's update banner.
+        refresh_failed = sidebar.get_by_role("alert").filter(
+            has_text="Couldn’t refresh this pull request:"
+        )
+        expect(refresh_failed).to_be_visible(timeout=60_000)
+        expect(refresh_failed.get_by_role("button", name="Try again")).to_be_visible()
+        expect(sidebar.get_by_text("Couldn’t open this repository")).to_have_count(0)
+        expect(sidebar.get_by_text(_TITLE).first).to_be_visible()
+        expect(box).to_have_value("Ship it once CI passes")
+        page.screenshot(path=str(tmp_path / "read-failed-keeps-pr.png"))
+        assert any(
+            call["args"][:2] == ["pr", "view"] and call["rc"] == 1
+            for call in gh_calls(session.gh_binary)
+        )
+
+
+def _visible_rings(box_shadow: str) -> list[tuple[float, int]]:
+    """Each visible layer of a computed ``box-shadow``: its color's alpha and its spread in px.
+
+    Chromium reports each layer as ``<color> 0px 0px 0px <spread>px``, the color as ``rgba(…)``,
+    ``rgb(…)`` or a function with ``/ <alpha>``, such as ``oklab(0.94 -0.002 -0.006 / 0.5)``.
+    """
+    rings = []
+    for layer in re.split(r"(?<=px),\s*", box_shadow):
+        color, _, offsets = layer.rpartition(")")
+        spread = int(offsets.split()[-1].removesuffix("px"))
+        if "/" in color:
+            alpha = float(color.rsplit("/", 1)[1])
+        elif color.startswith("rgba("):
+            alpha = float(color.rsplit(",", 1)[1])
+        else:
+            alpha = 1.0
+        if alpha > 0 and spread > 0:
+            rings.append((alpha, spread))
+    return rings
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_section_tab_shows_keyboard_focus_as_a_soft_ring_alone(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """A section tab with keyboard focus, after full screen's shortcut, shows it as a soft ring,
+    without the solid border and outline that framed it."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        # A rail wide enough for the sections to show as tabs.
+        set_rail_width(page, sidebar, 620)
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes")).filter(visible=True)
+        changes.click()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        # The reader then takes the workspace full screen with its shortcut.
+        page.keyboard.press("ControlOrMeta+Shift+F")
+        expect(sidebar.get_by_role("button", name="Exit full screen")).to_be_visible()
+        expect(changes).to_be_focused()
+        # The arrow keys move between tabs, which marks the focus as the keyboard's.
+        commits = sidebar.get_by_role("tab", name=re.compile(r"^Commits")).filter(visible=True)
+        page.keyboard.press("ArrowLeft")
+        expect(commits).to_be_focused()
+        page.keyboard.press("ArrowRight")
+        expect(changes).to_be_focused()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        page.screenshot(
+            path=str(tmp_path / f"section-tab-focus-{color_scheme}.png"), animations="disabled"
+        )
+        focus = changes.evaluate(
+            """tab => {
+                const style = getComputedStyle(tab);
+                return {
+                    focusVisible: tab.matches(":focus-visible"),
+                    outline: style.outlineStyle,
+                    border: style.borderTopColor,
+                    ring: style.boxShadow,
+                };
+            }"""
+        )
+        assert focus["focusVisible"], focus
+        assert focus["outline"] == "none", focus
+        assert focus["border"] == "rgba(0, 0, 0, 0)", focus
+        # One visible ring, 3 px wide, in a translucent color: soft, not a heavy frame.
+        rings = _visible_rings(focus["ring"])
+        assert len(rings) == 1, focus
+        alpha, spread = rings[0]
+        assert spread == 3 and 0 < alpha < 1, focus
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+# A revision that adds a file and a binary file and deletes another, as GitHub lists them.
+_ADDED_AND_DELETED = {
+    HEAD: {
+        "files": [
+            {"filename": "parser/strip.py", "status": "added", "additions": 2, "deletions": 0},
+            {"filename": "parser/old.py", "status": "removed", "additions": 0, "deletions": 1},
+            {"filename": "assets/logo.png", "status": "added", "additions": 0, "deletions": 0},
+        ],
+        "patch": (
+            "diff --git a/parser/strip.py b/parser/strip.py\n"
+            "new file mode 100644\n"
+            "index 0000000..4b825dc\n"
+            "--- /dev/null\n"
+            "+++ b/parser/strip.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def strip(text):\n"
+            "+    return text.strip()\n"
+            "diff --git a/parser/old.py b/parser/old.py\n"
+            "deleted file mode 100644\n"
+            "index e69de29..0000000\n"
+            "--- a/parser/old.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,1 +0,0 @@\n"
+            "-OLD = True\n"
+            "diff --git a/assets/logo.png b/assets/logo.png\n"
+            "new file mode 100644\n"
+            "index 0000000..1b2c3d4\n"
+            "Binary files /dev/null and b/assets/logo.png differ\n"
+        ),
+    }
+}
+
+
+def test_changes_marks_added_and_deleted_files_by_their_icon_alone(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """An added or deleted file's header shows its change by icon, with no label beside its line
+    counts, and so does an added binary file's, whose header has no diff to draw."""
+    with _pull_request_stack(tmp_path, revisions=_ADDED_AND_DELETED) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        sidebar.get_by_role("button", name="Full screen").click()
+        sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+        review = sidebar.get_by_test_id("diff-review")
+        for path in ("parser/strip.py", "parser/old.py", "assets/logo.png"):
+            expect(review.get_by_role("button", name=f"More actions for {path}")).to_be_visible(
+                timeout=60_000
+            )
+        # The diffs' own header icons mark the text files.
+        expect(review.locator('[data-change-icon="new"]')).to_have_count(1)
+        expect(review.locator('[data-change-icon="deleted"]')).to_have_count(1)
+        # The binary file's header marks it in the chevron's place.
+        binary = review.locator('[data-github-file="assets/logo.png"]')
+        expect(binary.get_by_role("img", name="Added")).to_be_visible()
+        page.screenshot(path=str(tmp_path / "added-deleted.png"), animations="disabled")
+        expect(review.get_by_text("Added", exact=True)).to_have_count(0)
+        expect(review.get_by_text("Deleted", exact=True)).to_have_count(0)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+_REMEMBERS_A_RECENT_LABEL = (
+    "() => Object.keys(localStorage).some((key) => key.startsWith('omnigent:recent-labels'))"
+)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_label_added_once_shows_first_while_the_label_list_loads(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """The label picker lists a label added before at once, while GitHub's list still loads."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        labels = sidebar.get_by_role("button", name="Edit labels").filter(visible=True)
+        labels.click()
+        page.get_by_role("option", name=re.compile("^automerge")).click()
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("option", name=re.compile("^automerge"))).to_have_count(0)
+        # The add is remembered once the host makes it.
+        page.wait_for_function(_REMEMBERS_A_RECENT_LABEL, timeout=30_000)
+
+        # A fresh page has no label list yet, and this one takes a while to answer.
+        slow_label_list(session.gh_binary)
+        page.reload()
+        # The sidebar reopens on the PR's tab.
+        edit_labels = sidebar.get_by_role("button", name="Edit labels").filter(visible=True)
+        expect(edit_labels).to_be_visible(timeout=60_000)
+        edit_labels.click()
+        recent = page.get_by_role("group", name="Recent")
+        expect(recent.get_by_role("option", name=re.compile("^automerge"))).to_be_visible(
+            timeout=10_000
+        )
+        expect(page.get_by_text("Loading the rest of the labels…")).to_be_visible()
+        expect(recent.get_by_role("option", name=re.compile("^automerge"))).to_have_attribute(
+            "aria-checked", "true"
+        )
+        page.screenshot(path=str(tmp_path / f"recent-labels-{color_scheme}.png"))
+
+
+def test_a_files_conversation_count_comes_before_its_line_counts(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A file's conversation count sits before its line counts, so the counts line up."""
+    files = {"parser/split.py": "return text.split()", "parser/strip.py": "return text.strip()"}
+    threads = [
+        review_thread("T1", "parser/split.py", 2, "Why split here?"),
+        review_thread("T2", "parser/split.py", 2, "And on empty input?"),
+    ]
+    revisions = {HEAD: _revision(files)}
+    with _pull_request_stack(tmp_path, revisions=revisions, threads=threads) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        sidebar.get_by_role("button", name="Full screen").click()
+        sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+        review = sidebar.get_by_test_id("diff-review")
+        count = review.get_by_title("2 conversations")
+        expect(count).to_be_visible(timeout=60_000)
+        # The files' own line counts, in the diffs' headers, in file order.
+        additions = review.locator("[data-additions-count]")
+        expect(additions).to_have_count(2)
+        page.screenshot(path=str(tmp_path / "conversation-count.png"))
+        count_box = count.bounding_box()
+        split_box, strip_box = additions.nth(0).bounding_box(), additions.nth(1).bounding_box()
+        assert count_box and split_box and strip_box
+        assert count_box["x"] + count_box["width"] <= split_box["x"]
+        # With the count before them, both files' line counts end at the same place.
+        split_end = split_box["x"] + split_box["width"]
+        assert abs(split_end - (strip_box["x"] + strip_box["width"])) < 1
         _assert_no_gh_call_failed(session.gh_binary)
 
 
@@ -640,6 +935,35 @@ def test_a_pull_request_opened_from_the_list_shows_full_width_until_its_tab_show
         # The first tab, named by its pull request's title, still shows its list.
         sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(others[9])}")).click()
         expect(beside).to_be_visible()
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_long_pull_request_titles_tab_menu_keeps_a_menus_width(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A tab's menu cuts a long PR title short in its Close row, and names it in full on hover."""
+    long_title = (
+        "fix(web): drop the Find button from a pull request's Changes toolbar,"
+        " as on the Diffs page"
+    )
+    with _pull_request_stack(tmp_path, others={12: long_title}) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, 12)
+        tab = sidebar.get_by_role("tab", name=re.compile(rf"^{re.escape(long_title[:20])}"))
+        tab.click(button="right")
+        menu = page.get_by_role("menu")
+        close = menu.get_by_role("menuitem", name=re.compile(r"^Close fix\(web\)"))
+        expect(close).to_be_visible(timeout=10_000)
+        page.screenshot(path=str(tmp_path / "tab-menu-light.png"))
+        page.emulate_media(color_scheme="dark")
+        page.screenshot(path=str(tmp_path / "tab-menu-dark.png"))
+        # The menu's width stays a menu's, and the title is cut with an ellipsis.
+        menu_box = menu.bounding_box()
+        assert menu_box and menu_box["width"] <= 320, menu_box
+        label = close.get_by_title(re.compile(r"^Close fix\(web\)"))
+        expect(label).to_have_attribute("title", re.compile(re.escape(long_title)))
+        assert label.evaluate("element => element.scrollWidth > element.clientWidth")
+        assert label.evaluate("element => getComputedStyle(element).textOverflow") == "ellipsis"
         _assert_no_gh_call_failed(session.gh_binary)
 
 
@@ -870,6 +1194,40 @@ def test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar(
     _assert_no_gh_call_failed(session.gh_binary)
 
 
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_description_image_loads_through_the_host(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """An image uploaded to the PR's description loads through the session's host, which
+    follows github.com's redirect to its user-asset bucket, sending the token to github.com
+    alone."""
+    asset = "0f1e2d3c-aaaa-bbbb-cccc-000000000001"
+    body = f"Before and after:\n\n![The new layout]({attachment_url(asset)})"
+    page.emulate_media(color_scheme=color_scheme)
+    with (
+        github_attachments(tmp_path / "attachments") as attachments,
+        _pull_request_stack(tmp_path, body=body, host_env=attachments.env) as session,
+    ):
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        image = sidebar.get_by_role("img", name="The new layout").filter(visible=True)
+        expect(image).to_have_attribute("src", re.compile(r"^blob:"), timeout=60_000)
+        expect(sidebar.get_by_text("Couldn't load this image.")).to_have_count(0)
+        assert image.evaluate("(element) => element.naturalWidth") == 240
+        assert attachments.requests == [
+            ("github.com", f"/user-attachments/assets/{asset}", True),
+            ("github-production-user-asset-6210df.s3.amazonaws.com", f"/1/{asset}.png", False),
+        ]
+        if shots := os.environ.get("SHOTS_DIR"):
+            image.scroll_into_view_if_needed()
+            sidebar.screenshot(
+                path=f"{shots}/description-image-{os.environ.get('SHOTS_LABEL', 'after')}"
+                f"-{color_scheme}.png",
+                animations="disabled",
+            )
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_a_link_to_another_pr_in_a_description_opens_it_in_its_own_tab(
     page: Page, built_spa: None, tmp_path: Path
 ) -> None:
@@ -1097,8 +1455,8 @@ def test_an_added_markdown_files_rich_diff_shows_the_whole_file(
 def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_options(
     page: Page, pull_request_session: PullRequestSession, tmp_path: Path
 ) -> None:
-    """In a narrow rail, Changes' toolbar keeps the counts, find and the tree, and its
-    filters and view toggles move into Diff options."""
+    """In a narrow rail, Changes' toolbar keeps the counts and the tree, and its filters and
+    view toggles move into Diff options. Find has no button there; ⌘F opens it."""
     session = pull_request_session
     sidebar = _open_pull_request_list(page, session)
     row = _row_in_group(sidebar, "Open")
@@ -1121,7 +1479,14 @@ def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_option
     toolbar.screenshot(path=str(tmp_path / "pull-request-toolbar-360.png"), animations="disabled")
     for gathered in ("Filter changed files", "Hide whitespace changes", "More view options"):
         expect(toolbar.get_by_role("button", name=gathered)).to_have_count(0)
-    expect(toolbar.get_by_role("button", name="Find in changes")).to_be_visible()
+    expect(toolbar.get_by_role("button", name="Find in changes")).to_have_count(0)
+    # With the toolbar's button gone, ⌘F opens find while the reader works in the diff.
+    sidebar.get_by_test_id("diff-review").get_by_text("return text.split()").first.click()
+    page.keyboard.press("ControlOrMeta+f")
+    find = page.get_by_test_id("diff-review-find-input")
+    expect(find).to_be_focused()
+    find.press("Escape")
+    expect(find).to_be_hidden()
 
     options = toolbar.get_by_role("button", name="Diff options")
     options.click()

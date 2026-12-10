@@ -42,7 +42,8 @@
 //     stream, fetches the items snapshot, and merges into blocks
 //     deduping by item id.
 
-import { getCachedServerInfo } from "@/lib/capabilities";
+import { startVisibleInterval } from "@/lib/visibleInterval";
+import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import type {
@@ -115,7 +116,13 @@ import { createPresenceIdleTracker } from "@/lib/presenceIdle";
 import { randomUUID } from "@/lib/randomUUID";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
 import { describeSendFailure } from "@/lib/sendFailure";
+import {
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitedRetryAt,
+  type RateLimitedRetries,
+} from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
 import {
@@ -312,6 +319,11 @@ export interface SendOptions {
   external?: boolean;
   /** An external send resending one the server refused, so an item under its id proves nothing. */
   retriesRefused?: boolean;
+  /**
+   * A queued message's resends after 429s. With `onError` set, a 429 still holds
+   * the send for an automatic resend only when this is given.
+   */
+  rateLimitRetries?: RateLimitedRetries & { order?: number };
   /** Asked once uploads are done, just before posting: a reason given fails the send unposted. */
   beforePost?: () => Promise<string | null>;
   /**
@@ -791,6 +803,14 @@ export interface QueuedMessage {
   /** The session's host was offline; held until it reconnects, then sent. */
   waitingForHost?: boolean;
   /**
+   * The server rate limited this message's send (429). Held until `resendAt`
+   * (epoch ms; `null` once released), then sent again like any queued message.
+   * `order` is when it was first refused, which keeps refused messages in order.
+   * `failed`: a resend then failed for another reason, so it waits for Retry as an
+   * ordinary failure, keeping its place.
+   */
+  rateLimit?: RateLimitedRetries & { resendAt: number | null; order: number; failed?: true };
+  /**
    * Queued beside the session on screen (a side chat), whose composer takes no
    * text back after a reload.
    */
@@ -919,6 +939,8 @@ export interface ConversationState {
    * no explanation. `null` whenever the session is not parked.
    */
   blockedOn: string | null;
+  /** Whether this session's own stream last reported a running turn (a snapshot never sets it). */
+  streamShowsRunning: boolean;
   /**
    * Whether the active session is a native-terminal wrapper
    * (claude-native / codex-native), derived from the `omnigent.wrapper`
@@ -1693,6 +1715,28 @@ export function releaseConversation(id: string): void {
 const racedNativeModelOptions = new Map<string, NativeModelOption[]>();
 let pendingSeq = 0;
 let queueSeq = 0;
+/** Thrown inside `send` when the queue became held while the send waited for its turn. */
+class QueueHeldError extends Error {}
+/** Thrown inside `send` when an automatic resend's rate-limit time budget ran out first. */
+class RateLimitBudgetSpentError extends Error {}
+
+/**
+ * Whether an automatic resend of a refused message is past its time budget: a wait
+ * stretched by a sleeping laptop or a long turn ahead of it. A manual Retry (a fresh
+ * budget) and a message only held behind another (never refused) aren't.
+ */
+function rateLimitBudgetSpent(prior: RateLimitedRetries | undefined, now = Date.now()): boolean {
+  return (
+    prior?.since !== undefined && prior.retries > 0 && now - prior.since >= RATE_LIMITED_WAIT_MAX_MS
+  );
+}
+
+/** A 429 naming no wait, standing in for a refusal whose budget ran out while it waited. */
+function spentRateLimit(): ApiError {
+  return new ApiError("Rate limit retry budget spent", 429, null);
+}
+// Orders the messages a rate limit refused, by first refusal.
+let rateLimitOrderSeq = 0;
 // When a send last latched local `status` to "streaming". Stamped on the way in
 // and never cleared on the way out: after a normal turn `status` settles to
 // "idle" on its own, so a leftover value is inert — only a `status` still
@@ -2096,6 +2140,35 @@ function pendingFileIdOf(file: File): string {
   return `${PENDING_FILE_PREFIX}${attachmentKey(file)}`;
 }
 
+const RATE_LIMITED_BUBBLE_PREFIX = "rate-limited:";
+
+/** The transcript bubble of a rate-limited send, the same while it waits and while it goes again. */
+export function rateLimitedBubbleId(stableId: string): string {
+  return `${RATE_LIMITED_BUBBLE_PREFIX}${stableId}`;
+}
+
+/** Whether a pending bubble is a rate-limited send, already on screen before it went again. */
+export function isRateLimitedBubbleId(itemId: string): boolean {
+  return itemId.startsWith(RATE_LIMITED_BUBBLE_PREFIX);
+}
+
+/** A message's content before the server has it: its text, and placeholder attachment chips. */
+export function pendingMessageContent(text: string, files?: File[]): MessageContentBlock[] {
+  const pendingFileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
+    const filename = file.name || "image.png";
+    // Key the placeholder id on the File's stable identity, not its name:
+    // pasted screenshots all arrive named "image.png", so a name-derived
+    // id would collide across attachments and strand a ghost chip (React
+    // dedupes on the shared key) until a refresh replaces it with the
+    // server's unique file_id.
+    const fileId = pendingFileIdOf(file);
+    return file.type.startsWith("image/")
+      ? { type: "input_image" as const, file_id: fileId, filename }
+      : { type: "input_file" as const, file_id: fileId, filename };
+  });
+  return [...pendingFileBlocks, ...(text.trim() ? [{ type: "input_text" as const, text }] : [])];
+}
+
 /** How a batch upload is observed and stopped: see `uploadFileBlocks`. */
 export interface UploadBatchGuard {
   signal?: AbortSignal;
@@ -2108,6 +2181,8 @@ export interface UploadBatchGuard {
   reuse?: Map<File, UploadedFileBlock>;
   /** Keep the batch's uploads out of the shared cache; the caller publishes them once posted. */
   deferPublish?: boolean;
+  /** Off where the caller resends a rate-limited batch itself. */
+  retryRateLimited?: boolean;
 }
 
 /** Keep new uploads private to their batch until every file succeeds. */
@@ -2127,6 +2202,7 @@ async function uploadFileBlock(
   const uploaded = await uploadFile(sessionId, file, {
     signal: guard.signal,
     onUploadProgress: onProgress && ((loaded, total) => onProgress(file, loaded, total)),
+    retryRateLimited: guard.retryRateLimited,
   });
   const block: UploadedFileBlock = file.type.startsWith("image/")
     ? { type: "input_image", file_id: uploaded.id, filename: uploaded.filename }
@@ -2590,6 +2666,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   backgroundTasks: [],
   backgroundAgents: [],
   blockedOn: null,
+  streamShowsRunning: false,
   isNativeTerminalSession: false,
   nativeVendorOwnsModel: false,
   boundAgentId: null,
@@ -2752,7 +2829,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const agentId = target?.agentId ?? s.boundAgentId;
     if (target === undefined || agentId === null) return;
     if (sideChatSettingsPending(target.conversationId)) return;
-    if (waitsForHost(s.queuedMessages, target.conversationId)) return;
+    if (holdsQueue(s.queuedMessages, target.conversationId)) return;
+    // Nor past a message a rate limit refused earlier (e.g. one waiting for its Retry).
+    const others = s.queuedMessages.filter((m) => m.queueId !== queueId);
+    if (rateLimitHoldsQueue(others, target.conversationId, target.rateLimit?.order)) return;
     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
     // Nothing can be steered past a first message still held for startup; it stays queued.
     const targetState = setterForState(target.conversationId);
@@ -2765,8 +2845,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   steerAllQueuedMessages: (conversationId) => {
     if (sideChatSettingsPending(conversationId)) return;
     const s = get();
-    const own = s.queuedMessages.filter((m) => m.conversationId === conversationId);
-    if (own.length === 0 || waitsForHost(own, conversationId)) return;
+    // Refused messages go first, in refusal order, however the rows were dragged.
+    const own = inRefusalOrder(s.queuedMessages.filter((m) => m.conversationId === conversationId));
+    if (own.length === 0 || holdsQueue(own, conversationId)) return;
     const state = setterForState(conversationId);
     if (state !== null && holdsInitialDraft(state)) return;
     // When the first one will be held for startup, the rest stay queued behind it.
@@ -2807,9 +2888,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     return removed;
   },
 
-  restoreQueuedMessages: (messages) => {
-    const conversationId = messages[0]?.conversationId;
+  restoreQueuedMessages: (taken) => {
+    const conversationId = taken[0]?.conversationId;
     if (conversationId === undefined) return;
+    // A resend deadline that passed while the queue was out missed its release timer.
+    const now = Date.now();
+    const messages = taken.map((m) =>
+      m.rateLimit?.resendAt != null && m.rateLimit.resendAt <= now
+        ? { ...m, rateLimit: { ...m.rateLimit, resendAt: null } }
+        : m,
+    );
     setActive((s) => {
       const at = s.queuedMessages.findIndex((m) => m.conversationId === conversationId);
       const index = at === -1 ? s.queuedMessages.length : at;
@@ -2932,7 +3020,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (cooldownUntil !== undefined && cooldownUntil > now) continue;
       const head = get().queuedMessages.find((m) => m.conversationId === conversationId);
       if (head === undefined || head.requiresRetry) continue;
-      if (waitsForHost(get().queuedMessages, conversationId)) continue;
+      if (holdsQueue(get().queuedMessages, conversationId)) continue;
       const compactAgentId = head.agentId ?? local?.boundAgentId;
       if (head.command === "compact" && !compactAgentId) continue;
 
@@ -2970,19 +3058,57 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // the next trigger backs off instead of hammering a failing runner.
       void (async () => {
         await waitForPrior();
+        // A send refused for a rate limit while this one waited: wait behind it.
+        if (rateLimitHoldsQueue(get().queuedMessages, conversationId, head.rateLimit?.order)) {
+          throw new QueueHeldError();
+        }
+        if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         // Reuse prior successful uploads so cooldown-paced retries do not
         // orphan blobs that already landed.
-        const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? []);
+        // A 429 from either request requeues the message below, so neither retries on its own.
+        const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? [], {
+          retryRateLimited: false,
+        });
+        // The uploads may have outlasted that budget too.
+        if (rateLimitBudgetSpent(head.rateLimit)) throw new RateLimitBudgetSpentError();
         const content: ContentBlock[] = [
           ...fileBlocks,
           ...(head.text.trim() ? [{ type: "input_text" as const, text: head.text }] : []),
         ];
-        await postEvent(conversationId, {
-          type: "message",
-          data: { role: "user", content, stable_id: head.stableId },
-        });
+        await postEvent(
+          conversationId,
+          {
+            type: "message",
+            data: { role: "user", content, stable_id: head.stableId },
+          },
+          { retryRateLimited: false },
+        );
       })()
-        .catch(() => {
+        .catch((err: unknown) => {
+          if (err instanceof QueueHeldError) {
+            queueBehindHold(head);
+            return;
+          }
+          if (err instanceof RateLimitBudgetSpentError) {
+            requeueRateLimited(head, spentRateLimit(), head.rateLimit);
+            return;
+          }
+          // Rate limited: wait and retry on the same terms as a foreground send.
+          if (err instanceof ApiError && err.status === 429) {
+            requeueRateLimited(head, err, head.rateLimit);
+            return;
+          }
+          // A rate-limit resend that failed otherwise may have arrived: it waits for Retry,
+          // keeping its place. One only held behind another (never refused itself) keeps
+          // the usual cooldown.
+          const requeued =
+            head.rateLimit === undefined || head.rateLimit.retries === 0
+              ? head
+              : {
+                  ...head,
+                  rateLimit: { ...head.rateLimit, resendAt: null, failed: true as const },
+                  requiresRetry: true,
+                };
           backgroundFlushCooldownUntil.set(
             conversationId,
             Date.now() + BACKGROUND_FLUSH_COOLDOWN_MS,
@@ -2993,7 +3119,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             return {
               queuedMessages: [
                 ...st.queuedMessages.slice(0, at),
-                head,
+                requeued,
                 ...st.queuedMessages.slice(at),
               ],
             };
@@ -3192,26 +3318,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     let tempId: string;
     if (reuseTempId !== null) {
       tempId = reuseTempId;
+    } else if (opts?.rateLimitRetries?.order !== undefined) {
+      // A rate-limited message going again keeps its transcript bubble rather than remounting it.
+      tempId = rateLimitedBubbleId(stableId);
     } else {
       pendingSeq += 1;
       tempId = `pend_${pendingSeq}`;
     }
-    const pendingFileBlocks: MessageContentBlock[] = (files ?? []).map((file) => {
-      const filename = file.name || "image.png";
-      // Key the placeholder id on the File's stable identity, not its name:
-      // pasted screenshots all arrive named "image.png", so a name-derived
-      // id would collide across attachments and strand a ghost chip (React
-      // dedupes on the shared key) until a refresh replaces it with the
-      // server's unique file_id.
-      const fileId = pendingFileIdOf(file);
-      return file.type.startsWith("image/")
-        ? { type: "input_image" as const, file_id: fileId, filename }
-        : { type: "input_file" as const, file_id: fileId, filename };
-    });
-    const content: MessageContentBlock[] = [
-      ...pendingFileBlocks,
-      ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
-    ];
+    const content = pendingMessageContent(text, files);
     const selfAuthor = getCurrentAuthorId();
     if (reuseTempId === null) {
       pinnedSetter((s) => ({
@@ -3318,6 +3432,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         text,
       );
       postedSessionId = sessionId;
+      // An automatic resend whose time budget ran out while it waited goes no further.
+      if (!opts?.external && rateLimitBudgetSpent(opts?.rateLimitRetries)) {
+        throw new RateLimitBudgetSpentError();
+      }
+      // An earlier send to this session (the one a new chat just created included) was
+      // refused for a rate limit while this one waited its turn: wait behind it.
+      if (
+        !opts?.external &&
+        (opts?.onError === undefined || opts?.rateLimitRetries !== undefined) &&
+        rateLimitHoldsQueue(get().queuedMessages, sessionId, opts?.rateLimitRetries?.order)
+      ) {
+        throw new QueueHeldError();
+      }
       // Until this send settles, the server may hold the message without persisting
       // it, so keep its text where a reload can find it (see `unsentSendToRestore`).
       // Only once identity names the sender: unlike `getCurrentAuthorId`, this id
@@ -3344,7 +3471,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           initialDispatched = true;
         }
         posting = true;
-        await postEvent(sessionId, { type: "compact", data: {} });
+        // Like a message, a 429 requeues the compact, which resends on its own.
+        await postEvent(sessionId, { type: "compact", data: {} }, { retryRateLimited: false });
         queryClient?.invalidateQueries({ queryKey: ["conversations"] });
         return;
       }
@@ -3398,6 +3526,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       opts?.signal?.throwIfAborted();
       if (uploads.cancelled) throw new DOMException(UPLOAD_CANCELLED_MESSAGE, "AbortError");
       if (heldBack !== null) throw new Error(heldBack);
+      // The uploads may have outlasted an automatic resend's budget too.
+      if (!opts?.external && rateLimitBudgetSpent(opts?.rateLimitRetries)) {
+        throw new RateLimitBudgetSpentError();
+      }
 
       // Promote "pending:<filename>" to real file_ids. Claude-native's
       // session.input.consumed is text-only (transcript round-trip
@@ -3444,7 +3576,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               stable_id: stableId,
             },
           },
-          { holdWhenHostOffline: true },
+          // A 429 requeues the message, which resends on its own (`requeueRateLimited`).
+          { holdWhenHostOffline: true, retryRateLimited: false },
         );
         // Given up on while out, it may still be accepted: the caller hears of that.
         post.then(
@@ -3519,7 +3652,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       queryClient?.invalidateQueries({ queryKey: ["conversations"] });
     } catch (err) {
       if (initialDraft && !initialDispatched && !initialSendPending()) return;
-      const { message, code } = describeSendFailure(err);
+      const { message, code, throttled } = describeSendFailure(err);
       endProgress();
       // A stop counts only when the upload itself was aborted: a press during the cleanup of a
       // real failure must not replace that failure's reason.
@@ -3562,8 +3695,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         err instanceof ApiError &&
         err.code === HOST_OFFLINE_CODE &&
         holdTarget !== null;
+      // A send refused before keeps its retries so far and its place among the refused.
+      const prior = opts?.rateLimitRetries;
+      const priorRateLimit =
+        prior?.order !== undefined
+          ? { rateLimit: { ...prior, order: prior.order, resendAt: null } }
+          : {};
       if (heldForHost) {
         holdSendForHost(holdTarget, message, {
+          ...priorRateLimit,
           text,
           stableId,
           ...(agentId ? { agentId } : {}),
@@ -3572,9 +3712,81 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ...(sentOnScreen ? {} : { offScreen: true }),
         });
       }
-      const callerHandlesError = heldForHost || opts?.onError !== undefined;
+      // A 429 refused the POST before the session saw it, so a resend can't duplicate it: the
+      // composer's and the queue's sends wait in the queue and go again on their own. Past the
+      // retry budget the message stays queued for the user's Retry, with a calm notice.
+      const rateLimitedHere =
+        throttled === true &&
+        posting &&
+        !opts?.external &&
+        !heldForHost &&
+        holdTarget !== null &&
+        !(initialDraft !== undefined && !initialDispatched) &&
+        (opts?.onError === undefined || opts?.rateLimitRetries !== undefined);
+      if (rateLimitedHere && holdTarget !== null && err instanceof ApiError) {
+        queueSeq += 1;
+        requeueRateLimited(
+          {
+            queueId: `q_${queueSeq}`,
+            conversationId: holdTarget,
+            text,
+            stableId,
+            ...(opts?.command ? { command: opts.command } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(files && files.length > 0 ? { files } : {}),
+            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            ...(sentOnScreen ? {} : { offScreen: true }),
+          },
+          err,
+          opts?.rateLimitRetries,
+        );
+      }
+      const waitsBehindHold = err instanceof QueueHeldError && holdTarget !== null;
+      if (waitsBehindHold) {
+        queueSeq += 1;
+        queueBehindHold({
+          ...priorRateLimit,
+          queueId: `q_${queueSeq}`,
+          conversationId: holdTarget,
+          text,
+          stableId,
+          ...(opts?.command ? { command: opts.command } : {}),
+          ...(agentId ? { agentId } : {}),
+          ...(files && files.length > 0 ? { files } : {}),
+          ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+          ...(sentOnScreen ? {} : { offScreen: true }),
+        });
+      }
+      // Its rate-limit budget ran out while it waited: it stays queued for the user's Retry.
+      const budgetSpent = err instanceof RateLimitBudgetSpentError && holdTarget !== null;
+      if (budgetSpent) {
+        queueSeq += 1;
+        requeueRateLimited(
+          {
+            queueId: `q_${queueSeq}`,
+            conversationId: holdTarget,
+            text,
+            stableId,
+            ...(opts?.command ? { command: opts.command } : {}),
+            ...(agentId ? { agentId } : {}),
+            ...(files && files.length > 0 ? { files } : {}),
+            ...(opts?.replyDraft ? { replyDraft: opts.replyDraft } : {}),
+            ...(sentOnScreen ? {} : { offScreen: true }),
+          },
+          spentRateLimit(),
+          opts?.rateLimitRetries,
+        );
+      }
+      const callerHandlesError =
+        heldForHost ||
+        rateLimitedHere ||
+        waitsBehindHold ||
+        budgetSpent ||
+        opts?.onError !== undefined;
       // An external send hears of the failure below, once it's known.
-      if (!heldForHost && !opts?.external) opts?.onError?.(message);
+      if (!heldForHost && !rateLimitedHere && !waitsBehindHold && !budgetSpent && !opts?.external) {
+        opts?.onError?.(message);
+      }
       // Hand the failed message back to the composer so the user can retry it —
       // a failed send has no server-side record, so nothing else would restore
       // it. Keyed by the session it was meant for, so it lands in the right
@@ -3769,6 +3981,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           ? null
           : {
               ...makeClientErrorBlock(message, code),
+              // Throttling leaves the session healthy: a notice, so its row shows no error.
+              ...(throttled ? { level: "info" as const, title: message } : {}),
               ...(serverRefused
                 ? {}
                 : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
@@ -3786,13 +4000,22 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // caller owns the error UX (it surfaces the failure elsewhere).
           failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
         }
-        failSet({
+        // A message a rate limit put back in the queue changed nothing on the server. It waits
+        // only behind a turn this session's stream reported, not a "running" replayed at open.
+        const requeued = rateLimitedHere || waitsBehindHold || budgetSpent;
+        failSet((s) => ({
           status: "idle",
-          sessionStatus: "idle",
-          backgroundTaskCount: 0,
-          backgroundTasks: [],
-          backgroundAgents: [],
-        });
+          ...(requeued
+            ? s.sessionStatus === "running" && !s.streamShowsRunning
+              ? { sessionStatus: "idle" as const }
+              : {}
+            : {
+                sessionStatus: "idle" as const,
+                backgroundTaskCount: 0,
+                backgroundTasks: [],
+                backgroundAgents: [],
+              }),
+        }));
       } else {
         // Sent alongside an already-streaming turn (or a stranded latch): the
         // bubble is rolled back above, so without a block the message vanishes
@@ -4302,12 +4525,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   compact: async () => {
     const { conversationId } = get();
     if (!conversationId) return;
-    await postEvent(conversationId, { type: "compact", data: {} });
+    // A control event names no turn: replayed after a rate limit, it could act on newer work.
+    await postEvent(conversationId, { type: "compact", data: {} }, { retryRateLimited: false });
   },
   clearContext: async () => {
     const { conversationId } = get();
     if (!conversationId) return;
-    const { sessionId } = await postEvent(conversationId, { type: "clear", data: {} });
+    // Replayed after a rate limit, a clear could wipe context the user has added since.
+    const { sessionId } = await postEvent(
+      conversationId,
+      { type: "clear", data: {} },
+      { retryRateLimited: false },
+    );
     // A claude-sdk clear names its new session; follow it if the live
     // `session.superseded` redirect was missed, unless the user moved on or a
     // redirect is already pending. A native clear names none.
@@ -4749,6 +4978,76 @@ function waitsForHost(queuedMessages: QueuedMessage[], conversationId: string | 
   return queuedMessages.some((m) => m.conversationId === conversationId && m.waitingForHost);
 }
 
+/**
+ * Whether the conversation's queue still holds a message a rate limit refused (waiting
+ * out its wait, about to resend, or waiting for the user's Retry): a send waiting its
+ * turn must not overtake it. A send refused before (`order`) yields only to messages
+ * refused before it.
+ */
+function rateLimitHoldsQueue(
+  queuedMessages: QueuedMessage[],
+  conversationId: string | null,
+  order?: number,
+): boolean {
+  return queuedMessages.some(
+    (m) =>
+      m.conversationId === conversationId &&
+      isRateLimitRefused(m) &&
+      (order === undefined || m.rateLimit!.order < order),
+  );
+}
+
+/**
+ * Whether a rate limit refused this message itself (it waits to go again, or for Retry),
+ * not only held it behind one that was.
+ */
+export function isRateLimitRefused(message: QueuedMessage): boolean {
+  return (
+    message.rateLimit !== undefined &&
+    (message.rateLimit.retries > 0 || message.requiresRetry === true)
+  );
+}
+
+/**
+ * Whether a queued message is a send a rate limit is holding: refused itself, or waiting
+ * behind a refused one sent before it. It shows in the transcript, not the composer's queue.
+ */
+export function isRateLimitHeld(message: QueuedMessage, queue: QueuedMessage[]): boolean {
+  const order = message.rateLimit?.order;
+  if (order === undefined) return false;
+  if (isRateLimitRefused(message)) return true;
+  return queue.some(
+    (m) =>
+      m !== message &&
+      m.conversationId === message.conversationId &&
+      isRateLimitRefused(m) &&
+      m.rateLimit!.order < order,
+  );
+}
+
+/** Messages in send order: those a rate limit refused first, by refusal, then the rest as queued. */
+function inRefusalOrder(messages: QueuedMessage[]): QueuedMessage[] {
+  const refusalOrder = (m: QueuedMessage) => m.rateLimit?.order ?? Number.POSITIVE_INFINITY;
+  return messages
+    .map((m, index) => ({ m, index }))
+    .sort((a, b) => refusalOrder(a.m) - refusalOrder(b.m) || a.index - b.index)
+    .map(({ m }) => m);
+}
+
+/** Whether a message is still waiting out a rate limit; a passed deadline holds nothing. */
+function waitsOutRateLimit(message: QueuedMessage, now: number = Date.now()): boolean {
+  const resendAt = message.rateLimit?.resendAt ?? null;
+  return resendAt !== null && resendAt > now;
+}
+
+/** Whether a conversation's queue is held: for its offline host, or out a rate limit's wait. */
+function holdsQueue(queuedMessages: QueuedMessage[], conversationId: string | null): boolean {
+  return queuedMessages.some(
+    (m) =>
+      m.conversationId === conversationId && (m.waitingForHost === true || waitsOutRateLimit(m)),
+  );
+}
+
 /** The conversation's queued message that sends as soon as its session is free, if any. */
 export function sendableQueuedHead(
   queuedMessages: QueuedMessage[],
@@ -4756,7 +5055,7 @@ export function sendableQueuedHead(
 ): QueuedMessage | null {
   const head = queuedMessages.find((m) => m.conversationId === conversationId);
   if (head === undefined || head.requiresRetry) return null;
-  return waitsForHost(queuedMessages, head.conversationId) ? null : head;
+  return holdsQueue(queuedMessages, head.conversationId) ? null : head;
 }
 
 /** Await a send's POST, marking its pending bubble once the POST is slow to answer. */
@@ -4813,6 +5112,102 @@ function holdSendForHost(
   });
 }
 
+/** Queue a refused message ahead of the conversation's others, behind those refused before it. */
+function insertRefused(message: QueuedMessage & { rateLimit: { order: number } }): void {
+  setActive((s) => {
+    const at = s.queuedMessages.findIndex(
+      (m) =>
+        m.conversationId === message.conversationId &&
+        (m.rateLimit === undefined || m.rateLimit.order > message.rateLimit.order),
+    );
+    const index = at === -1 ? s.queuedMessages.length : at;
+    return {
+      queuedMessages: [
+        ...s.queuedMessages.slice(0, index),
+        message,
+        ...s.queuedMessages.slice(index),
+      ],
+    };
+  });
+}
+
+/**
+ * Queue a send that found its conversation's queue held (a rate limit refused an
+ * earlier message while this one waited for its turn), right behind the held
+ * message, so it doesn't overtake it.
+ */
+function queueBehindHold(message: QueuedMessage): void {
+  // One refused before keeps its place among the refused.
+  const rateLimit = message.rateLimit
+    ? { ...message.rateLimit, resendAt: null }
+    : { retries: 0, resendAt: null, order: (rateLimitOrderSeq += 1) };
+  insertRefused({ ...message, rateLimit });
+}
+
+/**
+ * Put a message the server rate limited (429) back at the head of its conversation's
+ * queue, after any refused before it so they keep their order. While its retry budget
+ * lasts, the queue waits until the next try, then its flush sends the message again;
+ * editing or removing it meanwhile cancels that. Past the budget it waits for the
+ * user's Retry, and the conversation shows a calm notice.
+ */
+function requeueRateLimited(
+  message: QueuedMessage,
+  err: ApiError,
+  prior: (RateLimitedRetries & { order?: number }) | undefined,
+): void {
+  const next = rateLimitedRetryAt(err, prior);
+  const order = prior?.order ?? (rateLimitOrderSeq += 1);
+  const requeued: QueuedMessage & { rateLimit: { order: number } } =
+    next === null
+      ? {
+          ...message,
+          requiresRetry: true,
+          rateLimit: { retries: prior?.retries ?? 0, since: prior?.since, resendAt: null, order },
+        }
+      : {
+          ...message,
+          requiresRetry: undefined,
+          rateLimit: { retries: next.retries, since: next.since, resendAt: next.at, order },
+        };
+  insertRefused(requeued);
+  if (next === null) {
+    const { message: notice, code } = describeSendFailure(err);
+    // Tied to its message: a later give-up replaces it, and the message's delivery retracts it.
+    const stableId = message.stableId;
+    const sentText = setterForState(message.conversationId)?.isNativeTerminalSession
+      ? messageContentText(pendingMessageContent(message.text, message.files))
+      : "";
+    setterFor(message.conversationId)((s) => ({
+      blocks: [
+        ...(stableId === undefined
+          ? s.blocks
+          : s.blocks.filter((b) => b.type !== "error" || b.unansweredSend?.stableId !== stableId)),
+        {
+          ...makeClientErrorBlock(notice, code),
+          level: "info",
+          title: notice,
+          ...(stableId === undefined
+            ? {}
+            : { unansweredSend: { stableId, ...(sentText ? { text: sentText } : {}) } }),
+        },
+      ],
+    }));
+    return;
+  }
+  setTimeout(
+    () =>
+      setActive((s) => {
+        const held = s.queuedMessages.find((m) => m.queueId === message.queueId);
+        // Edited or removed since, or held again for a later try: nothing to release.
+        if (held?.rateLimit?.resendAt !== next.at) return {};
+        const released = { ...held, rateLimit: { ...held.rateLimit, resendAt: null } };
+        return { queuedMessages: s.queuedMessages.map((m) => (m === held ? released : m)) };
+      }),
+    Math.max(0, next.at - Date.now()),
+  );
+}
+
 function queuedSendOptions(
   message: QueuedMessage,
   batchOrder?: ReadonlyMap<string, number>,
@@ -4823,6 +5218,10 @@ function queuedSendOptions(
     replyDraft: message.replyDraft,
     stableId,
     pinnedConversationId: message.conversationId,
+    // A manual Retry, after the budget ran out, starts a fresh one in the same place.
+    rateLimitRetries: message.requiresRetry
+      ? { retries: 0, order: message.rateLimit?.order }
+      : (message.rateLimit ?? { retries: 0 }),
     onError: (error) => {
       setActive((s) => {
         if (s.queuedMessages.some((m) => m.queueId === message.queueId)) return {};
@@ -4837,7 +5236,16 @@ function queuedSendOptions(
         return {
           queuedMessages: [
             ...s.queuedMessages.slice(0, at),
-            { ...message, stableId, requiresRetry: true },
+            // Failed for another reason than a rate limit: it reads as an ordinary failure
+            // but keeps its place among refused messages.
+            {
+              ...message,
+              stableId,
+              requiresRetry: true,
+              ...(message.rateLimit
+                ? { rateLimit: { ...message.rateLimit, resendAt: null, failed: true as const } }
+                : {}),
+            },
             ...s.queuedMessages.slice(at),
           ],
         };
@@ -5901,6 +6309,27 @@ export async function retryConversationLoad(id: string): Promise<void> {
   await bindStream(id, entrySetter(entry), entryGetter(entry), true);
 }
 
+function loadRateLimited(id: string): boolean {
+  const error = conversationRegistry.peek(id)?.getState().conversationLoadError;
+  return error instanceof ApiError && error.status === 429;
+}
+
+/**
+ * Once a rate limit lifts, load again, one at a time, every open conversation whose
+ * load was rate limited. Resolves true when one is refused with 429 again; the rest
+ * wait for the next try.
+ */
+export async function retryRateLimitedConversationLoads(): Promise<boolean> {
+  for (const id of conversationRegistry.ids()) {
+    if (!loadRateLimited(id)) continue;
+    // Sequential by design: stop at the first load the server refuses again.
+    // eslint-disable-next-line no-await-in-loop
+    await retryConversationLoad(id);
+    if (loadRateLimited(id)) return true;
+  }
+  return false;
+}
+
 /**
  * Start the session SSE stream, kick off the pump in the background
  * once the stream connects, then fetch metadata plus the most recent
@@ -6005,6 +6434,7 @@ async function bindStream(
     throw new Error("chatStore.bindStream: queryClient not initialized");
   }
   const stateBeforeFetch = get();
+  const turnEdgesBeforeFetch = streamTurnEdgeRevisions.get(id) ?? 0;
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
   try {
     // One larger page, so opening a session is a single round trip that then
@@ -6036,6 +6466,13 @@ async function bindStream(
     const oldestItemId = items[0]?.id ?? null;
     const unsentDraft = hydratePending ? unsentSendToRestore(id, items) : null;
     set((state) => {
+      // A live status edge during the fetch is newer than this snapshot, even
+      // when a whole turn ran inside the fetch and left the status unchanged.
+      const sessionStatus =
+        state.sessionStatus !== stateBeforeFetch.sessionStatus ||
+        (streamTurnEdgeRevisions.get(id) ?? 0) !== turnEdgesBeforeFetch
+          ? state.sessionStatus
+          : session.status;
       const currentBlocks = withoutNativePreviews(state.blocks, snapshotNativeMessageIds);
       const bindingPatch = sessionBindingPatch(session, state, launchBeforeFetch);
       const racedOptions = racedNativeModelOptions.get(id);
@@ -6189,11 +6626,7 @@ async function bindStream(
         historyGeneration: state.historyGeneration + 1,
         // The voided page's stale early-return skips its own flag clear.
         loadingMoreHistory: false,
-        // A live status edge during the fetch is newer than this snapshot.
-        sessionStatus:
-          state.sessionStatus !== stateBeforeFetch.sessionStatus
-            ? state.sessionStatus
-            : session.status,
+        sessionStatus,
         // Mid-turn first open: the snapshot carries the in-flight turn's
         // `activeResponseId`, and the turn-start `running` edge that would
         // have opened the streaming lifecycle is long gone from the SSE
@@ -6201,6 +6634,7 @@ async function bindStream(
         // live turn's bubble renders streaming (trace expanded, tool
         // spinners live) instead of prematurely settled and folded.
         ...(session.status === "running" &&
+        sessionStatus === "running" &&
         session.activeResponseId != null &&
         state.activeResponse?.responseId !== session.activeResponseId
           ? {
@@ -7503,16 +7937,20 @@ export async function startStreamPump(
   // snapshot fetch (or the periodic tick) is skipped rather than issuing a
   // duplicate concurrent backfill.
   const runGuardedStatusReconcile = (): void => {
-    if (statusReconcileInFlight) return;
+    if (
+      statusReconcileInFlight ||
+      (reducedUiPollingEnabled() && document.visibilityState === "hidden")
+    )
+      return;
     statusReconcileInFlight = true;
     void reconcileActiveSessionStatus(id, controller, set, get, missedEventRecovery).finally(() => {
       statusReconcileInFlight = false;
     });
   };
-  const statusReconcileTimer =
-    typeof window === "undefined"
-      ? null
-      : window.setInterval(runGuardedStatusReconcile, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+  const stopStatusReconcile = startVisibleInterval(
+    runGuardedStatusReconcile,
+    ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+  );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring
   // reconnects (the ~5-min ingress recycle) would accumulate timers on the
@@ -7565,18 +8003,25 @@ export async function startStreamPump(
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
-      // failedOpens at 0, so it reconnects instantly with no delay.
+      // failedOpens at 0, so it reconnects instantly with no delay, unless
+      // the page is being rate limited: then it waits that out first, once.
       if (failedOpens > 0) {
         await awaitReconnectDelay(failedOpens, controller.signal);
         if (controller.signal.aborted || isConversationDisposed(id)) break;
-      } else if (hasConnected && conversationRegistry.getActive()?.id !== id) {
+      } else if (hasConnected) {
         // Stagger a BACKGROUND conversation's reconnect. The ingress caps every
         // stream at ~5 minutes, and streams opened together recycle together, so
         // without this a tab holding N conversations fires N reconnects — each
         // with a snapshot + items fetch — in one burst. The conversation on
-        // screen is never delayed.
-        await abortableDelay(backgroundReconnectJitter(), controller.signal);
-        if (controller.signal.aborted || isConversationDisposed(id)) break;
+        // screen is never delayed by this.
+        const waitMs = Math.max(
+          rateLimitWaitMs(),
+          conversationRegistry.getActive()?.id !== id ? backgroundReconnectJitter() : 0,
+        );
+        if (waitMs > 0) {
+          await abortableDelay(waitMs, controller.signal);
+          if (controller.signal.aborted || isConversationDisposed(id)) break;
+        }
       }
 
       // Presence and host-routing changes recycle only this connection.
@@ -7788,7 +8233,7 @@ export async function startStreamPump(
     }
   } finally {
     unsubscribeHost?.();
-    if (statusReconcileTimer !== null) window.clearInterval(statusReconcileTimer);
+    stopStatusReconcile();
     clearCatchupTimers();
     if (get().abortController === controller) {
       set({ abortController: null });
@@ -10070,6 +10515,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           // current reason (the runner re-attaches it to its own pane edges),
           // so an absent one means "no longer parked".
           blockedOn: event.blockedOn ?? null,
+          streamShowsRunning: event.status === "running",
         };
         if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
         // The background-shell tally is STICKY. Only the Stop-hook-derived
