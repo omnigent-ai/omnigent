@@ -1748,6 +1748,19 @@ export function resetPendingInterruptsForTests(): void {
   for (const id of [...pendingInterrupts.keys()]) cancelPendingInterrupt(id);
 }
 
+/** A stop sent before its turn's id was known takes the first id its live stream reports. */
+function adoptPendingStopTurn(conversationId: string, responseId: string | null | undefined): void {
+  const pending = pendingInterrupts.get(conversationId);
+  if (pending !== undefined && pending.responseId === null && responseId) {
+    pending.responseId = responseId;
+  }
+}
+
+/** Whether a waiting stop's turn is unknown, so a snapshot can't tell it from a later one. */
+function pendingStopTurnUnknown(conversationId: string): boolean {
+  return pendingInterrupts.get(conversationId)?.responseId === null;
+}
+
 /** Whether a turn now running is a later one than the turn a waiting stop was for. */
 function supersedesPendingStop(conversationId: string, responseId: string | null | undefined) {
   const pending = pendingInterrupts.get(conversationId);
@@ -7038,7 +7051,9 @@ function reconnectStatusPatch(
   // A turn settled while the stream was away, or replaced by a later one, ends the stop.
   if (
     endsTurn(session.status) ||
-    (session.status === "running" && supersedesPendingStop(session.id, session.activeResponseId))
+    (session.status === "running" &&
+      (supersedesPendingStop(session.id, session.activeResponseId) ||
+        pendingStopTurnUnknown(session.id)))
   ) {
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
@@ -10597,6 +10612,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         endsTurn(event.status) ||
         (event.status === "running" &&
           supersedesPendingStop(event.conversationId, event.responseId));
+      if (
+        event.status === "running" &&
+        !stopEnds &&
+        event.conversationId === sourceConversationId
+      ) {
+        adoptPendingStopTurn(event.conversationId, event.responseId);
+      }
       // The status patch is conversation-scoped; the cache/query side effects
       // further down are deliberately NOT (they are keyed by explicit id, so a
       // sub-agent's status still refreshes its parent's rail).

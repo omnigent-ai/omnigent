@@ -8739,6 +8739,72 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
+  it("drops a stop sent before its turn's id when a reconcile can't tell its turn", async () => {
+    seedSession("conv_stop_unknown", []);
+    const sink = pushableStream();
+    let interrupts = 0;
+    let answerInterrupt: (response: Response) => void = () => {};
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_unknown/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === "/v1/sessions/conv_stop_unknown/events" && init?.method === "POST") {
+        interrupts += 1;
+        return new Promise<Response>((resolve) => {
+          answerInterrupt = resolve;
+        });
+      }
+      if (url.startsWith("/v1/sessions/conv_stop_unknown?") && (init?.method ?? "GET") === "GET") {
+        return (async () => {
+          const snapshot = await (await defaultFetchHandler(input, init)).json();
+          return mockResponse({
+            ...snapshot,
+            status: "running",
+            active_response_id: "resp_2",
+          });
+        })();
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_stop_unknown", {
+      abortController: controller,
+      // Just sent: no response id yet, and this stream will miss the turn's edges.
+      sessionStatus: "idle",
+      status: "streaming",
+      activeResponse: null,
+    });
+    const loop = startStreamPump("conv_stop_unknown", controller, bound.set, bound.get);
+    await drainAsync();
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(interrupts).toBe(1);
+    // The snapshot names a running turn this tab can't match to the stop.
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+    expect(bound.get()).toMatchObject({
+      stopRequested: false,
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    // The old interrupt's late answer leaves the newer turn alone.
+    answerInterrupt(mockResponse({ queued: false }));
+    await drainAsync();
+
+    expect(bound.get()).toMatchObject({
+      sessionStatus: "running",
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    expect(interrupts).toBe(1);
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
   it("drops a waiting stop when its conversation is disposed", async () => {
     let interrupts = 0;
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {

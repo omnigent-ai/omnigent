@@ -2696,6 +2696,42 @@ describe("chatStore — stop", () => {
       expect(useChatStore.getState().stopRequested).toBe(false);
     });
 
+    it("drops a stop sent before its turn's id once a later turn runs", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      // Just sent: the latch is on, but no response id has arrived yet.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: null,
+        status: "streaming",
+        sessionStatus: "idle",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_1",
+      });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
+      // Another client starts the next turn.
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_2",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
     it("leaves a newer stop alone when an older interrupt fails late", async () => {
       const failed = vi.spyOn(toast, "error");
       onTestFinished(() => failed.mockRestore());
