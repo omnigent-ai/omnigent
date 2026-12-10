@@ -527,6 +527,8 @@ const MOUSE_SENSOR_OPTIONS = { activationConstraint: { distance: 5 } };
 const TOUCH_SENSOR_OPTIONS = { activationConstraint: { delay: 250, tolerance: 8 } };
 
 const SCROLLBAR_HIDE_DELAY_MS = 700;
+const SESSION_ACTION_PANEL_WIDTH_THRESHOLD_PX = 400;
+const NarrowSessionActionsContext = createContext(false);
 
 // Maps a first-class project id → its name, provided once at the list level so
 // each row resolves its ``project_id`` to a folder name without its own
@@ -1584,7 +1586,9 @@ function SidebarImpl({
   useEffect(() => cancelPeekClose, [cancelPeekClose]);
 
   return (
-    <>
+    <NarrowSessionActionsContext.Provider
+      value={sidebarWidth < SESSION_ACTION_PANEL_WIDTH_THRESHOLD_PX}
+    >
       {/* Mobile: the drawer stops short of the right edge, leaving a strip of
       the chat visible; this scrim covers that strip so tapping it dismisses the
       drawer — the gesture that replaced the collapse icon. Full-bleed and
@@ -2108,7 +2112,7 @@ function SidebarImpl({
             shells add their existing server-switching actions to its menu. */}
         <SidebarServerPicker />
       </aside>
-    </>
+    </NarrowSessionActionsContext.Provider>
   );
 }
 
@@ -6914,6 +6918,7 @@ function LegacySessionTooltipContent({
   shared,
   familyDetail,
   id,
+  embedded = false,
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
@@ -6921,18 +6926,22 @@ function LegacySessionTooltipContent({
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
   id: string;
+  embedded?: boolean;
 }) {
+  const Content = embedded ? "div" : HoverCardContent;
   return (
-    <HoverCardContent
+    <Content
       id={id}
       role="tooltip"
-      side="right"
-      align="start"
-      sideOffset={8}
+      {...(!embedded && { side: "right" as const, align: "start" as const, sideOffset: 8 })}
       data-testid="session-tooltip-content"
       // Mirror PinnedProjectFlyoutContent's compact HoverCard look: title,
       // then muted, small-icon metadata lines.
-      className="menu-surface flex w-64 max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-2.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0"
+      className={
+        embedded
+          ? undefined
+          : "menu-surface flex w-64 max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-2.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0"
+      }
     >
       <p className="sidebar-compact-text line-clamp-3 font-medium">
         {conversation.title ?? conversation.id}
@@ -6960,7 +6969,7 @@ function LegacySessionTooltipContent({
       {familyDetail && <SessionTooltipDetailsBlock>{familyDetail}</SessionTooltipDetailsBlock>}
       {shared !== null && <SessionSharedHint sharing={shared} />}
       {hasError && <SessionErrorHint />}
-    </HoverCardContent>
+    </Content>
   );
 }
 
@@ -6972,6 +6981,7 @@ function SessionTooltipContent({
   familyDetail,
   familyParentId,
   id,
+  embedded = false,
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
@@ -6980,8 +6990,10 @@ function SessionTooltipContent({
   familyDetail?: ReactNode;
   familyParentId?: string;
   id: string;
+  embedded?: boolean;
 }) {
   const serverInfo = useContext(ServerInfoContext);
+  const Content = embedded ? "div" : HoverCardContent;
   if (!isFeatureEnabled(serverInfo, "sidebar_grouping_ui")) {
     return (
       <LegacySessionTooltipContent
@@ -6991,20 +7003,23 @@ function SessionTooltipContent({
         shared={shared}
         familyDetail={familyDetail}
         id={id}
+        embedded={embedded}
       />
     );
   }
   return (
-    <HoverCardContent
+    <Content
       // Not an ARIA tooltip: its details hold links. The row still names it as its description.
       id={id}
-      side="right"
-      align="start"
-      sideOffset={8}
+      {...(!embedded && { side: "right" as const, align: "start" as const, sideOffset: 8 })}
       data-testid="session-tooltip-content"
       // Mirror PinnedProjectFlyoutContent's compact HoverCard look: title and a
       // muted "updated · harness · environment" line, then label/value rows.
-      className="menu-surface flex w-72 max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-2.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0"
+      className={
+        embedded
+          ? undefined
+          : "menu-surface flex w-72 max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-2.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0"
+      }
     >
       <p className="sidebar-compact-text line-clamp-3 font-medium">
         {conversation.title ?? conversation.id}
@@ -7025,7 +7040,7 @@ function SessionTooltipContent({
       />
       {shared !== null && <SessionSharedHint sharing={shared} />}
       {hasError && <SessionErrorHint />}
-    </HoverCardContent>
+    </Content>
   );
 }
 
@@ -7033,9 +7048,9 @@ function SessionTooltipContent({
 // Browsers pair clicks within ~500ms; the margin absorbs event-loop delay.
 const DOUBLE_CLICK_PAIR_WINDOW_MS = 750;
 
-// Closes the session flyout that is open now. While one is open, hovering another
-// row swaps to it without the hover delay, like Radix tooltips' skip delay.
-let closeOpenSessionFlyout: (() => void) | null = null;
+// Closes the open surface and returns whether its details were expanded, so
+// skimming rows can preserve the expansion without another hover delay.
+let closeOpenSessionFlyout: (() => boolean) | null = null;
 
 function ConversationRowImpl({
   conversation,
@@ -7115,6 +7130,7 @@ function ConversationRowImpl({
   // project flyout's HoverCard and leave it lingering over the chat. Gate the
   // flyout off below the `md` breakpoint (see `projectFlyoutName`).
   const isMobile = useContext(IsMobileContext);
+  const narrowActions = useContext(NarrowSessionActionsContext) && !isMobile && !selectionMode;
   // When this row becomes active (e.g. a new session navigated to via `/c/:id`),
   // center it if it is offscreen. A row already fully visible stays put, so
   // clicking it does not slide the list.
@@ -7148,6 +7164,10 @@ function ConversationRowImpl({
   // menu after a pick (a plain click inside the submenu wouldn't otherwise).
   const [menuOpen, setMenuOpen] = useState(false);
   const [flyoutOpen, setFlyoutOpen] = useState(false);
+  const [actionsPanelOpen, setActionsPanelOpen] = useState(false);
+  const surfaceOpen = flyoutOpen || (narrowActions && (actionsPanelOpen || menuOpen));
+  const actionsPanelRef = useRef<HTMLDivElement>(null);
+  const rowActionsRef = useRef<HTMLDivElement>(null);
   const flyoutId = useId();
   const hoverOpenTimer = useRef<number | null>(null);
   const pointerDown = useRef(false);
@@ -7157,26 +7177,32 @@ function ConversationRowImpl({
     if (hoverOpenTimer.current !== null) window.clearTimeout(hoverOpenTimer.current);
     hoverOpenTimer.current = null;
   }, []);
+  const closeFlyout = useCallback(() => {
+    cancelHoverOpen();
+    setFlyoutOpen(false);
+    setActionsPanelOpen(false);
+  }, [cancelHoverOpen]);
   const endPointerPress = useCallback(() => {
     pointerDown.current = false;
     document.removeEventListener("pointerup", endPointerPress);
     document.removeEventListener("pointercancel", endPointerPress);
   }, []);
   useEffect(() => {
-    if (isMobile || isEditing) {
-      cancelHoverOpen();
-      setFlyoutOpen(false);
-    }
-  }, [isMobile, isEditing, cancelHoverOpen]);
+    if (isMobile || isEditing) closeFlyout();
+    else if (!narrowActions) setActionsPanelOpen(false);
+  }, [isMobile, isEditing, narrowActions, closeFlyout]);
   useEffect(() => {
-    if (!flyoutOpen) return;
-    const close = () => setFlyoutOpen(false);
+    if (!surfaceOpen) return;
+    const close = () => {
+      closeFlyout();
+      return flyoutOpen;
+    };
     closeOpenSessionFlyout?.();
     closeOpenSessionFlyout = close;
     return () => {
       if (closeOpenSessionFlyout === close) closeOpenSessionFlyout = null;
     };
-  }, [flyoutOpen]);
+  }, [surfaceOpen, flyoutOpen, closeFlyout]);
   useEffect(
     () => () => {
       cancelHoverOpen();
@@ -7358,6 +7384,10 @@ function ConversationRowImpl({
     metaProject !== null || metaEnvironment !== null || metaRepo !== null || metaBranch !== null
       ? "top-4 md:top-3.5"
       : "top-1/2";
+  const stateSlotClass = cn(
+    SESSION_STATE_SLOT_CLASS,
+    narrowActions && "md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
+  );
 
   // Owners' live rows reorder; any row in the same list is a target.
   const canReorder = reorderGroup !== undefined && isOwner && !isArchived;
@@ -7630,8 +7660,10 @@ function ConversationRowImpl({
           // `focus-within` also fires for a plain click, which shrank the reserve
           // on the selected row while the marker stayed put, sliding the title
           // under it.
-          !selectionMode && "md:group-hover:pr-20 md:group-has-[:focus-visible]:pr-20",
-          !selectionMode && menuOpen && "md:pr-20",
+          !selectionMode &&
+            !narrowActions &&
+            "md:group-hover:pr-20 md:group-has-[:focus-visible]:pr-20",
+          !selectionMode && !narrowActions && menuOpen && "md:pr-20",
           // Same room as the hover controls, so a held hint never covers the title.
           shortcutSlot !== undefined && "group-has-[[data-session-shortcut-hint]]:pr-20",
           selectionMode && "pr-2 pl-8",
@@ -7651,9 +7683,17 @@ function ConversationRowImpl({
             setFlyoutOpen(true);
           }
         }}
+        onKeyDown={(event) => {
+          if (narrowActions && event.key === "ArrowRight") {
+            const action = rowActionsRef.current?.querySelector<HTMLButtonElement>("button");
+            if (action) {
+              event.preventDefault();
+              action.focus();
+            }
+          }
+        }}
         onClick={(e) => {
-          cancelHoverOpen();
-          setFlyoutOpen(false);
+          closeFlyout();
           recentClickTimesRef.current = [
             ...recentClickTimesRef.current.slice(-1),
             performance.now(),
@@ -7761,9 +7801,213 @@ function ConversationRowImpl({
     contextMenuOpen.current = open;
     if (open) {
       cancelHoverOpen();
-      setFlyoutOpen(false);
+      if (!narrowActions) closeFlyout();
     }
   };
+  const handlePanelEscape = () => {
+    if (actionsPanelRef.current?.contains(document.activeElement)) {
+      handleMenuCloseAutoFocus();
+      rowRef.current?.querySelector<HTMLAnchorElement>("a")?.focus();
+    }
+    closeFlyout();
+  };
+  const rowActions = (
+    <ContextMenu onOpenChange={handleContextMenuOpenChange}>
+      <ContextMenuTrigger asChild>
+        <div
+          ref={rowActionsRef}
+          role={narrowActions ? "toolbar" : undefined}
+          aria-label={narrowActions ? "Session actions" : undefined}
+          onKeyDown={(event) => {
+            if (!narrowActions || !event.currentTarget.contains(event.target as Node)) return;
+            if (event.key === "Escape") {
+              event.preventDefault();
+              handlePanelEscape();
+              return;
+            }
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            const buttons = Array.from(
+              event.currentTarget.querySelectorAll<HTMLButtonElement>("button"),
+            );
+            const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
+            const direction = event.key === "ArrowRight" ? 1 : -1;
+            event.preventDefault();
+            buttons[(index + direction + buttons.length) % buttons.length]?.focus();
+          }}
+          className={cn(
+            "flex items-center gap-0.5",
+            !narrowActions && "-translate-y-1/2 absolute right-1",
+            !narrowActions && overlayTop,
+            !narrowActions && "group-has-[[data-session-shortcut-hint]]:hidden",
+          )}
+        >
+          {/* Archived rows omit the pin entirely: pinning is meaningless there
+          (archive outranks pin), so there's no pin action even on hover. */}
+          {showQuickActions &&
+            !isArchived &&
+            !familyIndented &&
+            !isIndentedSibling(conversation) && (
+              <Tooltip disableHoverableContent>
+                <TooltipContent
+                  shortcut={
+                    sessionShortcuts.has("toggle-pin-session") ? PIN_SESSION_KEYS : undefined
+                  }
+                >
+                  {pinTooltip}
+                </TooltipContent>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label={isPinned ? "Unpin conversation" : "Pin conversation"}
+                    data-testid="quick-pin-conversation"
+                    aria-disabled={pinSaving || (!isPinned && atPinCap)}
+                    className={cn(
+                      // Desktop-only quick affordance: hidden on mobile (the kebab's
+                      // Pin item below covers that), hover/focus-revealed from `md`
+                      // up. Pinned rows no longer keep a persistent pin marker, since
+                      // the "Pinned" section header (and pinned-first ordering inside
+                      // a project) already conveys the pinned state. Revealed glyph:
+                      // unpin if pinned, pin otherwise.
+                      //
+                      // `md:inline-flex` (not `md:block`): the Button base is
+                      // `inline-flex` and relies on it for `items-center
+                      // justify-center` to center the icon. `md:block` would override
+                      // that display and collapse the centering, leaving the glyph
+                      // pinned to the top-left of the button — so keep the flex
+                      // display when revealing it.
+                      "text-muted-foreground transition-opacity",
+                      "hidden md:inline-flex",
+                      !narrowActions && "md:opacity-0 md:group-hover:opacity-100",
+                      !narrowActions &&
+                        "md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100",
+                    )}
+                    onClick={(e) => {
+                      // Keep the toggle click off the surrounding Link (no navigation).
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (pinSaving) return;
+                      onTogglePinned(conversation.id);
+                    }}
+                  >
+                    {isPinned ? (
+                      <PinOffIcon className="size-3.5" data-icon-size="14" />
+                    ) : (
+                      <PinIcon className="size-3.5" data-icon-size="14" />
+                    )}
+                  </Button>
+                </TooltipTrigger>
+              </Tooltip>
+            )}
+          {/* Archive is owner-only, same as the kebab's Archive item; non-owners
+          don't get the quick affordance and instead see that item disabled
+          with an explanation. */}
+          {showQuickActions && isOwner && (
+            <Tooltip disableHoverableContent>
+              <TooltipContent
+                shortcut={
+                  sessionShortcuts.has("archive-session") ? ARCHIVE_SESSION_KEYS : undefined
+                }
+              >
+                {isArchived ? "Unarchive" : "Archive"}
+              </TooltipContent>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={isArchived ? "Unarchive conversation" : "Archive conversation"}
+                  data-testid="quick-archive-conversation"
+                  className={cn(
+                    "text-muted-foreground transition-opacity",
+                    "hidden md:inline-flex",
+                    !narrowActions && "md:opacity-0 md:group-hover:opacity-100",
+                    !narrowActions &&
+                      "md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100",
+                  )}
+                  onClick={(e) => {
+                    // Keep the toggle click off the surrounding Link (no navigation).
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!isArchived) {
+                      runArchive();
+                    } else {
+                      runUnarchive();
+                    }
+                  }}
+                >
+                  {isArchived ? (
+                    <ArchiveRestoreIcon className="size-3.5" data-icon-size="14" />
+                  ) : (
+                    <ArchiveIcon className="size-3.5" data-icon-size="14" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+            </Tooltip>
+          )}
+
+          <DropdownMenu
+            open={menuOpen}
+            onOpenChange={(open) => {
+              setMenuOpen(open);
+              if (open) {
+                cancelHoverOpen();
+                if (!narrowActions) closeFlyout();
+              }
+            }}
+          >
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label="Conversation actions"
+                data-testid="conversation-actions"
+                // Desktop-only: the chat page's own header menu covers these
+                // per-session actions on mobile, so the row kebab is dropped
+                // there. From `md` up it stays hidden until hover / keyboard
+                // focus, with `aria-expanded` keeping it surfaced while the menu
+                // is open so the trigger doesn't vanish under the cursor.
+                className={cn(
+                  "text-muted-foreground transition-opacity",
+                  "hidden md:inline-flex",
+                  !narrowActions &&
+                    "md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
+                  "md:aria-expanded:opacity-100",
+                )}
+                onClick={(e) => {
+                  // Keep the trigger click from bubbling into the Link.
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+              >
+                <MoreHorizontalIcon className="size-3.5" data-icon-size="14" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              className="min-w-44"
+              onCloseAutoFocus={handleMenuCloseAutoFocus}
+            >
+              <ConversationMenuItems
+                components={dropdownBundle}
+                setMenuOpen={setMenuOpen}
+                {...menuItemProps}
+              />
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent className="min-w-44" onCloseAutoFocus={handleMenuCloseAutoFocus}>
+        <ConversationMenuItems
+          components={contextBundle}
+          setMenuOpen={() => {}}
+          {...menuItemProps}
+        />
+      </ContextMenuContent>
+    </ContextMenu>
+  );
   const rowContents = (
     <div
       onPointerEnter={(event) => {
@@ -7776,20 +8020,27 @@ function ConversationRowImpl({
           event.currentTarget.contains(event.target as Node)
         ) {
           cancelHoverOpen();
+          if (narrowActions) {
+            const expanded = closeOpenSessionFlyout?.() ?? false;
+            setActionsPanelOpen(true);
+            setFlyoutOpen(expanded);
+            if (expanded) return;
+          }
           hoverOpenTimer.current = window.setTimeout(
             () => {
               hoverOpenTimer.current = null;
               setFlyoutOpen(true);
             },
-            closeOpenSessionFlyout ? 0 : hoverOpenDelay,
+            !narrowActions && closeOpenSessionFlyout ? 0 : hoverOpenDelay,
           );
         }
       }}
-      onPointerLeave={cancelHoverOpen}
+      onPointerLeave={() => {
+        if (!narrowActions) cancelHoverOpen();
+      }}
       onPointerDown={(event) => {
         if (event.currentTarget.contains(event.target as Node)) {
-          cancelHoverOpen();
-          setFlyoutOpen(false);
+          closeFlyout();
           pointerDown.current = true;
           document.addEventListener("pointerup", endPointerPress);
           document.addEventListener("pointercancel", endPointerPress);
@@ -7834,7 +8085,7 @@ function ConversationRowImpl({
       ) : hasSessionIndicator ? (
         <span
           className={cn(
-            SESSION_STATE_SLOT_CLASS,
+            stateSlotClass,
             overlayTop,
             "right-1",
             // The wide "awaiting" pill keeps its natural width; every other
@@ -7848,11 +8099,7 @@ function ConversationRowImpl({
       ) : showUpdated ? (
         <span
           data-testid="session-row-updated"
-          className={cn(
-            SESSION_STATE_SLOT_CLASS,
-            overlayTop,
-            "right-2 text-sm text-muted-foreground",
-          )}
+          className={cn(stateSlotClass, overlayTop, "right-2 text-sm text-muted-foreground")}
         >
           <SessionUpdatedLabel updatedAt={conversation.updated_at} />
         </span>
@@ -7865,7 +8112,7 @@ function ConversationRowImpl({
           // Shares the state slot's classes so it fades on every trigger the
           // badge does (hover, focus, open menu, shortcut hint).
           className={cn(
-            SESSION_STATE_SLOT_CLASS,
+            stateSlotClass,
             SESSION_STATE_DOT_SLOT_CLASS,
             "shrink-0 text-muted-foreground",
             overlayTop,
@@ -7875,190 +8122,36 @@ function ConversationRowImpl({
           <UsersIcon className="size-3.5" aria-hidden="true" />
         </span>
       )}
-      {/* Trailing controls (pin + kebab) share one absolutely-positioned flex
-          row, so their spacing is defined once (gap-0.5) and stays aligned
-          with the project-folder header actions, which use the same pattern.
-          The kebab is the rightmost child (pinned to right-1); the pin sits a
-          gap to its left. Hidden entirely while selecting (bulk mode owns the
-          row controls). */}
-      {!selectionMode && (
-        <ContextMenu onOpenChange={handleContextMenuOpenChange}>
-          <ContextMenuTrigger asChild>
-            <div
-              className={cn(
-                "-translate-y-1/2 absolute right-1 flex items-center gap-0.5",
-                overlayTop,
-                "group-has-[[data-session-shortcut-hint]]:hidden",
-              )}
-            >
-              {/* Archived rows omit the pin entirely: pinning is meaningless there
-              (archive outranks pin), so there's no pin action even on hover. */}
-              {showQuickActions &&
-                !isArchived &&
-                !familyIndented &&
-                !isIndentedSibling(conversation) && (
-                  <Tooltip disableHoverableContent>
-                    <TooltipContent
-                      shortcut={
-                        sessionShortcuts.has("toggle-pin-session") ? PIN_SESSION_KEYS : undefined
-                      }
-                    >
-                      {pinTooltip}
-                    </TooltipContent>
-                    <TooltipTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={isPinned ? "Unpin conversation" : "Pin conversation"}
-                        data-testid="quick-pin-conversation"
-                        aria-disabled={pinSaving || (!isPinned && atPinCap)}
-                        className={cn(
-                          // Desktop-only quick affordance: hidden on mobile (the kebab's
-                          // Pin item below covers that), hover/focus-revealed from `md`
-                          // up. Pinned rows no longer keep a persistent pin marker, since
-                          // the "Pinned" section header (and pinned-first ordering inside
-                          // a project) already conveys the pinned state. Revealed glyph:
-                          // unpin if pinned, pin otherwise.
-                          //
-                          // `md:inline-flex` (not `md:block`): the Button base is
-                          // `inline-flex` and relies on it for `items-center
-                          // justify-center` to center the icon. `md:block` would override
-                          // that display and collapse the centering, leaving the glyph
-                          // pinned to the top-left of the button — so keep the flex
-                          // display when revealing it.
-                          "text-muted-foreground transition-opacity",
-                          "hidden md:inline-flex",
-                          "md:opacity-0 md:group-hover:opacity-100",
-                          "md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100",
-                        )}
-                        onClick={(e) => {
-                          // Keep the toggle click off the surrounding Link (no navigation).
-                          e.preventDefault();
-                          e.stopPropagation();
-                          if (pinSaving) return;
-                          onTogglePinned(conversation.id);
-                        }}
-                      >
-                        {isPinned ? (
-                          <PinOffIcon className="size-3.5" data-icon-size="14" />
-                        ) : (
-                          <PinIcon className="size-3.5" data-icon-size="14" />
-                        )}
-                      </Button>
-                    </TooltipTrigger>
-                  </Tooltip>
-                )}
-              {/* Archive is owner-only, same as the kebab's Archive item; non-owners
-              don't get the quick affordance and instead see that item disabled
-              with an explanation. */}
-              {showQuickActions && isOwner && (
-                <Tooltip disableHoverableContent>
-                  <TooltipContent
-                    shortcut={
-                      sessionShortcuts.has("archive-session") ? ARCHIVE_SESSION_KEYS : undefined
-                    }
-                  >
-                    {isArchived ? "Unarchive" : "Archive"}
-                  </TooltipContent>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-xs"
-                      aria-label={isArchived ? "Unarchive conversation" : "Archive conversation"}
-                      data-testid="quick-archive-conversation"
-                      className={cn(
-                        "text-muted-foreground transition-opacity",
-                        "hidden md:inline-flex",
-                        "md:opacity-0 md:group-hover:opacity-100",
-                        "md:group-has-[:focus-visible]:opacity-100 md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:opacity-100",
-                      )}
-                      onClick={(e) => {
-                        // Keep the toggle click off the surrounding Link (no navigation).
-                        e.preventDefault();
-                        e.stopPropagation();
-                        if (!isArchived) {
-                          runArchive();
-                        } else {
-                          runUnarchive();
-                        }
-                      }}
-                    >
-                      {isArchived ? (
-                        <ArchiveRestoreIcon className="size-3.5" data-icon-size="14" />
-                      ) : (
-                        <ArchiveIcon className="size-3.5" data-icon-size="14" />
-                      )}
-                    </Button>
-                  </TooltipTrigger>
-                </Tooltip>
-              )}
-
-              <DropdownMenu
-                open={menuOpen}
-                onOpenChange={(open) => {
-                  setMenuOpen(open);
-                  if (open) {
-                    cancelHoverOpen();
-                    setFlyoutOpen(false);
-                  }
-                }}
-              >
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label="Conversation actions"
-                    data-testid="conversation-actions"
-                    // Desktop-only: the chat page's own header menu covers these
-                    // per-session actions on mobile, so the row kebab is dropped
-                    // there. From `md` up it stays hidden until hover / keyboard
-                    // focus, with `aria-expanded` keeping it surfaced while the menu
-                    // is open so the trigger doesn't vanish under the cursor.
-                    className={cn(
-                      "text-muted-foreground transition-opacity",
-                      "hidden md:inline-flex",
-                      "md:opacity-0 md:group-hover:opacity-100 md:group-has-[:focus-visible]:opacity-100",
-                      "md:aria-expanded:opacity-100",
-                    )}
-                    onClick={(e) => {
-                      // Keep the trigger click from bubbling into the Link.
-                      e.preventDefault();
-                      e.stopPropagation();
-                    }}
-                  >
-                    <MoreHorizontalIcon className="size-3.5" data-icon-size="14" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent
-                  align="end"
-                  className="min-w-44"
-                  onCloseAutoFocus={handleMenuCloseAutoFocus}
-                >
-                  <ConversationMenuItems
-                    components={dropdownBundle}
-                    setMenuOpen={setMenuOpen}
-                    {...menuItemProps}
-                  />
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-          </ContextMenuTrigger>
-          <ContextMenuContent className="min-w-44" onCloseAutoFocus={handleMenuCloseAutoFocus}>
-            <ConversationMenuItems
-              components={contextBundle}
-              setMenuOpen={() => {}}
-              {...menuItemProps}
-            />
-          </ContextMenuContent>
-        </ContextMenu>
-      )}
+      {!selectionMode && !narrowActions && rowActions}
       {shortcutSlot !== undefined && (
         <SessionShortcutHint slot={shortcutSlot} overlayTop={overlayTop} />
       )}
     </div>
+  );
+
+  const flyoutContents = projectFlyoutName ? (
+    <PinnedProjectFlyoutContent
+      id={flyoutId}
+      title={conversation.title ?? conversation.id}
+      projectName={projectFlyoutName}
+      projectIcon={projectFlyoutIcon}
+      gitBranch={gitBranch}
+      hasError={sessionState?.kind === "error"}
+      shared={sharing}
+      familyDetail={familyDetail}
+      embedded={narrowActions}
+    />
+  ) : (
+    <SessionTooltipContent
+      id={flyoutId}
+      conversation={conversation}
+      hostsById={hostsById}
+      hasError={sessionState?.kind === "error"}
+      shared={sharing}
+      familyDetail={familyDetail}
+      familyParentId={familyParentId}
+      embedded={narrowActions}
+    />
   );
 
   return (
@@ -8087,38 +8180,54 @@ function ConversationRowImpl({
       data-sibling-session={familyIndented || undefined}
     >
       <HoverCard
-        open={!isMobile && flyoutOpen}
+        open={!isMobile && surfaceOpen}
         onOpenChange={(open) => {
-          // Only the row's hover timer and link focus open the card.
-          if (!open) {
-            cancelHoverOpen();
-            setFlyoutOpen(false);
-          }
+          // Only the row's pointer entry, hover timer and link focus open the card.
+          if (
+            !open &&
+            (!narrowActions ||
+              (!menuOpen &&
+                !contextMenuOpen.current &&
+                !actionsPanelRef.current?.contains(document.activeElement)))
+          )
+            closeFlyout();
         }}
         closeDelay={150}
       >
         <HoverCardTrigger asChild>{rowContents}</HoverCardTrigger>
-        {projectFlyoutName ? (
-          <PinnedProjectFlyoutContent
-            id={flyoutId}
-            title={conversation.title ?? conversation.id}
-            projectName={projectFlyoutName}
-            projectIcon={projectFlyoutIcon}
-            gitBranch={gitBranch}
-            hasError={sessionState?.kind === "error"}
-            shared={sharing}
-            familyDetail={familyDetail}
-          />
+        {narrowActions ? (
+          <HoverCardContent
+            asChild
+            side="right"
+            align="start"
+            sideOffset={0}
+            data-testid="session-actions-panel"
+            // Hugs the buttons, next to the row, until the details expand below them.
+            className={cn(
+              "menu-surface flex max-w-[calc(100vw-2rem)] flex-col items-stretch rounded-lg p-1.5 text-sm text-popover-foreground whitespace-normal shadow-menu ring-0",
+              flyoutOpen ? "w-72" : "w-fit",
+            )}
+            onBlur={(event) => {
+              if (
+                !event.currentTarget.contains(event.relatedTarget as Node | null) &&
+                !menuOpen &&
+                !contextMenuOpen.current
+              )
+                closeFlyout();
+            }}
+            onEscapeKeyDown={handlePanelEscape}
+          >
+            <div ref={actionsPanelRef}>
+              {rowActions}
+              {flyoutOpen && (
+                <div className="mt-1.5 border-t border-border px-1 pt-2.5 pb-1">
+                  {flyoutContents}
+                </div>
+              )}
+            </div>
+          </HoverCardContent>
         ) : (
-          <SessionTooltipContent
-            id={flyoutId}
-            conversation={conversation}
-            hostsById={hostsById}
-            hasError={sessionState?.kind === "error"}
-            shared={sharing}
-            familyDetail={familyDetail}
-            familyParentId={familyParentId}
-          />
+          flyoutContents
         )}
       </HoverCard>
       {actionDialogs}
@@ -8247,6 +8356,7 @@ function PinnedProjectFlyoutContent({
   hasError,
   shared,
   familyDetail,
+  embedded = false,
 }: {
   id: string;
   title: string;
@@ -8256,15 +8366,15 @@ function PinnedProjectFlyoutContent({
   hasError: boolean;
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
+  embedded?: boolean;
 }) {
+  const Content = embedded ? "div" : HoverCardContent;
   return (
-    <HoverCardContent
+    <Content
       id={id}
       role="tooltip"
-      side="right"
-      align="start"
-      sideOffset={8}
-      className="w-64"
+      {...(!embedded && { side: "right" as const, align: "start" as const, sideOffset: 8 })}
+      className={embedded ? undefined : "w-64"}
       data-testid="pinned-project-flyout"
     >
       {/* Titles have no length cap (server + rename input are unbounded), so
@@ -8287,7 +8397,7 @@ function PinnedProjectFlyoutContent({
       {familyDetail && <SessionTooltipDetailsBlock>{familyDetail}</SessionTooltipDetailsBlock>}
       {shared !== null && <SessionSharedHint sharing={shared} />}
       {hasError && <SessionErrorHint />}
-    </HoverCardContent>
+    </Content>
   );
 }
 

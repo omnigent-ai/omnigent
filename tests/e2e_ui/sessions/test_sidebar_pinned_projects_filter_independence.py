@@ -98,14 +98,17 @@ def _pin_row(page: Page, session_id: str) -> None:
     row = _row(page, session_id)
     expect(row).to_be_visible(timeout=30_000)
     row.hover()
-    pin_button = row.get_by_test_id("quick-pin-conversation")
+    pin_button = page.get_by_test_id("session-actions-panel").get_by_test_id(
+        "quick-pin-conversation"
+    )
     expect(pin_button).to_have_attribute("aria-label", "Pin conversation")
     pin_button.click()
     # The toggle flips to unpin once the pin lands — proves it went through the
     # sidebar's pin state, not a local no-op.
-    expect(_row(page, session_id).get_by_test_id("quick-pin-conversation")).to_have_attribute(
-        "aria-label", "Unpin conversation", timeout=15_000
-    )
+    _row(page, session_id).hover()
+    expect(
+        page.get_by_test_id("session-actions-panel").get_by_test_id("quick-pin-conversation")
+    ).to_have_attribute("aria-label", "Unpin conversation", timeout=15_000)
 
 
 def _pinned_has(page: Page, session_id: str) -> None:

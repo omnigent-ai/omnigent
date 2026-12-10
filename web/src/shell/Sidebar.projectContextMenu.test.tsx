@@ -4,7 +4,7 @@ import { projectHomePath } from "@/projectHome/projectHomeNavigation";
 import { supersededWriteError } from "@/lib/supersededWrite";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversationPage, setConversationMutedMock } from "@/test/sidebarMockHelpers";
-import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -158,6 +158,7 @@ beforeEach(() => {
   mocks.deleteProject.error = null;
   useConversationsMock.mockReset();
   localStorage.clear();
+  setSidebarWidth(400);
   mockConversations([FILED_CONVERSATION]);
 });
 

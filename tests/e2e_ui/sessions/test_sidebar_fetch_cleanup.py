@@ -588,7 +588,7 @@ def test_opaque_cursor_survives_removing_last_visible_session(
     page.wait_for_load_state("networkidle")
     assert afters == [None, *tokens[:3]]
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id(f"{operation}-conversation").click()
     if operation == "delete":
         page.get_by_role("dialog").get_by_role("button", name="Delete", exact=True).click()

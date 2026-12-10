@@ -49,7 +49,7 @@ def test_mark_unread_lights_the_dot_and_persists_across_reload(
     # Open the row kebab and pick "Mark as unread". Hover first so the
     # desktop hover-revealed kebab trigger is interactable.
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("mark-unread-conversation").click()
 
     # The dot lights immediately (optimistic mirror write), even though this
@@ -93,7 +93,7 @@ def test_unread_dot_survives_reload_from_localStorage_when_server_seed_is_empty(
     expect(unread_dot(row)).to_have_count(0)
 
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("mark-unread-conversation").click()
     expect(unread_dot(row)).to_be_visible()
 

@@ -373,7 +373,7 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
         return matches
 
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     # The dot lights at once; wait for the server's copy, so leaving the page can't cancel it.
     with page.expect_response(read_state_put(True), timeout=10_000):
         page.get_by_test_id("mark-unread-conversation").click()

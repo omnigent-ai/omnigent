@@ -1,5 +1,5 @@
 import { conversationPage } from "@/test/sidebarMockHelpers";
-import { renderSidebar } from "@/test/sidebarTestHelpers";
+import { renderSidebar, setSidebarWidth } from "@/test/sidebarTestHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -87,6 +87,7 @@ function openDeleteDialog() {
 }
 
 beforeEach(() => {
+  setSidebarWidth(400);
   mocks.del.mutate.mockReset();
   mocks.del.reset.mockReset();
   mocks.del.isPending = false;

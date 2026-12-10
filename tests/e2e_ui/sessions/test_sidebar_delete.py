@@ -55,7 +55,7 @@ def _confirm_delete(page: Page, row: Locator) -> None:
     :param row: The sidebar ``<li>`` to delete.
     """
     row.hover()
-    row.get_by_test_id("conversation-actions").click()
+    page.get_by_test_id("session-actions-panel").get_by_test_id("conversation-actions").click()
     page.get_by_test_id("delete-conversation").click()
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()

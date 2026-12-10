@@ -409,11 +409,17 @@ the header menu), and each place is a separate entry point.
   uses it (another session on the host, or a side chat or sub-agent of the
   session, keeps it running); the next message after an unarchive resumes it,
   unless the managed sandbox reaper has terminated it by then.
-- `row-quick-actions`: sidebar rows show hover Pin and Archive buttons beside the
-  "…" menu. Settings → Appearance → Sidebar → Show Pin and Archive buttons on
-  session rows (on by default) turns them off, leaving both actions in the row
-  menu and right-click menu. Pin controls, including the session header menu,
-  are available only for standalone sessions and family representatives.
+- `row-quick-actions`: desktop sidebars narrower than 400px show Pin, Archive,
+  and the "…" menu in a panel beside the hovered row immediately. The same panel
+  expands to show session details after the usual hover delay; skimming to another
+  row preserves whether details are expanded. At 400px or wider, actions stay
+  inside the row and the details flyout remains delayed. Keyboard focus opens the
+  panel: ArrowRight enters its actions, Left/Right cycle them, and Escape returns
+  to the row. Mobile and inline rename show no panel. Settings → Appearance →
+  Sidebar → Show Pin and Archive buttons on session rows (on by default) turns
+  those two buttons off, leaving both actions in the row menu and right-click menu.
+  Pin controls, including the session header menu, are available only for
+  standalone sessions and family representatives.
 - `stop`: Stop session on a hosted parent ends its runner, including side chats
   and sub-agents sharing that runner. Conversation histories are kept.
 - `side-chat-lifecycle`: generic side chats reuse their parent's live runner;
@@ -1614,11 +1620,16 @@ feature overrides cannot enable unavailable ticket routes.
   Session → Archive); `web/src/shell/AppShell.test.tsx` covers a session opened
   outside the loaded sidebar pages. Manually: send a message that keeps the agent busy, hover
   its row, click Archive, and expect the dialog; Cancel leaves the row.
-- **`row-quick-actions`:** component coverage in
-  `web/src/shell/Sidebar.archive.test.tsx` and `web/src/pages/SettingsPage.test.tsx`
-  (Reset to defaults); export and import in `web/src/lib/settingsPortability.test.ts`.
-  Manually: turn the switch off and hover a row; only the "…" button appears,
-  and its menu lists Pin and Archive.
+- **`row-quick-actions`:** `web/src/shell/Sidebar.rowActions.test.tsx`
+  ("narrow session action panel") covers immediate actions, delayed expansion in
+  the same surface, the 400px boundary, skim swaps, menus/dialogs, pinning,
+  keyboard focus, and mobile/touch/editing exclusions. Archive handler coverage
+  at 320px and 400px is in `web/src/shell/Sidebar.archive.test.tsx`;
+  `web/src/pages/SettingsPage.test.tsx` covers Reset to defaults, and
+  `web/src/lib/settingsPortability.test.ts` covers export and import.
+  Manually: resize below and above 400px, hover a row, and move onto its actions;
+  the narrow panel should stay open and reveal details below them. Turn the
+  switch off; only "…" appears, and its menu lists Pin and Archive.
 - **`archive`, worktree prompt:**
   `tests/server/integration/test_sessions_archive.py::test_archive_stop_removes_worktree_when_requested`
   and

@@ -63,7 +63,9 @@ def test_archived_session_opened_from_search_shows_unarchive_in_sidebar(
     expect(row).to_be_visible(timeout=15_000)
     expect(row).to_be_in_viewport()
     row.hover()
-    unarchive = row.get_by_role("button", name="Unarchive conversation")
+    unarchive = page.get_by_test_id("session-actions-panel").get_by_role(
+        "button", name="Unarchive conversation"
+    )
     expect(unarchive).to_be_visible()
     unarchive.click()
 
@@ -71,4 +73,8 @@ def test_archived_session_opened_from_search_shows_unarchive_in_sidebar(
     poll_until(lambda: not session_archived(base_url, session_id), timeout_s=15.0)
     expect(page).to_have_url(f"{base_url}/c/{session_id}")
     row.hover()
-    expect(row.get_by_role("button", name="Archive conversation")).to_be_visible()
+    expect(
+        page.get_by_test_id("session-actions-panel").get_by_role(
+            "button", name="Archive conversation"
+        )
+    ).to_be_visible()
