@@ -147,14 +147,20 @@ export function ChromeBrowserSettingsGroup() {
     [hosts],
   );
   const [pickedHostId, setPickedHostId] = useState<string | null>(null);
-  const host = onlineHosts.find((h) => h.host_id === pickedHostId) ?? onlineHosts[0] ?? null;
-  const hostId = host?.host_id ?? null;
+  // The first online host is picked once; after that the pick never changes by itself, so a
+  // host dropping offline while its form has edits doesn't swap the form to another machine.
+  const hostId = pickedHostId ?? onlineHosts[0]?.host_id ?? null;
+  useEffect(() => {
+    if (pickedHostId === null && hostId !== null) setPickedHostId(hostId);
+  }, [pickedHostId, hostId]);
+  const pickedHost = (hosts ?? []).find((h) => h.host_id === hostId) ?? null;
+  const offline = hostId !== null && !onlineHosts.some((h) => h.host_id === hostId);
 
   return (
     <SettingsGroup title="Chrome browser" testId="settings-group-chrome-browser">
       <SettingsItem entry={CHROME_BROWSER_PROFILE_SETUP_ENTRY}>
         <SettingsEntryLabel entry={CHROME_BROWSER_PROFILE_SETUP_ENTRY} />
-        {onlineHosts.length === 0 ? (
+        {onlineHosts.length === 0 && hostId === null ? (
           <p className="mt-3 text-muted-foreground text-sm">
             {hostsLoading ? "Loading hosts…" : "Connect a host to change its profile setup."}
           </p>
@@ -173,6 +179,15 @@ export function ChromeBrowserSettingsGroup() {
                 <SelectContent
                   {...settingsOverlayProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "machine")}
                 >
+                  {offline && pickedHost !== null && (
+                    <SelectItem
+                      value={pickedHost.host_id}
+                      disabled
+                      {...settingsRuntimeChoiceProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "machine")}
+                    >
+                      {pickedHost.name} (offline)
+                    </SelectItem>
+                  )}
                   {onlineHosts.map((h) => (
                     <SelectItem
                       key={h.host_id}
@@ -185,7 +200,15 @@ export function ChromeBrowserSettingsGroup() {
                 </SelectContent>
               </Select>
             </div>
-            {hostId !== null && <HostProfileSetupForm key={hostId} hostId={hostId} />}
+            {offline && (
+              <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
+                This host went offline. Your changes are kept; save once it&apos;s back, or pick
+                another machine.
+              </p>
+            )}
+            {hostId !== null && (
+              <HostProfileSetupForm key={hostId} hostId={hostId} offline={offline} />
+            )}
           </div>
         )}
       </SettingsItem>
@@ -193,7 +216,7 @@ export function ChromeBrowserSettingsGroup() {
   );
 }
 
-function HostProfileSetupForm({ hostId }: { hostId: string }) {
+function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: boolean }) {
   const startId = useId();
   const doneId = useId();
   const needsId = useId();
@@ -382,7 +405,7 @@ function HostProfileSetupForm({ hostId }: { hostId: string }) {
           <Button
             size="sm"
             {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "save")}
-            disabled={busy}
+            disabled={busy || offline}
             onClick={() => void save()}
           >
             Save

@@ -85,6 +85,8 @@ def test_first_setup_patterns_apply_only_until_setup_has_completed() -> None:
         # Plain addresses aren't patterns: regex characters match only themselves.
         ("https://app.example.com/a.b", "https://app.example.com/aXb", False),
         ("  ", "https://example.com/", False),
+        # A hand-built prefix that doesn't parse never matches, instead of raising.
+        ("https://[::1", "https://[::1]/", False),
     ],
 )
 def test_address_prefixes_match_from_the_start_and_respect_the_host(

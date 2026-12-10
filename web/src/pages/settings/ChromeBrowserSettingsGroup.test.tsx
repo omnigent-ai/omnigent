@@ -319,6 +319,41 @@ describe("ChromeBrowserSettingsGroup", () => {
     await waitFor(() => expect(start).not.toHaveAttribute("readonly"));
   });
 
+  it("keeps the picked host and its edits when it goes offline", async () => {
+    hosts.list = [
+      { host_id: "h1", name: "laptop", status: "online" },
+      { host_id: "h3", name: "desktop", status: "online" },
+    ];
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: null,
+      saved: null,
+      environment: null,
+    });
+    const user = userEvent.setup();
+    const { rerender } = renderGroup();
+    const start = await screen.findByRole("textbox", { name: "Sign-in start page" });
+    await user.type(start, "https://sso.example.com/");
+
+    hosts.list = [
+      { host_id: "h1", name: "laptop", status: "offline" },
+      { host_id: "h3", name: "desktop", status: "online" },
+    ];
+    rerender(
+      <MemoryRouter>
+        <ChromeBrowserSettingsGroup />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText(/This host went offline/)).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Sign-in start page" })).toHaveValue(
+      "https://sso.example.com/",
+    );
+    expect(screen.getByRole("button", { name: "Save profile setup" })).toBeDisabled();
+    expect(getHostProfileSetup).toHaveBeenCalledTimes(1);
+    expect(getHostProfileSetup).not.toHaveBeenCalledWith("h3");
+  });
+
   it("offers only online hosts, and says to connect one when none is", async () => {
     vi.mocked(getHostProfileSetup).mockResolvedValue({
       status: "ok",
