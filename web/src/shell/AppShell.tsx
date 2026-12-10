@@ -36,7 +36,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
@@ -189,6 +190,12 @@ import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
 import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import {
+  useFactorySessionRole,
+  useFactorySessionProjectFixed,
+} from "@/projectHome/useFactorySessionRole";
+import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
+import { apiRoleId } from "@/projectHome/factoryTicketLabels";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import type {
   FilePosition,
@@ -416,6 +423,7 @@ function sessionActionGates({
 }
 
 function useHeaderConversation(conversationId: string | undefined, conversationsLoading: boolean) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const serverConversationId = isTempConvId(conversationId) ? undefined : conversationId;
   // By-id reads, so other sessions' row updates skip the shell.
   const activeConv = useLoadedConversation(serverConversationId) ?? null;
@@ -446,13 +454,43 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       ? (optimisticConversationTitle ?? UNTITLED_CONVERSATION_LABEL)
       : null) ||
     (isChildSession || activeSession?.id === conversationId ? UNTITLED_CONVERSATION_LABEL : null);
+  const hasLeadIdentity =
+    !isChildSession &&
+    apiRoleId(activeSession?.labels?.["omnigent.project_identity_id"] ?? "") === LEAD_IDENTITY_ID;
+  const leadRole = useFactorySessionRole({
+    sessionId:
+      !isChildSession &&
+      activeSession != null &&
+      activeSession.id === conversationId &&
+      (!breadcrumbConv || breadcrumbConv.project_id === activeSession.projectId) &&
+      hasLeadIdentity
+        ? activeSession.id
+        : null,
+    projectId: activeSession?.projectId,
+    labels: activeSession?.labels,
+  });
+  const leadProjectId = leadRole?.id === LEAD_IDENTITY_ID ? activeSession?.projectId : null;
+  const headerProjectId = breadcrumbConv ? breadcrumbConv.project_id : leadProjectId;
   const headerProjectSummary =
-    breadcrumbConv?.project_id != null
-      ? projectSummaries?.find((p) => p.id === breadcrumbConv.project_id)
+    headerProjectId != null ? projectSummaries?.find((p) => p.id === headerProjectId) : undefined;
+  const sharedProject = useQuery({
+    queryKey: projectByIdKey(leadProjectId),
+    queryFn: () => getProject(leadProjectId!),
+    enabled: !!leadProjectId && !headerProjectSummary,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const sharedFactoryProject =
+    !sharedProject.error && sharedProject.data != null && sharedProject.data.id === leadProjectId
+      ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
       : undefined;
+  const factoryProject = leadProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
   const headerProjectName =
-    headerProjectSummary?.name ?? breadcrumbConv?.labels?.[PROJECT_LABEL_KEY] ?? null;
-  const headerProjectIcon = headerProjectSummary?.icon ?? null;
+    factoryProject?.name ??
+    headerProjectSummary?.name ??
+    (hasLeadIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
+    null;
+  const headerProjectIcon = factoryProject?.icon ?? headerProjectSummary?.icon ?? null;
   const headerTitleLinkTo =
     isChildSession && activeSession?.parentSessionId
       ? `/c/${activeSession.parentSessionId}`
@@ -530,6 +568,8 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
+    showProjectName: factoryProject != null,
+    projectReadOnly: hasFixedFactoryProject(activeSession) || hasFixedFactoryProject(activeConv),
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
     canShare,
@@ -3814,6 +3854,8 @@ function AppShellImpl() {
                     conversationTitle={header.conversationTitle}
                     projectName={header.projectName}
                     projectIcon={header.projectIcon}
+                    showProjectName={header.showProjectName}
+                    projectReadOnly={header.projectReadOnly}
                     titleLinkTo={header.titleLinkTo}
                     pageTitle={
                       projectHomeName !== null ? (

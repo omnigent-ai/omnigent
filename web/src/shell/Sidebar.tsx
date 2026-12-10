@@ -35,7 +35,10 @@ import {
 } from "@/lib/projectFolderPaginationPreferences";
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
-import { useFactorySessionRole } from "@/projectHome/useFactorySessionRole";
+import {
+  useFactorySessionRole,
+  useFactorySessionProjectFixed,
+} from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -6058,6 +6061,7 @@ export function ConversationMenuItems({
   /** The neighbours Move up/down swap with in the Custom order. */
   reorder?: { previousId?: string; nextId?: string };
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const info = useServerInfo();
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
@@ -6068,7 +6072,12 @@ export function ConversationMenuItems({
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   const nestMoves = useContext(NestMoveContext);
-  const canMoveNest = !!nestMoves && !isArchived && !conversation.parent_session_id;
+  const canMoveNest =
+    !!nestMoves &&
+    !isArchived &&
+    !conversation.parent_session_id &&
+    !hasFixedFactoryProject(conversation);
+  const canMoveProject = !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation);
   const moveSession = useContext(SessionReorderContext);
   const grids = useGridSessions();
   const gridLayout = grids?.enabled
@@ -6103,6 +6112,7 @@ export function ConversationMenuItems({
   // side-flyout submenu and the mobile in-place sub-view so both behave
   // identically (same moveToProject.mutate, confirmation, and menu close).
   const handleProjectSelect = (project: string) => {
+    if (!canMoveProject) return;
     setMenuOpen(false);
     // Moving to another project is harmless — apply it now, and expand that
     // (possibly new) project so the session is visible in it rather than
@@ -6126,10 +6136,15 @@ export function ConversationMenuItems({
         onSelect={handleProjectSelect}
       />
     ) : (
-      <NestPickerMenu components={C} conversation={conversation} close={() => setMenuOpen(false)} />
+      <NestPickerMenu
+        components={C}
+        conversation={conversation}
+        canMove={canMoveNest}
+        close={() => setMenuOpen(false)}
+      />
     );
   const choices = (["projects", "nests"] as const)
-    .filter((target) => (target === "projects" ? !isIndentedSibling(conversation) : canMoveNest))
+    .filter((target) => (target === "projects" ? canMoveProject : canMoveNest))
     .map((target) =>
       isMobile ? (
         <C.Item
@@ -6162,7 +6177,12 @@ export function ConversationMenuItems({
         </C.Sub>
       ),
     );
-  if (isMobile && view !== "main")
+  if (
+    isMobile &&
+    view !== "main" &&
+    (view !== "projects" || canMoveProject) &&
+    (view !== "nests" || canMoveNest)
+  )
     return (
       <>
         <C.Item
@@ -6391,7 +6411,7 @@ export function ConversationMenuItems({
       {/* Projects are a My-sessions-only tool, so filing is owner-only — a
           shared session shows no project affordance. */}
       {isOwner &&
-        (!isIndentedSibling(conversation) || canMoveNest) &&
+        (canMoveProject || canMoveNest) &&
         (isMobile ? (
           // Mobile: no room for a side flyout, so this item swaps the menu
           // body to the project picker in place (see the `view === "projects"`
@@ -7070,6 +7090,7 @@ function ConversationRowImpl({
   nextId?: string;
   reorderIndex?: number;
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   let pinTooltip = isPinned ? "Unpin" : "Pin";
@@ -7337,7 +7358,12 @@ function ConversationRowImpl({
   // Owners' live rows reorder; any row in the same list is a target.
   const canReorder = reorderGroup !== undefined && isOwner && !isArchived;
   const nestMoves = useContext(NestMoveContext);
-  const canMoveNest = !!nestMoves && isOwner && !isArchived && !conversation.parent_session_id;
+  const canMoveNest =
+    !!nestMoves &&
+    isOwner &&
+    !isArchived &&
+    !conversation.parent_session_id &&
+    !hasFixedFactoryProject(conversation);
   const { setNodeRef: setNestNodeRef, isOver: isNestTarget } = useDroppable({
     id: `nest:${conversation.id}`,
     data: { type: "session-nest", destination: conversation },
@@ -7361,7 +7387,7 @@ function ConversationRowImpl({
       project: currentProject,
       isPinned,
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),
-      canMoveProject: !isIndentedSibling(conversation),
+      canMoveProject: !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation),
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
@@ -8920,10 +8946,12 @@ function ProjectFolderMenu({
 function NestPickerMenu({
   components: C,
   conversation,
+  canMove,
   close,
 }: {
   components: MenuComponents;
   conversation: Conversation;
+  canMove: boolean;
   close: () => void;
 }) {
   const nests = useContext(NestMoveContext)!;
@@ -8946,6 +8974,7 @@ function NestPickerMenu({
       })
     : [];
   const select = (destination: Conversation | null) => {
+    if (!canMove) return;
     nests.move(conversation.id, destination);
     close();
   };
@@ -9108,6 +9137,7 @@ function BulkActionBar({
   onExit: () => void;
   onProjectAssigned?: (projectName: string) => void;
 }) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const quickPick = useQuickPickPaletteEnabled();
@@ -9218,8 +9248,9 @@ function BulkActionBar({
     ownedSelected.length > 0 &&
     ownedSelected.every(
       (row) =>
-        !isIndentedSibling(row) ||
-        ownedSelected.some((other) => other.id === row.family?.representative_id),
+        !hasFixedFactoryProject(row) &&
+        (!isIndentedSibling(row) ||
+          ownedSelected.some((other) => other.id === row.family?.representative_id)),
     );
 
   function handleMoveToProject(project: string) {
