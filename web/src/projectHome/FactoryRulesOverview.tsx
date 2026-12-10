@@ -487,7 +487,6 @@ export function FactoryRulesOverview({
               <h4 className="font-medium">Helpers per role</h4>
               {manage ? (
                 <FactoryHelperLimitField
-                  key={settings.max_concurrent_helpers}
                   projectId={projectId}
                   limit={settings.max_concurrent_helpers}
                 />

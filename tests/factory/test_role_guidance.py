@@ -267,3 +267,17 @@ def test_every_guided_session_gets_the_projects_helper_limit(
     no_role = provider.current_instructions(_session(project_id, None))
     assert no_role is not None and no_role.endswith(TICKET_WORK_INSTRUCTIONS)
     assert "## Helper sessions" not in no_role
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(limit: int) -> None:
+    """The section must state the limit, the lower-limit precedence, the re-read before helpers,
+    the read-failure fallback and that harness subagents count, checked by key phrases."""
+    text = " ".join(helper_limit_section(limit).split())
+    assert f"Keep to at most {limit} helper sessions at once" in text
+    assert "name a lower limit, keep to the lower one" in text
+    assert "Before you start helpers in a turn, read `max_concurrent_helpers`" in text
+    assert "with `omnigent_factory__project_get`" in text
+    assert f"That value is current and wins over the {limit} here" in text
+    assert f"If the read fails, keep to {limit}." in text
+    assert "including your harness's own subagents" in text
