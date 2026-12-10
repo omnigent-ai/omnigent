@@ -899,10 +899,12 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         codex_app_mod, "apply_codex_thread_collaboration_mode", _fake_apply_collaboration_mode
     )
     monkeypatch.setattr(runner_app_mod, "_codex_forward_known_thread", _fake_forward_known_thread)
-    configured_args = list(_FULL_ACCESS_ARGS) if codex_args_only else ["codex", "--"]
-    harness_override = (
-        {"args": configured_args} if codex_args_only else {"command": "codex-wrapper"}
+    wrapper_prefix = ["--", "MODE=test", "launcher", "--sandbox", "wrapper-only", "codex", "--"]
+    wrapper_codex_args = ["-c", 'approvals_reviewer="auto_review"', "--no-alt-screen"]
+    configured_args = (
+        list(_FULL_ACCESS_ARGS) if codex_args_only else [*wrapper_prefix, *wrapper_codex_args]
     )
+    harness_override = {"args": configured_args} if codex_args_only else {"command": "env"}
     monkeypatch.setattr(
         startup_config_mod,
         "resolve_harness_config",
@@ -921,7 +923,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     async def _fake_codex_cli_version(*argv: str) -> tuple[int, int, int] | None:
         if argv == (app_server.codex_path,):
             return app_server.codex_cli_version
-        assert argv == ("codex-wrapper", "codex", "--"), f"unexpected version probe: {argv!r}"
+        assert argv == ("env", *configured_args), f"unexpected version probe: {argv!r}"
         wrapper_probes.append(argv)
         return version
 
@@ -1014,12 +1016,21 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
     )
     assert len(launched_specs) == 1
     launched = launched_specs[0]
-    expected_command = app_server.codex_path if codex_args_only else "codex-wrapper"
+    expected_command = app_server.codex_path if codex_args_only else "env"
     assert launched.command == expected_command
-    assert wrapper_probes == ([] if codex_args_only else [("codex-wrapper", "codex", "--")])
+    assert wrapper_probes == ([] if codex_args_only else [("env", *configured_args)])
     # Older TUIs still need permission flags; Codex 0.154+ rejects them.
+    if codex_args_only:
+        expected_prefix = []
+        preload_config_args = _FULL_ACCESS_ARGS
+    elif retain_subscription:
+        expected_prefix = [*wrapper_prefix, "--no-alt-screen"]
+        preload_config_args = wrapper_codex_args
+    else:
+        expected_prefix = configured_args
+        preload_config_args = []
     assert launched.args == [
-        *([] if codex_args_only else ["codex", "--"]),
+        *expected_prefix,
         "-c",
         "check_for_update_on_startup=false",
         "--dangerously-bypass-hook-trust",
@@ -1059,7 +1070,7 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             app_server.listen_url,
             thread_id,
             [
-                *(_FULL_ACCESS_ARGS if codex_args_only else []),
+                *preload_config_args,
                 "--config",
                 "approval_policy=on-request",
             ],
@@ -4144,14 +4155,20 @@ async def test_codex_known_thread_forwarder_closes_retained_subscription(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forward_path", ["discovered", "resumed"])
 @pytest.mark.parametrize("dependency", ["construction", "refresh"])
+@pytest.mark.parametrize("bound_runner", [False, True], ids=["legacy", "bound"])
 async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     forward_path: str,
     dependency: str,
+    bound_runner: bool,
 ) -> None:
     from omnigent.harnesses.codex_native import forwarder
     from omnigent.runner import _entry
+    from omnigent.runner.identity import (
+        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+    )
     from omnigent.runner.native import orchestration
     from omnigent.runner.transports.ws_tunnel.frames import (
         PingFrame,
@@ -4202,6 +4219,10 @@ async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
         lambda *_a, **_k: asyncio.sleep(0, result="thread-test"),
     )
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
+    if bound_runner:
+        monkeypatch.setenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, "fixture-runner-binding")
+    else:
+        monkeypatch.delenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, raising=False)
     monkeypatch.setattr(
         httpx,
         "AsyncClient",
@@ -4242,7 +4263,10 @@ async def test_codex_forwarder_auth_keeps_tunnel_pings_responsive(
 
     assert ping_during_auth == [True], f"{dependency} blocked the runner event loop"
     assert decode_frame(sent[0]) == PongFrame(ts=123)
-    assert forwarded[0]["headers"] == {"Authorization": "Bearer mock-forwarder-token"}
+    assert forwarded[0]["headers"] == {
+        "Authorization": "Bearer mock-forwarder-token",
+        **({RUNNER_TUNNEL_TOKEN_HEADER: "fixture-runner-binding"} if bound_runner else {}),
+    }
     assert forwarded[0]["client"] is client
     assert forwarded[0]["auth"]._factory is token
 

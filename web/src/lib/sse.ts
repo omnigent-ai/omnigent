@@ -1178,6 +1178,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
           ? (exitPlanModeRaw as Record<string, unknown>)
           : null,
       fileEdit: fileEditRequestFromWire(p.file_edit),
+      ...(typeof cwd === "string" && cwd ? { cwd } : {}),
       codexCommand:
         phase === "codex_command_approval" && typeof command === "string" && command
           ? {
@@ -1357,6 +1358,13 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
       agentName: String(rec.model ?? ""),
       // Present only on human-authored receipts (server exclude_none).
       ...(typeof rec.created_by === "string" ? { createdBy: rec.created_by } : {}),
+      // A native command's receipt always says which pending entry it settles.
+      ...("cleared_pending_id" in data
+        ? {
+            clearedPendingId:
+              typeof data.cleared_pending_id === "string" ? data.cleared_pending_id : null,
+          }
+        : {}),
       itemId,
       responseId,
     } satisfies SlashCommand;

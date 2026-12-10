@@ -80,7 +80,7 @@ describe("StackStatusPaletteCommands", () => {
     expect(paletteCommands().map((command) => command.label)).toEqual(["Reload stack status"]);
   });
 
-  it("offers Try Again after a chosen comparison failed, and runs the diff's retry", () => {
+  it("offers Try again after a chosen comparison failed, and runs the diff's retry", () => {
     const failed = diffOf({ kind: "all", fallback: "failed" }, "this-pr");
     render(<StackStatusPaletteCommands diff={failed} active />);
     const retry = paletteCommands().find((command) => command.label === "Compare with #100 again")!;

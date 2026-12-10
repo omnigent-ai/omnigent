@@ -245,10 +245,9 @@ it("saves the description verbatim and closes the editor", async () => {
   expect(edits[0].body).toEqual({ pr_url: PR_URL, body: "## Summary\n<!-- kept -->\n" });
   await act(async () => edits[0].respond(details("Old title", "New body")));
 
-  // The cache feeds the rendered body (Streamdown only re-renders new text in a browser).
-  await waitFor(() =>
-    expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body"),
-  );
+  expect(await screen.findByText("New body")).toBeInTheDocument();
+  expect(screen.queryByText("Old body")).not.toBeInTheDocument();
+  expect(client.getQueryData<PullRequestInfo>(INFO_KEY)?.pr?.body).toBe("New body");
   expect(
     screen.queryByRole("textbox", { name: "Pull request description" }),
   ).not.toBeInTheDocument();
@@ -662,6 +661,29 @@ function inlineReviewThread(): ReviewThread {
   };
 }
 
+it("shows no empty link for a review comment whose time can't be read", () => {
+  stubFetch();
+  const thread = inlineReviewThread();
+  const comment = { ...thread.comments.data[0]!, url: `${PR_URL}#discussion_r1` };
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <PullRequestReviewThread
+        thread={{ ...thread, comments: { ...thread.comments, data: [comment] } }}
+        context={{
+          conversationId: "conv_1",
+          prUrl: PR_URL,
+          account: "octocat",
+          canReply: true,
+          loadComments: vi.fn(),
+          loadingComments: null,
+        }}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("Why?")).toBeVisible();
+  expect(document.querySelector(`a[href="${PR_URL}#discussion_r1"]`)).toBeNull();
+});
+
 it("renders suggestions as replacement diffs while keeping ordinary Markdown and code", async () => {
   const thread = inlineReviewThread();
   const fileDiff = parsePatchFiles(
@@ -1024,16 +1046,22 @@ describe("on the new pull request page", () => {
     expect(edits[0].body).toEqual({ pr_url: PR_URL, body: `${body}More.` });
   });
 
-  it("saves nothing for an unchanged body with mixed line endings", async () => {
+  it("closes without a request for an unchanged body, untouched or typed and put back", async () => {
     const { edits } = stubFetch();
     renderDetails({ pageV2: true, body: "one\r\ntwo\nthree" });
+    const saveAndClose = async () => {
+      pressSave();
+      await waitFor(() =>
+        expect(screen.queryByRole("toolbar", { name: "Formatting" })).not.toBeInTheDocument(),
+      );
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
+    await saveAndClose();
+    // The textarea reads the mixed line endings as LF, which still matches the body.
     fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
     typeAtEnd("!");
     fireEvent.change(composer(), { target: { value: "one\ntwo\nthree" } });
-    pressSave();
-    await waitFor(() =>
-      expect(screen.queryByRole("toolbar", { name: "Formatting" })).not.toBeInTheDocument(),
-    );
+    await saveAndClose();
     expect(edits).toHaveLength(0);
   });
 
@@ -1059,7 +1087,7 @@ describe("on the new pull request page", () => {
     typeAtEnd(" draft");
     fireEvent.keyDown(composer(), { key: "Escape" });
     const dialog = await screen.findByRole("dialog", { name: "Discard your description changes?" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Keep Editing" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     expect(composer().value).toBe("Old body draft");
     fireEvent.keyDown(composer(), { key: "Escape" });
@@ -1177,16 +1205,5 @@ describe("on the new pull request page", () => {
     await act(async () => uploads[0].respond(attachment("image/png")));
     expect(composer().value).toBe("Old body fresh");
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-  });
-
-  it("closes without a request when nothing changed", async () => {
-    const { edits } = stubFetch();
-    renderDetails({ pageV2: true, body: "* keep\n* these\n" });
-    fireEvent.click(screen.getByRole("button", { name: "Edit description" }));
-    pressSave();
-    await waitFor(() =>
-      expect(screen.queryByRole("toolbar", { name: "Formatting" })).not.toBeInTheDocument(),
-    );
-    expect(edits).toHaveLength(0);
   });
 });

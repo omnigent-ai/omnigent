@@ -2,6 +2,7 @@ import { act, cleanup, render, renderHook, screen } from "@testing-library/react
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
+import type * as TooltipModule from "@/components/ui/tooltip";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { PullRequestChecks } from "@/newPullRequestPage/hooks/usePullRequests";
 import type { MergeReadinessStatus, MergeReadinessView } from "@/lib/mergeReadiness";
@@ -16,6 +17,17 @@ import {
 } from "./PullRequestMergeStatusBadge";
 import { registerPullRequestIntegrations } from "@/lib/pullRequestIntegrations";
 import { exampleMergeReadinessSource } from "@/test/pullRequestIntegrations";
+
+// The badge mounts its own tooltip provider, so open tooltips at once rather than after 1 s.
+vi.mock("@/components/ui/tooltip", async (importOriginal) => {
+  const actual = await importOriginal<typeof TooltipModule>();
+  return {
+    ...actual,
+    TooltipProvider: (props: React.ComponentProps<typeof actual.TooltipProvider>) => (
+      <actual.TooltipProvider delayDuration={0} {...props} />
+    ),
+  };
+});
 
 // Merge readiness from a stand-in source, as a build that registers one shows it. Registered as
 // the file loads, since some displays are built while the tests are collected.

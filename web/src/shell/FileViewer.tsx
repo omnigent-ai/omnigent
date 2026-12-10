@@ -17,7 +17,8 @@ import {
   useRevealTarget,
   useSessionHostId,
 } from "./RevealInFileManager";
-import { OpenInSplitButton, useOpenInActions } from "./OpenInMenu";
+import { copyLinkWithToast } from "./copyLinkWithToast";
+import { useOpenInActions } from "./OpenInMenu";
 import {
   dismissFilePosition,
   isFilePositionDismissed,
@@ -134,9 +135,17 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import {
+  readFileViewPreferences,
+  useFileViewPreference,
+  writeFileViewPreference,
+  writeFileViewPreferences,
+} from "@/lib/fileViewPreferences";
+import { isComponentFindActive } from "@/lib/findRouting";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
+import { usePendingWork } from "@/hooks/usePendingWork";
+import { pendingFileName } from "@/lib/pendingWork";
 import { CodeViewer } from "./CodeViewer";
 import {
   MONACO_SPLIT_BREAKPOINT,
@@ -155,6 +164,7 @@ import {
 } from "./codeViewerHelpers";
 import { CommentsPanel, type ActiveSelection } from "./CommentsPanel";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { useScrollRestore } from "./useScrollRestore";
 import { isPdfAnchor } from "./pdfCommentHelpers";
 
@@ -452,6 +462,11 @@ interface FileViewerProps {
   sort?: ChangedSort;
 }
 
+/** The preview can't show comment anchors, so a linked or picked comment opens Source. */
+function previewHidesComments(path: string): boolean {
+  return isDataTablePath(path) || isVegaLitePath(path);
+}
+
 /**
  * Outer wrapper that resolves the agentId and provides a
  * `CommentSenderContext`. The body lives in `FileViewerBody`, which
@@ -636,9 +651,6 @@ function FileViewerBody({
   // Auto-save lifecycle reported up from the Monaco editor, shown as a status
   // chip in the toolbar (the editor itself no longer has a Save button).
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
-  // Brief "copied" feedback for the copy-link button.
-  const [linkCopied, setLinkCopied] = useState(false);
-  const linkCopiedTimerRef = useRef<number>(0);
   const [pendingAction, setPendingAction] = useState<PendingLeave | null>(null);
   // Mirrors the dialog's action, so a newer request can answer the one it replaces.
   const pendingActionRef = useRef<PendingLeave | null>(null);
@@ -690,15 +702,8 @@ function FileViewerBody({
   useEffect(() => {
     onCommentsOpenChange?.(commentsOpen);
   }, [commentsOpen, onCommentsOpenChange]);
-  // Warn on browser close/refresh while there are unsaved changes.
-  useEffect(() => {
-    if (!isEditorDirty) return;
-    const handler = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [isEditorDirty]);
+  // Reloading or closing the page asks first while there are unsaved changes.
+  usePendingWork(isEditorDirty ? { kind: "file", name: pendingFileName(path) } : null);
 
   const guardDirty = useCallback(
     (action: () => void, cancel?: () => void, answersHost = false) => {
@@ -741,13 +746,6 @@ function FileViewerBody({
     };
   }, [isEditorDirty, registerLeaveGuard, guardDirty, showPendingAction]);
 
-  useEffect(
-    () => () => {
-      window.clearTimeout(linkCopiedTimerRef.current);
-    },
-    [],
-  );
-
   const downloadFile = useCallback(() => {
     downloadWorkspaceFile(conversationId, path).catch(() => toast.error("Download failed"));
   }, [conversationId, path]);
@@ -767,7 +765,6 @@ function FileViewerBody({
   }, [fileQuery.data, path]);
 
   const copyFileLink = useCallback(() => {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) return;
     const url = new URL(window.location.href);
     if (!syncUrl) {
       url.pathname = rebasePath(`/c/${conversationId}`);
@@ -775,14 +772,7 @@ function FileViewerBody({
       url.searchParams.set("file", path);
     }
     if (!activeSelection) url.searchParams.delete("comment");
-    navigator.clipboard.writeText(url.toString()).then(
-      () => {
-        setLinkCopied(true);
-        window.clearTimeout(linkCopiedTimerRef.current);
-        linkCopiedTimerRef.current = window.setTimeout(() => setLinkCopied(false), 2000);
-      },
-      (err) => console.warn("Failed to copy file link", err),
-    );
+    copyLinkWithToast(url.toString());
   }, [activeSelection, syncUrl, rebasePath, conversationId, path]);
 
   const copyCommentLink = useCallback(
@@ -997,11 +987,14 @@ function FileViewerBody({
       setLargeMarkdownMode(null);
     }
   }
+  // Vega-Lite files preview as a chart, like notebooks: preview or JSON source.
+  const isChartFile = isFeatureEnabled(useServerInfo(), "vega_lite_charts") && isVegaLitePath(path);
   const isPreviewable =
     (lang === "markdown" && !markdownPreviewFallback) ||
     lang === "html" ||
     isNotebookPath(path) ||
-    isDataTablePath(path);
+    isDataTablePath(path) ||
+    isChartFile;
   // Images and PDFs render through CodeViewer's own viewers regardless of view
   // mode; they have no source/diff representation, so diff is suppressed for
   // them (Monaco would otherwise render the base64 payload as garbage text).
@@ -1085,13 +1078,10 @@ function FileViewerBody({
         // The mounted viewer retries initialization and surfaces load errors.
       });
   }, [prepareDiff, lang]);
-  const [diffLayout, setDiffLayout] = useState<"unified" | "split">(
-    () => persistedPrefsRef.current.diffLayout,
-  );
-  const [hideWhitespace, setHideWhitespace] = useState(
-    () => persistedPrefsRef.current.hideWhitespace,
-  );
-  const [wrapLines, setWrapLines] = useState(() => persistedPrefsRef.current.wrapLines);
+  // Shared live with every review, so a choice made in Diffs shows here and isn't written back over.
+  const diffLayout = useFileViewPreference("diffLayout");
+  const hideWhitespace = useFileViewPreference("hideWhitespace");
+  const wrapLines = useFileViewPreference("wrapLines");
   const [previewableViewMode, setPreviewableViewMode] = useState<"editor" | "preview" | "source">(
     () => persistedPrefsRef.current.previewableViewMode,
   );
@@ -1113,13 +1103,15 @@ function FileViewerBody({
   const [deepLinkBiasPath, setDeepLinkBiasPath] = useState<string | null>(() =>
     initialCommentIdRef.current ? path : null,
   );
-  // A data table's pull toward Source (from a picked comment) belongs to one
-  // visit: opening another file or conversation ends it, so coming back opens the
-  // table again. Other files keep their deep-link bias as before.
+  // A data table's or chart's pull toward Source (from a picked comment) belongs
+  // to one visit: opening another file or conversation ends it, so coming back
+  // opens the preview again. Other files keep their deep-link bias as before.
   const [biasVisit, setBiasVisit] = useState({ conversationId, path });
   if (biasVisit.conversationId !== conversationId || biasVisit.path !== path) {
     setBiasVisit({ conversationId, path });
-    if (deepLinkBiasPath !== null && isDataTablePath(deepLinkBiasPath)) setDeepLinkBiasPath(null);
+    if (deepLinkBiasPath !== null && previewHidesComments(deepLinkBiasPath)) {
+      setDeepLinkBiasPath(null);
+    }
   }
 
   // Switch a markdown file to the rich-text editor — the surface where text-
@@ -1135,20 +1127,13 @@ function FileViewerBody({
     }
   }, [markdownSourceFallback, conversationId, path]);
 
-  // Persist the global view preferences so they survive a refresh. commentsOpen
+  // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
-  // preference. Idempotent on mount (writes back the seeded values). Fields this viewer
-  // doesn't show, such as the CodeMirror viewer's sticky scroll, keep their saved value.
+  // preference. Idempotent on mount (writes back the seeded values). The rest, such as the
+  // layout another view just chose, keep their saved value.
   useEffect(() => {
-    writeFileViewPreferences({
-      ...readFileViewPreferences(),
-      diffActive,
-      diffLayout,
-      previewableViewMode,
-      hideWhitespace,
-      wrapLines,
-    });
-  }, [diffActive, diffLayout, previewableViewMode, hideWhitespace, wrapLines]);
+    writeFileViewPreferences({ ...readFileViewPreferences(), diffActive, previewableViewMode });
+  }, [diffActive, previewableViewMode]);
   // Markdown supports all three previewable modes (preview / editor / source).
   // HTML and notebooks have no rich-text editor, so their "editor" preference
   // falls back to the rendered preview; "preview" / "source" pass through. The shared
@@ -1164,7 +1149,7 @@ function FileViewerBody({
     largeMarkdown: markdownSourceFallback ?? false,
     largeMarkdownVisitMode,
     deepLinkedComment: deepLinkBiasPath === path,
-    previewHidesComments: isDataTablePath(path),
+    previewHidesComments: previewHidesComments(path),
     preference: previewableViewMode,
   });
   // Local state triggers rendering; the WeakSet preserves dismissal across remounts.
@@ -1189,14 +1174,15 @@ function FileViewerBody({
           ? "source"
           : fileViewMode;
   const diffViewActive = viewMode === "diff";
-  // A citation opens large Markdown in editable source; keep source for the visit
-  // so clearing the citation cannot drop unsaved edits by returning to Preview.
-  const citedLargeMarkdownSource = viewMode === "source" && fileViewMode === "preview";
+  // Keep cited chart and large Markdown source for the visit so clearing the
+  // citation cannot drop unsaved edits by returning to Preview.
+  const citedPreviewSource = viewMode === "source" && fileViewMode === "preview";
   useEffect(() => {
-    if (citedLargeMarkdownSource && markdownSourceFallback) {
-      setLargeMarkdownMode({ conversationId, path, mode: "source" });
+    if (citedPreviewSource) {
+      if (markdownSourceFallback) setLargeMarkdownMode({ conversationId, path, mode: "source" });
+      else if (isChartFile) setDeepLinkBiasPath(path);
     }
-  }, [citedLargeMarkdownSource, markdownSourceFallback, conversationId, path]);
+  }, [citedPreviewSource, markdownSourceFallback, isChartFile, conversationId, path]);
 
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   useLayoutEffect(() => {
@@ -1305,6 +1291,8 @@ function FileViewerBody({
     const handler = (e: KeyboardEvent) => {
       if (!(hasCommandModifier(e) && !e.altKey && !e.shiftKey && e.key === "f")) return;
       if (!viewerIsActiveSurfaceRef.current) return;
+      // A focused terminal's or review's find takes the key, even after a link in it opened this file.
+      if (e.defaultPrevented || isComponentFindActive()) return;
       e.preventDefault();
       e.stopPropagation();
       setSearchOpen(true);
@@ -1446,8 +1434,6 @@ function FileViewerBody({
     menu?: ToolbarOption[];
     /** Called when `menu` opens, inline or in the collapsed "⋯" overflow. */
     onMenuOpen?: () => void;
-    /** Keep the default action directly available beside its app picker. */
-    splitMenu?: boolean;
   }
   const toolbarActions: ToolbarAction[] = [];
   if (lang === "markdown" && isPreviewable && viewMode !== "diff") {
@@ -1534,11 +1520,11 @@ function FileViewerBody({
       options: modeOptions,
     });
   } else if (
-    (lang === "html" || isNotebookPath(path) || isDataTablePath(path)) &&
+    (lang === "html" || isNotebookPath(path) || isDataTablePath(path) || isChartFile) &&
     viewMode !== "diff"
   ) {
-    // HTML, notebooks and data tables have no rich-text editor — a single toggle
-    // flips preview ↔ source.
+    // HTML, notebooks, data tables and charts have no rich-text editor — a single
+    // toggle flips preview ↔ source.
     toolbarActions.push({
       key: "preview",
       label: viewMode === "preview" ? "View source" : "View preview",
@@ -1621,11 +1607,12 @@ function FileViewerBody({
         ) : (
           <RowsIcon className="size-4" />
         ),
-      onSelect: () => setDiffLayout((l) => (l === "unified" ? "split" : "unified")),
+      onSelect: () =>
+        writeFileViewPreference("diffLayout", diffLayout === "unified" ? "split" : "unified"),
     });
   }
-  // One "⋯" menu holds Find, Download, Open in GitHub, Wrap lines (Monaco views) and
-  // the diff-only whitespace toggle to save toolbar width; toggles keep the menu open.
+  // Secondary actions and view toggles share one "⋯" menu to keep the toolbar short; toggles
+  // keep it open.
   const settingsMenu: ToolbarOption[] = [
     {
       key: "search",
@@ -1635,6 +1622,13 @@ function FileViewerBody({
       onSelect: openSearch,
       // Cmd+F only opens find on the Monaco and code surfaces (see isMonacoFindSurface).
       shortcut: isMonacoFindSurface ? [MOD_KEY, "F"] : undefined,
+    },
+    {
+      key: "copy-link",
+      label: "Copy link to file",
+      icon: <Link2Icon className="size-4" />,
+      active: false,
+      onSelect: copyFileLink,
     },
   ];
   if (revealTarget && !isDeletedFile) {
@@ -1655,6 +1649,11 @@ function FileViewerBody({
       active: false,
       onSelect: downloadFile,
     });
+  }
+  // The menu already shows the file in the file manager, so only the editors join it.
+  for (const editor of openInActions) {
+    if (editor.key === "reveal") continue;
+    settingsMenu.push({ ...editor, label: `Open in ${editor.label}`, active: false });
   }
   if (codeHostLink && !isDeletedFile) {
     const { url, unavailableReason } = codeHostLink;
@@ -1684,7 +1683,7 @@ function FileViewerBody({
       icon: <WrapTextIcon className="size-4" />,
       active: wrapLines,
       keepOpen: true,
-      onSelect: () => setWrapLines((prev) => !prev),
+      onSelect: () => writeFileViewPreference("wrapLines", !wrapLines),
     });
   }
   if (viewMode === "diff") {
@@ -1696,7 +1695,7 @@ function FileViewerBody({
       keepOpen: true,
       // The eye icon already flips open/closed to show state — no check needed.
       noActiveCheck: true,
-      onSelect: () => setHideWhitespace((prev) => !prev),
+      onSelect: () => writeFileViewPreference("hideWhitespace", !hideWhitespace),
     });
   }
   toolbarActions.push({
@@ -1707,17 +1706,6 @@ function FileViewerBody({
     menu: settingsMenu,
     // A push, commit or checkout since the last read changes where Open in GitHub goes.
     onMenuOpen: repositoryContext.refresh,
-  });
-  toolbarActions.push({
-    key: "copy-link",
-    label: "Copy link to file",
-    tooltip: linkCopied ? "Copied!" : "Copy link",
-    icon: linkCopied ? (
-      <CheckIcon className="size-4 text-green-500" />
-    ) : (
-      <Link2Icon className="size-4" />
-    ),
-    onSelect: copyFileLink,
   });
   if (onShare) {
     toolbarActions.push({
@@ -1730,15 +1718,6 @@ function FileViewerBody({
       icon: <Share2Icon className="size-4" />,
       disabled: !!shareDisabledReason,
       onSelect: onShare,
-    });
-  }
-  if (openInActions.length) {
-    toolbarActions.push({
-      key: "open-in",
-      label: "Open in…",
-      icon: null,
-      menu: openInActions,
-      splitMenu: true,
     });
   }
 
@@ -1804,9 +1783,7 @@ function FileViewerBody({
   // measurement clone so it stays out of the tab order / a11y tree.
   const renderActionButtons = (interactive: boolean) =>
     toolbarActions.map((action) =>
-      action.splitMenu && action.menu ? (
-        <OpenInSplitButton key={action.key} actions={action.menu} interactive={interactive} />
-      ) : action.menu ? (
+      action.menu ? (
         // A settings menu: one trigger opening a list of independent items
         // (toggles + actions). Toggles carry `keepOpen` so the menu stays open
         // as the user flips them; actions close it on select.
@@ -2025,112 +2002,106 @@ function FileViewerBody({
               Non-idle implies an editable Monaco buffer, so no extra gating.
               Kept outside the responsive switcher — always inline. */}
           <SaveStatusChip status={saveStatus} chipRef={toolbarChipRef} />
-          {/* Collapse overflowing actions into "⋯", keeping the Open in split
-              button visible. The offscreen clone measures the full row. */}
+          {/* Collapse overflowing actions into "⋯". The offscreen clone measures the full row. */}
           <div className="flex items-center justify-end gap-1">
             {toolbarCollapsed ? (
-              <>
-                <DropdownMenu
-                  onOpenChange={(isOpen) => {
-                    // The overflow shows every menu's items, so each one opening applies.
-                    if (isOpen) for (const action of toolbarActions) action.onMenuOpen?.();
-                  }}
-                >
-                  <DropdownMenuTrigger asChild>
-                    <Button type="button" variant="ghost" size="icon-sm" aria-label="More actions">
-                      <MoreHorizontalIcon className="size-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-auto min-w-40">
-                    {toolbarActions
-                      .filter((action) => !action.splitMenu)
-                      .map((action) =>
-                        action.options ? (
-                          // Keep view-mode choices grouped in a submenu.
-                          <DropdownMenuSub key={action.key}>
-                            <DropdownMenuSubTrigger className="whitespace-nowrap">
-                              {action.icon}
-                              {action.tooltip ?? action.label}
-                            </DropdownMenuSubTrigger>
-                            <DropdownMenuSubContent>
-                              {action.options.map((option) => (
-                                <DropdownMenuItem
-                                  key={option.key}
-                                  className={cn(
-                                    "whitespace-nowrap",
-                                    option.active && "bg-muted dark:bg-muted/50",
-                                  )}
-                                  onSelect={(e) => {
-                                    if (option.keepOpen) e.preventDefault();
-                                    option.onSelect();
-                                  }}
-                                >
-                                  {option.icon}
-                                  {option.label}
-                                  {option.active && !option.noActiveCheck && (
-                                    <CheckIcon className="ml-auto size-4" />
-                                  )}
-                                </DropdownMenuItem>
-                              ))}
-                            </DropdownMenuSubContent>
-                          </DropdownMenuSub>
-                        ) : action.menu ? (
-                          // The settings menu's items are already independent
-                          // toggles/actions, so flatten them straight into this "⋯"
-                          // overflow rather than nesting a "⋯"-in-"⋯" submenu.
-                          action.menu.map((option) =>
-                            option.link || option.disabledReason ? (
-                              renderLinkOrDisabledMenuItem(option)
-                            ) : (
-                              <DropdownMenuItem
-                                key={option.key}
-                                className="whitespace-nowrap"
-                                onSelect={(e) => {
-                                  if (option.keepOpen) e.preventDefault();
-                                  option.onSelect();
-                                }}
-                              >
-                                {option.icon}
-                                {option.label}
-                                {option.active && !option.noActiveCheck && (
-                                  <CheckIcon className="ml-auto size-4" />
-                                )}
-                              </DropdownMenuItem>
-                            ),
-                          )
-                        ) : action.disabled ? (
-                          <TooltipProvider key={action.key}>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span className="block">
-                                  <DropdownMenuItem
-                                    disabled
-                                    aria-label={action.disabledLabel ?? action.label}
-                                    className="whitespace-nowrap"
-                                  >
-                                    {action.icon}
-                                    {action.label}
-                                  </DropdownMenuItem>
-                                </span>
-                              </TooltipTrigger>
-                              <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
+              <DropdownMenu
+                onOpenChange={(isOpen) => {
+                  // The overflow shows every menu's items, so each one opening applies.
+                  if (isOpen) for (const action of toolbarActions) action.onMenuOpen?.();
+                }}
+              >
+                <DropdownMenuTrigger asChild>
+                  <Button type="button" variant="ghost" size="icon-sm" aria-label="More actions">
+                    <MoreHorizontalIcon className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-auto min-w-40">
+                  {toolbarActions.map((action) =>
+                    action.options ? (
+                      // Keep view-mode choices grouped in a submenu.
+                      <DropdownMenuSub key={action.key}>
+                        <DropdownMenuSubTrigger className="whitespace-nowrap">
+                          {action.icon}
+                          {action.tooltip ?? action.label}
+                        </DropdownMenuSubTrigger>
+                        <DropdownMenuSubContent>
+                          {action.options.map((option) => (
+                            <DropdownMenuItem
+                              key={option.key}
+                              className={cn(
+                                "whitespace-nowrap",
+                                option.active && "bg-muted dark:bg-muted/50",
+                              )}
+                              onSelect={(e) => {
+                                if (option.keepOpen) e.preventDefault();
+                                option.onSelect();
+                              }}
+                            >
+                              {option.icon}
+                              {option.label}
+                              {option.active && !option.noActiveCheck && (
+                                <CheckIcon className="ml-auto size-4" />
+                              )}
+                            </DropdownMenuItem>
+                          ))}
+                        </DropdownMenuSubContent>
+                      </DropdownMenuSub>
+                    ) : action.menu ? (
+                      // The settings menu's items are already independent
+                      // toggles/actions, so flatten them straight into this "⋯"
+                      // overflow rather than nesting a "⋯"-in-"⋯" submenu.
+                      action.menu.map((option) =>
+                        option.link || option.disabledReason ? (
+                          renderLinkOrDisabledMenuItem(option)
                         ) : (
                           <DropdownMenuItem
-                            key={action.key}
+                            key={option.key}
                             className="whitespace-nowrap"
-                            onSelect={action.onSelect}
+                            onSelect={(e) => {
+                              if (option.keepOpen) e.preventDefault();
+                              option.onSelect();
+                            }}
                           >
-                            {action.icon}
-                            {action.tooltip ?? action.label}
+                            {option.icon}
+                            {option.label}
+                            {option.active && !option.noActiveCheck && (
+                              <CheckIcon className="ml-auto size-4" />
+                            )}
                           </DropdownMenuItem>
                         ),
-                      )}
-                  </DropdownMenuContent>
-                </DropdownMenu>
-                <OpenInSplitButton actions={openInActions} />
-              </>
+                      )
+                    ) : action.disabled ? (
+                      <TooltipProvider key={action.key}>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="block">
+                              <DropdownMenuItem
+                                disabled
+                                aria-label={action.disabledLabel ?? action.label}
+                                className="whitespace-nowrap"
+                              >
+                                {action.icon}
+                                {action.label}
+                              </DropdownMenuItem>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>{action.tooltip ?? action.label}</TooltipContent>
+                        </Tooltip>
+                      </TooltipProvider>
+                    ) : (
+                      <DropdownMenuItem
+                        key={action.key}
+                        className="whitespace-nowrap"
+                        onSelect={action.onSelect}
+                      >
+                        {action.icon}
+                        {action.tooltip ?? action.label}
+                      </DropdownMenuItem>
+                    ),
+                  )}
+                </DropdownMenuContent>
+              </DropdownMenu>
             ) : (
               renderActionButtons(true)
             )}
@@ -2320,9 +2291,9 @@ function FileViewerBody({
                 sender.mutate({ comment_ids: addressableCommentIds });
               }}
               onClickComment={(comment) => {
-                // A data table can't show comment anchors, so picking a comment
-                // opens Source as a ?comment= link does; the toggle still reaches the table.
-                if (isDataTablePath(path)) setDeepLinkBiasPath(path);
+                // A data table or chart can't show comment anchors, so picking a comment
+                // opens Source as a ?comment= link does; the toggle still reaches the preview.
+                if (previewHidesComments(path)) setDeepLinkBiasPath(path);
                 handleSetActiveSelection({
                   start_index: comment.start_index,
                   end_index: comment.end_index,

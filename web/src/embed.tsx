@@ -1,3 +1,5 @@
+import { RateLimitBanner } from "@/components/RateLimitBanner";
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { appConfig, type SidebarConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
@@ -34,7 +36,7 @@ import { TooltipProvider } from "./components/ui/tooltip";
 import { ImageLightboxProvider } from "./components/ImageLightbox";
 import { RunnerHealthProvider } from "./hooks/RunnerHealthProvider";
 import { CapabilitiesContext } from "./lib/CapabilitiesContext";
-import { createBootServerInfo } from "./lib/bootCapabilities";
+import { createBootServerInfo, followServerInfo } from "./lib/bootCapabilities";
 import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { EmbeddedProvider } from "./lib/embedded";
 import {
@@ -144,11 +146,11 @@ function EmbedCapabilitiesProvider({ children }: { children: ReactNode }) {
     void boot.initial.then((resolved) => {
       if (alive) setInfo(resolved);
     });
-    void boot.settled.then((resolved) => {
-      if (alive) setInfo(resolved);
-    });
+    // A throttled boot read renders on the fallback until a retry answers.
+    const stopFollowing = followServerInfo(boot.settled, setInfo);
     return () => {
       alive = false;
+      stopFollowing();
     };
   }, []);
   return <CapabilitiesContext.Provider value={info}>{children}</CapabilitiesContext.Provider>;
@@ -230,6 +232,8 @@ function OmnigentProviders({
         className={cn(isDarkMode && "dark", "text-foreground")}
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
+        <ServerRestartBanner />
+        <RateLimitBanner />
         <TooltipProvider>
           <ImageLightboxProvider>
             <RoutingProvider value={routing}>

@@ -54,6 +54,9 @@ async function writeFileContent(
     (base ? `?base=${base}` : "");
   const res = await authenticatedFetch(url, {
     method: "PUT",
+    // A save replayed after a rate limit would skip autosave's conflict check and could
+    // overwrite an agent's edit made meanwhile; autosave saves again through that check.
+    retryRateLimited: false,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ content, encoding: "utf-8" }),
   });

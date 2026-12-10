@@ -402,6 +402,92 @@ describe("WorkflowSessionDialog", () => {
     });
   });
 
+  describe("while remembered agents are still being looked up", () => {
+    /** The hook's answer: `status` says where each stored id that no listed agent has stands. */
+    function mockAgentLookup(statuses: Record<string, "found" | "absent" | "pending">) {
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: [CLAUDE_CODE, CODEX],
+        pinnedAgentStatus: {
+          [CLAUDE_CODE.id]: "found",
+          [CODEX.id]: "found",
+          ...statuses,
+        },
+      } as unknown as ReturnType<typeof useAvailableAgents>);
+    }
+
+    function rememberAgents(workflowAgentId: string | null, lastAgentId: string) {
+      setHosts([{ host_id: "host_1", name: "desk" }]);
+      localStorage.setItem("omnigent:last-host-choice", "host_1");
+      localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/srv/app"] }));
+      localStorage.setItem("omnigent:last-agent-id", lastAgentId);
+      if (workflowAgentId !== null) {
+        localStorage.setItem(
+          CHOICES,
+          JSON.stringify({
+            [`run:${WORKFLOW.id}`]: {
+              projectId: null,
+              target: "host_1",
+              workspaces: { host_1: "/srv/app" },
+              repos: null,
+              agentId: workflowAgentId,
+              settings: {},
+            },
+          }),
+        );
+      }
+    }
+
+    it("keeps the workflow's own agent when only the global preference is unresolved", () => {
+      rememberAgents(CODEX.id, "ag_only_in_a_session");
+      mockAgentLookup({ ag_only_in_a_session: "pending" });
+      renderDialog();
+
+      expect(screen.getByTestId("workflow-session-agent")).toHaveTextContent("Codex");
+      expect(submit()).toBeEnabled();
+    });
+
+    it.each(["pending"] as const)(
+      "runs no other agent in place of a remembered one that is %s",
+      (status) => {
+        rememberAgents(null, "ag_only_in_a_session");
+        mockAgentLookup({ ag_only_in_a_session: status });
+        renderDialog();
+
+        expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Claude Code");
+        expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Codex");
+        expect(submit()).toBeDisabled();
+      },
+    );
+
+    it("reports the workflow's own agent as unavailable and needs another pick", async () => {
+      // The global preference is available, but must not run in the workflow's place.
+      rememberAgents("ag_gone", CODEX.id);
+      mockAgentLookup({ ag_gone: "absent" });
+      startedSession();
+      renderDialog();
+
+      expect(screen.getByTestId("workflow-session-agent-unavailable")).toHaveTextContent(
+        "no longer available",
+      );
+      expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Codex");
+      expect(submit()).toBeDisabled();
+
+      fireEvent.keyDown(screen.getByTestId("workflow-session-agent"), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: "Claude Code" }));
+      expect(screen.queryByTestId("workflow-session-agent-unavailable")).toBeNull();
+      expect(submit()).toBeEnabled();
+    });
+
+    it("falls back to the default when only the global preference is unavailable", () => {
+      rememberAgents(null, "ag_gone");
+      mockAgentLookup({ ag_gone: "absent" });
+      renderDialog();
+
+      expect(screen.queryByTestId("workflow-session-agent-unavailable")).toBeNull();
+      expect(submit()).toBeEnabled();
+    });
+  });
+
   it("remembers a picked project per workflow, including clearing it", async () => {
     setHosts([{ host_id: "host_1" }]);
     localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/srv/app"] }));

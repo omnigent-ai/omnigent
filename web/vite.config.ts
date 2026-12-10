@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
-import { validateHeaderName, validateHeaderValue } from "node:http";
+import { readFileSync } from "node:fs";
+import { Agent as HttpAgent, validateHeaderName, validateHeaderValue } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
@@ -52,12 +54,19 @@ const { target: OMNIGENT_URL, orgId: ORG_ID } = resolveTarget(
 );
 // Mint tokens from this Databricks CLI profile instead of matching by host.
 const DATABRICKS_PROFILE = process.env.OMNIGENT_DATABRICKS_PROFILE || undefined;
+const devTlsCert = process.env.OMNIGENT_DEV_TLS_CERT;
+const devTlsKey = process.env.OMNIGENT_DEV_TLS_KEY;
 
 let cliToken: { value: string | null; expiresAt: number } = { value: null, expiresAt: 0 };
 let refreshAt = 0;
 let refreshing: Promise<void> | undefined;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let refreshFailing = false;
+
+// The CLI profile tokens are minted from; undefined means the CLI matches by host.
+function cliProfile(host: string): string | undefined {
+  return DATABRICKS_PROFILE ?? (ORG_ID ? databricksProfileForWorkspace(host, ORG_ID) : undefined);
+}
 
 function reportRefreshFailure(message: string) {
   if (!refreshFailing) console.warn(`[dev-proxy] could not get a Databricks token: ${message}`);
@@ -77,8 +86,7 @@ function refreshToken(host: string): Promise<void> {
     return Promise.resolve();
   }
   refreshing ??= new Promise((resolve) => {
-    const profile =
-      DATABRICKS_PROFILE ?? (ORG_ID ? databricksProfileForWorkspace(host, ORG_ID) : undefined);
+    const profile = cliProfile(host);
     const selector = profile ? ["--profile", profile] : ["--host", host];
     const args = ["auth", "token", ...selector, "--output", "json"];
     // The CLI's own timeout allows for a browser login; the dev server shouldn't wait that long.
@@ -165,6 +173,10 @@ function configureProxy(target: string, useAuth: boolean): NonNullable<ProxyOpti
 function createProxyConfig(target: string, useAuth: boolean): Record<string, ProxyOptions> {
   const origin = new URL(target).origin;
   const configure = configureProxy(target, useAuth);
+  // Vite's proxy, given no agent, closes each upstream connection after one request, so every
+  // request to a remote server would pay a new TCP and TLS handshake. Keep them open, as a
+  // browser talking to the server does.
+  const agent = new (origin.startsWith("https:") ? HttpsAgent : HttpAgent)({ keepAlive: true });
   const byOrigin = JSON.parse(process.env.OMNIGENT_PROXY_HEADERS || "{}");
   if (!byOrigin || typeof byOrigin !== "object" || Array.isArray(byOrigin)) {
     throw new Error("OMNIGENT_PROXY_HEADERS must be a JSON object keyed by server origin");
@@ -189,24 +201,28 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       changeOrigin: true,
       ws: true,
       configure,
+      agent,
     },
     "/api": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     "/auth": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     "/health": {
       target: origin,
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
     // The server's version manifest (/.well-known/omnigent.json), which the
     // desktop shell reads to learn what it's talking to. Without this the dev
@@ -218,6 +234,7 @@ function createProxyConfig(target: string, useAuth: boolean): Record<string, Pro
       headers,
       changeOrigin: true,
       configure,
+      agent,
     },
   };
 }
@@ -256,9 +273,8 @@ function devProxyAuth(): Plugin {
         );
         return;
       }
-      const login = DATABRICKS_PROFILE
-        ? `--profile ${DATABRICKS_PROFILE}`
-        : `--host ${parsed.origin}`;
+      const profile = cliProfile(parsed.origin);
+      const login = profile ? `--profile ${profile}` : `--host ${parsed.origin}`;
       console.error(
         `\n[dev-proxy] ERROR: No auth token for ${parsed.origin}.\n` +
           `  Set OMNIGENT_AUTH_TOKEN or OMNIGENT_DATABRICKS_PROFILE, or run:  databricks auth login ${login}\n`,
@@ -382,6 +398,12 @@ export default defineConfig(({ command, mode }) => ({
     },
   },
   server: {
+    // Set by `omnidev ui --https`. Vite 8 serves HTTP/2 whenever https is set, proxy included
+    // (resolveHttpServer ignores the proxy; the "downgrades to TLS" note in its d.ts is stale).
+    https:
+      command === "serve" && devTlsCert && devTlsKey
+        ? { cert: readFileSync(devTlsCert), key: readFileSync(devTlsKey) }
+        : undefined,
     proxy: createProxyConfig(OMNIGENT_URL, useAuth),
   },
   build: {

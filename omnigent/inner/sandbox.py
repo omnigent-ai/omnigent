@@ -27,7 +27,7 @@ from importlib.machinery import all_suffixes
 from pathlib import Path
 from typing import ClassVar, Protocol, cast
 
-from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
+from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS, strip_runner_auth_secrets
 from omnigent.util.json_types import JsonValue
 
 from .agent_env import DESKTOP_SESSION_ENV_VARS
@@ -1628,12 +1628,46 @@ def cleanup_private_tmpdir(tmpdir: Path | None) -> None:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+_MAX_LAUNCHER_TARGET_ENV_BYTES = 1024 * 1024
+
+
+def _launcher_target_environment(path: str) -> dict[str, str]:
+    """Read bounded environment operations for the final target only."""
+    with open(path, "rb") as stream:
+        payload = stream.read(_MAX_LAUNCHER_TARGET_ENV_BYTES + 1)
+    if len(payload) > _MAX_LAUNCHER_TARGET_ENV_BYTES:
+        raise ValueError("Target environment payload is too large")
+    data = json.loads(payload)
+    if not isinstance(data, dict) or set(data) != {"inherit", "unset", "variables", "overrides"}:
+        raise ValueError("Invalid target environment payload")
+    inherit, unset = data["inherit"], data["unset"]
+    variables, overrides = data["variables"], data["overrides"]
+    if not isinstance(inherit, bool) or not isinstance(unset, list):
+        raise ValueError("Invalid target environment operations")
+    if any(not isinstance(name, str) for name in unset) or any(
+        not isinstance(values, dict)
+        or any(
+            not isinstance(name, str) or not isinstance(value, str)
+            for name, value in values.items()
+        )
+        for values in (variables, overrides)
+    ):
+        raise ValueError("Invalid target environment values")
+    environment: dict[str, str] = strip_runner_auth_secrets(os.environ) if inherit else {}
+    for name in unset:
+        environment.pop(name, None)
+    environment.update(variables)
+    environment.update(overrides)
+    return environment
+
+
 def run_launcher(
     encoded_sandbox: str,
     target_path: str,
     argv: list[str],
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
     _spawn_wrapped: bool = False,
 ) -> int:
@@ -1743,7 +1777,13 @@ def run_launcher(
             # The inline carries the RE-ENCODED policy so the in-wrap
             # pass decodes the same granted scratch root the profile
             # was built from.
-            inline = _launcher_inline_source(target_path, sandbox, cwd=cwd, _spawn_wrapped=True)
+            inline = _launcher_inline_source(
+                target_path,
+                sandbox,
+                cwd=cwd,
+                target_environment_path=target_environment_path,
+                _spawn_wrapped=True,
+            )
             launcher_argv = [sys.executable, "-I", "-c", inline, *argv]
             wrapped = list(
                 backend.wrap_launcher_argv(
@@ -1823,7 +1863,16 @@ def run_launcher(
     try:
         activate_sandbox(sandbox)
         logger.info("[omnigent-sandbox] activated; spawning target=%s", target_path)
-        completed = subprocess.run(target_argv, cwd=cwd)
+        if target_environment_path is None:
+            completed = subprocess.run(target_argv, cwd=cwd)
+        else:
+            target_environment = _launcher_target_environment(target_environment_path)
+            target_environment.pop(SHARED_ENVIRONMENT_VAR, None)
+            for secret_name in RUNNER_AUTH_SECRET_ENV_VARS:
+                target_environment.pop(secret_name, None)
+            if sandbox.active:
+                target_environment.pop(HOST_SANDBOX_BACKEND_ENV, None)
+            completed = subprocess.run(target_argv, cwd=cwd, env=target_environment)
         logger.info("[omnigent-sandbox] target exited rc=%s", completed.returncode)
         return int(completed.returncode)
     finally:
@@ -1859,6 +1908,7 @@ def _launcher_inline_source(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides_path: str | None = None,
     _spawn_wrapped: bool = False,
 ) -> str:
@@ -1873,13 +1923,20 @@ def _launcher_inline_source(
         if env_overrides_path is not None
         else "None"
     )
+    target_environment_argument = (
+        f"target_environment_path={target_environment_path!r}, "
+        if target_environment_path is not None
+        else ""
+    )
     return (
         "import logging, sys; "
         f"sys.path.insert(0, {str(_project_root())!r}); "
         "logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stderr); "
         "from omnigent.inner.sandbox import run_launcher, _read_launcher_env_overrides; "
         f"raise SystemExit(run_launcher({encoded!r}, {target_path!r}, sys.argv[1:], "
-        f"cwd={cwd!r}, env_overrides={overrides}, _spawn_wrapped={_spawn_wrapped!r}))"
+        f"cwd={cwd!r}, env_overrides={overrides}, "
+        f"{target_environment_argument}"
+        f"_spawn_wrapped={_spawn_wrapped!r}))"
     )
 
 
@@ -2289,6 +2346,7 @@ def create_exec_launcher(
     sandbox: SandboxPolicy,
     *,
     cwd: str | None = None,
+    target_environment_path: str | None = None,
     env_overrides: Mapping[str, str] | None = None,
 ) -> str:
     """Write an executable launcher that runs ``target_path`` inside ``sandbox``.
@@ -2308,6 +2366,8 @@ def create_exec_launcher(
         poison the launcher's trusted runtime before containment.
     :raises ValueError: If a write grant includes the launcher directory.
     """
+    if target_environment_path is not None and not Path(target_environment_path).is_absolute():
+        raise ValueError("Target environment payload path must be absolute")
     if sandbox.tcp_egress and sandbox.tcp_egress_socket_path is None:
         raise ValueError("tcp_egress requires its parent broker before creating a launcher")
     if sandbox.active and sandbox.backend_type in _SPAWN_WRAP_BACKENDS and env_overrides:
@@ -2343,9 +2403,17 @@ def create_exec_launcher(
                     sandbox, _launcher_path_variants(Path(path)), set()
                 )
             inline = (
-                _launcher_inline_source(target_path, sandbox, cwd=cwd, env_overrides_path=path)
+                _launcher_inline_source(
+                    target_path,
+                    sandbox,
+                    cwd=cwd,
+                    env_overrides_path=path,
+                    target_environment_path=target_environment_path,
+                )
                 if env_overrides is not None
-                else _launcher_inline_source(target_path, sandbox, cwd=cwd)
+                else _launcher_inline_source(
+                    target_path, sandbox, cwd=cwd, target_environment_path=target_environment_path
+                )
             )
             if os.name == "nt":
                 # The py launcher selects this interpreter through the shebang.

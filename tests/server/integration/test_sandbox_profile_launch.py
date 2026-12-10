@@ -21,6 +21,7 @@ from omnigent.onboarding.sandboxes.profiles import (
     SandboxProfileAccessDenied,
     SandboxProfileContext,
 )
+from omnigent.server.managed_hosts import is_move_claim
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _run_managed_launch
 from omnigent.server.routes._workspace_validation import WorkspaceValidationError
@@ -34,6 +35,7 @@ from omnigent.server.scheduled.fire import (
 )
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.polling import poll_until_async
 from tests.server.helpers import (
     HostStartInvocation,
     register_test_runner,
@@ -223,6 +225,130 @@ async def test_create_without_a_selection_takes_the_default_profile(env, transpo
     # Saved like an explicit pick: a wake reauthorizes that exact revision.
     await env.wake(session_id)
     assert env.recording.resumes == [("profile-sandbox-1", _PROVIDER_CONFIG)]
+
+
+async def _hostless_session(env: _Env) -> str:
+    response = await env.client.post("/v1/sessions", json={"agent_id": env.agent_id})
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+async def _attach(env: _Env, session_id: str, **body: Any) -> Response:
+    return await env.client.post(
+        f"/v1/sessions/{session_id}/managed-host", json={"sandbox_provider": env.provider, **body}
+    )
+
+
+async def test_hostless_session_attaches_a_profile_provider_with_its_default_profile(env):
+    _with_default_profile(env, "build")
+    session_id = await _hostless_session(env)
+
+    response = await _attach(env, session_id)
+
+    assert response.status_code == 202, response.text
+    launch = env.app.state.managed_launches.get(session_id)
+    if launch is not None:
+        await asyncio.wait_for(launch.settled.wait(), timeout=10)
+        assert launch.error is None, launch.error
+    conversation = env.conversations.get_conversation(session_id)
+    assert conversation is not None and conversation.host_id is not None
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None
+    assert (snapshot["id"], snapshot["revision"]) == ("build", _PROVIDER_PROFILE.revision)
+    assert env.recording.allocations == [_PROVIDER_CONFIG]
+    # The claim was released to the sandbox's binding, not left behind.
+    assert not is_move_claim(conversation.runner_id)
+
+
+async def test_retried_attach_reuses_the_saved_profile(env):
+    _with_default_profile(env, "build")
+    session_id = await _hostless_session(env)
+    env.recording.selection_error = SandboxProfileAccessDenied("membership revoked")
+    first = await _attach(env, session_id)
+    assert first.status_code == 202, first.text
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is not None
+    # The claim is released just after the failure is recorded.
+    await poll_until_async(
+        lambda: (
+            (failed := env.conversations.get_conversation(session_id)) is not None
+            and (failed.host_id, failed.runner_id) == (None, None)
+        )
+    )
+    assert env.recording.allocations == []
+
+    env.recording.selection_error = None
+    retry = await _attach(env, session_id)
+
+    assert retry.status_code == 202, retry.text
+    launch = env.app.state.managed_launches.get(session_id)
+    if launch is not None:
+        await asyncio.wait_for(launch.settled.wait(), timeout=10)
+        assert launch.error is None, launch.error
+    conversation = env.conversations.get_conversation(session_id)
+    assert conversation is not None and conversation.host_id is not None
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None and snapshot["id"] == "build"
+    assert env.recording.allocations == [_PROVIDER_CONFIG]
+
+
+async def test_attach_refuses_a_provider_other_than_the_saved_profile_s(env):
+    session_id = await _hostless_session(env)
+    env.catalog.bind_session(session_id, env.profile)
+    before = env.conversations.get_conversation(session_id)
+
+    response = await _attach(env, session_id, sandbox_provider="modal")
+
+    assert response.status_code == 400, response.text
+    assert "already has a sandbox profile" in response.json()["error"]["message"]
+    assert env.conversations.get_conversation(session_id) == before
+    assert env.recording.allocations == []
+
+
+async def test_profiled_bind_honors_the_launch_claim(env):
+    """The profiled bind refuses a session whose runner is no longer the launch's claim."""
+    from omnigent.server.managed_hosts import new_move_claim
+
+    session_id = await _hostless_session(env)
+    claim = new_move_claim()
+    env.conversations.replace_runner_id(session_id, claim)
+    host_id = "0123456789abcdef0123456789abcdef"
+    env.hosts.upsert_on_connect(host_id, "profile-host", _OWNER)
+
+    with pytest.raises(ValueError, match="binding changed"):
+        env.conversations.bind_profiled_host(
+            session_id, host_id, "/workspace", env.profile, expected_runner_id=new_move_claim()
+        )
+    unchanged = env.conversations.get_conversation(session_id)
+    assert unchanged is not None and unchanged.host_id is None
+
+    env.conversations.bind_profiled_host(
+        session_id, host_id, "/workspace", env.profile, expected_runner_id=claim
+    )
+    bound = env.conversations.get_conversation(session_id)
+    assert bound is not None and (bound.host_id, bound.runner_id) == (host_id, claim)
+
+
+async def test_profiled_bind_keeps_a_host_the_session_already_has(env):
+    """A launch's claim never replaces another host's binding, even a missing one."""
+    from omnigent.server.managed_hosts import new_move_claim
+
+    session_id = await _hostless_session(env)
+    missing_host = "fedcba9876543210fedcba9876543210"
+    env.conversations.set_host_id(session_id, missing_host, "/elsewhere")
+    claim = new_move_claim()
+    env.conversations.replace_runner_id(session_id, claim)
+    host_id = "0123456789abcdef0123456789abcdef"
+    env.hosts.upsert_on_connect(host_id, "profile-host", _OWNER)
+
+    with pytest.raises(ValueError, match="binding changed"):
+        env.conversations.bind_profiled_host(
+            session_id, host_id, "/workspace", env.profile, expected_runner_id=claim
+        )
+    unchanged = env.conversations.get_conversation(session_id)
+    assert unchanged is not None and unchanged.host_id == missing_host
 
 
 async def test_profile_list_reports_the_default_for_preselection(env):
@@ -603,6 +729,62 @@ async def test_explicit_managed_child_inherits_profile_and_parent_binding(
     assert routing_host_id(child, env.conversations) == parent.host_id
     assert env.catalog.get_session_snapshot(child.id) == env.profile
     assert len(env.recording.allocations) == 1
+
+
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_cancelled_child_is_undone_after_its_profile_binds(env, monkeypatch, transport):
+    """A child cancelled while binding its inherited profile is undone once the binding lands.
+
+    The binding's thread outlives the cancelled await; deleting first would leave its
+    profile labels behind on a database that doesn't serialize the two.
+    """
+    from omnigent.db.db_models import SqlConversationLabel
+
+    parent_id = await env.settled(await env.create("json", sandbox_profile_id="build"))
+    env.app.state.tunnel_registry = env.app.state.profile_test_tunnels
+    register_test_runner(env.app, "parent-runner", harnesses=["codex"], owner=_OWNER)
+    env.conversations.replace_runner_id(parent_id, "parent-runner")
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
+    binding, landed, deleted = threading.Event(), threading.Event(), threading.Event()
+    bound: list[str] = []
+    profiles = env.app.state.sandbox_profiles
+    bind = profiles.bind_session
+    delete = env.conversations.delete_conversation
+
+    def held_bind(session_id: str, snapshot: Any) -> Any:
+        if session_id != parent_id:
+            bound.append(session_id)
+            binding.set()
+            assert landed.wait(5)
+        return bind(session_id, snapshot)
+
+    async def noted_delete(*args: Any, **kwargs: Any) -> Any:
+        result = await delete(*args, **kwargs)
+        deleted.set()
+        return result
+
+    monkeypatch.setattr(profiles, "bind_session", held_bind)
+    monkeypatch.setattr(env.conversations, "delete_conversation", noted_delete)
+    request = asyncio.create_task(
+        env.create(transport, parent_session_id=parent_id, host_type="managed")
+    )
+    try:
+        assert await asyncio.to_thread(binding.wait, 5)
+        request.cancel()
+        # The binding has to land first, so nothing is deleted while it is held.
+        assert not await asyncio.to_thread(deleted.wait, 1)
+        landed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    finally:
+        landed.set()
+    [child_id] = bound
+    assert env.conversations.get_conversation(child_id) is None
+    with env.conversations._conv_session_immediate("count_child_labels") as transaction:
+        labels = (
+            transaction.query(SqlConversationLabel).filter_by(conversation_id=child_id).count()
+        )
+    assert labels == 0
 
 
 @pytest.mark.parametrize("wake", [False, True])

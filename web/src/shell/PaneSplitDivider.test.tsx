@@ -81,7 +81,7 @@ describe("PaneSplitDivider drags", () => {
     fireEvent.pointerUp(document.body, { pointerId: 1 });
     fireEvent.pointerUp(element, { pointerId: 1 });
     fireEvent.blur(window);
-    expect(onAbort).toHaveBeenCalledExactlyOnceWith("window-blurred");
+    expect(onAbort).toHaveBeenCalledExactlyOnceWith("window-blur");
     expect(onCommit).not.toHaveBeenCalled();
     expect(paneDividerDrag.dragging()).toBe(false);
   });
@@ -136,23 +136,27 @@ describe("PaneSplitDivider drags", () => {
       expect(onResize).toHaveBeenCalledWith([], 0.3, false);
     });
 
-    it.each([
-      [
-        "a move with the button already up",
-        () => fireEvent.pointerMove(document.body, { pointerId: 1, buttons: 0 }),
-        "pointer-lost",
-      ],
-      [
-        "a cancel",
-        () => fireEvent.pointerCancel(document.body, { pointerId: 1 }),
-        "pointer-cancelled",
-      ],
-    ] as const)("drops its sizes on %s", (_case, end, reason) => {
+    it("drops its sizes on a cancel", () => {
       const { onCommit, onAbort } = pressAndLose();
-      end();
-      expect(onAbort).toHaveBeenCalledExactlyOnceWith(reason);
+      fireEvent.pointerCancel(document.body, { pointerId: 1 });
+      expect(onAbort).toHaveBeenCalledExactlyOnceWith("pointer-cancelled");
       expect(onCommit).not.toHaveBeenCalled();
       expect(paneDividerDrag.dragging()).toBe(false);
+    });
+
+    it("takes the button-up move that ended the capture as the release, as on a quick release", () => {
+      // The macOS app's order: the capture ends with the button up, a button-up move reaches the
+      // handle, and the release lands on the pane under the pointer 2 ms later.
+      const { element, onCommit, onAbort } = renderDivider();
+      fireEvent.pointerDown(element, { pointerId: 1, buttons: 1 });
+      fireEvent.pointerMove(element, { pointerId: 1, buttons: 1 });
+      fireEvent.lostPointerCapture(element, { pointerId: 1, buttons: 0 });
+      fireEvent.pointerMove(element, { pointerId: 1, buttons: 0 });
+      expect(onCommit).toHaveBeenCalledOnce();
+      expect(onAbort).not.toHaveBeenCalled();
+      expect(paneDividerDrag.dragging()).toBe(false);
+      fireEvent.pointerUp(document.body, { pointerId: 1, buttons: 0 });
+      expect(onCommit).toHaveBeenCalledOnce();
     });
 
     it("stops following once it goes", () => {
@@ -162,6 +166,50 @@ describe("PaneSplitDivider drags", () => {
       expect(onCommit).not.toHaveBeenCalled();
       expect(onAbort).not.toHaveBeenCalled();
     });
+  });
+
+  it("follows its pointer through the document while the handle still holds it", () => {
+    const onResize = vi.fn();
+    render(
+      <PaneSplitDivider
+        divider={divider}
+        containerRef={{ current: document.body }}
+        onResize={onResize}
+        onCommit={vi.fn()}
+        onAbort={vi.fn()}
+      />,
+    );
+    const element = screen.getAllByRole("separator").at(-1)!;
+    element.setPointerCapture = vi.fn();
+    vi.spyOn(document.body, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 1000,
+      height: 500,
+    } as DOMRect);
+    fireEvent.pointerDown(element, { pointerId: 1 });
+    // One move, though it reaches the handle and the document's listener on its way.
+    fireEvent.pointerMove(element, { pointerId: 1, buttons: 1, clientX: 400 });
+    expect(onResize).toHaveBeenCalledOnce();
+    expect(onResize).toHaveBeenCalledWith([], 0.4, false);
+  });
+
+  it("drops its sizes on a move with the button up, though its capture never ended", () => {
+    const { element, onCommit, onAbort } = renderDivider();
+    fireEvent.pointerDown(element, { pointerId: 1 });
+    fireEvent.pointerMove(element, { pointerId: 1, buttons: 0 });
+    expect(onAbort).toHaveBeenCalledExactlyOnceWith("button-up-move");
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it("drops its sizes on a move with the button up where the handle can't say it lost the capture", () => {
+    const { element, onCommit, onAbort } = renderDivider();
+    // No hasPointerCapture and no lostpointercapture: no sign the capture ended.
+    Object.defineProperty(element, "hasPointerCapture", { value: undefined });
+    fireEvent.pointerDown(element, { pointerId: 1 });
+    fireEvent.pointerMove(element, { pointerId: 1, buttons: 0 });
+    expect(onAbort).toHaveBeenCalledExactlyOnceWith("button-up-move");
+    expect(onCommit).not.toHaveBeenCalled();
   });
 
   it("keeps its drag through another finger's press, lifting or cancelling", () => {

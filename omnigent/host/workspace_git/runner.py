@@ -24,7 +24,7 @@ import signal
 import subprocess
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
@@ -32,6 +32,9 @@ from typing import IO
 # Git children running at once for the whole host, and for one repository.
 _HOST_CONCURRENCY = 4
 _REPOSITORY_CONCURRENCY = 2
+# Long background calls, such as a working-copy capture, run in slots of their own, so they
+# never hold up the calls above.
+_BACKGROUND_CONCURRENCY = 2
 # Stderr kept for a failure's summary; the rest is drained and dropped.
 _STDERR_BYTES = 64 * 1024
 SMALL_OUTPUT_BYTES = 64 * 1024
@@ -57,6 +60,25 @@ _FIXED_VARIABLES = {
     "GIT_NO_REPLACE_OBJECTS": "1",
     "GIT_PAGER": "cat",
     "LC_ALL": "C",
+}
+# The only variables a repository may add: a working-copy snapshot store's private index,
+# the checkout's objects, which the store reads but never writes, and the fixed identity its
+# snapshot commits are made with.
+_STORE_VARIABLES = frozenset(
+    {
+        "GIT_INDEX_FILE",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    }
+)
+SNAPSHOT_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Omnigent Snapshot",
+    "GIT_AUTHOR_EMAIL": "snapshot@omnigent.invalid",
+    "GIT_COMMITTER_NAME": "Omnigent Snapshot",
+    "GIT_COMMITTER_EMAIL": "snapshot@omnigent.invalid",
 }
 # No fsmonitor hook, index or untracked-cache writes, hooks, credential
 # helpers, external diff, pager or transports.
@@ -128,6 +150,24 @@ class Deadline:
         return self.remaining() <= 0
 
 
+def quoted_alternate(path: Path) -> str:
+    """``path`` as one C-quoted entry of ``GIT_ALTERNATE_OBJECT_DIRECTORIES``.
+
+    Git splits the variable at each colon unless an entry is quoted, so a checkout under a
+    path with a colon would name two directories.
+    """
+    quoted = bytearray(b'"')
+    for byte in os.fsencode(path):
+        if byte in b'"\\':
+            quoted += b"\\" + bytes([byte])
+        elif byte < 0x20 or byte == 0x7F:
+            quoted += b"\\%03o" % byte  # Git unquotes octal escapes
+        else:
+            quoted.append(byte)  # other bytes, UTF-8 included, pass through as they are
+    quoted += b'"'
+    return os.fsdecode(bytes(quoted))
+
+
 def is_object_name(text: str) -> bool:
     """Whether ``text`` is a full SHA-1 or SHA-256 object name."""
     return len(text) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in text)
@@ -179,6 +219,9 @@ class GitOutput:
 _host_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     weakref.WeakKeyDictionary()
 )
+_background_slots: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
 _repository_slots: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Semaphore]
 ] = weakref.WeakKeyDictionary()
@@ -191,6 +234,14 @@ def _host_semaphore() -> asyncio.Semaphore:
     slots = _host_slots.get(loop)
     if slots is None:
         slots = _host_slots[loop] = asyncio.Semaphore(_HOST_CONCURRENCY)
+    return slots
+
+
+def _background_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    slots = _background_slots.get(loop)
+    if slots is None:
+        slots = _background_slots[loop] = asyncio.Semaphore(_BACKGROUND_CONCURRENCY)
     return slots
 
 
@@ -217,10 +268,21 @@ def trusted_search_path() -> str:
     return os.pathsep.join(entry for entry in entries if os.path.isabs(entry))
 
 
-def _environment(*, literal_pathspecs: bool = True) -> dict[str, str]:
+def _environment(
+    *, literal_pathspecs: bool = True, store: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """The child's environment: a fixed allowlist, plus a snapshot store's own variables.
+
+    :raises ValueError: For a store variable outside ``_STORE_VARIABLES``.
+    """
     environment = {name: os.environ[name] for name in _INHERITED_VARIABLES if name in os.environ}
     environment["PATH"] = trusted_search_path()
     environment.update(_FIXED_VARIABLES)
+    if store:
+        unexpected = set(store) - _STORE_VARIABLES
+        if unexpected:
+            raise ValueError(f"Not a store variable: {sorted(unexpected)}")
+        environment.update(store)
     environment.update(test_environment)
     if not literal_pathspecs:
         environment.pop("GIT_LITERAL_PATHSPECS", None)
@@ -508,8 +570,13 @@ async def _run(
     allow_partial: bool = False,
     stdout_sink: Callable[[bytes], None] | None = None,
     literal_pathspecs: bool = True,
+    store_environment: Mapping[str, str] | None = None,
+    configuration: Sequence[str] = (),
 ) -> GitOutput:
-    """Start one Git child once ``slots`` allow it, and clean up its process group."""
+    """Start one Git child once ``slots`` allow it, and clean up its process group.
+
+    :param configuration: ``name=value`` settings after the fixed ones, for this call only.
+    """
     if deadline.expired():
         raise GitError(GitProblem.TIMEOUT)
     async with contextlib.AsyncExitStack() as held:
@@ -521,14 +588,14 @@ async def _run(
         except TimeoutError:
             raise GitError(GitProblem.TIMEOUT) from None
         argv = ["git"]
-        for setting in _FIXED_CONFIGURATION:
+        for setting in (*_FIXED_CONFIGURATION, *configuration):
             argv += ["-c", setting]
         argv += arguments
         try:
             process = await start_owned_process(
                 argv,
                 cwd=working_directory,
-                env=_environment(literal_pathspecs=literal_pathspecs),
+                env=_environment(literal_pathspecs=literal_pathspecs, store=store_environment),
                 stdin=stdin,
             )
         except OSError:
@@ -563,6 +630,29 @@ async def _run(
 async def _git_version(deadline: Deadline) -> tuple[int, int] | None:
     output = await _run(Path("/"), ["version"], deadline=deadline, slots=[_host_semaphore()])
     return parse_version(output.stdout.decode("utf-8", "replace"))
+
+
+async def init_bare_store(path: Path, deadline: Deadline, object_format: str = "sha1") -> None:
+    """Create an empty bare repository at ``path``, without template hooks or files.
+
+    :param object_format: The checkout's, ``sha1`` or ``sha256``, so its objects can be read.
+    :raises GitError: When Git can't create it.
+    """
+    output = await _run(
+        path.parent,
+        [
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            f"--object-format={object_format}",
+            str(path),
+        ],
+        deadline=deadline,
+        slots=[_host_semaphore()],
+    )
+    if not output.success:
+        raise failure(output, "init")
 
 
 @dataclass(frozen=True)
@@ -630,6 +720,8 @@ class GitRepository:
     :param top_level: Its working tree's root.
     :param prefix: The working directory below ``top_level``, ``/``-separated,
         ending in ``/`` unless empty.
+    :param store_environment: For a working-copy snapshot store, its private index and
+        the checkout's objects; see :meth:`for_store`.
     """
 
     working_directory: Path
@@ -639,6 +731,7 @@ class GitRepository:
     prefix: str
     filter_drivers: frozenset[str] = frozenset()
     partial_clone: bool = False
+    store_environment: Mapping[str, str] = field(default_factory=dict)
     _slots: asyncio.Semaphore | None = field(default=None, repr=False)
 
     @classmethod
@@ -692,7 +785,20 @@ class GitRepository:
             prefix=prefix,
         )
         repository._slots = _repository_semaphore(common_directory)
-        configuration = await repository.run_unchecked(
+        behavior = await repository._read_behavior(deadline)
+        if behavior.partial_clone:
+            version = await _git_version(deadline)
+            if version is None or version < _NO_LAZY_FETCH_VERSION:
+                raise GitError(GitProblem.PARTIAL_CLONE_NEEDS_NEWER_GIT)
+        return repository
+
+    async def _read_behavior(self, deadline: Deadline) -> _BehaviorConfiguration:
+        """Read the effective configuration later calls neutralize, and keep it.
+
+        Effective means this Git directory's own config plus the global and system ones,
+        so a driver set anywhere Git would read it is blanked.
+        """
+        configuration = await self.run_unchecked(
             [
                 "config",
                 "--null",
@@ -706,12 +812,40 @@ class GitRepository:
         if not configuration.success and configuration.returncode != 1:
             raise failure(configuration, "config")
         behavior = parse_behavior_configuration(configuration.stdout)
-        repository.filter_drivers = behavior.filter_drivers
-        repository.partial_clone = behavior.partial_clone
-        if behavior.partial_clone:
-            version = await _git_version(deadline)
-            if version is None or version < _NO_LAZY_FETCH_VERSION:
-                raise GitError(GitProblem.PARTIAL_CLONE_NEEDS_NEWER_GIT)
+        self.filter_drivers = behavior.filter_drivers
+        self.partial_clone = behavior.partial_clone
+        return behavior
+
+    @classmethod
+    async def for_store(
+        cls, checkout: GitRepository, store: Path, index: Path, deadline: Deadline
+    ) -> GitRepository:
+        """The checkout's working tree seen through a private snapshot store.
+
+        Git runs with ``store`` as its Git directory, ``index`` as its index, and the
+        checkout's objects as read-only alternates, so nothing is written into the
+        checkout. Filters are discovered from the store's own effective configuration.
+
+        :param checkout: The repository whose working tree is captured.
+        :param store: A bare repository the host created and checked.
+        :param index: The store's private index file.
+        """
+        repository = cls(
+            working_directory=checkout.top_level,
+            git_directory=store,
+            common_directory=store,
+            top_level=checkout.top_level,
+            prefix="",
+            store_environment={
+                "GIT_INDEX_FILE": str(index),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": quoted_alternate(
+                    checkout.common_directory / "objects"
+                ),
+                **SNAPSHOT_IDENTITY,
+            },
+        )
+        repository._slots = _repository_semaphore(store)
+        await repository._read_behavior(deadline)
         return repository
 
     async def run(
@@ -721,10 +855,15 @@ class GitRepository:
         deadline: Deadline,
         stdin: bytes | None = None,
         stdout_bytes: int = SMALL_OUTPUT_BYTES,
+        background: bool = False,
     ) -> bytes:
         """Run a command, failing unless Git exits successfully."""
         output = await self.run_unchecked(
-            arguments, deadline=deadline, stdin=stdin, stdout_bytes=stdout_bytes
+            arguments,
+            deadline=deadline,
+            stdin=stdin,
+            stdout_bytes=stdout_bytes,
+            background=background,
         )
         if not output.success:
             raise failure(output, arguments[0])
@@ -739,6 +878,8 @@ class GitRepository:
         stdout_bytes: int = SMALL_OUTPUT_BYTES,
         allow_partial: bool = False,
         stdout_sink: Callable[[bytes], None] | None = None,
+        background: bool = False,
+        configuration: Sequence[str] = (),
     ) -> GitOutput:
         """Run a command on this repository and return its output whatever its exit status.
 
@@ -746,6 +887,9 @@ class GitRepository:
             set, instead of failing with OUTPUT_TOO_LARGE.
         :param stdout_sink: Takes the output in chunks as it arrives, up to the cap,
             so a large listing is never held whole; ``stdout`` is then empty.
+        :param background: A long call no request waits on, run in the host's background
+            slots instead of the ones requests share.
+        :param configuration: ``name=value`` settings for this call, after the fixed ones.
         """
         assert self._slots is not None
         subcommand, *rest = arguments
@@ -757,16 +901,19 @@ class GitRepository:
             "--no-optional-locks",
         ]
         # The repository's slot first, then the host's, always in that order.
+        slots = [_background_semaphore()] if background else [self._slots, _host_semaphore()]
         return await _run(
             self.working_directory,
             [*repository, *command],
             deadline=deadline,
-            slots=[self._slots, _host_semaphore()],
+            slots=slots,
             stdin=stdin,
             stdout_bytes=stdout_bytes,
             allow_partial=allow_partial,
             stdout_sink=stdout_sink,
             literal_pathspecs=subcommand not in _MAGIC_PATHSPEC_SUBCOMMANDS,
+            store_environment=self.store_environment or None,
+            configuration=configuration,
         )
 
 

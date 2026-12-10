@@ -5,10 +5,14 @@
 
 import type { KeyboardEvent } from "react";
 
+import type { DesktopCommandEvent } from "@/lib/desktopCommands";
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
-import { isCommandAvailable } from "@/store/paletteCommands";
+import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
+  FULL_STRIP_SWITCH_APP_REASON,
+  PINNED_SWITCH_APP_REASON,
+  UNSUPPORTED_SWITCH_APP_REASON,
   tabActionCommandFor,
   type WorkspaceTabAction,
   type WorkspaceTabActionCommand,
@@ -31,9 +35,11 @@ import { useWorkspaceTabStepping } from "../workspaceTabs/useWorkspaceTabSteppin
 import type { StripTabMenuItem } from "../workspaceTabs/WorkspaceStripTab";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
+import { MAX_WORKSPACE_TABS } from "../workspaceTabs/workspaceTabsPersistence";
 import {
   isBatchClosable,
   isOnlyEmptyNewTab,
+  newTabPageRefusal,
   type WorkspaceTabsStore,
 } from "../workspaceTabs/workspaceTabsStore";
 
@@ -79,7 +85,12 @@ export interface WorkspaceSidebarTabActionsOptions {
    */
   moveEntry?: (tabId: TabId, delta: -1 | 1) => boolean;
   /** The actions only some hosts offer. */
-  offers?: { newTab?: () => void; searchTabs?: () => void };
+  offers?: {
+    newTab?: () => void;
+    searchTabs?: () => void;
+    /** Shows a tab as a pane beside the chat; `refusalFor` says why a tab can't. */
+    openAsPane?: { open: (tabId: TabId) => void; refusalFor: (tabId: TabId) => string | undefined };
+  };
   /** Offers Pin and Unpin, for a strip that shows pinned tabs; `refusalFor` says why a tab can't. */
   pinning?: { refusalFor?: (tabId: TabId) => string | undefined };
   /**
@@ -92,6 +103,24 @@ export interface WorkspaceSidebarTabActionsOptions {
   };
   /** Puts the sidebar on screen, as reopening a tab does. */
   onReveal?: () => void;
+  /** Whether the desktop app's Close (⌘W) is the sidebar's, to close its selected tab. */
+  ownsDesktopClose?: (event: DesktopCommandEvent) => boolean;
+  /**
+   * Tabs the sidebar doesn't show, such as one shown as a pane: they're never the selected tab
+   * here, and the counts and commands leave them out.
+   */
+  isHidden?: (tabId: TabId) => boolean;
+}
+
+/** A menu row's disabled state for `availability`, with why it can't run when there's a reason. */
+function unavailableRow(availability: CommandAvailability): {
+  disabled: boolean;
+  description?: string;
+} {
+  if (availability.available) return { disabled: false };
+  return availability.reason === undefined
+    ? { disabled: true }
+    : { disabled: true, description: availability.reason };
 }
 
 function focusStripTab(tabId: TabId) {
@@ -117,8 +146,15 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     pinning,
     tabGroups,
     onReveal,
+    isHidden = () => false,
   } = options;
-  const { tabs, selectedTabId, canReopen } = store.snapshot();
+  const snapshot = store.snapshot();
+  const { canReopen } = snapshot;
+  const tabs = snapshot.tabs.filter((tab) => !isHidden(tab.id));
+  const selectedTabId =
+    snapshot.selectedTabId !== null && !isHidden(snapshot.selectedTabId)
+      ? snapshot.selectedTabId
+      : null;
 
   // A close by the × or a middle click holds tab widths while the pointer stays on the strip.
   // `fromSidebar` is what the ⌘W that asked for the close knew, where the page's focus is stale.
@@ -152,16 +188,25 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   };
   // Shells stay: closing others shouldn't end every shell with a dialog each.
   const closeOtherTabs = (keepTabId: TabId) => {
-    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined));
+    if (isHidden(keepTabId)) return;
+    // Only the tabs this sidebar shows: one shown as a pane stays with its pane.
+    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), isHidden);
   };
+  // Past its neighbour in the strip, stepping over tabs the sidebar doesn't show.
   const moveTab = (tabId: TabId, delta: -1 | 1) => {
-    if (moveEntry?.(tabId, delta)) return;
-    const index = store.tabs().findIndex((tab) => tab.id === tabId);
-    if (index !== -1) store.move(tabId, index + delta);
+    if (isHidden(tabId) || moveEntry?.(tabId, delta)) return;
+    const all = store.tabs();
+    const shown = all.filter((tab) => !isHidden(tab.id));
+    const neighbour = shown[shown.findIndex((tab) => tab.id === tabId) + delta];
+    if (!neighbour) return;
+    store.move(
+      tabId,
+      all.findIndex((tab) => tab.id === neighbour.id),
+    );
   };
   const togglePin = (tabId: TabId) => {
     const tab = store.findTab(tabId);
-    if (!tab || pinning?.refusalFor?.(tabId)) return;
+    if (!tab || isHidden(tabId) || pinning?.refusalFor?.(tabId)) return;
     store.setPinned([tabId], !isPinnedTab(tab));
     // The tab moves to the other group and mounts again there, taking the focus it or its
     // menu had along with it; give it back, unless something else has taken it since.
@@ -170,6 +215,28 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       if (focused && focused !== document.body && focused.isConnected) return;
       focusStripTab(tabId);
     });
+  };
+  // Why `tab` can't give its place to a New tab: it can't, it's pinned, Reopen would find no
+  // room for it in a full sidebar, or it can't close.
+  const switchAppRefusalFor = (tab: WorkspaceTab): string | undefined =>
+    newTabPageRefusal(tab) ??
+    (isPinnedTab(tab) ? PINNED_SWITCH_APP_REASON : undefined) ??
+    (snapshot.tabs.length >= MAX_WORKSPACE_TABS ? FULL_STRIP_SWITCH_APP_REASON : undefined) ??
+    closeRefusalFor?.(tab.id);
+  // The same for a tab by ID; a tab saved by a newer app has a record but isn't one it can switch.
+  const switchAppRefusalForId = (tabId: TabId): string | undefined => {
+    const tab = store.findTab(tabId);
+    if (tab) return switchAppRefusalFor(tab);
+    return snapshot.tabs.some((record) => record.id === tabId)
+      ? UNSUPPORTED_SWITCH_APP_REASON
+      : undefined;
+  };
+  // Closes the tab as Close does, so Reopen closed tab brings it back, with a New tab in its spot.
+  const switchApp = (tabId: TabId) => {
+    const tab = store.findTab(tabId);
+    if (!tab || isHidden(tabId) || !canClose(tab) || switchAppRefusalFor(tab) !== undefined) return;
+    const steps = closeStepsFor ? closeStepsFor(tab) : {};
+    void store.close(tabId, { ...steps, newTabInPlace: true });
   };
   const reopenClosedTab = () => {
     if (store.reopenClosed() !== null) onReveal?.();
@@ -219,11 +286,16 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
           ) as Record<WorkspaceTabGroupCloseAction, number>,
         }
       : {}),
+    selectedPaneRefusal:
+      selectedTabId === null ? undefined : offers.openAsPane?.refusalFor(selectedTabId),
+    selectedSwitchAppRefusal:
+      selectedTabId === null ? undefined : switchAppRefusalForId(selectedTabId),
   };
   const commands = workspaceTabActionCommands(facts).filter(
     (command) =>
       (command.action !== "new-tab" || offers.newTab !== undefined) &&
       (command.action !== "search-tabs" || offers.searchTabs !== undefined) &&
+      (command.action !== "open-as-pane" || offers.openAsPane !== undefined) &&
       (command.action !== "toggle-pin" || pinning !== undefined),
   );
   // A tab's menu shows the chord of the command each row matches, from the registry.
@@ -247,6 +319,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       case "close-others":
         if (selectedTabId !== null) closeOtherTabs(selectedTabId);
         return;
+      case "switch-app":
+        if (selectedTabId !== null) switchApp(selectedTabId);
+        return;
       case "move-left":
         if (selectedTabId !== null) moveTab(selectedTabId, -1);
         return;
@@ -255,6 +330,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         return;
       case "toggle-pin":
         if (selectedTabId !== null) togglePin(selectedTabId);
+        return;
+      case "open-as-pane":
+        if (selectedTabId !== null) offers.openAsPane?.open(selectedTabId);
         return;
       case "search-tabs":
         offers.searchTabs?.();
@@ -269,7 +347,13 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   };
 
   // New, Close and Reopen also have chords, which work with the sidebar closed too.
-  useWorkspaceTabChords({ conversationId: scopeId, commands, facts, run });
+  useWorkspaceTabChords({
+    conversationId: scopeId,
+    commands,
+    facts,
+    run,
+    ownsDesktopClose: options.ownsDesktopClose,
+  });
   // ⌘⇧[ / ⌘⇧] step the strip's entries.
   useWorkspaceTabStepping({
     entryIds,
@@ -293,6 +377,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
 
   /** The menu every ordinary tab shows: close it or the others, move it, reopen one. */
   const menuItemsFor = (tabId: TabId, label: string, closable: boolean): StripTabMenuItem[] => {
+    // A tab the sidebar doesn't show has no sidebar menu: its pane has its own.
+    if (isHidden(tabId)) return [];
     // This tab's own commands, so its rows read as the menus and ⌘K do, and Close names it
     // even while another tab is selected.
     const rowTab = store.findTab(tabId);
@@ -303,6 +389,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedLabel: label,
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
+      selectedPaneRefusal: offers.openAsPane?.refusalFor(tabId),
+      selectedSwitchAppRefusal: switchAppRefusalForId(tabId),
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
     const menuLabel = (action: WorkspaceTabAction) =>
@@ -322,6 +410,30 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         disabled: tabs.length < 2,
         onSelect: () => closeOtherTabs(tabId),
       },
+      // Hidden on tabs that can't show the New tab page: bound tabs, or ones already there.
+      ...(isCommandAvailable(rowCommand("switch-app").availability)
+        ? [
+            {
+              id: "switch-app",
+              label: menuLabel("switch-app"),
+              disabled: false,
+              onSelect: () => switchApp(tabId),
+              separatorBefore: true,
+            },
+          ]
+        : []),
+      // Offered where the session's view can show the tab beside the chat.
+      ...(offers.openAsPane
+        ? [
+            {
+              id: "open-as-pane",
+              label: menuLabel("open-as-pane"),
+              ...unavailableRow(rowCommand("open-as-pane").availability),
+              onSelect: () => offers.openAsPane?.open(tabId),
+              separatorBefore: true,
+            },
+          ]
+        : []),
       // Split shells can't be pinned, so their menu has no row for it.
       ...(pinning && !pinning.refusalFor?.(tabId)
         ? [
@@ -374,6 +486,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     closeOtherTabs,
     moveTab,
     togglePin,
+    switchApp,
     reopenClosedTab,
     shortcutFor,
     handleTabKeyDown,

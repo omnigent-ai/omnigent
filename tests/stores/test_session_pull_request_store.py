@@ -314,6 +314,10 @@ def test_an_unreadable_document_is_left_alone(store: SessionPullRequestStore, db
     stored = store.read(SESSION)
     assert stored is not None and (stored.entries, stored.synced) == ([], False)
     assert not store.summaries([SESSION])[SESSION].synced
+    fallback = store.read_many([SESSION])[SESSION]
+    assert (fallback.entries, fallback.synced) == ([], False)
+    with pytest.raises(UnreadablePullRequestsError):
+        store.read_many([SESSION], strict=True)
     with pytest.raises(UnreadablePullRequestsError):
         store.apply_report(SESSION, [_report(B)])
     with pytest.raises(UnreadablePullRequestsError):
@@ -368,8 +372,9 @@ def test_one_report_stores_every_fetched_state_each_ordered_on_its_own(
     assert stored.get(B).title == "Abandoned"  # type: ignore[union-attr]
 
 
+@pytest.mark.parametrize("strict", [False, True])
 def test_read_many_reads_each_session_in_one_query(
-    store: SessionPullRequestStore, db_uri: str
+    store: SessionPullRequestStore, db_uri: str, strict: bool
 ) -> None:
     from omnigent.db.utils import get_or_create_engine
 
@@ -383,7 +388,8 @@ def test_read_many_reads_each_session_in_one_query(
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
-        read = store.read_many([SESSION, OTHER, MISSING, SESSION])
+        read = store.read_many([SESSION, OTHER, MISSING, SESSION], strict=strict)
+        assert store.read_many([], strict=strict) == {}
     finally:
         sa.event.remove(engine, "before_cursor_execute", record)
     assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) == 1
@@ -391,7 +397,6 @@ def test_read_many_reads_each_session_in_one_query(
     assert [entry.url for entry in read[SESSION].entries] == [A]
     assert read[SESSION].entries[0].state == "OPEN"
     assert (read[OTHER].synced, read[SESSION].synced) == (True, False)
-    assert store.read_many([]) == {}
 
 
 @conversation_databases

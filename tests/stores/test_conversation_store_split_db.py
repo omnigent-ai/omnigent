@@ -155,14 +155,28 @@ def test_list_conversations_kind_filter_crosses_dbs(store: SqlAlchemyConversatio
     assert all(c.kind == "sub_agent" for c in subs.data)
 
 
-def test_list_conversations_archived_filter(store: SqlAlchemyConversationStore) -> None:
-    conv = store.create_conversation(title="to-archive")
-    store.update_conversation(conv.id, archived=True)
+@pytest.mark.parametrize("conditional", [False, True])
+def test_list_conversations_archived_filter(
+    store: SqlAlchemyConversationStore, conditional: bool
+) -> None:
+    # Both archive paths preserve visibility and clear the same monitor labels.
+    store.stuck_tool_call_cleanup_enabled = lambda: True
+    conv = store.create_conversation(
+        title="to-archive", labels={"omnigent.stuck": "waiting", "omnigent.stuck.notified": "sent"}
+    )
+    if conditional:
+        assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
+    else:
+        store.update_conversation(conv.id, archived=True)
 
     active = store.list_conversations(include_archived=False)
     all_ = store.list_conversations(include_archived=True)
     assert all(not c.archived for c in active.data)
     assert any(c.archived for c in all_.data)
+    assert (
+        not {"omnigent.stuck", "omnigent.stuck.notified"}
+        & store.get_conversation(conv.id).labels.keys()
+    )
 
 
 def test_kind_derived_from_parent_nullness_not_metadata(
@@ -446,6 +460,67 @@ def test_delete_conversation_subtree_cleans_both_dbs(
     assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
 
 
+def test_delete_conversation_error_leaves_everything_for_a_retry(
+    omnigent_db: Path, conv_db: Path, store: SqlAlchemyConversationStore
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    conv = store.create_conversation(title="to-delete", runner_id="r1")
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels RENAME TO conversation_labels_unavailable")
+
+    with pytest.raises(OperationalError):
+        asyncio.run(store.delete_conversation(conv.id))
+    assert _count(conv_db, "conversations") == 1
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 1
+
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels_unavailable RENAME TO conversation_labels")
+    assert asyncio.run(store.delete_conversation(conv.id)) is True
+    assert _count(conv_db, "conversations") == 0
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
+
+
+def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
+    omnigent_db: Path,
+    conv_db: Path,
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 1)
+    parent = store.create_conversation(
+        title="parent", labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+    )
+    child = store.create_conversation(
+        kind="sub_agent", title="child", parent_conversation_id=parent.id
+    )
+    notified = []
+    store.on_delete(notified.extend)
+    comment_deletes = []
+
+    def fail_second_cleanup_batch(_connection, _cursor, statement, *_args):
+        if statement.startswith("DELETE FROM comments"):
+            comment_deletes.append(statement)
+            if len(comment_deletes) == 2:
+                raise OperationalError(statement, None, Exception("database unavailable"))
+
+    event.listen(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    try:
+        assert asyncio.run(store.delete_conversation(parent.id)) is True
+    finally:
+        event.remove(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    assert _count(conv_db, "conversations") == 0
+    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [child.id]
+    assert [deleted.id for deleted in notified] == [parent.id]
+    assert f"Deleted conversation {parent.id} but failed to clean up" in caplog.text
+
+
 # ── get_runner_ids / get_session_connectivity ──────────
 
 
@@ -519,26 +594,111 @@ def test_runner_session_status_pages_do_not_read_conversation_db(
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
-def test_intentional_stop_settlement_uses_only_metadata(
-    store: SqlAlchemyConversationStore,
+@pytest.mark.parametrize(
+    ("operation", "disabled_callback"),
+    [
+        ("status", False),
+        ("intentional", False),
+        ("orphan", False),
+        ("archive", False),
+        ("conditional", False),
+        ("status", True),
+    ],
+)
+def test_factory_off_stop_paths_skip_monitor_cleanup(
+    store: SqlAlchemyConversationStore, operation: str, disabled_callback: bool
 ) -> None:
-    from sqlalchemy import event
+    # Disabled Factory must not add AP work to ordinary core lifecycle writes.
+    from tests._helpers.statements import recorded_statements
 
+    if disabled_callback:
+        store.stuck_tool_call_cleanup_enabled = lambda: False
+    conv = store.create_conversation(runner_id="stopped-runner")
+    store.set_session_live_status(conv.id, "running")
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        if operation == "status":
+            store.set_session_live_status(conv.id, "idle")
+        elif operation == "intentional":
+            assert store.settle_intentionally_stopped_session(conv.id, "stopped-runner")
+        elif operation == "orphan":
+            assert store.settle_orphaned_live_status(conv.id, 2**31)
+        elif operation == "conditional":
+            assert store.archive_conversation_if_runner(conv.id, expected_runner=conv) is not None
+        else:
+            store.update_conversation(conv.id, archived=True)
+    if operation in {"archive", "conditional"}:
+        # Archive owns AP rows; only the additional monitor delete/savepoint is forbidden.
+        assert not any("SAVEPOINT" in sql.upper() for sql in statements)
+        assert not any(
+            sql.lstrip().upper().startswith("DELETE") and "conversation_labels" in sql
+            for sql in statements
+        )
+        assert store.get_conversation(conv.id).archived
+    else:
+        assert statements == []
+        assert store.get_conversation(conv.id).live_status == "idle"
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_intentional_stop_commits_before_bounded_label_cleanup(
+    store: SqlAlchemyConversationStore, omnigent_db: Path, cleanup_fails: bool
+) -> None:
+    # AP cleanup must neither hold the metadata transaction nor undo a settled stop.
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from tests._helpers.statements import recorded_statements
+
+    store.stuck_tool_call_cleanup_enabled = lambda: True
     conv = store.create_conversation(runner_id="runner-stopped")
     store.set_session_live_status(conv.id, "running")
-    store.set_labels(conv.id, {"omnigent.last_task_error_code": "preserved"})
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.stuck": "waiting on cat",
+            "omnigent.stuck.notified": "receipt",
+            "omnigent.last_task_error_code": "preserved",
+        },
+    )
 
-    def unavailable(*_args):
-        pytest.fail("Stop settlement must not read or write the conversation database")
+    def inspect_cleanup(_conn, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith(("PRAGMA", "BEGIN")):
+            return
+        assert statement.lstrip().upper().startswith("DELETE FROM conversation_labels".upper())
+        assert "workspace_id" in statement and "conversation_id" in statement
+        assert " IN (" in statement
+        assert len(parameters) == 4
+        assert "omnigent.stuck" in parameters and "omnigent.stuck.notified" in parameters
+        # An independent connection must see idle and be able to write immediately.
+        with sqlite3.connect(str(omnigent_db), timeout=0) as metadata:
+            status = metadata.execute(
+                "SELECT live_status FROM omnigent_conversation_metadata WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            ).fetchone()[0]
+            assert status == encode_session_live_status("idle")
+            metadata.execute(
+                "UPDATE omnigent_conversation_metadata SET sub_agent_name = 'cleanup-observed' "
+                "WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            )
+        if cleanup_fails:
+            raise OperationalError(statement, parameters, TimeoutError("AP cleanup timed out"))
 
-    event.listen(store._conv_engine, "before_cursor_execute", unavailable)
-    try:
-        assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
-    finally:
-        event.remove(store._conv_engine, "before_cursor_execute", unavailable)
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        event.listen(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+        try:
+            assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+    work = [sql for sql in statements if not sql.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
+    assert len(work) == 1
     after = store.get_conversation(conv.id)
     assert after.live_status == "idle"
+    assert after.sub_agent_name == "cleanup-observed"
     assert after.labels["omnigent.last_task_error_code"] == "preserved"
+    assert ("omnigent.stuck" in after.labels) is cleanup_fails
+    assert ("omnigent.stuck.notified" in after.labels) is cleanup_fails
 
 
 # ── fork_conversation ──────────────────────────────────

@@ -423,6 +423,40 @@ export function moveCustomOrder(
   return { ...order, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
 }
 
+/**
+ * Save each fork directly below its source, as dragging it down onto the
+ * source would, when one list and group hold both. Best effort: other forks
+ * keep their slot. Null when no fork moves.
+ */
+export function placeForksBelowSources(
+  order: SidebarCustomOrder,
+  rows: Conversation[],
+  lists: readonly Conversation[][],
+  groupTitles: ReadonlyMap<string, string> | null,
+  forkSources: ReadonlyMap<string, string>,
+  activeOverride: ActiveChatOverride | null,
+  frozenKeys: Map<string, number> | null,
+): SidebarCustomOrder | null {
+  let placed = order;
+  for (const [forkId, sourceId] of forkSources) {
+    const fork = rows.find((row) => row.id === forkId);
+    const source = rows.find((row) => row.id === sourceId);
+    if (!fork || !source || placed.ids.includes(forkId)) continue;
+    // A fork no newer than Custom's cutoff sorts as history; leave it to those rules.
+    if (fork.created_at <= order.since) continue;
+    const sameList = lists.some(
+      (list) => list.some((row) => row.id === forkId) && list.some((row) => row.id === sourceId),
+    );
+    if (!sameList || groupTitles?.get(forkId) !== groupTitles?.get(sourceId)) continue;
+    const moved = moveCustomOrder(placed, rows, forkId, sourceId, activeOverride, frozenKeys);
+    // The drop lands a fork from above right below the source's slot, but one
+    // already below it (behind a row from the same second) above; skip that one.
+    const slot = moved?.ids.indexOf(customOrderId(fork)) ?? -1;
+    if (moved && slot > 0 && moved.ids[slot - 1] === customOrderId(source)) placed = moved;
+  }
+  return placed === order ? null : placed;
+}
+
 /** Status groups, in the order the grouped sidebar renders them. */
 export const STATUS_BUCKETS = ["Needs attention", "Unread", "Working", "Draft", "Done"] as const;
 export type StatusBucket = (typeof STATUS_BUCKETS)[number];

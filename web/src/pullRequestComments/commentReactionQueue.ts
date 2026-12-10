@@ -249,7 +249,7 @@ export class ReactionQueue {
     this.#remove((each) => each.commentId === commentId && each.status === "settled");
   }
 
-  /** Send the next reaction, unless one is out, being checked, or waiting for Check Again. */
+  /** Send the next reaction, unless one is out, being checked, or waiting for Check again. */
   #pump(): void {
     if (!this.live()) return;
     const busy = this.#intents.some(

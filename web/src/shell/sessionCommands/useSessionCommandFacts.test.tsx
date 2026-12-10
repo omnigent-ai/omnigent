@@ -1,15 +1,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
-import type { ReactNode } from "react";
+import type { ContextType, ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Conversation } from "@/hooks/useConversations";
+import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { clearSessionMuteState, setMutedProjects } from "@/lib/sessionMute";
 
 import { useSessionCommandFacts } from "./useSessionCommandFacts";
+
+vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => null }));
 
 const filed: Conversation = {
   id: "conv_filed",
@@ -22,10 +26,29 @@ const filed: Conversation = {
   project_id: "proj_1",
 };
 
-function Providers({ children }: { children: ReactNode }) {
+/** Only the parts of the sidebar these facts read. */
+const sidebarNamingUserA = {
+  viewerId: "user_a",
+  pinned: { data: undefined },
+} as unknown as ContextType<typeof SidebarDataContext>;
+
+function Providers({
+  children,
+  factoryAvailable = false,
+}: {
+  children: ReactNode;
+  factoryAvailable?: boolean;
+}) {
   return (
     <QueryClientProvider client={new QueryClient()}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, session_mute: true }}>
+      <CapabilitiesProvider
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          session_mute: true,
+          factory_available: factoryAvailable,
+          features: { ...FALLBACK_SERVER_INFO.features, factory: false },
+        }}
+      >
         <MemoryRouter>{children}</MemoryRouter>
       </CapabilitiesProvider>
     </QueryClientProvider>
@@ -35,6 +58,34 @@ function Providers({ children }: { children: ReactNode }) {
 afterEach(clearSessionMuteState);
 
 describe("useSessionCommandFacts", () => {
+  it("marks Factory role sessions for the shared command availability gate", () => {
+    const { result } = renderHook(
+      () =>
+        useSessionCommandFacts({
+          ...filed,
+          labels: { "omnigent.project_identity_id": "reviewer-role" },
+        }),
+      { wrapper: ({ children }) => <Providers factoryAvailable>{children}</Providers> },
+    );
+    expect(result.current?.factoryRole).toBe(true);
+  });
+  it("refreshes role action facts when Factory availability changes live", () => {
+    let factoryAvailable = false;
+    const labelled = { ...filed, labels: { "omnigent.project_identity_id": "reviewer-role" } };
+    const { result, rerender } = renderHook(() => useSessionCommandFacts(labelled), {
+      wrapper: ({ children }) => (
+        <Providers factoryAvailable={factoryAvailable}>{children}</Providers>
+      ),
+    });
+    expect(result.current?.factoryRole).toBe(false);
+    factoryAvailable = true;
+    rerender();
+    expect(result.current?.factoryRole).toBe(true);
+    factoryAvailable = false;
+    rerender();
+    expect(result.current?.factoryRole).toBe(false);
+  });
+
   it("follows its project being muted and unmuted, apart from the session's own mute", () => {
     const { result } = renderHook(() => useSessionCommandFacts(filed), { wrapper: Providers });
     expect(result.current).toMatchObject({ muted: false, mutedByProject: false });
@@ -44,5 +95,22 @@ describe("useSessionCommandFacts", () => {
 
     act(() => setMutedProjects([], null));
     expect(result.current).toMatchObject({ muted: false, mutedByProject: false });
+  });
+
+  it("treats a session as the viewer's once the sidebar names the viewer, before /v1/me answers", () => {
+    const owned: Conversation = { ...filed, owner: "user_a", permission_level: LEVEL_OWNER };
+    const withoutSidebar = renderHook(() => useSessionCommandFacts(owned), { wrapper: Providers });
+    expect(withoutSidebar.result.current).toMatchObject({ owner: false });
+
+    const { result } = renderHook(() => useSessionCommandFacts(owned), {
+      wrapper: ({ children }) => (
+        <Providers>
+          <SidebarDataContext.Provider value={sidebarNamingUserA}>
+            {children}
+          </SidebarDataContext.Provider>
+        </Providers>
+      ),
+    });
+    expect(result.current).toMatchObject({ owner: true, ownerUnknown: false });
   });
 });
