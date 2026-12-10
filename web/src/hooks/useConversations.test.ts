@@ -15,6 +15,7 @@ import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import {
+  type BulkConversationMutationError,
   deleteConversation,
   fetchConversationsPage,
   markSessionsDeleting,
@@ -3558,6 +3559,39 @@ describe("useBulkDeleteConversations", () => {
     return { queryClient, rendered };
   }
 
+  it("works on at most 8 sessions at once, each stopped before it is deleted", async () => {
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+    const events: string[] = [];
+    const open = new Set<string>();
+    let peak = 0;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]!.split(/[/?]/)[0]!;
+      const step = init?.method === "DELETE" ? "delete" : "stop";
+      events.push(`${step}:${id}`);
+      if (step === "stop") open.add(id);
+      peak = Math.max(peak, open.size);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1);
+      });
+      if (step === "delete") open.delete(id);
+      if (step === "delete" && id === "conv_3") return mockResponse({}, { ok: false, status: 500 });
+      return mockResponse(step === "stop" ? { queued: false } : { deleted: true });
+    });
+
+    const { rendered } = renderBulkDeleteHook();
+    rendered.result.current.mutate({ ids });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    expect(peak).toBe(8);
+    for (const id of ids) {
+      expect(events.indexOf(`stop:${id}`)).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf(`delete:${id}`)).toBeGreaterThan(events.indexOf(`stop:${id}`));
+    }
+    const error = rendered.result.current.error as BulkConversationMutationError;
+    expect(error.failed).toEqual(["conv_3"]);
+    expect(error.succeeded).toHaveLength(19);
+  });
+
   it("stops and deletes each session, then removes them from cache", async () => {
     // For each id: stop (POST) then delete (DELETE) = 4 calls for 2 ids.
     fetchMock
@@ -3638,6 +3672,28 @@ describe("useBulkStopSessions", () => {
     const rendered = renderHook(() => useBulkStopSessions(), { wrapper });
     return { invalidateSpy, rendered };
   }
+
+  it("keeps at most 8 stops in flight", async () => {
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+    let inFlight = 0;
+    let peak = 0;
+    fetchMock.mockImplementation(async () => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1);
+      });
+      inFlight--;
+      return mockResponse({ queued: false });
+    });
+
+    const { rendered } = renderBulkStopHook();
+    rendered.result.current.mutate(ids);
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    expect(fetchMock).toHaveBeenCalledTimes(ids.length);
+    expect(peak).toBe(8);
+  });
 
   it("POSTs stop_session for each id and invalidates the list", async () => {
     fetchMock
