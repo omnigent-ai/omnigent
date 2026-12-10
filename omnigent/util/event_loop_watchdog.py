@@ -66,8 +66,8 @@ def monitor_event_loop(
     this context. A native extension holding the GIL can also delay this thread.
 
     A block of ``B`` seconds reads as ``B`` to ``B + sample_interval_s`` since the
-    last heartbeat, so with these defaults every block of 2 s or more is caught
-    and most from about 1 s, while the report interval bounds the log volume.
+    last heartbeat, so with these defaults a block of 2 s or more is caught when
+    this thread gets to run, and some from 1 s; reports stay rate limited.
     """
     if process_role not in {"server", "runner"}:
         raise ValueError("Watchdog process role must be server or runner")
