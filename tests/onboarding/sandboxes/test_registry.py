@@ -369,3 +369,15 @@ def test_databricks_provider_is_builtin_and_instantiates_without_extras() -> Non
     assert "databricks" in available_providers()
     launcher = instantiate("databricks")
     assert launcher.provider == "databricks"
+    assert launcher.capabilities.cli_bootstrap
+    assert launcher.owner_credential_provider is None
+
+
+def test_databricks_cli_pins_the_discovered_workspace() -> None:
+    from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxCliLauncher
+
+    reset_plugin_state_for_tests()
+    launcher = get_launcher("databricks", workspace_host="https://workspace.example.com/")
+
+    assert isinstance(launcher, DatabricksSandboxCliLauncher)
+    assert launcher._workspace_host == "https://workspace.example.com"

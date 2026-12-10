@@ -2,13 +2,14 @@
 Databricks Sandbox launcher over the SDK's Sandbox service.
 
 Drives `Databricks Sandbox <https://docs.databricks.com/aws/en/compute/serverless/sandbox>`_
-through ``databricks-sdk``'s ``WorkspaceClient.sandbox`` (``>=0.153``) over
+through ``databricks-sdk``'s ``WorkspaceClient.sandbox`` (``>=0.159``) over
 HTTPS only, so the server works anywhere it can reach the workspace API.
 
 Every call acts as the user who owns the host, through their connected
 Databricks account (:meth:`~DatabricksSandboxLauncher.bind_owner_credential`).
 A user who has not connected is refused with :class:`OwnerCredentialMissingError`;
 there is no shared server identity. See ``deploy/databricks/README.md``.
+The separate CLI launcher uses the invoking machine's SDK credentials.
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ from omnigent.version import VERSION as _OMNIGENT_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
+    from pathlib import Path
 
     from databricks.sdk.service.sandbox import SandboxState
 
@@ -64,7 +66,7 @@ _HOST_LOG: str = f"{_HOST_LOG_DIR}/host.log"
 _HOST_LOCK: str = f"{_HOST_LOG_DIR}/host.lock"
 
 _SDK_TOO_OLD = (
-    "the 'databricks' sandbox provider needs databricks-sdk[sandbox]>=0.153 "
+    "the 'databricks' sandbox provider needs databricks-sdk[sandbox]>=0.159 "
     "(pip install -U 'omnigent[databricks]')"
 )
 
@@ -86,6 +88,9 @@ def _sandbox_sdk() -> Any:
     try:
         from databricks.sdk.mixins.sandbox import StreamMode  # noqa: F401 - streaming, 0.153+
         from databricks.sdk.service import sandbox
+
+        if not hasattr(sandbox.SandboxAPI, "upload_file"):
+            raise ImportError("Sandbox file uploads are unavailable")
     except ImportError as exc:
         raise click.ClickException(_SDK_TOO_OLD) from exc
     return sandbox
@@ -217,6 +222,8 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         ``"https://my-workspace.cloud.databricks.com"``. A connection to any
         other workspace is refused (its sandbox could not reach this server's
         front door). ``None`` accepts the connection's workspace as-is.
+    :param image_uri: Unity Catalog container image URI, including its version.
+        ``None`` uses the workspace's default sandbox image.
     """
 
     provider: ClassVar[str] = "databricks"
@@ -231,12 +238,14 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         bootstrap_command: str | None = None,
         proxy_bearer: bool = False,
         workspace_host: str | None = None,
+        image_uri: str | None = None,
     ) -> None:
         self._proxy_bearer = proxy_bearer
         self._prefix = sandbox_id_prefix or "omnigent"
         self._inactivity_timeout_s = inactivity_timeout_s
         self._bootstrap_command = bootstrap_command
         self._workspace_host = _normalize_host(workspace_host) if workspace_host else None
+        self._image_uri = image_uri
         self._owner_resolver: Callable[[], Mapping[str, object] | None] | None = None
         self._owner_token: tuple[str, float] | None = None
         self._owner_lock = threading.Lock()
@@ -246,12 +255,12 @@ class DatabricksSandboxLauncher(SandboxLauncher):
     def capabilities(self) -> SandboxCapabilities:
         """Managed launch + resume + terminate + non-PTY streaming exec."""
         return SandboxCapabilities(
-            cli_bootstrap=False,
+            cli_bootstrap=self.supports_cli_bootstrap,
             managed_launch=True,
             local_port_forward=False,
             resume_stopped=True,
             programmatic_terminate=True,
-            file_copy=False,
+            file_copy=True,
             streaming_exec=True,
             foreground_exec=True,
             git_clone_options=True,
@@ -309,34 +318,35 @@ class DatabricksSandboxLauncher(SandboxLauncher):
 
     # ── SDK plumbing ────────────────────────────────────
 
+    def _workspace_config(self) -> Any:
+        """Require owner credentials without falling back to SDK defaults."""
+        from databricks.sdk.config import Config
+
+        token, host = self._resolve_owner()
+        with self._owner_lock:
+            self._owner_token = (token, time.monotonic())
+        return Config(
+            host=host,
+            credentials_strategy=_owner_token_strategy(self._owner_access_token),
+            http_timeout_seconds=_EXEC_HTTP_TIMEOUT_S,
+        )
+
     def _workspace_client(self) -> Any:
         """Return the SDK ``WorkspaceClient`` (built lazily, cached)."""
         if self._client is None:
             _sandbox_sdk()
             try:
                 from databricks.sdk import WorkspaceClient
-                from databricks.sdk.config import Config
             except ImportError as exc:  # pragma: no cover - extra not installed
                 raise click.ClickException(
                     "the 'databricks' sandbox provider needs databricks-sdk "
                     "(pip install 'omnigent[databricks]')"
                 ) from exc
-            # Resolve up front: refuses an unconnected owner before any call,
-            # and pins the client to the owner's workspace. Explicit
-            # host + credentials_strategy win over any DATABRICKS_* env (the
-            # server's own identity), so nothing here can act as the server.
-            token, host = self._resolve_owner()
-            with self._owner_lock:
-                self._owner_token = (token, time.monotonic())
             # Attribute sandbox CRUD + exec traffic to the Omnigent Databricks
             # integration. This is deterministic, unlike the meta-harness/omnigent
             # User-Agent marker, which is set only inside the in-sandbox runner
             # (runner/_entry.py) and so is absent from these server-side calls.
-            config = Config(
-                host=host,
-                credentials_strategy=_owner_token_strategy(self._owner_access_token),
-                http_timeout_seconds=_EXEC_HTTP_TIMEOUT_S,
-            )
+            config = self._workspace_config()
             config.with_user_agent_extra("omnigent-oss", _OMNIGENT_VERSION)
             self._client = WorkspaceClient(config=config)
         return self._client
@@ -392,9 +402,19 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         sdk = _sandbox_sdk()
         sandbox_id = f"{self._prefix}-{secrets.token_hex(5)}"
         spec = None
-        if self._inactivity_timeout_s is not None:
-            timeout = _duration(self._inactivity_timeout_s)
-            spec = sdk.SandboxSpec(compute=sdk.ComputeSpec(inactivity_timeout=timeout))
+        if self._inactivity_timeout_s is not None or self._image_uri is not None:
+            spec = sdk.SandboxSpec(
+                compute=(
+                    sdk.ComputeSpec(inactivity_timeout=_duration(self._inactivity_timeout_s))
+                    if self._inactivity_timeout_s is not None
+                    else None
+                ),
+                environment=(
+                    sdk.EnvironmentSpec(image_uri=self._image_uri)
+                    if self._image_uri is not None
+                    else None
+                ),
+            )
         click.echo(f"▸ Creating Databricks Sandbox '{sandbox_id}' ({name})")
         try:
             self._sandboxes().create_sandbox(
@@ -469,6 +489,25 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             ) from exc
 
     # ── Transport ───────────────────────────────────────
+
+    def put(self, sandbox_id: str, local_path: Path, remote_path: str) -> None:
+        """Upload a local file through the native sandbox Files API."""
+        if not remote_path.startswith("/"):
+            raise click.ClickException("Databricks Sandbox upload paths must be absolute")
+        try:
+            with local_path.open("rb") as contents:
+                self._sandboxes().upload_file(
+                    _resource_name(sandbox_id), contents=contents, path=remote_path
+                )
+        except Exception as exc:
+            _reraise_owner_refusal(exc)
+            if _is_not_found(exc):
+                raise SandboxGoneError(
+                    f"Databricks Sandbox '{sandbox_id}' no longer exists"
+                ) from exc
+            raise click.ClickException(
+                f"could not upload a file to Databricks Sandbox '{sandbox_id}': {exc}"
+            ) from exc
 
     def run(
         self,
@@ -694,3 +733,34 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             },
         )
         return workspace
+
+
+class DatabricksSandboxCliLauncher(DatabricksSandboxLauncher):
+    """CLI bootstrap using the invoking machine's Databricks SDK authentication."""
+
+    supports_cli_bootstrap: ClassVar[bool] = True
+
+    @property
+    def owner_credential_provider(self) -> str | None:
+        return None
+
+    def _workspace_config(self) -> Any:
+        from databricks.sdk.config import Config
+
+        return Config(host=self._workspace_host, http_timeout_seconds=_EXEC_HTTP_TIMEOUT_S)
+
+    def attach(self, sandbox_id: str) -> None:
+        """Validate an existing sandbox and resume it when stopped."""
+        self.resume(sandbox_id)
+
+    def wheel_install_command(self, remote_tgz_path: str) -> str:
+        """Install local wheels in a user-owned tool environment, not the base image."""
+        return (
+            "stage=$(mktemp -d) || exit 1; "
+            "trap 'rm -rf \"$stage\"' EXIT; "
+            f'tar xzf {shlex.quote(remote_tgz_path)} -C "$stage" && '
+            "uv tool install --force "
+            '--with "$stage"/omnigent_client-*.whl '
+            '--with "$stage"/omnigent_ui_sdk-*.whl '
+            '"$stage"/omnigent-*.whl'
+        )

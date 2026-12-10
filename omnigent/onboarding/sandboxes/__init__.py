@@ -106,10 +106,11 @@ def get_launcher(
     :param workspace_host: Databricks workspace fronting the target
         server (derived from ``--server`` via
         :func:`~omnigent.onboarding.sandboxes.bootstrap.derive_workspace`),
-        e.g. ``"https://example.databricks.com"``. Consumed only by
+        e.g. ``"https://workspace.example.com"``. Consumed by
         the lakebox launcher, which pins its local ``databricks
         lakebox`` calls to it so sandboxes are created in the server's
-        workspace. Other providers' sandboxes don't live in a
+        workspace. The Databricks CLI launcher also pins SDK calls to it.
+        Other providers' sandboxes don't live in a
         Databricks workspace, so the value is meaningless for them and
         deliberately not forwarded — the CLI derives it from --server
         for every provider, so rejecting it here would break them.
