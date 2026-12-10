@@ -1065,7 +1065,7 @@ function PersonMentionPill({ name, roleId }: { name: string; roleId?: string }) 
   return (
     <span
       data-testid={roleId ? "role-mention-pill" : "person-mention-pill"}
-      className={cn(MENTION_PILL_CLASS, "cursor-default")}
+      className={cn(MENTION_PILL_CLASS, "cursor-default align-middle leading-5")}
     >
       <FactoryAvatar name={name} colorKey={roleId} className="size-3.5" />@{name}
     </span>
