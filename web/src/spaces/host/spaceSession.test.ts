@@ -13,6 +13,8 @@ import {
   recordSpaceDeliveries,
   adoptStartedSpaceSession,
   forgetSpaceSessionStarts,
+  knownSpaceSession,
+  openSpaceAtKnownSession,
   spaceSessionStarting,
   setSpaceSessionStarting,
   onSessionSpacesChanged,
@@ -248,6 +250,93 @@ describe("space session", () => {
     });
     expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
     expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
+  });
+
+  it("remembers the session a link opened the space beside, and opens it there at once the next time", async () => {
+    let answerSession: (result: MockResult) => void = () => {};
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    expect(knownSpaceSession("app-1")).toBeNull();
+    await openSpaceFullScreen(EDITOR, navigate);
+    expect(knownSpaceSession("app-1")).toBe("s_1");
+    navigate.mockClear();
+    requestSpaceRailTab.mockClear();
+    fakeServer.reset();
+    server.use(
+      rest.get(
+        `${API}/app-1/session`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+          }),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+
+    openSpaceAtKnownSession(EDITOR, "s_1", navigate, { keepSidebar: true, fullScreen: false });
+
+    // Opened before the server has answered anything.
+    expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", {
+      maximize: false,
+      keepSidebar: true,
+    });
+    expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+
+    // Still the space's session: it gets the usual link, and stays known.
+    answerSession({ status: 200, body: undefined });
+    await fakeServer.waitForRequest("put", `${API}/app-1/sessions/s_1`);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(knownSpaceSession("app-1")).toBe("s_1");
+  });
+
+  it.each([
+    ["another session is the space's now", { session_id: "s_2", version: "v" }, 200],
+    ["the space has no session any more", { session_id: null, version: "v" }, 200],
+    ["the lookup fails", {}, 500],
+  ])("forgets the session it knew and links nothing when %s", async (_label, body, status) => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    fakeServer.reset();
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) => res(ctx.status(status), ctx.json(body))),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+
+    openSpaceAtKnownSession(EDITOR, "s_1", navigate);
+
+    // The viewer stays where the open put them; the next open looks the session up again.
+    await waitFor(() => expect(knownSpaceSession("app-1")).toBeNull());
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+    expect(navigate).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets the session it knew once the space is shown beside another to take its actions", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+        res(ctx.json({ items: [] })),
+      ),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    expect(knownSpaceSession("app-1")).toBe("s_1");
+
+    // A session that only shows the space changes nothing; one that takes its actions may.
+    await openSpaceInSession("app-1", "s_2", navigate, { handlesActions: false });
+    expect(knownSpaceSession("app-1")).toBe("s_1");
+    await openSpaceInSession("app-1", "s_2", navigate);
+    expect(knownSpaceSession("app-1")).toBeNull();
   });
 
   it("tells when it shows a space beside a session to take its actions, and not for a plain show", async () => {

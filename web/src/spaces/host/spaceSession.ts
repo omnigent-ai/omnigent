@@ -116,6 +116,10 @@ export function onSpaceShownForActions(listener: SpaceShownForActionsListener): 
   return () => shownForActionsListeners.delete(listener);
 }
 
+// The session each space's link last opened it beside, as the viewer's space session, in this
+// tab. The next open goes there at once (see `openSpaceAtKnownSession`).
+const lastOpenedBeside = new Map<string, string>();
+
 async function showSpaceInSession(
   appId: string,
   sessionId: string,
@@ -124,6 +128,8 @@ async function showSpaceInSession(
   const apps = await linkSpaceToSession(appId, sessionId, true, options);
   sessionSpacesListeners.forEach((listener) => listener(sessionId, apps));
   if (options.handlesActions !== false) {
+    // Another session may be the space's now: its link looks the session up again.
+    if (lastOpenedBeside.get(appId) !== sessionId) lastOpenedBeside.delete(appId);
     shownForActionsListeners.forEach((listener) => listener(appId, sessionId));
   }
 }
@@ -167,6 +173,7 @@ export async function openSpaceFullScreen(
         keepSidebar,
       });
       navigate(spaceSessionUrl(sessionId));
+      lastOpenedBeside.set(app.id, sessionId);
       return;
     } catch (error) {
       if (!sessionGone(error)) {
@@ -174,6 +181,7 @@ export async function openSpaceFullScreen(
       }
     }
   }
+  lastOpenedBeside.delete(app.id);
   if (app.permissions.publish) {
     markPending(app.id);
   }
@@ -183,6 +191,38 @@ export async function openSpaceFullScreen(
       fullScreen,
     }),
   );
+}
+
+/** The session this tab's link last opened the space beside as the viewer's space session. */
+export function knownSpaceSession(appId: string): string | null {
+  return lastOpenedBeside.get(appId) ?? null;
+}
+
+/**
+ * Opens the space beside `sessionId`, the session `knownSpaceSession` names, without asking the
+ * server first. For a caller that knows the session still exists and shows the space. The server
+ * is asked afterwards: a session that is still the space's gets the usual link; otherwise the
+ * session is forgotten, and the space's next open looks it up again.
+ */
+export function openSpaceAtKnownSession(
+  app: SpaceInfo,
+  sessionId: string,
+  navigate: SpaceNavigate,
+  { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
+): void {
+  requestSpaceRailTab(sessionId, spaceRailKey(app.id), { maximize: fullScreen, keepSidebar });
+  navigate(spaceSessionUrl(sessionId));
+  void getSpaceSession(app.id)
+    .then((current) => {
+      if (current !== sessionId) {
+        lastOpenedBeside.delete(app.id);
+        return undefined;
+      }
+      return showSpaceInSession(app.id, sessionId);
+    })
+    .catch(() => {
+      lastOpenedBeside.delete(app.id);
+    });
 }
 
 /**
@@ -212,6 +252,7 @@ export function forgetSpaceSessionStarts(): void {
   unrecordedDeliveries.clear();
   for (const timer of startingSessions.values()) clearTimeout(timer);
   startingSessions.clear();
+  lastOpenedBeside.clear();
 }
 
 /** Remembers that this tab opened New session for the space's session, so it is adopted once started. */

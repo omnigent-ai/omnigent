@@ -2,8 +2,9 @@
 
 On a first open, the space's published content is requested before the session page opens, so
 the session's frame finds it cached. A reopen after another view reuses that content without
-requesting it again. Runs with a 150 ms round trip, where each serial request is visible in the
-timing. A space's page is static, so no LLM or host runs.
+requesting it again, and goes to the session it opened the space beside before asking the
+server. Runs with a 150 ms round trip, where each serial request is visible in the timing. A
+space's page is static, so no LLM or host runs.
 """
 
 from __future__ import annotations
@@ -103,11 +104,10 @@ def _open_from_list_timed(
                 marks["content_on_screen"] = now_ms()
                 break
             page.wait_for_timeout(10)
-        # The link may answer after the space shows; wait for it so its timing is known.
+        # The link may be sent, and answer, after the space shows; wait for it so its timing
+        # is known.
         link_deadline = time.perf_counter() + _LINK_ANSWER_MS / 1000
-        while marks["link_started"] is not None and marks["link_answered"] is None:
-            if time.perf_counter() > link_deadline:
-                break
+        while marks["link_answered"] is None and time.perf_counter() <= link_deadline:
             page.wait_for_timeout(10)
     finally:
         page.remove_listener("request", on_request)
@@ -189,6 +189,13 @@ def test_opening_from_spaces_after_another_view_does_not_wait_on_the_link(
     expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
     assert again.link_started_ms is not None, "the link to the session was never sent"
     assert again.link_answered_ms is not None, "the link to the session never answered"
+    # The first open left the space's session known, and it still shows the space: the page
+    # goes there at once, and only then asks the server and sends the link.
+    assert again.navigated_ms is not None
+    assert again.navigated_ms < again.link_started_ms, (
+        f"the session opened at {again.navigated_ms} ms, after the link was sent at "
+        f"{again.link_started_ms} ms"
+    )
     assert again.link_status == 200, f"the link answered with {again.link_status}"
     assert again.content_requests == 0, "the cached content was requested again"
     cdp.send(
