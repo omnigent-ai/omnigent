@@ -1,0 +1,215 @@
+// Planned stream handoff: move a pump from a session stream to its replacement
+// with nothing missed and nothing applied twice, proven by stream positions.
+//
+// The server marks each published event's SSE frame with `id: <token>-<seq>`. A
+// stream's first frame (its ready heartbeat) and its in-flight text replay carry
+// the position the stream joined at. Frames that restate state rather than
+// report an event (the snapshot-on-connect, heartbeats, child-session
+// summaries) carry none. A replacement opened while the old stream is still
+// subscribed joins the same topic (same token), and every event after its
+// joining position reaches it in order. So once the old stream has delivered
+// through that position, switching drops the replacement's frames at or before
+// the old stream's position and passes the rest: the pump's parser and reducer
+// see one continuous stream.
+
+/** Where a frame sits in its session's stream on one server process. */
+export interface StreamPosition {
+  readonly token: string;
+  readonly seq: number;
+}
+
+/**
+ * Parse an SSE `id:` value, `<token>-<seq>`.
+ *
+ * @param id - The frame's `id:`, or `null` when it had none.
+ * @returns The position, or `null` for a missing or foreign id.
+ */
+export function parseStreamPosition(id: string | null): StreamPosition | null {
+  if (id === null) return null;
+  const dash = id.lastIndexOf("-");
+  if (dash <= 0) return null;
+  const digits = id.slice(dash + 1);
+  if (!/^\d+$/.test(digits)) return null;
+  const seq = Number(digits);
+  return Number.isSafeInteger(seq) ? { token: id.slice(0, dash), seq } : null;
+}
+
+/**
+ * Whether a stream that delivered through `delivered` has delivered everything
+ * up to `position`: the same topic, and at least as far.
+ */
+export function deliveredThrough(
+  delivered: StreamPosition | null,
+  position: StreamPosition,
+): boolean {
+  return delivered !== null && delivered.token === position.token && delivered.seq >= position.seq;
+}
+
+/** One SSE frame: its lines, each ending in `\n`, without the blank line that ends it. */
+export interface SseFrame {
+  readonly text: string;
+  readonly id: string | null;
+}
+
+function frameId(text: string): string | null {
+  for (const raw of text.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (line.startsWith("id:")) {
+      const value = line.slice(3);
+      return value.startsWith(" ") ? value.slice(1) : value;
+    }
+  }
+  return null;
+}
+
+/** Reads whole SSE frames off one response body. */
+export class SseFrameReader {
+  private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  private readonly decoder = new TextDecoder("utf-8");
+  private buffer = "";
+  // Where the frame being assembled starts and how far it has been scanned.
+  private scanned = 0;
+
+  constructor(body: ReadableStream<Uint8Array>) {
+    this.reader = body.getReader();
+  }
+
+  /**
+   * The next frame.
+   *
+   * @returns The frame, or `null` once the body ends (a trailing partial frame
+   *   is dropped, as the SSE parser drops it).
+   * @throws When the body errors.
+   */
+  async next(): Promise<SseFrame | null> {
+    for (;;) {
+      const frame = this.takeFrame();
+      if (frame !== null) return frame;
+      // Sequential by design: each read waits for the next chunk.
+      // eslint-disable-next-line no-await-in-loop
+      const { done, value } = await this.reader.read();
+      if (done) return null;
+      this.buffer += this.decoder.decode(value, { stream: true });
+    }
+  }
+
+  /** Stop reading and close the body. */
+  cancel(): void {
+    this.reader.cancel().catch(() => {});
+  }
+
+  private takeFrame(): SseFrame | null {
+    for (;;) {
+      const newline = this.buffer.indexOf("\n", this.scanned);
+      if (newline === -1) return null;
+      const line = this.buffer.slice(this.scanned, newline);
+      if (line === "" || line === "\r") {
+        const text = this.buffer.slice(0, this.scanned);
+        this.buffer = this.buffer.slice(newline + 1);
+        this.scanned = 0;
+        return { text, id: frameId(text) };
+      }
+      this.scanned = newline + 1;
+    }
+  }
+}
+
+/**
+ * The bytes a stream pump parses: whole frames from its live connection, and the
+ * position of the last one handed over.
+ *
+ * A planned recycle switches it to a replacement connection once
+ * {@link SpliceableSseBody.reached} proves the old one delivered through the
+ * replacement's joining position. Frames already handed over are still parsed;
+ * the replacement's frames at or before the handed-over position are dropped.
+ */
+export class SpliceableSseBody {
+  /** Pass to the SSE parser in place of the response body. */
+  readonly body: ReadableStream<Uint8Array>;
+  private source: SseFrameReader;
+  private generation = 0;
+  private delivered: StreamPosition | null = null;
+  private skipThrough: StreamPosition | null = null;
+  private readonly waiters = new Set<() => void>();
+  private readonly encoder = new TextEncoder();
+
+  constructor(source: SseFrameReader) {
+    this.source = source;
+    this.body = new ReadableStream<Uint8Array>({
+      pull: (controller) => this.pull(controller),
+      cancel: () => this.source.cancel(),
+    });
+  }
+
+  /** Position of the last positioned frame handed to the parser, or `null` before one. */
+  get position(): StreamPosition | null {
+    return this.delivered;
+  }
+
+  /**
+   * Wait until frames through `position` have been handed to the parser.
+   *
+   * @returns `true` once they have; `false` after `timeoutMs` or when `signal` aborts.
+   */
+  reached(position: StreamPosition, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+    if (deliveredThrough(this.delivered, position)) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const finish = (value: boolean): void => {
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      };
+      const check = (): void => {
+        if (deliveredThrough(this.delivered, position)) finish(true);
+      };
+      const onAbort = (): void => finish(false);
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      this.waiters.add(check);
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) finish(false);
+    });
+  }
+
+  /**
+   * Continue from `next`, a replacement whose first frame has already been read,
+   * after the frames handed over so far. Closes the old connection's body.
+   */
+  switchTo(next: SseFrameReader): void {
+    this.source.cancel();
+    this.source = next;
+    this.generation += 1;
+    this.skipThrough = this.delivered;
+  }
+
+  private async pull(controller: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
+    for (;;) {
+      const generation = this.generation;
+      let frame: SseFrame | null;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        frame = await this.source.next();
+      } catch (error) {
+        // The old connection fails when a switch cancels it; read the new one.
+        if (generation !== this.generation) continue;
+        controller.error(error);
+        return;
+      }
+      // A frame or end from a connection already switched away from.
+      if (generation !== this.generation) continue;
+      if (frame === null) {
+        controller.close();
+        return;
+      }
+      const position = parseStreamPosition(frame.id);
+      if (position !== null) {
+        // Already handed over from the old connection.
+        if (this.skipThrough !== null && deliveredThrough(this.skipThrough, position)) continue;
+        this.delivered = position;
+        for (const check of [...this.waiters]) check();
+      }
+      controller.enqueue(this.encoder.encode(`${frame.text}\n`));
+      return;
+    }
+  }
+}
