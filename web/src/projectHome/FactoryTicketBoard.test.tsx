@@ -1503,7 +1503,14 @@ describe("Factory ticket owner", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
     let chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
     fireEvent.click(await within(chooser).findByRole("button", { name: "More people" }));
-    fireEvent.click(await within(chooser).findByRole("button", { name: "Next next@example.test" }));
+    // Rows show one line per person; the email moves to a tooltip on keyboard focus and hover.
+    const nextRow = await within(chooser).findByRole("button", { name: "Next next@example.test" });
+    expect(within(nextRow).queryByText(target)).toBeNull();
+    expect(within(nextRow).getByText("Next")).toBeInTheDocument();
+    fireEvent.focus(nextRow);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(target);
+    fireEvent.blur(nextRow);
+    fireEvent.click(nextRow);
     expect(await within(chooser).findByRole("alert")).toHaveTextContent("Owner changed");
     reloadFails = true;
     fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));

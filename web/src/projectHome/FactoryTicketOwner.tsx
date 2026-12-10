@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   factoryKeys,
   listTicketOwnerCandidates,
@@ -116,36 +117,42 @@ export function FactoryTicketOwner({
                 </>
               ) : (
                 <div className="max-h-64 overflow-y-auto" role="group" aria-label="Project people">
-                  {[
-                    ...new Set(
-                      people.data.pages.flatMap((page) =>
-                        page.data.map((person) => person.user_id),
+                  <TooltipProvider delayDuration={300}>
+                    {[
+                      ...new Set(
+                        people.data.pages.flatMap((page) =>
+                          page.data.map((person) => person.user_id),
+                        ),
                       ),
-                    ),
-                  ].map((user) => (
-                    <Button
-                      key={user}
-                      variant={user === owner ? "secondary" : "ghost"}
-                      size="sm"
-                      className="w-full justify-start"
-                      aria-label={`${ownerDisplay(user, viewerId)} ${user}`}
-                      disabled={write.isPending || stale || conflict || user === owner}
-                      onClick={() =>
-                        write.mutate(
-                          { owner_id: user, expected_owner_id: expected },
-                          { onSuccess: () => setOpen(false) },
-                        )
-                      }
-                    >
-                      <FactoryAvatar name={personName(user)} colorKey={user} />
-                      <span className="flex min-w-0 flex-col items-start">
-                        <span className="max-w-full truncate">{ownerDisplay(user, viewerId)}</span>
-                        <span className="max-w-full truncate text-xs text-muted-foreground">
-                          {user}
-                        </span>
-                      </span>
-                    </Button>
-                  ))}
+                    ].map((user) => (
+                      <Tooltip key={user}>
+                        {/* The span keeps the tooltip reachable when the row is disabled. */}
+                        <TooltipTrigger asChild>
+                          <span className="block">
+                            <Button
+                              variant={user === owner ? "secondary" : "ghost"}
+                              size="sm"
+                              className="w-full justify-start"
+                              aria-label={`${ownerDisplay(user, viewerId)} ${user}`}
+                              disabled={write.isPending || stale || conflict || user === owner}
+                              onClick={() =>
+                                write.mutate(
+                                  { owner_id: user, expected_owner_id: expected },
+                                  { onSuccess: () => setOpen(false) },
+                                )
+                              }
+                            >
+                              <FactoryAvatar name={personName(user)} colorKey={user} />
+                              <span className="min-w-0 truncate">
+                                {ownerDisplay(user, viewerId)}
+                              </span>
+                            </Button>
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent side="right">{user}</TooltipContent>
+                      </Tooltip>
+                    ))}
+                  </TooltipProvider>
                   {people.data.pages.every((page) => !page.data.length) && (
                     <p className="text-xs">No eligible people in this project.</p>
                   )}
