@@ -26,6 +26,8 @@ def _no_ambient_host(monkeypatch: pytest.MonkeyPatch) -> None:
         "omnigent.host.identity.load_host_identity_if_present",
         lambda *a, **k: None,
     )
+    # One usable CPU: a foreground `host` leaves the zygote start to the (faked) host.
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 1)
     monkeypatch.delenv("OMNIGENT_RUNNER_SLICE_KEY", raising=False)
     monkeypatch.delenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", raising=False)
     monkeypatch.setattr("omnigent.session_host._session_hosts", {})

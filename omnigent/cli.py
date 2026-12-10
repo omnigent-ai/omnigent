@@ -10640,8 +10640,6 @@ def host(
         )
         return
 
-    from omnigent.host.connect import run_host_process
-
     # ``host`` IS the daemon (foreground). With no server URL, start (or
     # reuse) the local Omnigent server here and connect to it; otherwise connect to
     # the given remote/local URL. Unlike the background commands, we do not
@@ -10669,7 +10667,13 @@ def host(
     # prompt over an error.
     stopped_cleanly = False
     workspace_lock = None
+    from omnigent.host.runner_zygote import prestart_runner_zygote_before_imports
+
+    # Overlaps the zygote's import with the sign-in checks and the host's own imports below.
+    zygote = prestart_runner_zygote_before_imports()
     try:
+        from omnigent.host.connect import run_host_process
+
         # Sign in first when the remote server is Databricks-fronted and we
         # hold no usable credentials — otherwise the tunnel upgrade is
         # redirected to a login page and the host dies with an opaque
@@ -10709,6 +10713,7 @@ def host(
             daemon_target=target,
             server_still_ours=server_still_ours,
             chrome_browser=chrome_browser,
+            zygote=zygote,
         )
         stopped_cleanly = True
     except KeyboardInterrupt:
@@ -10716,6 +10721,9 @@ def host(
         # so we can prompt below instead of exiting with an "Aborted!" trace.
         stopped_cleanly = True
     finally:
+        # A no-op once the host stopped it; this covers the exits before one existed.
+        if zygote is not None:
+            zygote.discard()
         # Restore the record first, so no daemon takes the workspace while a
         # stale record of this host is still on disk.
         _restore_replaced_daemon_record(record, previous)

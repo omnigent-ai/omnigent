@@ -106,7 +106,11 @@ def main() -> None:
         )
         return
 
+    from omnigent.host.runner_zygote import prestart_runner_zygote_before_imports
+
     workspace_lock: DaemonLifecycleLock | None = None
+    # Overlaps the zygote's import with the probes and the host's own imports below.
+    zygote = prestart_runner_zygote_before_imports()
     try:
         from omnigent.host.identity import load_or_create_host_identity
 
@@ -154,8 +158,12 @@ def main() -> None:
             daemon_target=daemon_target,
             lifecycle_lock=lifecycle_lock,
             server_still_ours=server_still_ours,
+            zygote=zygote,
         )
     finally:
+        # A no-op once the host stopped it; this covers the exits before one existed.
+        if zygote is not None:
+            zygote.discard()
         if workspace_lock is not None:
             workspace_lock.release()
         lifecycle_lock.release()

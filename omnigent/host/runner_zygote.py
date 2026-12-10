@@ -41,9 +41,10 @@ from typing import BinaryIO
 
 import psutil
 
+from omnigent._platform import IS_POSIX
 from omnigent.inner import _proc
-from omnigent.process_logging import child_logging_popen_kwargs
-from omnigent.runner._zygote import ZYGOTE_CONTROL_FD_ENV_VAR
+from omnigent.process_logging import child_logging_popen_kwargs, env_truthy
+from omnigent.runner._zygote import ZYGOTE_CONTROL_FD_ENV_VAR, ZYGOTE_ENABLED_ENV_VAR
 
 logger = logging.getLogger(__name__)
 
@@ -187,6 +188,7 @@ class ZygoteManager:
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
         self._control_failed = False
+        self._discarded = False
         self._generation = 0
         self._lock = threading.RLock()
 
@@ -220,6 +222,8 @@ class ZygoteManager:
             not answer an initial ping.
         """
         with self._lock:
+            if self._discarded:
+                raise ZygoteUnavailable("runner zygote was discarded")
             if self._proc is not None and self._proc.poll() is None:
                 if self._control_failed:
                     raise ZygoteUnavailable("runner zygote control channel is unusable")
@@ -373,6 +377,16 @@ class ZygoteManager:
                             self._proc.wait(timeout=5.0)
                 self._proc = None
 
+    def discard(self) -> None:
+        """Stop the zygote for good, so a start still on its way spawns nothing.
+
+        For a caller that began a start on another thread and exits before a
+        host adopted the manager. Waits out a start already in progress.
+        """
+        with self._lock:
+            self._discarded = True
+            self.stop()
+
     def _exchange(
         self, request: dict[str, object], *, zygote_generation: int | None = None
     ) -> dict[str, object]:
@@ -420,3 +434,47 @@ class ZygoteManager:
         if not isinstance(decoded, dict):
             raise ZygoteUnavailable(f"runner zygote sent a non-object reply: {decoded!r}")
         return decoded
+
+
+def runner_zygote_enabled() -> bool:
+    """Whether runners fork from the zygote: POSIX, unless the opt-out env var is falsy."""
+    optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
+    return IS_POSIX and not (optout is not None and not env_truthy(optout))
+
+
+def prestart_runner_zygote() -> ZygoteManager | None:
+    """Begin starting the runner zygote on a background thread.
+
+    Lets the zygote's import overlap startup work that waits on the network.
+    A failed start is left for the host's own start to retry and, if it fails
+    again, to latch the direct-spawn fallback.
+
+    :returns: The manager to hand to the host process, or ``None`` when the
+        zygote is disabled.
+    """
+    if not runner_zygote_enabled():
+        return None
+    zygote = ZygoteManager()
+
+    def start() -> None:
+        with contextlib.suppress(ZygoteUnavailable):
+            zygote.start()
+
+    threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
+    return zygote
+
+
+def prestart_runner_zygote_before_imports() -> ZygoteManager | None:
+    """Begin the zygote start ahead of the host process's own heavy imports.
+
+    Only with two or more usable CPUs: on one, the zygote's import would take
+    the CPU from the host's and bring the host online later. The caller owns
+    the manager until a host adopts it, and must :meth:`ZygoteManager.discard`
+    it on every exit.
+
+    :returns: The manager to pass to ``run_host_process``, or ``None`` to
+        leave the start to it.
+    """
+    if _proc.usable_cpu_count() < 2:
+        return None
+    return prestart_runner_zygote()

@@ -29,6 +29,7 @@ import psutil
 import pytest
 
 import omnigent
+from omnigent.host import runner_zygote
 from omnigent.host.connect import HostProcess
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_zygote import (
@@ -42,6 +43,7 @@ from omnigent.runner import _zygote
 from omnigent.runner._zygote import (
     _ZYGOTE_TEST_CHILD_EXIT_ENV_VAR,
     _ZYGOTE_TEST_CHILD_SLEEP_ENV_VAR,
+    ZYGOTE_ENABLED_ENV_VAR,
     _disk_build_stamp,
     _GraphStamp,
     _package_source_stamps,
@@ -49,6 +51,7 @@ from omnigent.runner._zygote import (
     _source_files_match,
     _ZygoteServer,
 )
+from tests.budgets import budget
 
 # The zygote is POSIX-only: these tests exercise os.fork() and pass_fds, which
 # do not exist on Windows.
@@ -1059,6 +1062,56 @@ def test_stale_payload_tty_fd_is_cleared_in_child(manager: ZygoteManager, tmp_pa
     proc = manager.fork_runner(env, str(log), str(tmp_path))
     assert _wait_exit(proc) == 0
     assert "tty_fd=\n" in log.read_text()
+
+
+def test_discarded_manager_never_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A start that arrives after the manager was discarded spawns nothing."""
+    mgr = ZygoteManager()
+    monkeypatch.setattr(
+        mgr, "_spawn_zygote_process", lambda _fd: pytest.fail("a discarded zygote spawned")
+    )
+
+    mgr.discard()
+
+    with pytest.raises(ZygoteUnavailable, match="discarded"):
+        mgr.start()
+    assert not mgr.is_running()
+
+
+def test_discard_stops_a_started_zygote(manager: ZygoteManager) -> None:
+    """Discarding a running zygote reaps it."""
+    zygote = psutil.Process(manager.pid)
+
+    manager.discard()
+
+    assert not manager.is_running()
+    assert not zygote.is_running()
+
+
+@pytest.mark.parametrize(
+    ("usable_cpus", "enabled", "starts"),
+    [(1, "1", False), (2, "1", True), (2, "0", False)],
+    ids=["one-cpu", "two-cpus", "opted-out"],
+)
+def test_start_before_imports_needs_two_usable_cpus(
+    monkeypatch: pytest.MonkeyPatch, usable_cpus: int, enabled: str, starts: bool
+) -> None:
+    """One usable CPU, or the opt-out, leaves the zygote start to the host process."""
+    started = threading.Event()
+    zygote = Mock(start=started.set)
+    build = Mock(return_value=zygote)
+    monkeypatch.setattr(runner_zygote, "ZygoteManager", build)
+    monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, enabled)
+    monkeypatch.setattr(_proc, "usable_cpu_count", lambda: usable_cpus)
+
+    handed_over = runner_zygote.prestart_runner_zygote_before_imports()
+
+    if starts:
+        assert handed_over is zygote
+        assert started.wait(timeout=budget(10.0))
+    else:
+        assert handed_over is None
+        build.assert_not_called()
 
 
 def test_unstarted_manager_reports_not_running() -> None:

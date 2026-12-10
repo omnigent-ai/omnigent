@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import click
@@ -22,6 +23,9 @@ from omnigent import cli as cli_module
 from omnigent.cli import _add_daemon_host_status, _ensure_host_daemon, _host_daemon_alive, cli
 from omnigent.cli_diagnostics import suppresses_recovery_hint
 from omnigent.host.local_server import LocalServerStartup
+
+if TYPE_CHECKING:
+    from tests.host.conftest import EarlyZygote
 
 
 @dataclass(frozen=True)
@@ -1937,8 +1941,12 @@ def _foreground_workspace_setup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
 def test_foreground_host_holds_the_workspace_lock_while_connected(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    early_zygotes: list[EarlyZygote],
 ) -> None:
-    """The foreground host records its workspace and owns it until it exits."""
+    """The foreground host records its workspace and owns it until it exits.
+
+    With two usable CPUs it also hands the host the zygote it began starting.
+    """
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 
     _foreground_workspace_setup(monkeypatch, tmp_path)
@@ -1949,12 +1957,15 @@ def test_foreground_host_holds_the_workspace_lock_while_connected(
         assert other.try_acquire() is False
         record = cli_module._find_daemon_record(_VANITY_API)
         seen.append(record.workspace_id if record is not None else None)
+        assert [kwargs["zygote"]] == early_zygotes
+        assert early_zygotes[0].discards == 0
 
     with patch("omnigent.host.connect.run_host_process", _run):
         result = CliRunner().invoke(cli, ["host", "--server", _VANITY_API, "--no-open"])
 
     assert result.exit_code == 0, result.output
     assert seen == ["1"]
+    assert early_zygotes[0].discards == 1
     released = DaemonLifecycleLock.for_workspace("a" * 32, "1", base_dir=tmp_path)
     assert released.try_acquire() is True
     released.release()
@@ -1963,8 +1974,12 @@ def test_foreground_host_holds_the_workspace_lock_while_connected(
 def test_foreground_host_exits_before_connecting_when_the_workspace_is_held(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    early_zygotes: list[EarlyZygote],
 ) -> None:
-    """Another daemon holding the workspace lock stops a foreground host before it connects."""
+    """Another daemon holding the workspace lock stops a foreground host before it connects.
+
+    The zygote it began starting is discarded on the way out.
+    """
     from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 
     _foreground_workspace_setup(monkeypatch, tmp_path)
@@ -1987,6 +2002,7 @@ def test_foreground_host_exits_before_connecting_when_the_workspace_is_held(
     assert isinstance(result.exception, click.ClickException)
     assert "already serves workspace 1" in result.exception.format_message()
     assert runs == []
+    assert [zygote.discards for zygote in early_zygotes] == [1]
     assert cli_module._find_daemon_record(_VANITY_API) is None
 
 

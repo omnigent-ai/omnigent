@@ -10,6 +10,7 @@ import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 import pytest
@@ -31,6 +32,9 @@ from omnigent.host.daemon_lifecycle import (
 from omnigent.host.identity import HostIdentity
 from omnigent.telemetry.request_headers import client_user_agent
 from omnigent.util.tls import client_ssl_context
+
+if TYPE_CHECKING:
+    from tests.host.conftest import EarlyZygote
 
 
 def _write_record(path: Path, pid: int) -> None:
@@ -260,9 +264,12 @@ def test_record_flock_is_held_states(tmp_path: Path) -> None:
 
 
 def test_background_daemon_claims_record_before_connecting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, early_zygotes: list[EarlyZygote]
 ) -> None:
-    """The elected child owns and records the target before opening a tunnel."""
+    """The elected child owns and records the target before opening a tunnel.
+
+    With two usable CPUs it also hands the host the zygote it began starting.
+    """
     from omnigent.host import _daemon_entry
     from omnigent.host import identity as identity_module
     from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -296,7 +303,10 @@ def test_background_daemon_claims_record_before_connecting(
         daemon_target: str,
         lifecycle_lock: object,
         server_still_ours: object,
+        zygote: object,
     ) -> None:
+        assert [zygote] == early_zygotes
+        assert early_zygotes[0].discards == 0
         assert record_flock_is_held(daemon_record_path(target, base_dir=tmp_path)) is True
         assert lifecycle_lock is not None
         # An explicit server URL is the user's choice; there is no local server to own.
@@ -316,6 +326,7 @@ def test_background_daemon_claims_record_before_connecting(
     assert payload["config_sig"] == "config-signature"
     assert payload["workspace_id"] == "7"
     assert connected == [f"{target}|{target}"]
+    assert early_zygotes[0].discards == 1
     assert record_flock_is_held(daemon_record_path(target, base_dir=tmp_path)) is False
     released = DaemonLifecycleLock.for_workspace(_HOST_ID, "7", base_dir=tmp_path)
     assert released.try_acquire() is True
@@ -366,12 +377,14 @@ def test_local_daemon_binds_reconnects_to_its_own_server(
 
 @pytest.mark.parametrize("held", ["target", "workspace"])
 def test_background_daemon_loser_exits_before_connecting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str, early_zygotes: list[EarlyZygote]
 ) -> None:
     """A second child for one target, or for one host id and workspace, never connects.
 
     It leaves the live owner's record alone, and a child that yields to the
     workspace's daemon removes its own record and releases its target lock.
+    A child that loses the target starts no zygote; one that yields the
+    workspace discards the zygote it began.
     """
     from omnigent.host import _daemon_entry
     from omnigent.host import identity as identity_module
@@ -411,6 +424,7 @@ def test_background_daemon_loser_exits_before_connecting(
     before = record_path.read_text() if record_path.exists() else None
     try:
         _daemon_entry.main()
+        assert [zygote.discards for zygote in early_zygotes] == ([] if held == "target" else [1])
         assert (record_path.read_text() if record_path.exists() else None) == before
         if held == "workspace":
             assert not (tmp_path / "host.pid").exists()
@@ -1230,8 +1244,8 @@ def test_daemon_entry_keys_by_workspace_but_connects_to_the_bare_url(
     monkeypatch.setattr(
         connect,
         "run_host_process",
-        lambda *, server_url, daemon_target, lifecycle_lock, server_still_ours: seen.update(
-            server_url=server_url, daemon_target=daemon_target
+        lambda *, server_url, daemon_target, lifecycle_lock, server_still_ours, zygote: (
+            seen.update(server_url=server_url, daemon_target=daemon_target)
         ),
     )
 
