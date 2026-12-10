@@ -146,11 +146,14 @@ function greet(source: MessageEventSource | null, data: unknown) {
 beforeEach(() => {
   FakeMessageChannel.created = [];
   vi.stubGlobal("MessageChannel", FakeMessageChannel);
+  // A remembered Allow must not carry from one test into the next.
+  window.localStorage.clear();
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
   resetSpaceRailRequests();
+  window.localStorage.clear();
 });
 
 describe("buildSpaceHostDocument", () => {
@@ -856,12 +859,22 @@ describe("SpaceFrame", () => {
   });
 
   describe("the viewer's sessions", () => {
-    function connectWithSessions() {
+    beforeEach(() => window.localStorage.clear());
+    afterEach(() => window.localStorage.clear());
+
+    function connectWithSessions({
+      app = APP,
+      content = {},
+    }: { app?: Space; content?: Partial<SpaceContent> } = {}) {
       const view = render(
         <MemoryRouter>
           <SpaceFrame
-            app={APP}
-            content={{ ...CONTENT, capabilities: ["data.read", "sessions.read"] }}
+            app={app}
+            content={{
+              ...CONTENT,
+              capabilities: ["data.read", "sessions.read"],
+              ...content,
+            }}
             onRevisionChanged={() => {}}
           />
         </MemoryRouter>,
@@ -870,7 +883,7 @@ describe("SpaceFrame", () => {
       const frameWindow = frame.contentWindow as Window;
       vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
       greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
-      const port = FakeMessageChannel.created[0].port1;
+      const port = FakeMessageChannel.created.at(-1)!.port1;
       const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
       const list = (id: string) =>
         act(() => {
@@ -891,7 +904,7 @@ describe("SpaceFrame", () => {
         port.postMessage.mock.calls
           .map(([message]) => message as { kind: string; id: string; ok?: boolean })
           .find((message) => message.kind === "response" && message.id === id);
-      return { list, responseFor };
+      return { view, list, responseFor };
     }
 
     it("lists them only after the viewer allows it, asking once per page", async () => {
@@ -923,17 +936,15 @@ describe("SpaceFrame", () => {
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 
-    it("asks again after a frame it stopped for navigating is reloaded", async () => {
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(JSON.stringify({ data: [], has_more: false }), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
-        ),
+    it("does not ask again after a reload of the same revision, once allowed", async () => {
+      const fetchMock = vi.fn(
+        async () =>
+          new Response(JSON.stringify({ data: [], has_more: false }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
       );
+      vi.stubGlobal("fetch", fetchMock);
       const { list, responseFor } = connectWithSessions();
       list("r1");
       fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
@@ -962,7 +973,79 @@ describe("SpaceFrame", () => {
           }),
         );
       });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
+    });
+
+    it("asks again after a reload that shows a revision another viewer published", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const first = connectWithSessions();
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
+      first.view.unmount();
+
+      const second = connectWithSessions({
+        content: { revision_id: "rev-2", published_by_viewer: false },
+      });
+      second.list("r2");
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+    });
+
+    it("does not ask again for a new revision the viewer published, once allowed", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(JSON.stringify({ data: [], has_more: false }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+        ),
+      );
+      const first = connectWithSessions();
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
+      first.view.unmount();
+
+      const second = connectWithSessions({
+        content: { revision_id: "rev-2", published_by_viewer: true },
+      });
+      second.list("r2");
+      await waitFor(() => expect(second.responseFor("r2")).toMatchObject({ ok: true }));
+      expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
+    });
+
+    it("does not remember Don't allow or Not now: a fresh mount asks again", async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+      const first = connectWithSessions();
+      first.list("r1");
+      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: false }));
+      first.view.unmount();
+
+      const second = connectWithSessions();
+      second.list("r2");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+      await waitFor(() => expect(second.responseFor("r2")).toMatchObject({ ok: false }));
+      second.view.unmount();
+
+      const third = connectWithSessions();
+      third.list("r3");
+      expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
+      expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it("refuses the list, and reads nothing, when the viewer does not allow it", async () => {
@@ -2243,25 +2326,31 @@ describe("ticket read consent", () => {
     vi.mocked(spaceApi.reportSpaceFrameError).mockClear();
     FakeMessageChannel.created = [];
     vi.stubGlobal("MessageChannel", FakeMessageChannel);
+    window.localStorage.clear();
   });
+  afterEach(() => window.localStorage.clear());
 
   function connectTickets({
     app = MANAGER_APP,
     info = "loading",
     active = true,
+    project = HOME_PROJECT,
+    content = {},
   }: {
     app?: Space;
     info?: ServerInfo | "loading";
     active?: boolean;
+    project?: { id: string; name: string };
+    content?: Partial<SpaceContent>;
   } = {}) {
     const frameWith = (homeShown: boolean, parked = false) => (
       <CapabilitiesProvider info={info}>
         <MemoryRouter>
           <SpaceFrame
             app={app}
-            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"] }}
+            content={{ ...CONTENT, capabilities: ["data.read", "tickets.read"], ...content }}
             onRevisionChanged={() => {}}
-            ticketsProject={HOME_PROJECT}
+            ticketsProject={project}
             ticketsViewerId="viewer@example.com"
             ticketsActive={homeShown}
             parked={parked}
@@ -2300,7 +2389,7 @@ describe("ticket read consent", () => {
             message as { kind: string; id: string; ok?: boolean; error?: { code: string } },
         )
         .find((message) => message.kind === "response" && message.id === id);
-    return { list, responseFor, showHome, park };
+    return { view, list, responseFor, showHome, park };
   }
 
   it("asks before the first ticket read even when the viewer manages the space, and Allow lasts for the page load", async () => {
@@ -2317,6 +2406,75 @@ describe("ticket read consent", () => {
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
     expect(ticketRead).toHaveBeenCalledTimes(2);
     expect(screen.queryByText(PROMPT)).toBeNull();
+  });
+
+  it("does not ask again on a reload of the same revision, once allowed", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets();
+    second.list("t2");
+    await waitFor(() => expect(second.responseFor("t2")).toMatchObject({ ok: true }));
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks again in another project's Home, or for another viewer, than the one allowed", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const otherProject = connectTickets({ project: { id: "project-2", name: "Platform" } });
+    otherProject.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    otherProject.view.unmount();
+
+    const otherViewer = connectTickets({
+      app: { ...MANAGER_APP, viewer_id: "other@example.com" },
+    });
+    otherViewer.list("t3");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Only the first mount's read, under its own Allow, reached the reader.
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again after a reload that shows a revision another viewer published", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const second = connectTickets({
+      content: { revision_id: "rev-2", published_by_viewer: false },
+    });
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("still refuses a remembered Allow's reads while the project's Home is not on screen", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    const hidden = connectTickets({ active: false });
+    hidden.list("t2");
+    await waitFor(() =>
+      expect(hidden.responseFor("t2")).toMatchObject({
+        ok: false,
+        error: { code: "UNAVAILABLE" },
+      }),
+    );
+    expect(screen.queryByText(PROMPT)).toBeNull();
+    expect(ticketRead).toHaveBeenCalledTimes(1);
   });
 
   it("refuses for the page load after Don't allow, without asking again", async () => {

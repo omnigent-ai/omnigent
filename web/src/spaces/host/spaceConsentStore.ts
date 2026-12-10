@@ -1,0 +1,145 @@
+// Remembers the viewer's Allow for a space's reads of their sessions and project tickets, in this
+// browser only.
+
+export type SpaceConsentKind = "sessions" | "tickets";
+
+export interface SpaceConsentScope {
+  kind: SpaceConsentKind;
+  /** Space.viewer_id */
+  viewerId: string;
+  spaceId: string;
+  /** Tickets only: the project whose Home shows the space. */
+  projectId?: string;
+  /** The revision on screen. */
+  revisionId: string;
+  /** content.published_by_viewer === true */
+  publishedByViewer: boolean;
+}
+
+interface RememberedEntry {
+  revisionId: string;
+  at: number;
+}
+
+type RememberedMap = Record<string, RememberedEntry>;
+
+const STORAGE_KEY = "omnigent.spaces.consent.v1";
+const MAX_ENTRIES = 200;
+
+// JSON keeps ids that contain separators from colliding.
+function entryKey(
+  kind: SpaceConsentKind,
+  viewerId: string,
+  spaceId: string,
+  projectId: string | null,
+): string {
+  return JSON.stringify([kind, viewerId, spaceId, projectId]);
+}
+
+function scopeKey(scope: SpaceConsentScope): string {
+  return entryKey(scope.kind, scope.viewerId, scope.spaceId, scope.projectId ?? null);
+}
+
+function isRememberedEntry(value: unknown): value is RememberedEntry {
+  if (typeof value !== "object" || value === null) return false;
+  const entry = value as Record<string, unknown>;
+  return typeof entry.revisionId === "string" && typeof entry.at === "number";
+}
+
+/** The stored map, or null when storage is unavailable or its value is not a map. */
+function readMap(): RememberedMap | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw === null) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const map: RememberedMap = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (isRememberedEntry(value)) map[key] = value;
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+function withoutKeys(map: RememberedMap, keys: string[]): RememberedMap {
+  const dropped = new Set(keys);
+  return Object.fromEntries(Object.entries(map).filter(([key]) => !dropped.has(key)));
+}
+
+function writeMap(map: RememberedMap): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Storage is full or blocked: the viewer is asked again next time.
+  }
+}
+
+/** Whether the viewer's Allow for this scope is stored and still covers its revision. */
+export function isSpaceConsentRemembered(scope: SpaceConsentScope): boolean {
+  const entry = readMap()?.[scopeKey(scope)];
+  if (entry === undefined) return false;
+  // A revision someone else published asks again; the viewer's own carries over.
+  return entry.revisionId === scope.revisionId || scope.publishedByViewer === true;
+}
+
+/** Stores the viewer's Allow for this scope and revision, keeping the newest entries. */
+export function rememberSpaceConsent(scope: SpaceConsentScope): void {
+  // A stored value that can't be read is replaced, so one bad write doesn't stop remembering.
+  const map = readMap() ?? {};
+  map[scopeKey(scope)] = { revisionId: scope.revisionId, at: Date.now() };
+  const kept = Object.entries(map)
+    .sort(([, left], [, right]) => right.at - left.at)
+    .slice(0, MAX_ENTRIES);
+  writeMap(Object.fromEntries(kept));
+}
+
+/** Removes the stored Allow for one scope. */
+export function forgetSpaceConsent(
+  scope: Omit<SpaceConsentScope, "revisionId" | "publishedByViewer">,
+): void {
+  const map = readMap();
+  if (map === null) return;
+  const key = scopeKey({ ...scope, revisionId: "", publishedByViewer: false });
+  if (!(key in map)) return;
+  writeMap(withoutKeys(map, [key]));
+}
+
+/** The stored keys of a kind, viewer and space, whatever project they name. */
+function matchingKeys(kind: SpaceConsentKind, viewerId: string, spaceId: string): string[] {
+  const map = readMap();
+  if (map === null) return [];
+  return Object.keys(map).filter((key) => {
+    try {
+      const parts: unknown = JSON.parse(key);
+      return (
+        Array.isArray(parts) && parts[0] === kind && parts[1] === viewerId && parts[2] === spaceId
+      );
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** Whether an Allow is stored for the viewer's space, for any project and revision. */
+export function hasRememberedSpaceConsent(
+  kind: SpaceConsentKind,
+  viewerId: string,
+  spaceId: string,
+): boolean {
+  return matchingKeys(kind, viewerId, spaceId).length > 0;
+}
+
+/** Removes the stored Allow for the viewer's space in every project. */
+export function forgetSpaceConsentEverywhere(
+  kind: SpaceConsentKind,
+  viewerId: string,
+  spaceId: string,
+): void {
+  const map = readMap();
+  if (map === null) return;
+  const keys = matchingKeys(kind, viewerId, spaceId);
+  if (keys.length === 0) return;
+  writeMap(withoutKeys(map, keys));
+}

@@ -2470,6 +2470,9 @@ class SpaceService:
             "capabilities": sorted(granted),
             "collection_scopes": scopes,
             "automation": revision.get("automation"),
+            # The browser keeps an Allow for the viewer's own publication across new revisions.
+            "published_by_viewer": bool(self.viewer.user_id)
+            and publication.get("updated_by") == self.viewer.user_id,
             "viewer": {
                 "id": self._space_user_id(space, self.viewer.user_id),
                 "display_name": self._shown_name(),

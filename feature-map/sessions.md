@@ -746,8 +746,9 @@ the header menu), and each place is a separate entry point.
   lands on the Spaces list) and **Preview**. The
   original's data never comes with it. The link's viewers find the template under New space's
   **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
-  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
-  that navigated itself stops with **Reload space**, after which it asks again.
+  read the viewer's sessions waits for **Allow** / **Don’t allow** first. Allow is remembered in this browser
+  for that space until someone else publishes a new version of it; **Space details** lists **Ask again** to forget
+  it. A space that navigated itself stops with **Reload space**.
   With that allowed, a space can show which of the viewer's sessions wait for an answer
   (the ones the Inbox lists under Awaiting response). Its **Answer** button opens the
   session's own question or approval card in a popover beside it (a sheet along the bottom

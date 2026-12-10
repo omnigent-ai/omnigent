@@ -41,6 +41,11 @@ import {
 import { useRebasePath } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
+import {
+  type SpaceConsentKind,
+  forgetSpaceConsentEverywhere,
+  hasRememberedSpaceConsent,
+} from "@/spaces/host/spaceConsentStore";
 import { CopySpaceDialog } from "./CopySpaceDialog";
 import { CreateSpaceAutomationDialog, spaceAutomationDraft } from "./CreateSpaceAutomationDialog";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
@@ -229,6 +234,35 @@ const CAPABILITY_LABELS: Record<string, string> = {
   "tickets.read": "Read this project's tickets",
 };
 
+// The capabilities whose Allow the browser may remember.
+const REMEMBERED_CONSENT_KINDS: Record<string, SpaceConsentKind> = {
+  "sessions.read": "sessions",
+  "tickets.read": "tickets",
+};
+
+/** Ask again: drops the browser's remembered Allow; the running page keeps its own. */
+function AskAgainButton({ kind, space }: { kind: SpaceConsentKind; space: Space }) {
+  const [remembered, setRemembered] = useState(() =>
+    hasRememberedSpaceConsent(kind, space.viewer_id, space.id),
+  );
+  if (!remembered) return null;
+  return (
+    <Button
+      variant="ghost"
+      size="xs"
+      className="ml-1"
+      title="Ask again the next time this space opens"
+      componentId="spaces.details.consent_forget"
+      onClick={() => {
+        forgetSpaceConsentEverywhere(kind, space.viewer_id, space.id);
+        setRemembered(false);
+      }}
+    >
+      Ask again
+    </Button>
+  );
+}
+
 /** The space's link, with Copy. */
 function SpaceLinkField({ spaceId }: { spaceId: string }) {
   const rebasePath = useRebasePath();
@@ -322,14 +356,20 @@ function SpaceDetailsDialog({
                     className="m-0 flex list-none flex-wrap gap-1.5 p-0"
                     aria-label="Capabilities"
                   >
-                    {content.capabilities.map((capability) => (
-                      <li
-                        key={capability}
-                        className="rounded-full border border-border bg-muted/50 px-2 py-0.5 text-sm text-muted-foreground"
-                      >
-                        {CAPABILITY_LABELS[capability] ?? capability}
-                      </li>
-                    ))}
+                    {content.capabilities.map((capability) => {
+                      const consentKind = REMEMBERED_CONSENT_KINDS[capability];
+                      return (
+                        <li
+                          key={capability}
+                          className="rounded-full border border-border bg-muted/50 px-2 py-0.5 text-sm text-muted-foreground"
+                        >
+                          {CAPABILITY_LABELS[capability] ?? capability}
+                          {consentKind !== undefined && (
+                            <AskAgainButton kind={consentKind} space={space} />
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </dd>
