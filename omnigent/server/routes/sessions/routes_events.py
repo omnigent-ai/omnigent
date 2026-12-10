@@ -390,12 +390,63 @@ from omnigent.util.session_lifecycle import (
 _retry_recovery_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
-# A session's turn-starting inputs hold this until dispatched, so inputs that
-# wait for the same runner are stored in the order they arrived. Entries go
-# away once no request holds or waits for them.
-_send_order_locks: WorkspaceScopedCache[str, asyncio.Lock] = WorkspaceScopedCache(
+
+
+class _SendOrder:
+    """Tickets that let one session's inputs reach the runner in the order they were accepted.
+
+    Inputs still wait for the runner (and share its relaunch) concurrently; only
+    the step that stores and dispatches an input waits for every earlier ticket
+    to finish, so a later input can't be stored first.
+    """
+
+    def __init__(self) -> None:
+        self._next = 0
+        self._serving = 0
+        self._finished: set[int] = set()
+        self._turns: dict[int, asyncio.Event] = {}
+
+    def take(self) -> int:
+        """Take the next ticket; its turn comes once every earlier one has finished."""
+        ticket = self._next
+        self._next += 1
+        turn = self._turns[ticket] = asyncio.Event()
+        if ticket == self._serving:
+            turn.set()
+        return ticket
+
+    async def wait_for_turn(self, ticket: int) -> None:
+        """Wait until every earlier ticket has finished."""
+        turn = self._turns.get(ticket)
+        if turn is not None:
+            await turn.wait()
+
+    def finish(self, ticket: int) -> None:
+        """Release *ticket*, whether its input was dispatched, refused or abandoned."""
+        self._turns.pop(ticket, None)
+        self._finished.add(ticket)
+        while self._serving in self._finished:
+            self._finished.discard(self._serving)
+            self._serving += 1
+        if (turn := self._turns.get(self._serving)) is not None:
+            turn.set()
+
+
+# Held only by requests with a ticket, so a session's entry goes away once idle.
+_send_orders: WorkspaceScopedCache[str, _SendOrder] = WorkspaceScopedCache(
     weakref.WeakValueDictionary
 )
+
+
+def _send_order(session_id: str) -> _SendOrder:
+    """Return the process-local ticket order for one session's inputs."""
+    order = _send_orders.get(session_id)
+    if order is None:
+        order = _SendOrder()
+        _send_orders[session_id] = order
+    return order
+
+
 # One shared Resume attempt per session, split by caller for side chats; see
 # _retry_session_single_flight.
 _RetryFlight = tuple[str, str | None]
@@ -532,15 +583,6 @@ class _SessionEventBodyLimitRoute(APIRoute):
             return message
 
         await super().handle(scope, receive_bounded, send)
-
-
-def _send_order_lock(session_id: str) -> asyncio.Lock:
-    """Return the process-local lock that keeps one session's inputs in send order."""
-    lock = _send_order_locks.get(session_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _send_order_locks[session_id] = lock
-    return lock
 
 
 def _retry_recovery_lock(session_id: str) -> asyncio.Lock:
@@ -1396,7 +1438,7 @@ def register_events_routes(
         await require_session_events(
             request, session_id, body if isinstance(body, list) else [body]
         )
-        async with contextlib.AsyncExitStack() as in_flight:
+        with contextlib.ExitStack() as in_flight:
             if isinstance(body, list):
                 # A sub-agent transcript arrives as one array of up to 100 items with a
                 # 10 s client timeout, and persisting it per entry on a store with
@@ -1630,7 +1672,7 @@ def register_events_routes(
         request: Request | _RunnerEventContext | StartupInputContext,
         session_id: str,
         body: SessionEventInput,
-        in_flight: contextlib.AsyncExitStack | None = None,
+        in_flight: contextlib.ExitStack | None = None,
         *,
         scope_checked: bool = False,
         manager_alias: bool = False,
@@ -1727,11 +1769,11 @@ def register_events_routes(
         :param in_flight: When given, the session is marked as having a
             dispatch in flight once the caller is authorized, for the rest
             of the request.
-        :param in_send_order: With ``in_flight``, a turn-starting input also
-            holds the session's send-order lock for the rest of the request,
-            so inputs that wait for the same runner are stored in arrival
-            order. Only a single-event request sets it: a batch holding it
-            per entry would wait on itself.
+        :param in_send_order: With ``in_flight``, a turn-starting input takes
+            a ticket once accepted and is stored and dispatched only after
+            the session's earlier tickets finish, so inputs that wait for
+            the same runner keep the order they were accepted in. Only a
+            single-event request sets it: a batch would wait on its own entries.
         :returns: ``{"queued": True, "item_id": "..."}`` for
             item-typed events, where ``item_id`` is the persisted
             conversation item id also emitted by
@@ -1942,13 +1984,16 @@ def register_events_routes(
                 ),
                 code=ErrorCode.CONFLICT,
             )
+        send_order: _SendOrder | None = None
+        send_ticket = 0
         if in_flight is not None and starts_turn:
             # Marked only after authorization, so an unauthorized caller
             # cannot flip a session to "running" even transiently.
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))
             if in_send_order:
-                # Inputs waiting for one runner resume together; take turns in arrival order.
-                await in_flight.enter_async_context(_send_order_lock(session_id))
+                send_order = _send_order(session_id)
+                send_ticket = send_order.take()
+                in_flight.callback(send_order.finish, send_ticket)
         created_by = factory_message_actor or _attribution_user(user_id)
         body_created_by = _attribution_user(body.created_by)
         if body_created_by is not None:
@@ -4475,6 +4520,9 @@ def register_events_routes(
                 "No runner bound for session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        if send_order is not None:
+            # Inputs that waited for the runner together are stored in the order accepted.
+            await send_order.wait_for_turn(send_ticket)
         refreshed_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if refreshed_conv is None:
             raise _session_not_found()
