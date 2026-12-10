@@ -91,6 +91,23 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toEqual([0, 1_000, 3_000, 7_000, 15_000, 31_000]);
   });
 
+  it("doesn't shorten its next wait when another request gets through meanwhile", async () => {
+    answers(refused, refused, ok);
+    const { authenticatedFetch } = await import("./identity");
+    const { noteAnswered } = await import("./throttleWindow");
+    const pending = authenticatedFetch("/v1/sessions/s1", { method: "PATCH", body: "{}" });
+    // The first window closes at 1 s; the retry is due at 1.125 s.
+    await vi.advanceTimersByTimeAsync(1_100);
+    // Another request (the page's health poll, say) gets through: the window's backoff starts over.
+    noteAnswered();
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(200);
+    // The window alone would retry 1.125 s after the second refusal (at 2.25 s); the write's own
+    // backoff, doubled to 2 s, holds it to 3.125 s.
+    expect(sentAt).toEqual([0, 1_125, 3_125]);
+  });
+
   it("gives up rather than wait past the minute", async () => {
     // A 40 s hint: the first retry goes at 45 s, and the next would wait until 90 s.
     answers(() => refused("40"));
