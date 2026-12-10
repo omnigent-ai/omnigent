@@ -875,7 +875,7 @@ export const PermissionsModal = memo(function PermissionsModal(props: Permission
                 componentId="diagnostics.permissions.public_level"
                 valueHasNoPii
               >
-                <SelectTrigger className="h-8 w-28 shrink-0" aria-label="General access">
+                <SelectTrigger className="h-8 w-32 shrink-0" aria-label="General access">
                   <SelectValue>
                     {publicLevel === 0 ? NO_GENERAL_ACCESS.label : roleLabel(publicLevel)}
                   </SelectValue>
