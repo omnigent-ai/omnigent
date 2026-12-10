@@ -1322,33 +1322,38 @@ def test_git_list_changed_files_shows_workspace_side_of_cross_boundary_renames(
     assert records == {"arrived.py": ("created", 3, 0), "leaving.py": ("deleted", 0, 2)}, records
 
 
+@pytest.mark.parametrize("prefix", ["", "q -> "], ids=["plain-names", "quoted-arrow-names"])
 @pytest.mark.parametrize("new_directories", [0, 2], ids=["renames-only", "over-the-cap"])
 def test_git_list_changed_files_shows_visible_side_of_renames_across_skip_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_directories: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_directories: int, prefix: str
 ) -> None:
     """A staged rename into or out of a root skip dir shows as the visible side's delete or add.
 
     The skip-dir excludes keep git from pairing the two sides, so a file moved
     into ``node_modules/`` is ``deleted`` and one moved out is ``created``, each
-    with its full line count, whichever listing path runs.
+    with its full line count, whichever listing path runs. Names holding
+    `` -> `` come back quoted, with the arrow inside the quotes.
     """
     import omnigent.runtime.filesystem_registry as filesystem_registry_mod
 
     env = _git_env()
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, env=env)
-    (tmp_path / "visible.txt").write_text("a\nb\n")
+    (tmp_path / f"{prefix}visible.txt").write_text("a\nb\n")
     (tmp_path / "node_modules").mkdir()
-    (tmp_path / "node_modules" / "hidden.txt").write_text("x\ny\nz\n")
+    (tmp_path / "node_modules" / f"{prefix}hidden.txt").write_text("x\ny\nz\n")
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True, capture_output=True, env=env)
     subprocess.run(
         ["git", "commit", "-m", "init"], cwd=tmp_path, check=True, capture_output=True, env=env
     )
     for src, dst in (
-        ("visible.txt", "node_modules/moved-in.txt"),
-        ("node_modules/hidden.txt", "moved-out.txt"),
+        (f"{prefix}visible.txt", f"node_modules/{prefix}moved-in.txt"),
+        (f"node_modules/{prefix}hidden.txt", f"{prefix}moved-out.txt"),
     ):
         subprocess.run(["git", "mv", src, dst], cwd=tmp_path, check=True, capture_output=True)
-    expected = {"visible.txt": ("deleted", 0, 2), "moved-out.txt": ("created", 3, 0)}
+    expected = {
+        f"{prefix}visible.txt": ("deleted", 0, 2),
+        f"{prefix}moved-out.txt": ("created", 3, 0),
+    }
     for index in range(new_directories):
         (tmp_path / f"fresh-{index}").mkdir()
         (tmp_path / f"fresh-{index}" / "new.txt").write_text("new\n")
@@ -1364,6 +1369,25 @@ def test_git_list_changed_files_shows_visible_side_of_renames_across_skip_dirs(
     }
 
     assert records == expected, records
+
+
+def test_git_changes_list_files_under_an_undecodable_directory_name(tmp_path: Path) -> None:
+    """Files in a new directory whose name isn't UTF-8 stay listed, as by a full walk.
+
+    Such a name decodes lossily, so it can't be handed back to git as a pathspec.
+    """
+    _init_git_with_commit(tmp_path, "tracked.txt", "original\n")
+    raw_directory = os.fsencode(tmp_path) + b"/bad-\xff"
+    try:
+        os.mkdir(raw_directory)
+    except OSError:
+        pytest.skip("this filesystem rejects names that aren't UTF-8")
+    with open(raw_directory + b"/file.txt", "w") as handle:
+        handle.write("new\n")
+
+    changes = GitFilesystemRegistry(tmp_path, tmp_path).list_changed_files("any-conv", limit=100)
+
+    assert [(r["path"], r["status"]) for r in changes] == [("bad-\ufffd/file.txt", "created")]
 
 
 def test_git_list_changed_files_keeps_renames_when_skip_dirs_crowd_rename_detection(
