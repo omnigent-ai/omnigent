@@ -263,6 +263,7 @@ def require_orchestration_source(
     if not user_id or permissions is None:
         raise OmnigentError("Session orchestration requires ownership", code=ErrorCode.FORBIDDEN)
     target_root: Conversation | None = None
+    project_message = False
 
     def destination_root() -> Conversation:
         nonlocal target_root
@@ -279,13 +280,15 @@ def require_orchestration_source(
         return target_root
 
     def project_message_allowed(root: Conversation, chain: Sequence[Conversation]) -> bool:
+        nonlocal project_message
         if not root.project_id or any(
             session.side_chat_parent_id or session.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
             for session in chain
         ):
             return False
         try:
-            return destination_root().project_id == root.project_id
+            project_message = destination_root().project_id == root.project_id
+            return project_message
         except OmnigentError:
             return False
 
@@ -296,6 +299,17 @@ def require_orchestration_source(
         permissions,
         project_message_check=project_message_allowed if target_id is not None else None,
     )
+    if project_message:
+        from omnigent.server.routes._auth_helpers import attribution_user
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+        actor = attribution_user(source.labels.get(_TURN_ACTOR_LABEL))
+        if not actor or not actor.strip():
+            raise OmnigentError(
+                "The initiating author is required for a project message",
+                code=ErrorCode.FORBIDDEN,
+            )
+        request.state.factory_message_actor = actor
     if target_id is not None:
         from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
