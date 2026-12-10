@@ -134,9 +134,13 @@ function writeSucceeded(name: string, output: string | null): boolean {
  * agent's replies, plus loopback addresses from tool output, where a dev server prints its URL;
  * other tool output is full of addresses the agent only read. Files are the ones a tool
  * successfully created or wrote in full and didn't later delete or move; edits to existing files
- * belong to the Changes view.
+ * belong to the Changes view. `fileIdentity` maps a path to the file it names, so two spellings
+ * of one file are listed once.
  */
-export function collectSessionArtifacts(blocks: readonly AnyBlock[]): SessionArtifacts {
+export function collectSessionArtifacts(
+  blocks: readonly AnyBlock[],
+  fileIdentity: (path: string) => string = (path) => path,
+): SessionArtifacts {
   const links = new Map<string, FoundLink>();
   const files = new Map<string, SessionFileArtifact>();
   const removedFiles = new Set<string>();
@@ -172,11 +176,12 @@ export function collectSessionArtifacts(blocks: readonly AnyBlock[]): SessionArt
         if (!writeSucceeded(execution.name, output)) continue;
         // Walking newest first, a later delete or move hides every earlier write of that path.
         for (const path of effects.written) {
-          if (!removedFiles.has(path) && !files.has(path)) {
-            files.set(path, { path, label: basename(path) });
+          const identity = fileIdentity(path);
+          if (!removedFiles.has(identity) && !files.has(identity)) {
+            files.set(identity, { path, label: basename(path) });
           }
         }
-        for (const path of effects.removed) removedFiles.add(path);
+        for (const path of effects.removed) removedFiles.add(fileIdentity(path));
       }
     }
   }

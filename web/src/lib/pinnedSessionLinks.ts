@@ -70,12 +70,12 @@ export function isPinned(pins: readonly PinnedSessionLink[], link: PinnedSession
   return pins.some((pin) => samePin(pin, link));
 }
 
-export type PinResult = "pinned" | "full" | "invalid" | "unavailable";
+export type PinResult = "pinned" | "full" | "invalid" | "unavailable" | "unsaved";
 
 /**
  * Pin `link` for this session. A full session refuses a new pin rather than dropping an older
- * one; `invalid` means the link can't be kept, such as one too long to store, and `unavailable`
- * means no signed-in user is known yet, so nothing could be kept.
+ * one; `invalid` means the link can't be kept, such as one too long to store; `unavailable`
+ * means no signed-in user is known yet; and `unsaved` means browser storage refused the write.
  */
 export function pinSessionLink(sessionId: string, link: PinnedSessionLink): PinResult {
   const owner = list.owner();
@@ -88,7 +88,7 @@ export function pinSessionLink(sessionId: string, link: PinnedSessionLink): PinR
   const parsed = pinSchema.safeParse({ ...link, label });
   if (!parsed.success) return "invalid";
   list.record([sessionId], [parsed.data], owner);
-  return "pinned";
+  return isPinned(list.read([sessionId]), parsed.data) ? "pinned" : "unsaved";
 }
 
 export function unpinSessionLink(sessionId: string, link: PinnedSessionLink): void {

@@ -372,10 +372,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   task indicators) opens a Session links menu built from the loaded transcript:
   links the agent's replies shared (named by their markdown text), local
   addresses (`localhost`, `127.x.x.x`, `0.0.0.0`, `*.localhost`) printed by tool
-  output, files the agent successfully created or overwrote (and didn't later
-  delete or move), and the session's pull requests, newest first. Any listed
-  link or file can be pinned; pull request rows only open the PR, which already
-  has its own chip. An address typed into "Paste a link to pin"
+  output, files the agent created or overwrote with a result saying the write
+  applied (and didn't later delete or move; Pi's and OpenCode's released write
+  tools don't say, so their files aren't listed), and the session's pull
+  requests, newest first. A file is listed once however its path is spelled. Any
+  listed link or file can be pinned; pull request rows only open the PR, which
+  already has its own chip. An address typed into "Paste a link to pin"
   (`localhost:3000`, `example.com/path`) is pinned directly. Pins show as chips
   after the PR link, in pin order (eight at most); a link chip opens where links
   open and a file chip opens the file viewer. Pins are kept per session in this

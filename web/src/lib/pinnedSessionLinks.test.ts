@@ -71,6 +71,19 @@ describe("pinned session links", () => {
     expect(result.current).toEqual([]);
   });
 
+  it("says a pin wasn't kept when browser storage refuses it", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+    try {
+      expect(pinSessionLink("s", url("https://example.com/"))).toBe("unsaved");
+    } finally {
+      setItem.mockRestore();
+    }
+    const { result } = renderHook(() => usePinnedSessionLinks("s"));
+    expect(result.current).toEqual([]);
+  });
+
   it("rejects a url pin that isn't a normalized web address or is too long to keep", () => {
     expect(pinSessionLink("s", url("javascript:alert(1)"))).toBe("invalid");
     expect(pinSessionLink("s", url("https://example.com"))).toBe("invalid");

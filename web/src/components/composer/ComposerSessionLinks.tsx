@@ -142,6 +142,8 @@ function pinResultMessage(result: PinResult): string | null {
     return `Unpin a link to pin another (${MAX_PINNED_SESSION_LINKS} at most).`;
   if (result === "invalid") return "That link is too long to pin.";
   if (result === "unavailable") return "Pins are saved once you're signed in.";
+  if (result === "unsaved")
+    return "This browser couldn't save the pin. Check its storage settings.";
   return null;
 }
 
@@ -277,7 +279,15 @@ export function ComposerSessionLinksMenu({
   const hasMoreHistory = useChatStore(
     (s) => s.conversationId === conversationId && s.hasMoreHistory,
   );
-  const artifacts = useMemo(() => collectSessionArtifacts(blocks), [blocks]);
+  const { root, home } = useWorkspacePaths();
+  const artifacts = useMemo(
+    () =>
+      collectSessionArtifacts(
+        blocks,
+        (path) => resolveChatFilePath(path, root, home)?.path ?? path,
+      ),
+    [blocks, root, home],
+  );
   const fileOpener = useFileOpener();
 
   useEffect(() => {

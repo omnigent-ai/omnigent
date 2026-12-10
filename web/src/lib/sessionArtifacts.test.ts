@@ -142,7 +142,7 @@ describe("collectSessionArtifacts", () => {
       tools({
         name: "apply_patch",
         arguments: { changes: [{ path: "notes/todo.md", kind: { type: "add" }, diff: "x" }] },
-        output: "File change applied.",
+        output: "File change applied.\nadd notes/todo.md",
       }),
     ]);
     expect(files).toEqual([
@@ -172,6 +172,18 @@ describe("collectSessionArtifacts", () => {
         arguments: { changes: [{ path: "rejected.md", kind: { type: "add" }, diff: "x" }] },
         output: "apply_patch verification failed: file already exists",
       }),
+      // Codex reports a declined or failed change with the same per-file lines as a success,
+      // and older runners sent those lines with no status at all.
+      tools({
+        name: "apply_patch",
+        arguments: { changes: [{ path: "declined.md", kind: { type: "add" }, diff: "x" }] },
+        output: "Error: File change ended with status declined.\nadd declined.md",
+      }),
+      tools({
+        name: "apply_patch",
+        arguments: { changes: [{ path: "unknown.md", kind: { type: "add" }, diff: "x" }] },
+        output: "add unknown.md",
+      }),
       toolsIn(reloaded, write("/ws/reloaded.md", null)),
       {
         type: "tool_result",
@@ -186,7 +198,6 @@ describe("collectSessionArtifacts", () => {
   });
 
   it("drops a file a later patch deleted or moved away", () => {
-    const applied = "File change applied.";
     const { files } = collectSessionArtifacts([
       tools(
         {
@@ -213,15 +224,45 @@ describe("collectSessionArtifacts", () => {
             { path: "old.md", kind: { type: "update", move_path: "new.md" }, diff: "" },
           ],
         },
-        output: applied,
+        output: "File change applied.\ndelete gone.md\nupdate old.md",
       }),
       tools({
         name: "apply_patch",
         arguments: { changes: [{ path: "gone.md", kind: { type: "add" }, diff: "y" }] },
-        output: applied,
+        output: "File change applied.\nadd gone.md",
       }),
     ]);
     expect(files.map((file) => file.path)).toEqual(["gone.md", "kept.md"]);
+  });
+
+  it("lists a file once however its path is spelled", () => {
+    const write = (path: string): Call => ({
+      name: "Write",
+      arguments: { file_path: path, content: "x" },
+      output: "Wrote file successfully",
+    });
+    const workspacePath = (path: string) => path.replace(/^\/ws\//, "");
+    const { files } = collectSessionArtifacts(
+      [
+        tools(write("/ws/docs/plan.md"), write("/ws/gone.md")),
+        tools(write("docs/plan.md")),
+        tools({
+          name: "apply_patch",
+          arguments: { changes: [{ path: "gone.md", kind: { type: "delete" }, diff: "" }] },
+          output: "File change applied.\ndelete gone.md",
+        }),
+      ],
+      workspacePath,
+    );
+    expect(files).toEqual([{ path: "docs/plan.md", label: "plan.md" }]);
+  });
+
+  it("reads only the first 200,000 characters of one reply", () => {
+    const filler = "x".repeat(200_000);
+    const { links } = collectSessionArtifacts([
+      reply(`https://example.com/early ${filler} https://example.com/late`),
+    ]);
+    expect(links.map((link) => link.url)).toEqual(["https://example.com/early"]);
   });
 
   it("caps each list, keeping the newest", () => {

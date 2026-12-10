@@ -141,6 +141,41 @@ describe("ComposerSessionLinksMenu", () => {
     expect(openFile).toHaveBeenCalledWith("docs/plan.md");
   });
 
+  it("disables a file chip where no file viewer can open it", async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderBar();
+    await user.click(menuButton());
+    await user.click(within(menu()).getByRole("button", { name: "Pin plan.md" }));
+    unmount();
+    render(<ComposerPinnedLinks conversationId="conv-1" />);
+    expect(within(chips()!).getByRole("button", { name: "plan.md" })).toBeDisabled();
+  });
+
+  it("lists a file once when the agent wrote it by absolute and workspace path", async () => {
+    const rewrite = {
+      type: "tool_group",
+      ctx,
+      iteration: 1,
+      executions: [
+        {
+          name: "Write",
+          arguments: { file_path: "docs/plan.md", content: "# Plan v2" },
+          argsSummary: "",
+          callId: "call_2",
+          agentName: "agent",
+          executedBy: "server",
+          output: "File created successfully at: docs/plan.md",
+        },
+      ],
+    } satisfies AnyBlock;
+    useChatStore.setState({ blocks: [...BLOCKS, rewrite] });
+    const user = userEvent.setup();
+    renderBar();
+    await user.click(menuButton());
+    const files = within(menu()).getByRole("region", { name: "Files" });
+    expect(within(files).getAllByRole("listitem")).toHaveLength(1);
+  });
+
   it("pins a pasted address and explains one it can't read", async () => {
     const user = userEvent.setup();
     renderBar();
@@ -174,6 +209,24 @@ describe("ComposerSessionLinksMenu", () => {
     const pinned = within(menu()).getByRole("region", { name: "Pinned" });
     await user.click(within(pinned).getByRole("button", { name: "Unpin localhost:5173/admin" }));
     expect(within(chips()!).queryByRole("link", { name: "localhost:5173/admin" })).toBeNull();
+  });
+
+  it("keeps a typed address and says why when the browser can't save the pin", async () => {
+    const user = userEvent.setup();
+    renderBar();
+    await user.click(menuButton());
+    const input = within(menu()).getByRole("textbox", { name: "Link to pin" });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+    try {
+      await user.type(input, "localhost:5173{Enter}");
+    } finally {
+      setItem.mockRestore();
+    }
+    expect(within(menu()).getByRole("status")).toHaveTextContent("couldn't save the pin");
+    expect(input).toHaveValue("localhost:5173");
+    expect(chips()).toBeNull();
   });
 
   it("says why a full session takes no more pins", async () => {
