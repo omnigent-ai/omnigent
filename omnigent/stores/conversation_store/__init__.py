@@ -1169,7 +1169,7 @@ class ConversationStore(ABC):
         """
         List items like :meth:`list_items`, as :meth:`ConversationItem.to_api_dict` dicts.
 
-        A store that can produce the API shape without building item models
+        A store that can produce the API shape without building item entities
         overrides this, with the same pages, cursors and errors as
         :meth:`list_items`. ``None``, the default, tells the caller to use
         :meth:`list_items`.

@@ -233,7 +233,7 @@ def register_items_routes(
                 raise _session_not_found()
 
         def read_page() -> tuple[PagedList[Any], bool]:
-            # A store that maps rows straight to the API shape skips the item models.
+            # A store that maps rows straight to the API shape skips the item entities.
             dicts = conversation_store.list_item_api_dicts(
                 session_id, limit=limit, after=after, before=before, order=order, type=type
             )

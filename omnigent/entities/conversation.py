@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from collections.abc import Mapping
@@ -1027,136 +1026,15 @@ def _validate_type_matches_data(item_type: str, data: ItemData) -> None:
         )
 
 
-# ── Stored item data → API fields, without the data model ──
+# ── Stored item data → API fields ──
 #
-# Each mapper returns the model's API dump of *raw*, or ``None`` to leave anything the
-# model would coerce, normalize or reject to the model. Their models are pinned in
-# tests/entities/test_stored_item_api_fields.py.
+# The transcript types take their API fields straight from their data model's compiled
+# JSON validator and serializer, so the model stays the one definition of every coercion,
+# normalization and rejection; only the conversation item entity is skipped.
 
-
-def _optional_str(raw: dict[str, Any], key: str) -> tuple[bool, str | None]:
-    """``(valid, value)`` for an optional ``str | None`` field of *raw*."""
-    value = raw.get(key)
-    return value is None or type(value) is str, value
-
-
-def _text_blocks(value: object) -> bool:
-    """Whether *value* validates as ``list[dict[str, str]]`` unchanged."""
-    return type(value) is list and all(
-        type(block) is dict and all(type(text) is str for text in block.values())
-        for block in value
-    )
-
-
-def _message_api_fields(raw: dict[str, Any]) -> dict[str, Any] | None:
-    role, content, agent = raw.get("role"), raw.get("content"), raw.get("agent")
-    if type(role) is not str or role not in ("user", "assistant"):
-        return None
-    if type(content) is not list or any(type(block) is not dict for block in content):
-        return None
-    if (agent is None and role == "assistant") or (agent is not None and type(agent) is not str):
-        return None
-    if raw.get("startup_options") is not None:
-        return None
-    try:
-        reject_authored_framework_notices(content)
-    except ValueError:
-        return None
-    fields: dict[str, Any] = {"role": role, "content": content}
-    if agent is not None:
-        fields["model"] = agent
-    for flag in ("is_meta", "user_authored"):
-        value = raw.get(flag, False)
-        if type(value) is not bool:
-            return None
-        if value:
-            fields[flag] = True
-    origin = message_label(raw.get("origin"))
-    if origin is not None:
-        fields["origin"] = origin
-    valid, subagent_return_id = _optional_str(raw, "subagent_return_id")
-    if not valid:
-        return None
-    if subagent_return_id is not None:
-        fields["subagent_return_id"] = subagent_return_id
-    interrupted = raw.get("interrupted", False)
-    if type(interrupted) is not bool:
-        return None
-    if interrupted:
-        fields["interrupted"] = True
-    valid, stream_message_id = _optional_str(raw, "stream_message_id")
-    if not valid:
-        return None
-    if stream_message_id is not None:
-        fields["stream_message_id"] = stream_message_id
-    phase = message_label(raw.get("phase"))
-    if phase is not None:
-        if role == "user":
-            return None
-        fields["phase"] = phase
-    return fields
-
-
-def _function_call_api_fields(raw: dict[str, Any]) -> dict[str, Any] | None:
-    agent, name = raw.get("agent"), raw.get("name")
-    arguments, call_id = raw.get("arguments"), raw.get("call_id")
-    if (
-        type(agent) is not str
-        or type(name) is not str
-        or type(arguments) is not str
-        or type(call_id) is not str
-    ):
-        return None
-    fields: dict[str, Any] = {
-        "model": agent,
-        "name": name,
-        "arguments": arguments,
-        "call_id": call_id,
-    }
-    valid, namespace = _optional_str(raw, "namespace")
-    if not valid:
-        return None
-    if namespace is not None:
-        fields["namespace"] = namespace
-    return fields
-
-
-def _function_call_output_api_fields(raw: dict[str, Any]) -> dict[str, Any] | None:
-    call_id, output = raw.get("call_id"), raw.get("output")
-    if type(call_id) is not str or type(output) is not str:
-        return None
-    fields: dict[str, Any] = {"call_id": call_id, "output": output}
-    valid, subagent_return_id = _optional_str(raw, "subagent_return_id")
-    if not valid:
-        return None
-    if subagent_return_id is not None:
-        fields["subagent_return_id"] = subagent_return_id
-    return fields
-
-
-def _reasoning_api_fields(raw: dict[str, Any]) -> dict[str, Any] | None:
-    agent, summary, content = raw.get("agent"), raw.get("summary"), raw.get("content")
-    if type(agent) is not str or not _text_blocks(summary):
-        return None
-    if content is not None and not _text_blocks(content):
-        return None
-    fields: dict[str, Any] = {"model": agent, "summary": summary}
-    if content is not None:
-        fields["content"] = content
-    valid, encrypted_content = _optional_str(raw, "encrypted_content")
-    if not valid:
-        return None
-    if encrypted_content is not None:
-        fields["encrypted_content"] = encrypted_content
-    return fields
-
-
-_STORED_API_FIELD_MAPPERS = {
-    "message": _message_api_fields,
-    "function_call": _function_call_api_fields,
-    "function_call_output": _function_call_output_api_fields,
-    "reasoning": _reasoning_api_fields,
-}
+_API_FIELDS_FROM_JSON_TYPES = frozenset(
+    ("message", "function_call", "function_call_output", "reasoning")
+)
 
 
 def stored_item_api_fields(item_type: str, data_json: str) -> dict[str, Any] | None:
@@ -1164,20 +1042,23 @@ def stored_item_api_fields(item_type: str, data_json: str) -> dict[str, Any] | N
     Map an item's stored ``data`` JSON to the type-specific fields of its API dict.
 
     Equals the data fields :meth:`ConversationItem.to_api_dict` emits for
-    ``parse_item_data(item_type, json.loads(data_json))``, without building the
-    model. Covers the high-volume transcript types; for anything else it returns
-    ``None`` and the caller builds the model, which keeps every coercion,
-    normalization and validation error.
+    ``parse_item_data(item_type, json.loads(data_json))``: the same model validates
+    *data_json* and dumps it, without the item entity. Covers the high-volume
+    transcript types; for anything else, or anything the model or its JSON parser
+    rejects, it returns ``None`` and the caller builds the item, which keeps every
+    validation error.
 
     :param item_type: The item type name, e.g. ``"function_call"``.
     :param data_json: The stored data, e.g. ``'{"call_id": "c1", "output": "ok"}'``.
-    :returns: The API fields in serialization order, or ``None``.
+    :returns: The API fields in serialization order, as plain JSON values, or ``None``.
     """
-    to_fields = _STORED_API_FIELD_MAPPERS.get(item_type)
-    if to_fields is None:
+    if item_type not in _API_FIELDS_FROM_JSON_TYPES:
         return None
-    raw = json.loads(data_json)
-    return to_fields(raw) if type(raw) is dict else None
+    try:
+        data = ITEM_TYPE_TO_DATA_CLS[item_type].model_validate_json(data_json)
+    except ValueError:
+        return None
+    return data.model_dump(mode="json", exclude_none=True, by_alias=True)
 
 
 # ── Conversation items ─────────────────────────────────

@@ -19,10 +19,11 @@ the control cancels what every request shares and per-machine differences, and
 instructions barely move with load on a shared host, unlike CPU time. CPU time per page,
 latency and throughput are printed alongside.
 
-Correctness always runs: pages must be byte-identical to the page computed in the test
-process from the server's own database rows through the entity path (``parse_item_data``
--> ``ConversationItem`` -> ``to_api_dict``), rendered as the route's JSON response. The
-budget run checks every page it measures the same way.
+Correctness always runs: every page must be the page computed in the test process from
+the server's own database rows through the entity path (``parse_item_data`` ->
+``ConversationItem`` -> ``to_api_dict``), byte for byte as the route encodes JSON today, or
+else value for value once parsed, so the check holds for any JSON encoder. The budget run
+checks every page it measures the same way.
 
 The budget is a constant, identical on every branch, and runs only with
 ``OMNIGENT_CPU_BUDGETS=1`` where ``perf_event_open`` may count the server's threads:
@@ -47,7 +48,6 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi.encoders import jsonable_encoder
 from sqlalchemy import asc, create_engine, select
 from sqlalchemy.orm import Session
 
@@ -254,8 +254,8 @@ def _transcript_items(count: int, agent: str) -> list[tuple[str, dict[str, Any]]
     return items[:count]
 
 
-def _entity_path_page(db_path: Path, session_id: str) -> bytes:
-    """The page body as the entity path renders it from the server's own rows."""
+def _entity_path_page(db_path: Path, session_id: str) -> dict[str, Any]:
+    """The page as the entity path builds it from the server's own rows, as JSON values."""
     engine = create_engine(f"sqlite:///{db_path}")
     try:
         with Session(engine) as session:
@@ -279,25 +279,49 @@ def _entity_path_page(db_path: Path, session_id: str) -> bytes:
         last_id=items[-1]["id"] if items else None,
         has_more=len(rows) > PAGE_ITEMS,
     )
-    # Starlette's JSONResponse rendering of the route's model.
-    return json.dumps(
-        jsonable_encoder(page),
-        ensure_ascii=False,
-        allow_nan=False,
-        indent=None,
-        separators=(",", ":"),
-    ).encode()
+    return page.model_dump(mode="json")
+
+
+def _typed(value: Any) -> Any:
+    """*value* with every key's position and each number's type and value made explicit."""
+    if isinstance(value, dict):
+        return ("object", tuple((key, _typed(item)) for key, item in value.items()))
+    if isinstance(value, list):
+        return ("array", tuple(_typed(item) for item in value))
+    if isinstance(value, float):
+        return ("float", repr(value))
+    return (type(value).__name__, value)
+
+
+def _keys(value: Any) -> Iterator[str]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from _keys(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _keys(item)
 
 
 @dataclass
 class SeededServer:
-    """A running server with one seeded session, and the page the entity path renders for it."""
+    """A running server with one seeded session, and the page the entity path builds for it.
+
+    :param expected_body: The expected page as Starlette's ``JSONResponse`` encodes it.
+    :param expected_typed: The expected page through :func:`_typed`.
+    """
 
     client: httpx.Client
     pid: int
     path: str
     seeded: list[tuple[str, dict[str, Any]]]
+    expected_page: dict[str, Any]
     expected_body: bytes
+    expected_typed: Any
+
+    def same_page(self, body: bytes) -> bool:
+        """Whether *body* is the expected page, whichever JSON encoder the route uses."""
+        return body == self.expected_body or _typed(json.loads(body)) == self.expected_typed
 
 
 @pytest.fixture(scope="module")
@@ -330,22 +354,30 @@ def seeded_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SeededSe
                 for offset, (item_type, item_data) in enumerate(seeded[start : start + 50])
             ]
             client.post(f"/v1/sessions/{session_id}/events", json=events).raise_for_status()
+        expected = _entity_path_page(db_path, session_id)
         yield SeededServer(
             client=client,
             pid=server_pid(db_path),
             path=f"/v1/sessions/{session_id}/items",
             seeded=seeded,
-            expected_body=_entity_path_page(db_path, session_id),
+            expected_page=expected,
+            expected_body=json.dumps(
+                expected, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode(),
+            expected_typed=_typed(expected),
         )
 
 
-def test_items_page_matches_entity_path_bytes(seeded_server: SeededServer) -> None:
-    """The page is the entity path's page, byte for byte, over the seeded transcript."""
+def test_items_page_matches_entity_path(seeded_server: SeededServer) -> None:
+    """The page is the entity path's page over the seeded transcript."""
+    page = seeded_server.expected_page
+    # jsonable_encoder drops ``_sa``-prefixed keys and pydantic's encoder keeps them, so
+    # the page means the same under both only without them.
+    assert not [key for key in _keys(page) if key.startswith("_sa")]
     for _ in range(3):
         response = seeded_server.client.get(seeded_server.path, params=PAGE_QUERY)
         response.raise_for_status()
-        assert response.content == seeded_server.expected_body
-    page = json.loads(seeded_server.expected_body)
+        assert seeded_server.same_page(response.content)
     assert page["has_more"] is True
     assert len(page["data"]) == PAGE_ITEMS
     assert page["first_id"] == page["data"][0]["id"]
@@ -459,7 +491,7 @@ def measured(seeded_server: SeededServer) -> Measured:
                     unavailable is None,
                 )
                 pages.append(batch)
-                mismatched += sum(body != seeded_server.expected_body for body in bodies)
+                mismatched += sum(not seeded_server.same_page(body) for body in bodies)
             else:
                 batch, bodies = _measure_batch(
                     seeded_server, CONTROL_PATH, {}, CONTROLS_PER_BATCH, unavailable is None

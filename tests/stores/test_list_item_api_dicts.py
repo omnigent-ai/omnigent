@@ -28,6 +28,7 @@ from omnigent.entities import (
     PagedList,
     ReasoningData,
 )
+from omnigent.entities.conversation import stored_item_api_fields
 from omnigent.errors import StaleCursorError
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -277,6 +278,46 @@ def test_maps_data_through_a_subclass_decode_hook(db_uri: str) -> None:
     _assert_same_page(
         store.list_item_api_dicts(conversation.id, limit=1000),
         _entity_page(store, conversation.id, limit=1000),
+    )
+
+
+def _assistant_message(block: str) -> str:
+    return '{"role":"assistant","content":[' + block + '],"agent":"a"}'
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _assistant_message('{"type":"output_text","text":"a \\ud800 b"}'),
+        _assistant_message('{"type":"output_text","nested":' + "[" * 250 + "]" * 250 + "}"),
+    ],
+    ids=["lone_surrogate", "nested_250_deep"],
+)
+def test_data_only_the_stdlib_parser_reads_falls_back_and_matches(
+    conversation_store: SqlAlchemyConversationStore, data: str
+) -> None:
+    """JSON that ``json.loads`` reads but pydantic's parser refuses renders as main does."""
+    assert json.loads(data)
+    assert stored_item_api_fields("message", data) is None
+    conversation = conversation_store.create_conversation()
+    with conversation_store._conv_session("test_setup") as session:
+        session.add(
+            SqlConversationItem(
+                id="b" * 32,
+                conversation_id=conversation.id,
+                response_id="resp_fallback",
+                created_at=1700000000,
+                status=encode_item_status("completed"),
+                position=0,
+                type=encode_item_type("message"),
+                data=data,
+                search_text="",
+                created_by=None,
+            )
+        )
+    _assert_same_page(
+        conversation_store.list_item_api_dicts(conversation.id),
+        _entity_page(conversation_store, conversation.id),
     )
 
 

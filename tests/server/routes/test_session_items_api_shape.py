@@ -78,6 +78,21 @@ def _rendered(data: list[dict[str, Any]], page: PagedList[Any]) -> bytes:
     ).encode()
 
 
+def _parsed(body: bytes) -> Any:
+    """
+    *body* as JSON, keeping every key's position and each number's exact type and value.
+
+    Only number spelling is left out: the route's encoder may write the same float as
+    ``1e+300`` or ``1e300``.
+    """
+    return json.loads(
+        body,
+        object_pairs_hook=list,
+        parse_int=lambda text: ("int", int(text)),
+        parse_float=lambda text: ("float", repr(float(text))),
+    )
+
+
 def _entity_path_body(
     store: SqlAlchemyConversationStore, conversation_id: str, **query: Any
 ) -> bytes:
@@ -124,7 +139,7 @@ class _WrappingStore(SqlAlchemyConversationStore):
 async def test_items_page_renders_every_stored_shape_like_the_entity_path(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    """One page over the whole corpus equals the recorded entity-path output, byte for byte."""
+    """One page over the whole corpus equals the recorded entity-path output."""
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation()
     _store_raw_rows(store, conversation.id, _RENDERABLE)
@@ -137,8 +152,10 @@ async def test_items_page_renders_every_stored_shape_like_the_entity_path(
     expected = _rendered(
         golden, PagedList(data=golden, first_id=golden[0]["id"], last_id=golden[-1]["id"])
     )
-    assert response.content == expected
-    assert response.content == _entity_path_body(store, conversation.id, limit=1000)
+    assert _parsed(response.content) == _parsed(expected)
+    assert _parsed(response.content) == _parsed(
+        _entity_path_body(store, conversation.id, limit=1000)
+    )
 
 
 @pytest.mark.parametrize(
@@ -158,7 +175,7 @@ async def test_items_page_windows_match_the_entity_path(
     async with _client_for(store, db_uri, tmp_path) as client:
         response = await client.get(f"/v1/sessions/{conversation.id}/items", params=query)
     assert response.status_code == 200
-    assert response.content == _entity_path_body(store, conversation.id, **query)
+    assert _parsed(response.content) == _parsed(_entity_path_body(store, conversation.id, **query))
 
 
 # The full rejection matrix runs at the store layer (tests/stores/test_list_item_api_dicts.py).
@@ -205,5 +222,5 @@ async def test_items_page_keeps_a_wrapping_store_list_items(
         rewritten,
         PagedList(data=rewritten, first_id=rewritten[0]["id"], last_id=rewritten[-1]["id"]),
     )
-    assert response.content == expected
+    assert _parsed(response.content) == _parsed(expected)
     assert rewrite_count == len(_RENDERABLE)
