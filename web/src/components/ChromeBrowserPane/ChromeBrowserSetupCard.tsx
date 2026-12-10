@@ -48,7 +48,7 @@ export interface ChromeBrowserSetupCardProps {
   focusRef?: React.Ref<HTMLElement>;
 }
 
-function CardShell({
+export function CardShell({
   children,
   label,
   focusRef,

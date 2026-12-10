@@ -111,8 +111,19 @@ export const CHROME_BROWSER_PROFILE_SETUP_ENTRY = settingsEntry({
   section: "general",
   label: "Advanced: profile setup",
   description:
-    "Where the Chrome browser's guided sign-in starts on a host, and which pages mean it needs signing in. Saved on the host for sessions started afterwards. Only the host's owner can change it.",
-  keywords: ["chrome", "browser", "sign in", "sign-in", "profile", "setup", "sso", "advanced"],
+    "Where the Chrome browser's guided sign-in starts on a host, which pages mean it needs signing in, and which sites' cookies to copy from your Chrome. Saved on the host for sessions started afterwards. Only the host's owner can change it.",
+  keywords: [
+    "chrome",
+    "browser",
+    "sign in",
+    "sign-in",
+    "profile",
+    "setup",
+    "sso",
+    "advanced",
+    "copy",
+    "cookies",
+  ],
   parts: {
     machine: "Machine",
     startUrl: "Sign-in start page",
@@ -122,11 +133,12 @@ export const CHROME_BROWSER_PROFILE_SETUP_ENTRY = settingsEntry({
     needsRegex: "Needs sign-in addresses are regular expressions",
     firstPages: "Needs sign-in until the first sign-in",
     firstRegex: "Needs sign-in until the first sign-in addresses are regular expressions",
+    copyDomains: "Sites to copy from your Chrome",
     save: "Save profile setup",
   },
   // The host picker lists the user's online hosts by name.
   overlays: { machine: { runtimeChoices: {} } },
-  // A deployment's own setting shows read-only, without Save.
+  // A deployment setting with sign-in fields and sites shows read-only, without Save.
   presence: { save: { states: ["editable"] } },
 });
 

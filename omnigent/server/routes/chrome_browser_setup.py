@@ -9,6 +9,11 @@ a setup with a ``start_url`` on a host without :data:`CAP_CHROME_MANUAL_SIGN_IN`
 
 Settings reads and saves a host's own profile setup setting through
 ``/hosts/{host_id}/chrome_browser/profile_setup``, for the host's owner only.
+
+``.../chrome_browser/copy_sign_ins`` copies the owner's cookies for chosen sites
+from their everyday Google Chrome on the host into its running Chrome (``POST``),
+or says what a copy would use (``GET``), through ``host.chrome_copy_sign_ins``; a
+host without :data:`CAP_CHROME_COPY_SIGN_INS` gets ``not_supported``.
 """
 
 from __future__ import annotations
@@ -24,9 +29,11 @@ from pydantic import BaseModel, ValidationError
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.chrome_profile_setup import INVALID_START_PAGE
 from omnigent.host.frames import (
+    CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_PROFILE_SETUP_FLOW,
+    HostChromeCopySignInsFrame,
     HostChromeProfileResetFrame,
     HostChromeProfileSetupCancelFrame,
     HostChromeProfileSetupConfigFrame,
@@ -34,7 +41,11 @@ from omnigent.host.frames import (
     HostChromeProfileSetupStatusFrame,
 )
 from omnigent.runner.chrome_browser import navigable_url
-from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup, profile_setup_error
+from omnigent.runner.chrome_browser_profile import (
+    ChromeBrowserProfileSetup,
+    normalize_sign_in_domains,
+    profile_setup_error,
+)
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import is_session_owner, require_access, require_user
@@ -50,6 +61,9 @@ _STATUS_TIMEOUT_S: Final[float] = 15.0
 _CANCEL_TIMEOUT_S: Final[float] = 120.0
 _RESET_TIMEOUT_S: Final[float] = 120.0
 _CONFIG_TIMEOUT_S: Final[float] = 15.0
+# A copy may wait on macOS's Keychain prompt (the host gives it 90 s).
+_COPY_TIMEOUT_S: Final[float] = 120.0
+_COPY_PREVIEW_TIMEOUT_S: Final[float] = 15.0
 
 _STATUS_CODES: Final[dict[str, int]] = {
     "started": 200,
@@ -61,6 +75,7 @@ _STATUS_CODES: Final[dict[str, int]] = {
     "not_found": 404,
     "invalid": 422,
     "set_by_deployment": 409,
+    "refused": 409,
     # Setup states, for the status route.
     "running": 200,
     "idle": 200,
@@ -74,6 +89,14 @@ class ChromeBrowserSetupStartRequest(BaseModel):
     start_url: str | None = None
     """An http(s) page to open the sign-in window at, in place of the profile
     setup setting's start page. With it, setup runs even without a setting."""
+
+
+class ChromeBrowserCopySignInsRequest(BaseModel):
+    """Optional body for copying sign-ins."""
+
+    domains: list[str] | None = None
+    """Bare domains to copy, each with its subdomains, e.g. ``["example.com"]``;
+    the host's ``copy_sign_in_domains`` setting when omitted."""
 
 
 class ChromeBrowserProfileSetupSaveRequest(BaseModel):
@@ -245,6 +268,8 @@ def create_chrome_browser_setup_router(
                 CAP_CHROME_MANUAL_SIGN_IN in conn.hello.capabilities
                 and result.get("sign_in_available") is True
             ),
+            # The host answered, so it owns its Chrome; the copy says itself if it can't run.
+            copy_sign_ins_available=CAP_CHROME_COPY_SIGN_INS in conn.hello.capabilities,
             # A running setup's message is progress, not an error.
             **{"message" if status == "running" else "error": result.get("message")},
         )
@@ -286,6 +311,78 @@ def create_chrome_browser_setup_router(
             action="reset the Chrome browser",
         )
         return _response(str(result.get("status")), error=result.get("error"))
+
+    async def copy_sign_ins(
+        request: Request, session_id: str, *, preview: bool, domains: list[str] | None = None
+    ) -> JSONResponse:
+        conn = await owned_host(request, session_id)
+        if isinstance(conn, JSONResponse):
+            return conn
+        if CAP_CHROME_COPY_SIGN_INS not in conn.hello.capabilities:
+            return _response(
+                "not_supported",
+                409,
+                error="This session's host is too old to copy sign-ins. Update Omnigent on it.",
+            )
+        request_id = secrets.token_hex(8)
+        result = await proxy_host_rpc(
+            host_registry=host_registry,
+            host_conn=conn,
+            request_id=request_id,
+            pending=conn.pending_chrome_copy_sign_ins,
+            frame=HostChromeCopySignInsFrame(
+                request_id=request_id, session_id=session_id, preview=preview, domains=domains
+            ),
+            timeout_s=_COPY_PREVIEW_TIMEOUT_S if preview else _COPY_TIMEOUT_S,
+            action="copy Chrome sign-ins",
+        )
+        status = str(result.get("status"))
+        content: dict[str, Any] = {"status": status}
+        for key in ("error", "reason", "source_profile"):
+            if result.get(key) is not None:
+                content[key] = result[key]
+        if status in {"ok", "failed"}:
+            for key in ("copied", "skipped"):
+                content[key] = result.get(key, 0)
+            for key in (
+                "domains",
+                "domains_copied",
+                "domains_without_cookies",
+                "domains_rejected",
+            ):
+                content[key] = result.get(key, [])
+        # Here "failed" is a copy Chrome broke off, not a setup state.
+        http_status = 502 if status == "failed" else _STATUS_CODES.get(status, 502)
+        return JSONResponse(status_code=http_status, content=content)
+
+    @router.get("/sessions/{session_id}/resources/chrome_browser/copy_sign_ins")
+    async def preview_chrome_browser_copy_sign_ins(
+        request: Request, session_id: str
+    ) -> JSONResponse:
+        """What a copy would use: the everyday Chrome profile and the setting's domains.
+
+        Answers ``refused`` with a ``reason`` when a copy can't run on this host.
+        """
+        return await copy_sign_ins(request, session_id, preview=True)
+
+    @router.post("/sessions/{session_id}/resources/chrome_browser/copy_sign_ins")
+    async def copy_chrome_browser_sign_ins(
+        request: Request, session_id: str, body: ChromeBrowserCopySignInsRequest | None = None
+    ) -> JSONResponse:
+        """Copy the owner's cookies for the listed sites from their Chrome into the host's.
+
+        Answers ``copied``, ``domains_without_cookies``, ``domains_rejected`` and
+        ``skipped``. The host's Chrome keeps running.
+        """
+        domains = body.domains if body is not None else None
+        if domains is not None:
+            try:
+                domains = normalize_sign_in_domains(domains)
+            except ValueError as exc:
+                return _response("invalid", error=f"Couldn't copy: {exc}.")
+            if not domains:
+                return _response("invalid", error="Add at least one site to copy.")
+        return await copy_sign_ins(request, session_id, preview=False, domains=domains)
 
     async def owned_host_by_id(request: Request, host_id: str) -> HostConnection | JSONResponse:
         user_id = require_user(request, auth_provider)
@@ -356,7 +453,13 @@ def create_chrome_browser_setup_router(
         conn = await owned_host_by_id(request, host_id)
         if isinstance(conn, JSONResponse):
             return conn
-        if deployment is not None:
+        # The host takes guided setup and copy sites from separate settings, so a
+        # server setting blocks saving only when it sets both.
+        if (
+            deployment_profile_setup is not None
+            and deployment_profile_setup.guides_sign_in
+            and deployment_profile_setup.copy_sign_in_domains
+        ):
             return _response(
                 "set_by_deployment",
                 error="This server sets the profile setup for every host; it can't change here.",

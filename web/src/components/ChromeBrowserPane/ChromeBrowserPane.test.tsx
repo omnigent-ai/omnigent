@@ -8,8 +8,10 @@ import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import {
   cancelChromeBrowserSetup,
-  chromeBrowserSignInAvailable,
+  chromeBrowserMenuOptions,
+  copySignIns,
   getChromeBrowserSetup,
+  previewCopySignIns,
   resetChromeBrowser,
   startChromeBrowserSetup,
 } from "./chromeBrowserSetupApi";
@@ -19,8 +21,13 @@ vi.mock("./chromeBrowserSetupApi", () => ({
   getChromeBrowserSetup: vi.fn(),
   cancelChromeBrowserSetup: vi.fn(),
   resetChromeBrowser: vi.fn(),
-  chromeBrowserSignInAvailable: vi.fn(),
+  chromeBrowserMenuOptions: vi.fn(),
+  previewCopySignIns: vi.fn(),
+  copySignIns: vi.fn(),
 }));
+
+const NO_MENU_OPTIONS = { signIn: false, copySignIns: false };
+const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
 
 // Whether the server serves the setup routes; an older server doesn't.
 let serverHasSetup = true;
@@ -155,7 +162,9 @@ beforeEach(() => {
     getChromeBrowserSetup,
     cancelChromeBrowserSetup,
     resetChromeBrowser,
-    chromeBrowserSignInAvailable,
+    chromeBrowserMenuOptions,
+    previewCopySignIns,
+    copySignIns,
   ]) {
     vi.mocked(call).mockReset();
   }
@@ -164,7 +173,7 @@ beforeEach(() => {
   vi.mocked(getChromeBrowserSetup).mockResolvedValue({ status: "idle" });
   vi.mocked(cancelChromeBrowserSetup).mockResolvedValue({ status: "ok" });
   vi.mocked(resetChromeBrowser).mockResolvedValue({ status: "ok" });
-  vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(false);
+  vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(NO_MENU_OPTIONS);
   FakeWebSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeWebSocket);
   vi.stubGlobal(
@@ -1064,14 +1073,14 @@ describe("ChromeBrowserPane", () => {
     const user = userEvent.setup();
     const { unmount } = render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
-    await waitFor(() => expect(chromeBrowserSignInAvailable).toHaveBeenCalledWith("conv_1"));
+    await waitFor(() => expect(chromeBrowserMenuOptions).toHaveBeenCalledWith("conv_1"));
 
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
     expect(screen.queryByRole("menuitem", { name: "Add sign-ins…" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Reset browser…" })).toBeInTheDocument();
     unmount();
 
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLiveOn(1);
     await user.click(await screen.findByRole("button", { name: "Browser menu" }));
@@ -1079,16 +1088,16 @@ describe("ChromeBrowserPane", () => {
   });
 
   it("doesn't ask a view-only viewer's host whether it can sign in", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive(true);
 
-    expect(chromeBrowserSignInAvailable).not.toHaveBeenCalled();
+    expect(chromeBrowserMenuOptions).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Browser menu" })).toBeNull();
   });
 
   it("signs the browser in at the start page chosen in the dialog", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     const user = userEvent.setup();
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
@@ -1134,7 +1143,7 @@ describe("ChromeBrowserPane", () => {
   });
 
   it("keeps the sign-in dialog open with the reason the host refused", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     vi.mocked(startChromeBrowserSetup).mockResolvedValue({
       status: "rate_limited",
       error: "Browser setup was started 3 times in 10 minutes. Try again later.",
@@ -1152,7 +1161,7 @@ describe("ChromeBrowserPane", () => {
   });
 
   it("shows why a sign-in from the dialog failed, and tries again at the same start page", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     vi.mocked(getChromeBrowserSetup)
       .mockResolvedValueOnce({ status: "idle" })
       .mockResolvedValueOnce({
@@ -1192,11 +1201,11 @@ describe("ChromeBrowserPane", () => {
   });
 
   it("asks again on reconnect when the first sign-in availability check got no answer", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValueOnce(null).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValueOnce(null).mockResolvedValue(SIGN_IN_ONLY);
     vi.useFakeTimers();
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
-    expect(chromeBrowserSignInAvailable).toHaveBeenCalledTimes(1);
+    expect(chromeBrowserMenuOptions).toHaveBeenCalledTimes(1);
 
     // The host restarts with the tab open: the stream drops and comes back.
     act(() => socket(0).drop(1006));
@@ -1206,14 +1215,14 @@ describe("ChromeBrowserPane", () => {
     await goLiveOn(1);
     vi.useRealTimers();
 
-    await waitFor(() => expect(chromeBrowserSignInAvailable).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(chromeBrowserMenuOptions).toHaveBeenCalledTimes(2));
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Browser menu" }));
     expect(await screen.findByRole("menuitem", { name: "Add sign-ins…" })).toBeInTheDocument();
   });
 
   it("shows the close-the-window steps as soon as a chosen-page setup starts", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     vi.mocked(startChromeBrowserSetup).mockResolvedValue({
       status: "started",
       closeWhenDone: true,
@@ -1232,7 +1241,7 @@ describe("ChromeBrowserPane", () => {
   });
 
   it("drops a chosen-page failure once another setup runs", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     const failed = {
       status: "failed" as const,
       error: "Browser setup stopped: the Chrome window closed before sign-in ended.",
@@ -1262,7 +1271,7 @@ describe("ChromeBrowserPane", () => {
   });
 
   it("clears a chosen-page failure when the browser is reset", async () => {
-    vi.mocked(chromeBrowserSignInAvailable).mockResolvedValue(true);
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(SIGN_IN_ONLY);
     vi.mocked(getChromeBrowserSetup)
       .mockResolvedValueOnce({ status: "idle" })
       .mockResolvedValueOnce({ status: "failed", error: "Browser setup was cancelled." })
@@ -1430,6 +1439,201 @@ describe("ChromeBrowserPane", () => {
         "https://wiki.example.com/page",
       );
     });
+  });
+
+  const COPY_AND_SIGN_IN = { signIn: true, copySignIns: true };
+  const COPY_ONLY = { signIn: false, copySignIns: true };
+  const PREVIEW = {
+    status: "ok" as const,
+    copied: 0,
+    domains: ["example.com", "docs.example.org"],
+    domainsCopied: [],
+    domainsWithoutCookies: [],
+    domainsRejected: [],
+    skipped: 0,
+    sourceProfile: "Work",
+  };
+  const NOTHING_COPIED = {
+    copied: 0,
+    domains: [],
+    domainsCopied: [],
+    domainsWithoutCookies: [],
+    domainsRejected: [],
+    skipped: 0,
+  };
+
+  async function openAddSignIns(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
+    return screen.findByRole("dialog", { name: "Add sign-ins" });
+  }
+
+  it("offers Copy from my Chrome first and recommended in Add sign-ins…", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    expect(screen.queryByRole("menuitem", { name: /Copy sign-ins/ })).toBeNull();
+    await user.click(await screen.findByRole("menuitem", { name: "Add sign-ins…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add sign-ins" });
+
+    const choices = within(dialog).getAllByRole("radio");
+    expect(choices).toHaveLength(2);
+    expect(choices[0]).toBeChecked();
+    expect(choices[0]).toHaveAccessibleName("Copy from my Chrome Recommended");
+    expect(choices[0]).toHaveAccessibleDescription("Use the sites you're already signed in to.");
+    expect(choices[1]).toHaveAccessibleName("Sign in in a Chrome window");
+    expect(previewCopySignIns).toHaveBeenCalledWith("conv_1");
+    await user.click(choices[1]);
+    expect(within(dialog).getByRole("textbox", { name: "Start page" })).toBeInTheDocument();
+  });
+
+  it("shows Add sign-ins… with only the copy on a host that can't open a window", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_ONLY);
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const dialog = await openAddSignIns(user);
+
+    expect(within(dialog).getAllByRole("radio")).toHaveLength(1);
+    expect(within(dialog).queryByRole("textbox", { name: "Start page" })).toBeNull();
+  });
+
+  it("copies the host's sites, edited for this copy, and reports what was copied", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    let finish: (result: Awaited<ReturnType<typeof copySignIns>>) => void = () => {};
+    vi.mocked(copySignIns).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const dialog = await openAddSignIns(user);
+
+    expect(await within(dialog).findByText("example.com")).toBeInTheDocument();
+    expect(dialog).toHaveTextContent("Filled in from this host's profile setup.");
+    expect(dialog).toHaveTextContent("From Google Chrome, profile Work (the one you used last)");
+    expect(dialog).toHaveTextContent('may use "Chrome Safe Storage" in your Keychain');
+    expect(dialog).toHaveTextContent("Chrome's cookies and saved passwords");
+    expect(dialog).toHaveTextContent("Always Allow would let any script that program runs");
+    expect(dialog).toHaveTextContent("any program or user on this computer can read the cookies");
+    expect(dialog).toHaveTextContent("Every agent on this host can use these sign-ins.");
+    await user.click(within(dialog).getByRole("button", { name: "Remove docs.example.org" }));
+    const field = within(dialog).getByRole("textbox", { name: "Sites" });
+    await user.type(field, "https://Mail.Example.net/inbox?x=1{Enter}");
+    expect(within(dialog).getByText("mail.example.net")).toBeInTheDocument();
+    await user.type(field, "*.example.com{Enter}");
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Enter a site like example.com");
+    await user.clear(field);
+    await user.click(within(dialog).getByRole("button", { name: "Copy from my Chrome" }));
+
+    expect(copySignIns).toHaveBeenCalledWith("conv_1", ["example.com", "mail.example.net"]);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("region", { name: "Copying cookies" })).toBeInTheDocument();
+    // A reset now would take the profile from under the copy.
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    expect(screen.getByRole("menuitem", { name: "Reset browser…" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await user.keyboard("{Escape}");
+
+    await act(async () =>
+      finish({
+        status: "ok",
+        copied: 18,
+        domains: ["example.com", "mail.example.net", "absent.example"],
+        domainsCopied: ["example.com", "mail.example.net"],
+        domainsWithoutCookies: ["absent.example"],
+        domainsRejected: ["mail.example.net"],
+        skipped: 2,
+        sourceProfile: "Work",
+      }),
+    );
+    expect(screen.queryByRole("region", { name: "Copying cookies" })).toBeNull();
+    const banner = screen.getByText("Copied 18 cookies for 2 of 3 sites.").parentElement;
+    expect(banner).toHaveTextContent("No cookies for absent.example in your Chrome.");
+    expect(banner).toHaveTextContent("Chrome didn't accept some cookies for mail.example.net.");
+    expect(banner).toHaveTextContent("2 cookies couldn't be read and were skipped.");
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText(/Copied 18 cookies/)).toBeNull();
+  });
+
+  it("starts with no sites and suggests the current page's site when the host lists none", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
+    vi.mocked(previewCopySignIns).mockResolvedValue({ ...PREVIEW, domains: [] });
+    vi.mocked(copySignIns).mockResolvedValue({
+      status: "ok",
+      ...NOTHING_COPIED,
+      copied: 1,
+      domains: ["example.com"],
+      domainsCopied: ["example.com"],
+    });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const dialog = await openAddSignIns(user);
+
+    const copy = await within(dialog).findByRole("button", { name: "Copy from my Chrome" });
+    expect(copy).toBeDisabled();
+    expect(dialog).toHaveTextContent("No sites are set for this host. Suggested: example.com");
+    await user.click(within(dialog).getByRole("button", { name: "example.com" }));
+    expect(copy).toBeEnabled();
+    await user.click(copy);
+
+    expect(copySignIns).toHaveBeenCalledWith("conv_1", ["example.com"]);
+    expect(await screen.findByText("Copied 1 cookie for 1 site.")).toBeInTheDocument();
+  });
+
+  it("explains a host that can't copy and points to the Chrome window choice", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
+    vi.mocked(previewCopySignIns).mockResolvedValue({
+      status: "refused",
+      reason: "unsupported_platform",
+      error: "Copying from your Chrome works only on macOS hosts for now.",
+      ...NOTHING_COPIED,
+    });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const dialog = await openAddSignIns(user);
+
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Copying from your Chrome isn't supported on this host yet",
+    );
+    expect(within(dialog).queryByRole("button", { name: "Copy from my Chrome" })).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Sign in in a Chrome window" }));
+    expect(within(dialog).getByRole("textbox", { name: "Start page" })).toBeInTheDocument();
+  });
+
+  it("shows a refused copy with OK and a way to sign in in a Chrome window", async () => {
+    vi.mocked(chromeBrowserMenuOptions).mockResolvedValue(COPY_AND_SIGN_IN);
+    vi.mocked(previewCopySignIns).mockResolvedValue(PREVIEW);
+    vi.mocked(copySignIns).mockResolvedValue({
+      status: "refused",
+      reason: "keychain_denied",
+      error: "macOS didn't let the host read Chrome's saved sign-ins.",
+      ...NOTHING_COPIED,
+    });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const dialog = await openAddSignIns(user);
+    await user.click(await within(dialog).findByRole("button", { name: "Copy from my Chrome" }));
+
+    const refused = await screen.findByRole("region", { name: "Cookies weren't copied" });
+    expect(refused).toHaveTextContent("macOS didn't share Chrome's cookie key");
+    await user.click(within(refused).getByRole("button", { name: "Sign in in a Chrome window" }));
+    const again = await screen.findByRole("dialog", { name: "Add sign-ins" });
+    expect(within(again).getByRole("textbox", { name: "Start page" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Cookies weren't copied" })).toBeNull();
   });
 
   it("holds no connection while it is off screen", () => {

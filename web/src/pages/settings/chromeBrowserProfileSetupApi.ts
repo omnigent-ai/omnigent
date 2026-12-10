@@ -8,13 +8,16 @@ export type PatternSyntax = "regex" | "prefix";
 
 /** The host's profile setup setting, as the runner's `ChromeBrowserProfileSetup` holds it. */
 export interface ChromeBrowserProfileSetupValue {
-  setup_start_url: string;
+  /** Absent when the setting only lists `copy_sign_in_domains`. */
+  setup_start_url?: string;
   setup_done_pattern?: string | null;
   setup_done_match?: PatternSyntax;
   needs_setup_patterns?: string[];
   needs_setup_match?: PatternSyntax;
   first_setup_patterns?: string[];
   first_setup_match?: PatternSyntax;
+  /** Sites "Add sign-ins…" > "Copy from my Chrome" starts with. */
+  copy_sign_in_domains?: string[];
   /** Fields this page doesn't edit, such as `first_setup_patterns`, are kept as they were. */
   [key: string]: unknown;
 }

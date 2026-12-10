@@ -1,6 +1,7 @@
 /**
  * Settings → General → Chrome browser: a host's own profile setup setting, which tells the
- * Chrome browser tab where a guided sign-in starts and which pages need a signed-in profile.
+ * Chrome browser tab where a guided sign-in starts, which pages need a signed-in profile, and
+ * which sites "Copy from my Chrome" starts with.
  */
 
 import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
@@ -40,6 +41,7 @@ interface ProfileSetupForm {
   needsRegex: boolean;
   firstPages: string;
   firstRegex: boolean;
+  copyDomains: string;
 }
 
 const EMPTY_FORM: ProfileSetupForm = {
@@ -50,6 +52,7 @@ const EMPTY_FORM: ProfileSetupForm = {
   needsRegex: false,
   firstPages: "",
   firstRegex: false,
+  copyDomains: "",
 };
 
 /** A setting as the form shows it; a field without its `*_match` defaults to regex. */
@@ -63,6 +66,7 @@ export function formFromSetting(setting: ChromeBrowserProfileSetupValue | null):
     needsRegex: setting.needs_setup_match !== "prefix",
     firstPages: (setting.first_setup_patterns ?? []).join("\n"),
     firstRegex: setting.first_setup_match !== "prefix",
+    copyDomains: (setting.copy_sign_in_domains ?? []).join("\n"),
   };
 }
 
@@ -83,19 +87,83 @@ export function settingFromForm(
 ): ChromeBrowserProfileSetupValue | null {
   const needs = lines(form.needsPages);
   const first = lines(form.firstPages);
+  const copyDomains = lines(form.copyDomains);
   const startUrl = form.startUrl.trim();
   const donePage = form.donePage.trim();
-  if (!startUrl && !donePage && needs.length === 0 && first.length === 0) return null;
+  if (!startUrl && !donePage && needs.length === 0 && first.length === 0) {
+    if (copyDomains.length === 0) return null;
+  }
+  const { setup_start_url: _previousStart, ...kept } = base ?? {};
   return {
-    ...base,
-    setup_start_url: startUrl,
+    ...kept,
+    // Without a start page, the setting only lists the sites to copy.
+    ...(startUrl ? { setup_start_url: startUrl } : {}),
     setup_done_pattern: donePage || null,
     setup_done_match: form.doneRegex ? "regex" : "prefix",
     needs_setup_patterns: needs,
     needs_setup_match: form.needsRegex ? "regex" : "prefix",
     first_setup_patterns: first,
     first_setup_match: form.firstRegex ? "regex" : "prefix",
+    // Left out until set, as hosts that predate it expect.
+    ...(copyDomains.length > 0 || kept.copy_sign_in_domains !== undefined
+      ? { copy_sign_in_domains: copyDomains }
+      : {}),
   };
+}
+
+/** Which parts of the setting the server's own setting sets, so they can't change here. */
+export interface DeploymentCovers {
+  /** The sign-in fields: start page, signed-in page and the needs-sign-in lists. */
+  signIn: boolean;
+  /** The sites to copy from your Chrome. */
+  sites: boolean;
+}
+
+function setsSignIn(setting: ChromeBrowserProfileSetupValue | null): boolean {
+  return Boolean(setting?.setup_start_url);
+}
+
+function setsSites(setting: ChromeBrowserProfileSetupValue | null): boolean {
+  return (setting?.copy_sign_in_domains ?? []).length > 0;
+}
+
+/**
+ * The host takes the sign-in fields from the first setting with a start page, and the sites
+ * from the first that lists any, so the server's setting covers each part only when it sets it.
+ */
+export function deploymentCovers(
+  deployment: ChromeBrowserProfileSetupValue | null,
+): DeploymentCovers {
+  return { signIn: setsSignIn(deployment), sites: setsSites(deployment) };
+}
+
+/** The form as the host applies it: each part from the first of server, saved, environment. */
+export function shownForm(
+  deployment: ChromeBrowserProfileSetupValue | null,
+  saved: ChromeBrowserProfileSetupValue | null,
+  environment: ChromeBrowserProfileSetupValue | null = null,
+): ProfileSetupForm {
+  const order = [deployment, saved, environment];
+  const signIn = order.find(setsSignIn) ?? saved ?? environment;
+  const sites = order.find(setsSites) ?? null;
+  return { ...formFromSetting(signIn ?? null), copyDomains: formFromSetting(sites).copyDomains };
+}
+
+/** The setting to save: the editable parts from *form*, the covered ones as in *base*. */
+export function editableSetting(
+  form: ProfileSetupForm,
+  base: ChromeBrowserProfileSetupValue | null,
+  covers: DeploymentCovers,
+): ChromeBrowserProfileSetupValue | null {
+  const before = formFromSetting(base);
+  const { copyDomains, ...signInPart } = form;
+  return settingFromForm(
+    {
+      ...(covers.signIn ? before : { ...before, ...signInPart }),
+      copyDomains: covers.sites ? before.copyDomains : copyDomains,
+    },
+    base,
+  );
 }
 
 /** The hint under an address list, for plain prefixes or regexes. */
@@ -224,6 +292,7 @@ function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: bo
   const doneRegexId = useId();
   const needsRegexId = useId();
   const firstRegexId = useId();
+  const copyDomainsId = useId();
   const [loaded, setLoaded] = useState<HostProfileSetupResult | null>(null);
   const [form, setForm] = useState<ProfileSetupForm>(EMPTY_FORM);
   const [busy, setBusy] = useState(false);
@@ -235,7 +304,7 @@ function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: bo
     void getHostProfileSetup(hostId).then((result) => {
       if (!current) return;
       setLoaded(result);
-      setForm(formFromSetting(result.deployment ?? result.saved ?? result.environment));
+      setForm(shownForm(result.deployment, result.saved, result.environment));
     });
     return () => {
       current = false;
@@ -252,9 +321,11 @@ function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: bo
       </p>
     );
   }
-  const readOnly = loaded.deployment !== null;
+  const covers = deploymentCovers(loaded.deployment);
+  const readOnly = covers.signIn && covers.sites;
   // Fields don't change while a save is in flight, so its answer never overwrites typing.
-  const locked = readOnly || busy;
+  const locked = covers.signIn || busy;
+  const sitesLocked = covers.sites || busy;
   const fromEnvironment = !readOnly && loaded.saved === null && loaded.environment !== null;
   const edit = (change: Partial<ProfileSetupForm>) => {
     setForm((previous) => ({ ...previous, ...change }));
@@ -264,9 +335,14 @@ function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: bo
 
   const save = async () => {
     // Unedited keys come from what applies now: the saved value, else the environment's.
-    const setting = settingFromForm(form, loaded.saved ?? loaded.environment);
-    if (setting !== null && !setting.setup_start_url) {
-      setError("Add a sign-in start page, or clear every field to remove the setup.");
+    const setting = editableSetting(form, loaded.saved ?? loaded.environment, covers);
+    const signInFields =
+      !covers.signIn &&
+      (form.donePage.trim() !== "" ||
+        lines(form.needsPages).length > 0 ||
+        lines(form.firstPages).length > 0);
+    if (setting !== null && !setting.setup_start_url && signInFields) {
+      setError("Add a sign-in start page, or clear the sign-in fields to only copy sites.");
       return;
     }
     setBusy(true);
@@ -278,7 +354,7 @@ function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: bo
       return;
     }
     setLoaded(result);
-    setForm(formFromSetting(result.saved ?? result.environment));
+    setForm(shownForm(result.deployment, result.saved, result.environment));
     if (result.saved !== null) setNotice("Saved. Sessions started from now on use it.");
     else if (result.environment !== null) {
       setNotice("Removed. Sessions started from now on use this host's environment value.");
@@ -289,9 +365,13 @@ function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: bo
 
   return (
     <div className="flex flex-col gap-4">
-      {readOnly && (
+      {(covers.signIn || covers.sites) && (
         <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
-          Set by your deployment. It applies to every host, so it can&apos;t change here.
+          {readOnly
+            ? "Set by your deployment. It applies to every host, so it can't change here."
+            : covers.signIn
+              ? "The sign-in fields are set by your deployment, for every host. The sites to copy are this host's own."
+              : "The sites to copy are set by your deployment, for every host. The sign-in fields are this host's own."}
         </p>
       )}
       {fromEnvironment && (
@@ -400,6 +480,25 @@ function HostProfileSetupForm({ hostId, offline }: { hostId: string; offline: bo
           />
         }
       />
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor={copyDomainsId} className="font-medium text-sm">
+          Sites to copy from your Chrome
+        </label>
+        <Textarea
+          id={copyDomainsId}
+          {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "copyDomains")}
+          value={form.copyDomains}
+          readOnly={sitesLocked}
+          rows={3}
+          placeholder={"example.com\ndocs.example.org"}
+          spellCheck={false}
+          onChange={(event) => edit({ copyDomains: event.currentTarget.value })}
+        />
+        <p className="text-muted-foreground text-xs">
+          One site per line, like example.com. The Chrome browser tab&apos;s Add sign-ins… &gt; Copy
+          from my Chrome starts with these.
+        </p>
+      </div>
       {!readOnly && (
         <div className="flex items-center gap-3">
           <Button

@@ -108,7 +108,10 @@ describe("ChromeBrowserSettingsGroup", () => {
   it("shows a deployment's setup read-only, without Save", async () => {
     vi.mocked(getHostProfileSetup).mockResolvedValue({
       status: "ok",
-      deployment: { setup_start_url: "https://sso.example.com/deployment" },
+      deployment: {
+        setup_start_url: "https://sso.example.com/deployment",
+        copy_sign_in_domains: ["example.com"],
+      },
       environment: null,
       saved: SAVED,
     });
@@ -377,6 +380,107 @@ describe("ChromeBrowserSettingsGroup", () => {
   });
 });
 
+describe("copy sign-in sites", () => {
+  it("saves sites to copy, with or without a sign-in start page", async () => {
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: null,
+      environment: null,
+      saved: null,
+    });
+    vi.mocked(saveHostProfileSetup).mockImplementation(async (_host, setting) => ({
+      status: "ok",
+      deployment: null,
+      environment: null,
+      saved: setting,
+    }));
+    const user = userEvent.setup();
+    renderGroup();
+
+    const sites = await screen.findByRole("textbox", { name: "Sites to copy from your Chrome" });
+    await user.type(sites, "example.com\n\ndocs.example.org\n");
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+
+    expect(saveHostProfileSetup).toHaveBeenCalledWith("h1", {
+      setup_done_pattern: null,
+      setup_done_match: "prefix",
+      needs_setup_patterns: [],
+      needs_setup_match: "prefix",
+      first_setup_patterns: [],
+      first_setup_match: "prefix",
+      copy_sign_in_domains: ["example.com", "docs.example.org"],
+    });
+    expect(sites).toHaveValue("example.com\ndocs.example.org");
+
+    // Sign-in fields still need a start page.
+    await user.type(screen.getByRole("textbox", { name: "Needs sign-in" }), "https://a.example/");
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Add a sign-in start page");
+  });
+});
+
+describe("a deployment setting that covers one part", () => {
+  it("keeps the host's own sign-in fields editable under deployment sites", async () => {
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: { copy_sign_in_domains: ["deployment.example"] },
+      environment: null,
+      saved: { ...SAVED, copy_sign_in_domains: ["saved.example"] },
+    });
+    vi.mocked(saveHostProfileSetup).mockImplementation(async (_host, setting) => ({
+      status: "ok",
+      deployment: { copy_sign_in_domains: ["deployment.example"] },
+      environment: null,
+      saved: setting,
+    }));
+    const user = userEvent.setup();
+    renderGroup();
+
+    const start = await screen.findByRole("textbox", { name: "Sign-in start page" });
+    // The host still applies its own sign-in fields, so they show and can change.
+    expect(start).toHaveValue("https://sso.example.com/start");
+    expect(start).not.toHaveAttribute("readonly");
+    const sites = screen.getByRole("textbox", { name: "Sites to copy from your Chrome" });
+    expect(sites).toHaveValue("deployment.example");
+    expect(sites).toHaveAttribute("readonly");
+    expect(screen.getByText(/The sites to copy are set by your deployment/)).toBeInTheDocument();
+
+    await user.clear(start);
+    await user.type(start, "https://sso.example.com/new");
+    await user.click(screen.getByRole("button", { name: "Save profile setup" }));
+
+    // The saved sites stay as they were; only the editable part changes.
+    expect(saveHostProfileSetup).toHaveBeenCalledWith(
+      "h1",
+      expect.objectContaining({
+        setup_start_url: "https://sso.example.com/new",
+        copy_sign_in_domains: ["saved.example"],
+      }),
+    );
+    expect(
+      await screen.findByRole("textbox", { name: "Sites to copy from your Chrome" }),
+    ).toHaveValue("deployment.example");
+  });
+
+  it("keeps the host's own sites editable under a deployment sign-in setup", async () => {
+    vi.mocked(getHostProfileSetup).mockResolvedValue({
+      status: "ok",
+      deployment: { setup_start_url: "https://sso.example.com/deployment" },
+      environment: null,
+      saved: SAVED,
+    });
+    renderGroup();
+
+    const start = await screen.findByRole("textbox", { name: "Sign-in start page" });
+    expect(start).toHaveValue("https://sso.example.com/deployment");
+    expect(start).toHaveAttribute("readonly");
+    expect(
+      screen.getByRole("textbox", { name: "Sites to copy from your Chrome" }),
+    ).not.toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Save profile setup" })).toBeInTheDocument();
+  });
+});
+
 describe("profile setup form conversion", () => {
   it("keeps fields it doesn't edit and treats an empty form as no setup", () => {
     const form = formFromSetting(SAVED);
@@ -387,5 +491,11 @@ describe("profile setup form conversion", () => {
       first_setup_match: "regex",
     });
     expect(settingFromForm(formFromSetting(null), null)).toBeNull();
+    const withSites = { ...SAVED, copy_sign_in_domains: ["example.com"] };
+    expect(formFromSetting(withSites).copyDomains).toBe("example.com");
+    // Clearing the sites keeps the key, emptied, so the saved list goes away.
+    expect(
+      settingFromForm({ ...formFromSetting(withSites), copyDomains: "" }, withSites),
+    ).toMatchObject({ copy_sign_in_domains: [] });
   });
 });

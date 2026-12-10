@@ -11,7 +11,9 @@ import {
   mouseButtonName,
   navigableStartUrl,
   pagePoint,
+  pageSite,
   parseServerMessage,
+  signInSite,
   chromeBrowserAttachPath,
 } from "./chromeBrowserProtocol";
 
@@ -233,5 +235,25 @@ describe("keyMessage", () => {
     ]) {
       expect(navigableStartUrl(refused)).toBeNull();
     }
+  });
+
+  it("turns a typed or pasted site into a bare domain", () => {
+    expect(signInSite(" Example.COM ")).toBe("example.com");
+    expect(signInSite("https://Mail.Example.net:8443/inbox?x=1")).toBe("mail.example.net");
+    expect(signInSite("app.example.com/path")).toBe("app.example.com");
+    expect(signInSite("localhost")).toBe("localhost");
+    for (const refused of [
+      "",
+      "*.example.com",
+      "com",
+      "ftp://example.com",
+      "exa mple.com",
+      "[::1]",
+    ]) {
+      expect(signInSite(refused)).toBeNull();
+    }
+    expect(pageSite("https://docs.example.com/d/1")).toBe("docs.example.com");
+    expect(pageSite("about:blank")).toBeNull();
+    expect(pageSite("chrome://settings")).toBeNull();
   });
 });
