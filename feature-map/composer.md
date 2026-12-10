@@ -99,6 +99,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Equivalent model-ID spellings use the catalog's display name consistently,
   including case, gateway-prefix, and version-punctuation differences; context
   variants keep their own labels and checked rows, including in side chats.
+  ACP sessions (`acp:` agents and builtin ACP harnesses such as Antigravity ACP)
+  list the deployment's curated models when there are any, else the models the
+  agent itself offers, available after its first successful turn.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
   change (the pill keeps the applied level).

@@ -198,12 +198,16 @@ async def test_acp_picker_switch_and_reset_preserve_process_and_session(
                 turn += 1
                 assert "event: response.completed" in response.text
                 assert f"turn={turn};model={override or 'model-a'}" in response.text
-                reported = _reported_model_options(response.text)
-                assert [(row["id"], row["isDefault"]) for row in reported] == [
-                    ("model-a", True),
-                    ("model-b", False),
-                    ("model-c", False),
-                ]
+                # The agent's list is reported once per process, not every turn.
+                if turn == 1:
+                    reported = _reported_model_options(response.text)
+                    assert [(row["id"], row["isDefault"]) for row in reported] == [
+                        ("model-a", True),
+                        ("model-b", False),
+                        ("model-c", False),
+                    ]
+                else:
+                    assert "event: harness.model_options" not in response.text
         finally:
             await manager.shutdown()
 

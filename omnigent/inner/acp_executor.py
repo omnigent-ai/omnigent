@@ -595,6 +595,8 @@ class AcpExecutor(Executor):
         self._session_model_ids: set[str] = set()
         # The agent's own model list as ``(id, display name)``, for the picker.
         self._advertised_models: list[tuple[str, str]] = []
+        # The picker rows last reported, so an unchanged list is not sent again.
+        self._reported_model_options: list[dict[str, object]] | None = None
 
         # ACP toolCallId → tool name / rawInput from the originating tool_call, so
         # a later tool_call_update can close the right tool card, and a permission
@@ -1871,11 +1873,11 @@ class AcpExecutor(Executor):
 
         A launch override must not replace the default restored by later turns:
         ``default_model`` wins, an empty one means the agent's starting model,
-        and unset falls back to the launch model.
+        and unset falls back to the launch model, else the agent's starting model.
         """
         default_model = self._config.default_model
         if default_model is None:
-            return self._config.model
+            return self._config.model or self._initial_model
         return default_model or self._initial_model
 
     def _model_options(self) -> list[dict[str, object]]:
@@ -1996,6 +1998,9 @@ class AcpExecutor(Executor):
         # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
         await self._drain_stale_queue()
+        if not self._system_prompt_sent:
+            # The agent may report its live model just after session/new.
+            self._initial_model = self._active_model
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -2127,8 +2132,10 @@ class AcpExecutor(Executor):
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
-                if self._advertised_models:
-                    yield ModelOptionsReported(models=self._model_options())
+                model_options = self._model_options()
+                if model_options and model_options != self._reported_model_options:
+                    self._reported_model_options = model_options
+                    yield ModelOptionsReported(models=model_options)
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 

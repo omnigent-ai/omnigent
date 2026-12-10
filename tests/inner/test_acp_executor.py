@@ -204,6 +204,27 @@ async def test_session_new_success_skips_authenticate_despite_auth_methods() -> 
     assert calls == ["initialize", "session/new"]
 
 
+@pytest.mark.asyncio
+async def test_reset_returns_to_the_agents_starting_model_without_a_configured_one() -> None:
+    """A builtin row with no launch or default model resets to the agent's own model."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_session_models(
+        {"currentModelId": "a", "availableModels": [{"modelId": "a"}, {"modelId": "b"}]}
+    )
+    ex._initial_model = "a"
+    switches: list[str] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        switches.append(params["modelId"])
+        return {"result": {}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_model_override("sid", "b")
+    await ex._apply_model_override("sid", None)
+    assert switches == ["b", "a"]
+    assert [row["id"] for row in ex._model_options() if row["isDefault"]] == ["a"]
+
+
 def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
     """An agent with only a ``model`` config option still fills the picker."""
     ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
