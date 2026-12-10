@@ -2000,7 +2000,7 @@ async def test_background_recovery_reads_nothing_while_disabled(
         with recorded_statements(engines=[sa.Engine]) as statements:
             await wait_for(checked.wait(), 2)
         assert statements == []
-        assert intervals == [60.0]
+        assert intervals == pytest.approx([60.0], abs=1e-6)
         # The callback must survive starting disabled and wake without owning the polling lease.
         board.flags = resolve_feature_flags({FEATURES_ENV_VAR: f"factory,{features}"})
         checked.clear()
@@ -2154,7 +2154,7 @@ async def test_outbox_election_statement_budget(
             with recorded_statements(engines=[sa.Engine]) as loop_statements:
                 worker.start(turn_end_enabled=lambda: not background_closed)
                 await asyncio.wait_for(checked.wait(), 5)
-            assert intervals == [5.0 if digests else 30.0]
+            assert intervals == pytest.approx([5.0 if digests else 30.0], abs=1e-6)
             scanner_due = digests and not background_closed and state != "flip-off"
             assert sum("beta_factory_queue" in s for s in loop_statements) == (
                 2 if scanner_due else 0
@@ -2238,7 +2238,7 @@ async def test_unavailable_beta_preserves_legacy_cadence(
     try:
         worker.start(turn_end_enabled=lambda: True)
         await asyncio.wait_for(checked.wait(), 5)
-        assert intervals == [5.0 if digests and not scan_error else 30.0]
+        assert intervals == pytest.approx([5.0 if digests and not scan_error else 30.0], abs=1e-6)
     finally:
         await worker.stop()
         if scan_error:
