@@ -169,6 +169,7 @@ _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
 # gateway env (not the generic-provider gateway env) must carry it.
 _ANTHROPIC_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 _DATABRICKS_CODING_AGENT_HEADER = "x-databricks-use-coding-agent-mode: true"
+_OMNIGENT_SESSION_ID_HEADER = "Omnigent-Session-Id"
 
 CLAUDE_AUTH_FAILED_CODE = "claude_sdk_auth_failed"
 CLAUDE_AUTH_FAILED_TITLE = "Claude Code could not authenticate"
@@ -4543,6 +4544,16 @@ class ClaudeSDKExecutor(Executor):
         # ``""`` here would still leave an empty key in the child env.
         env = dict(self._extra_env)
         env["CLAUDE_AGENT_SDK_CLIENT_APP"] = "omnigent"
+        if session_key != "default":
+            env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = "\n".join(
+                filter(
+                    None,
+                    (
+                        env.get(_ANTHROPIC_CUSTOM_HEADERS_ENV),
+                        f"{_OMNIGENT_SESSION_ID_HEADER}: {session_key}",
+                    ),
+                )
+            )
         api_key_helper = self._model_auth_helper
         env.pop(_CLAUDE_API_KEY_HELPER_ENV_KEY, None)
         brokered = self._prepared_cli is not None and self._prepared_cli.model_access is not None

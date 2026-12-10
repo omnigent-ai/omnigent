@@ -1237,6 +1237,44 @@ class TestConstructor(unittest.TestCase):
 
         _run(_t())
 
+    def test_omnigent_session_id_header_added_to_custom_headers(self):
+        """The omnigent session id joins ANTHROPIC_CUSTOM_HEADERS; other lines stay.
+
+        With no session id on the messages the key is ``default`` and no
+        header is sent.
+        """
+        from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+        async def _env_for(messages, existing_headers):
+            executor = ClaudeSDKExecutor()
+            if existing_headers:
+                executor._extra_env["ANTHROPIC_CUSTOM_HEADERS"] = existing_headers
+            captured: dict[str, dict[str, str]] = {}
+
+            async def fake_get_or_create_client(sdk, *, session_key, options, model):
+                captured["env"] = dict(options.env or {})
+                raise RuntimeError("stop after env assembly")
+
+            with patch.object(
+                executor, "_get_or_create_client_state", side_effect=fake_get_or_create_client
+            ):
+                with self.assertRaises(RuntimeError):
+                    async for _ in executor.run_turn(messages, [], ""):
+                        pass
+            return captured["env"].get("ANTHROPIC_CUSTOM_HEADERS")
+
+        async def _t():
+            with_id = [{"role": "user", "content": "hi", "session_id": "sess-1"}]
+            without_id = [{"role": "user", "content": "hi"}]
+            self.assertEqual(await _env_for(with_id, None), "Omnigent-Session-Id: sess-1")
+            self.assertEqual(
+                await _env_for(with_id, "X-Foo: bar"), "X-Foo: bar\nOmnigent-Session-Id: sess-1"
+            )
+            self.assertIsNone(await _env_for(without_id, None))
+            self.assertEqual(await _env_for(without_id, "X-Foo: bar"), "X-Foo: bar")
+
+        _run(_t())
+
     def test_gateway_listing_without_claude_models_pins_nothing(self):
         """A gateway that lists no Claude models leaves the aliases unpinned.
 
