@@ -1,3 +1,4 @@
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 // Syntax-highlighted file body with find-in-file, text-selection comments,
 // and interleaved comment indicators.
 //
@@ -106,6 +107,9 @@ const MonacoCodeEditor = lazy(() =>
 
 // react-pdf + pdf.js (worker) is heavy; load it only when a PDF is actually
 // viewed so it never enters the initial bundle.
+const ProjectPdfViewer = lazy(() =>
+  import("./PdfViewer").then((module) => ({ default: module.PdfDocumentViewer })),
+);
 const PdfViewer = lazy(() => import("./PdfViewer").then((m) => ({ default: m.PdfViewer })));
 
 // three.js (+ its loaders) is heavy; load the 3D model viewer only when a
@@ -567,11 +571,19 @@ function ImageViewer({ data, path }: { data: FileContentResponse; path: string }
 // CodeViewer — syntax-highlighted file body with interleaved comment threads
 // ---------------------------------------------------------------------------
 
+const ProjectMarkdown = lazy(() =>
+  import("@/projectHome/FactoryTicketMarkdown").then((module) => ({
+    default: module.TicketMarkdown,
+  })),
+);
+
 export interface CodeViewerProps {
   position?: FilePosition;
   conversationId: string;
   path: string;
   fileQuery: ReturnType<typeof useFileContent>;
+  /** Keep a project editor's newer unsaved buffer when a size-limited refresh fails. */
+  preserveProjectEditor?: boolean;
   comments: Comment[];
   /** Addressed comments are available for temporarily revealing a selected anchor. */
   addressedComments?: Comment[];
@@ -635,7 +647,23 @@ function chartDownloadName(path: string): string {
   return name.replace(/\.(vl|vega-lite)\.json$/i, "") || "chart";
 }
 
-export function CodeViewer({
+export function CodeViewer(props: CodeViewerProps) {
+  const projectFile = useProjectFileScope(props.conversationId);
+  return projectFile ? (
+    <CodeViewerBody {...props} canEdit={projectFile.level >= 2} />
+  ) : (
+    <SessionCodeViewer {...props} />
+  );
+}
+
+function SessionCodeViewer(props: CodeViewerProps) {
+  const canEdit = useCanEdit(props.conversationId);
+  return <CodeViewerBody {...props} canEdit={canEdit} />;
+}
+
+function CodeViewerBody({
+  canEdit,
+  preserveProjectEditor = false,
   position,
   conversationId,
   path,
@@ -661,8 +689,35 @@ export function CodeViewer({
   onTocToggle,
   onRequestEditMode,
   attachToAgent = false,
-}: CodeViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+}: CodeViewerProps & { canEdit: boolean }) {
+  const projectFile = useProjectFileScope(conversationId);
+  const projectPdf = useMemo(
+    () =>
+      projectFile && fileQuery.data && isPdfFile(path, fileQuery.data.content_type)
+        ? fileContentToBlob(fileQuery.data)
+        : null,
+    [projectFile, fileQuery.data, path],
+  );
+  const projectMedia = useMemo(
+    () =>
+      projectFile &&
+      fileQuery.data &&
+      !fileQuery.isError &&
+      isVideoFile(path, fileQuery.data.content_type)
+        ? fileContentToBlob(fileQuery.data)
+        : null,
+    [projectFile, fileQuery.data, fileQuery.isError, path],
+  );
+  const [projectVideoUrl, setProjectVideoUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!projectMedia) {
+      setProjectVideoUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(projectMedia);
+    setProjectVideoUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [projectMedia]);
   const activeCommentId = activeSelection?.comment_id;
   const previewComments = useMemo(
     () => [...comments, ...addressedComments.filter((c) => c.id === activeCommentId)],
@@ -711,7 +766,14 @@ export function CodeViewer({
   const truncated = fileQuery.data?.truncated ?? false;
   const lang = detectLang(path);
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
-  const showMonaco = viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
+  const showMonaco =
+    viewMode !== "preview" &&
+    !(
+      projectFile &&
+      viewMode === "source" &&
+      (!markdownSourceFallback || (!canEdit && !preserveProjectEditor))
+    ) &&
+    (markdownSourceFallback || lang !== "markdown");
   // HTML, markdown, and notebook previews render through their own surfaces and
   // never read the Shiki tokens, so skipping them avoids a wasted full-file pass.
   const isHtmlPreview = viewMode === "preview" && lang === "html";
@@ -1003,6 +1065,21 @@ export function CodeViewer({
     };
   }, [content]);
 
+  if (projectFile && fileQuery.isError && !(preserveProjectEditor && fileQuery.data))
+    return (
+      <p role="alert">
+        {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
+      </p>
+    );
+  if (projectFile && isVideoFile(path, fileQuery.data?.content_type))
+    return projectVideoUrl && mediaActive ? (
+      <video
+        src={projectVideoUrl}
+        controls
+        aria-label={projectFile.file.title || path}
+        className="max-h-full max-w-full"
+      />
+    ) : null;
   if (isVideoFile(path, fileQuery.data?.content_type)) {
     if (!mediaActive) return null;
     return (
@@ -1032,7 +1109,7 @@ export function CodeViewer({
     );
   }
   if (fileQuery.data && isImageFile(path, fileQuery.data.content_type)) {
-    return <ImageViewer data={fileQuery.data} path={path} />;
+    return <ImageViewer data={fileQuery.data} path={projectFile?.file.title || path} />;
   }
   if (fileQuery.data && isPdfFile(path, fileQuery.data.content_type)) {
     return (
@@ -1043,13 +1120,24 @@ export function CodeViewer({
           </div>
         }
       >
-        <PdfViewer
-          data={fileQuery.data}
-          conversationId={conversationId}
-          comments={previewComments}
-          activeSelection={activeSelection}
-          onSetActiveSelection={onSetActiveSelection}
-        />
+        {projectPdf ? (
+          <ProjectPdfViewer
+            data={projectPdf}
+            selectionActionContainer={projectFile?.portalContainer}
+            canComment={canEdit}
+            comments={previewComments}
+            activeSelection={activeSelection}
+            onSetActiveSelection={canEdit ? onSetActiveSelection : undefined}
+          />
+        ) : (
+          <PdfViewer
+            data={fileQuery.data}
+            conversationId={conversationId}
+            comments={previewComments}
+            activeSelection={activeSelection}
+            onSetActiveSelection={onSetActiveSelection}
+          />
+        )}
       </Suspense>
     );
   }
@@ -1064,6 +1152,14 @@ export function CodeViewer({
       >
         <ModelViewer data={fileQuery.data} path={path} />
       </Suspense>
+    );
+  }
+  // Project binary bytes are held in a Blob, not the table decoder's base64 string.
+  if (projectFile && isDataTablePreview && fileQuery.data?.encoding === "base64") {
+    return (
+      <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+        Preview not available for binary files.
+      </div>
     );
   }
   // Before the binary notice: a data file in another encoding, or a workbook or
@@ -1125,7 +1221,7 @@ export function CodeViewer({
         isSettled={fileQuery.data !== undefined}
         truncated={truncated}
         onDirtyChange={onDirtyChange}
-        comments={comments}
+        comments={projectFile ? previewComments : comments}
         activeSelection={activeSelection}
         onSetActiveSelection={onSetActiveSelection}
         pendingBodyRef={pendingBodyRef}
@@ -1169,6 +1265,15 @@ export function CodeViewer({
     );
   }
 
+  if (projectFile && isMarkdownOrNotebookPreview) {
+    return (
+      <div className="p-6">
+        <Suspense fallback={<p>Loading Markdown…</p>}>
+          <ProjectMarkdown>{content}</ProjectMarkdown>
+        </Suspense>
+      </div>
+    );
+  }
   if (isMarkdownOrNotebookPreview) {
     const isNotebook = isNotebookPath(path);
     return (
@@ -1518,7 +1623,7 @@ export function CodeViewer({
               </button>
             )}
           </div>,
-          getEmbedRoot() ?? document.body,
+          projectFile?.portalContainer ?? getEmbedRoot() ?? document.body,
         )}
     </>
   );

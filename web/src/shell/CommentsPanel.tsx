@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useResizableCommentsPanel } from "@/hooks/useResizableCommentsPanel";
 import { replaceEmojiShortcodes } from "@/lib/emojiShortcodes";
-import { getCurrentAuthorId } from "@/lib/identity";
+import { getCurrentUserId, getCurrentAuthorId } from "@/lib/identity";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 import type { Comment } from "@/hooks/useComments";
@@ -36,6 +36,16 @@ function formatCommentTime(createdAt: number, now: Date): string {
 export type { ActiveSelection };
 
 export interface CommentsPanelProps {
+  projectOptions?: {
+    level: number;
+    selectionTooLong: boolean;
+    selectionUnavailable?: boolean;
+    paging?: { hasMore: boolean; loading: boolean; load: () => void };
+    unanchoredIds?: ReadonlySet<string>;
+    onStatus: (comment: Comment) => void;
+    onReply: (comment: Comment) => void;
+    onClearSelection: () => void;
+  };
   comments: Comment[];
   addressedComments: Comment[];
   activeSelection: ActiveSelection | null;
@@ -45,7 +55,7 @@ export interface CommentsPanelProps {
    */
   onAddComment: (body: string) => void | Promise<boolean>;
   onAddressAll: () => void;
-  onEditComment: (id: string, body: string) => void;
+  onEditComment: (id: string, body: string) => void | Promise<boolean>;
   onDeleteComment: (id: string) => void;
   onClickComment: (comment: Comment) => void;
   /** When false, "Address All" is disabled (no agent registered). */
@@ -88,6 +98,7 @@ type Tab = "open" | "addressed";
 const TABS: Tab[] = ["open", "addressed"];
 
 export function CommentsPanel({
+  projectOptions,
   comments,
   addressedComments,
   activeSelection,
@@ -108,6 +119,8 @@ export function CommentsPanel({
   onClose,
   className,
 }: CommentsPanelProps) {
+  const projectComment = projectOptions !== undefined;
+  const Composer = projectComment ? "form" : "div";
   const currentTime = now ?? new Date();
   const [body, setBody] = useState("");
   const [tab, setTab] = useState<Tab>("open");
@@ -124,7 +137,7 @@ export function CommentsPanel({
   // (legacy comments, or single-user/local mode where currentAuthorId is null)
   // stays editable by any editor, matching the server's `created_by is None`
   // fallback.
-  const currentAuthorId = getCurrentAuthorId();
+  const currentAuthorId = projectOptions ? getCurrentUserId() : getCurrentAuthorId();
   const canModify = (c: Comment): boolean =>
     canEdit && (c.created_by == null || c.created_by === currentAuthorId);
   const activeSelectionStart = activeSelection?.start_index;
@@ -133,22 +146,42 @@ export function CommentsPanel({
   const activeAnchor = activeSelection?.anchor_content;
   // Counts selections, so a save that finishes after the viewer moved on leaves the new text.
   const selectionGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      selectionGeneration.current += 1;
+    },
+    [],
+  );
   // While a save is in flight the draft is read-only, so its completion can't erase newer text.
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     selectionGeneration.current += 1;
     setSaving(false);
+    if (projectComment) return;
     setBody("");
     if (pendingBodyRef) pendingBodyRef.current = "";
-  }, [activeSelectionStart, activeSelectionEnd, activeCommentId, activeAnchor, pendingBodyRef]);
+  }, [
+    activeSelectionStart,
+    activeSelectionEnd,
+    activeCommentId,
+    activeAnchor,
+    pendingBodyRef,
+    projectComment,
+  ]);
 
   const submitComment = () => {
     const clear = () => {
       setBody("");
       if (pendingBodyRef) pendingBodyRef.current = "";
     };
-    if (saving) return;
+    if (
+      !body.trim() ||
+      saving ||
+      projectOptions?.selectionTooLong ||
+      projectOptions?.selectionUnavailable
+    )
+      return;
     const outcome = onAddComment(body.trim());
     if (outcome instanceof Promise) {
       const generation = selectionGeneration.current;
@@ -244,7 +277,7 @@ export function CommentsPanel({
       <div className="flex h-11 shrink-0 items-center justify-between px-3 border-b border-border">
         <span className="text-sm font-semibold">Comments</span>
         <div className="flex items-center gap-1">
-          {tab === "open" && (
+          {tab === "open" && !projectOptions && (
             <TooltipProvider>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -306,7 +339,7 @@ export function CommentsPanel({
               )}
               onClick={() => setTab(t)}
             >
-              {t === "open" ? "Open" : "Sent"}
+              {t === "open" ? "Open" : projectOptions ? "Resolved" : "Sent"}
               {count > 0 && (
                 <span className="ml-1 rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums">
                   {count}
@@ -326,16 +359,45 @@ export function CommentsPanel({
       <div className="flex-1 overflow-y-auto">
         {/* Input section — shown for a pending selection with no open comment at the same range */}
         {tab === "open" &&
-          activeSelection != null &&
-          activeCommentId == null &&
-          !comments.some(
-            (c) =>
-              c.start_index === activeSelection.start_index &&
-              c.end_index === activeSelection.end_index,
-          ) &&
+          (projectOptions ||
+            (activeSelection != null &&
+              activeCommentId == null &&
+              !comments.some(
+                (c) =>
+                  c.start_index === activeSelection.start_index &&
+                  c.end_index === activeSelection.end_index,
+              ))) &&
           (canEdit ? (
-            <div className="space-y-2 border-b border-border px-3 py-2">
-              {activeSelection.anchor_content && (
+            <Composer
+              className="space-y-2 border-b border-border px-3 py-2"
+              onSubmit={
+                projectComment
+                  ? (event) => {
+                      event.preventDefault();
+                      submitComment();
+                    }
+                  : undefined
+              }
+            >
+              {projectOptions &&
+                activeSelection &&
+                (activeSelection.start_index !== 0 ||
+                  activeSelection.end_index !== 0 ||
+                  activeSelection.anchor_content) && (
+                  <div className="text-xs">
+                    Comment on selected range ({activeSelection.start_index}–
+                    {activeSelection.end_index})
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={projectOptions.onClearSelection}
+                    >
+                      Clear selection
+                    </Button>
+                  </div>
+                )}
+              {activeSelection?.anchor_content && (
                 <div className="truncate rounded bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground">
                   <span className="text-foreground/60">Selection: </span>
                   {displayAnchorContent(activeSelection.anchor_content).split("\n")[0]}
@@ -345,6 +407,7 @@ export function CommentsPanel({
                 ref={addCommentTextareaRef}
                 className="w-full resize-none rounded border border-border bg-background px-2 py-1.5 text-sm placeholder:text-muted-foreground"
                 rows={3}
+                aria-label={projectOptions ? "File comment" : undefined}
                 placeholder="Add a comment…"
                 value={body}
                 readOnly={saving}
@@ -371,14 +434,35 @@ export function CommentsPanel({
                 type="button"
                 size="xs"
                 className="w-full"
-                disabled={!body.trim() || saving}
+                disabled={
+                  !body.trim() ||
+                  saving ||
+                  projectOptions?.selectionTooLong ||
+                  projectOptions?.selectionUnavailable
+                }
                 onClick={submitComment}
               >
-                {saving ? "Saving…" : "Add Comment"}
+                {saving ? "Saving…" : projectOptions ? "Post comment" : "Add Comment"}
               </Button>
-            </div>
+            </Composer>
           ) : null)}
 
+        {projectOptions?.paging?.hasMore && (
+          <Button disabled={projectOptions.paging.loading} onClick={projectOptions.paging.load}>
+            Load more comments
+          </Button>
+        )}
+        {projectOptions?.selectionUnavailable && (
+          <p role="status" className="p-2 text-muted-foreground">
+            Select current text or clear the selection before posting. Your comment text is kept.
+          </p>
+        )}
+        {projectOptions?.selectionTooLong && (
+          <p role="alert" className="p-2 text-destructive">
+            Select a smaller range, or clear selection to comment on the whole file (up to 2,000
+            quoted characters).
+          </p>
+        )}
         {/* Comment list */}
         {tab === "open" ? (
           comments.length === 0 ? (
@@ -396,9 +480,21 @@ export function CommentsPanel({
                     isSelected={isSelected}
                     cardRef={isSelected ? selectedCardRef : undefined}
                     onClick={() => onClickComment(c)}
-                    onDelete={canModify(c) ? () => onDeleteComment(c.id) : undefined}
+                    onDelete={
+                      canModify(c) || (projectOptions && projectOptions.level >= 3)
+                        ? () => onDeleteComment(c.id)
+                        : undefined
+                    }
                     onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
                     onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
+                    unanchored={projectOptions?.unanchoredIds?.has(c.id)}
+                    onStatus={
+                      projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
+                    }
+                    onReply={
+                      projectOptions && canEdit ? () => projectOptions.onReply(c) : undefined
+                    }
+                    projectComment={!!projectOptions}
                     now={currentTime}
                   />
                 );
@@ -407,7 +503,7 @@ export function CommentsPanel({
           )
         ) : addressedComments.length === 0 ? (
           <div className="flex items-center justify-center p-8 text-sm text-muted-foreground">
-            No sent comments.
+            {projectOptions ? "No resolved comments." : "No sent comments."}
           </div>
         ) : (
           <div className="space-y-2 p-3">
@@ -420,8 +516,23 @@ export function CommentsPanel({
                   isSelected={isSelected}
                   cardRef={isSelected ? selectedCardRef : undefined}
                   onClick={() => onClickComment(c)}
-                  onDelete={canModify(c) ? () => onDeleteComment(c.id) : undefined}
+                  onDelete={
+                    canModify(c) || (projectOptions && projectOptions.level >= 3)
+                      ? () => onDeleteComment(c.id)
+                      : undefined
+                  }
+                  onEdit={
+                    projectOptions && canModify(c)
+                      ? (newBody) => onEditComment(c.id, newBody)
+                      : undefined
+                  }
                   onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
+                  unanchored={projectOptions?.unanchoredIds?.has(c.id)}
+                  onStatus={
+                    projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
+                  }
+                  onReply={projectOptions && canEdit ? () => projectOptions.onReply(c) : undefined}
+                  projectComment={!!projectOptions}
                   now={currentTime}
                 />
               );
@@ -438,18 +549,26 @@ export function CommentsPanel({
 // ---------------------------------------------------------------------------
 
 interface CommentCardProps {
+  onReply?: () => void;
+  projectComment?: boolean;
+  unanchored?: boolean;
+  onStatus?: () => void;
   comment: Comment;
   isSelected?: boolean;
   /** Set on the currently-selected card so the panel can scroll it into view. */
   cardRef?: RefObject<HTMLDivElement | null>;
   onClick?: () => void;
-  onEdit?: (body: string) => void;
+  onEdit?: (body: string) => void | Promise<boolean>;
   onDelete?: () => void;
   onCopyLink?: () => void;
   now: Date;
 }
 
 function CommentCard({
+  projectComment,
+  onReply,
+  unanchored,
+  onStatus,
   comment: c,
   isSelected,
   cardRef,
@@ -460,7 +579,17 @@ function CommentCard({
   now,
 }: CommentCardProps) {
   const [editing, setEditing] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
   const [editBody, setEditBody] = useState(c.body);
+  const editGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      editGeneration.current += 1;
+    },
+    [],
+  );
+  const editBodyRef = useRef(editBody);
+  editBodyRef.current = editBody;
   // Display only: editing still shows the body as typed.
   const displayBody = useMemo(() => replaceEmojiShortcodes(c.body), [c.body]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -501,7 +630,7 @@ function CommentCard({
     if (!editing) setEditBody(c.body);
   }, [c.id, c.body, editing]);
 
-  const statusLabel = c.status === "addressed" ? "Sent" : null;
+  const statusLabel = c.status === "addressed" ? (projectComment ? "Resolved" : "Sent") : null;
 
   function startEdit() {
     setEditBody(c.body);
@@ -510,8 +639,24 @@ function CommentCard({
   }
 
   function saveEdit() {
-    if (editBody.trim()) onEdit?.(editBody.trim());
-    setEditing(false);
+    if (!projectComment) {
+      if (editBody.trim()) onEdit?.(editBody.trim());
+      setEditing(false);
+      return;
+    }
+    if (!onEdit || !editBody.trim() || editSaving) return;
+    const result = onEdit(editBody.trim());
+    if (result instanceof Promise) {
+      setEditSaving(true);
+      const generation = editGeneration.current;
+      void result.then((saved) => {
+        if (generation !== editGeneration.current) return;
+        setEditSaving(false);
+        if (saved && editBodyRef.current === editBody) {
+          setEditing(false);
+        }
+      });
+    } else setEditing(false);
   }
 
   return (
@@ -527,6 +672,11 @@ function CommentCard({
         if (!editing) onClick?.();
       }}
     >
+      {unanchored && (
+        <p className="text-xs text-muted-foreground">
+          Unanchored — the selected text is no longer available.
+        </p>
+      )}
       {/* Anchor */}
       {c.anchor_content && (
         <p className="truncate font-mono text-sm text-muted-foreground">
@@ -541,18 +691,34 @@ function CommentCard({
             ref={textareaRef}
             className="w-full resize-none rounded border border-border bg-background px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
             rows={3}
+            aria-label={projectComment ? "Edit file comment" : undefined}
             value={editBody}
-            onChange={(e) => setEditBody(e.target.value)}
+            onChange={(e) => {
+              setEditBody(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit();
               if (e.key === "Escape") setEditing(false);
             }}
           />
           <div className="flex gap-1.5">
-            <Button type="button" size="xs" disabled={!editBody.trim()} onClick={saveEdit}>
+            <Button
+              type="button"
+              size="xs"
+              aria-label={projectComment ? "Save comment" : undefined}
+              disabled={!editBody.trim() || editSaving || (projectComment && !onEdit)}
+              onClick={saveEdit}
+            >
               Save
             </Button>
-            <Button type="button" size="xs" variant="ghost" onClick={() => setEditing(false)}>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => {
+                setEditing(false);
+              }}
+            >
               Cancel
             </Button>
           </div>
@@ -586,7 +752,11 @@ function CommentCard({
 
       {/* Footer: user/time on left, actions on right */}
       {!editing && (
-        <div className="flex items-end justify-between gap-2">
+        <div
+          className={
+            projectComment ? "flex flex-col gap-2" : "flex items-end justify-between gap-2"
+          }
+        >
           <div className="flex min-w-0 flex-col gap-0.5">
             <div className="flex min-w-0 items-center gap-1.5">
               <span
@@ -615,11 +785,40 @@ function CommentCard({
               </span>
             )}
           </div>
-          {(onEdit || onDelete || onCopyLink) && (
-            <div className="flex shrink-0 items-center gap-2 mr-0.5">
+          {(onEdit || onDelete || onCopyLink || onStatus) && (
+            <div
+              className={
+                projectComment
+                  ? "flex flex-wrap items-center gap-2"
+                  : "flex shrink-0 items-center gap-2 mr-0.5"
+              }
+            >
+              {projectComment && onReply && (
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onReply?.();
+                  }}
+                >
+                  Reply
+                </button>
+              )}
+              {onStatus && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onStatus();
+                  }}
+                >
+                  {c.status === "draft" ? "Resolve" : "Reopen"}
+                </button>
+              )}
               {onEdit && (
                 <button
                   type="button"
+                  aria-label={projectComment ? "Edit comment" : undefined}
                   className="cursor-pointer text-sm text-muted-foreground transition-colors hover:text-foreground"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -633,6 +832,7 @@ function CommentCard({
                 <button
                   type="button"
                   className="cursor-pointer text-sm text-muted-foreground transition-colors hover:text-destructive"
+                  aria-label={projectComment ? "Delete comment" : undefined}
                   onClick={(e) => {
                     e.stopPropagation();
                     onDelete();
