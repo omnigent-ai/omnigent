@@ -32,24 +32,23 @@ exclude-newer-span = "P7D"
 cwsandbox = "2026-06-12T00:00:00Z"
 google-antigravity = "2026-06-12T00:00:00Z"
 nimble-python = "2026-07-29T00:00:00Z"
-opentelemetry-api = "2026-12-10T23:59:59Z"
-opentelemetry-distro = "2026-12-10T23:59:59Z"
-opentelemetry-exporter-http-transport = "2026-12-10T23:59:59Z"
-opentelemetry-exporter-otlp-common = "2026-12-10T23:59:59Z"
-opentelemetry-exporter-otlp-proto-common = "2026-12-10T23:59:59Z"
-opentelemetry-exporter-otlp-proto-grpc = "2026-12-10T23:59:59Z"
-opentelemetry-exporter-otlp-proto-http = "2026-12-10T23:59:59Z"
-opentelemetry-instrumentation = "2026-12-10T23:59:59Z"
-opentelemetry-instrumentation-aiohttp-client = "2026-12-10T23:59:59Z"
-opentelemetry-instrumentation-asgi = "2026-12-10T23:59:59Z"
-opentelemetry-instrumentation-fastapi = "2026-12-10T23:59:59Z"
-opentelemetry-instrumentation-httpx = "2026-12-10T23:59:59Z"
-opentelemetry-instrumentation-logging = "2026-12-10T23:59:59Z"
-opentelemetry-instrumentation-sqlalchemy = "2026-12-10T23:59:59Z"
-opentelemetry-proto = "2026-12-10T23:59:59Z"
-opentelemetry-sdk = "2026-12-10T23:59:59Z"
-opentelemetry-semantic-conventions = "2026-12-10T23:59:59Z"
-opentelemetry-util-http = "2026-12-10T23:59:59Z"
+opentelemetry-api = "2026-12-05T00:00:00Z"
+opentelemetry-distro = "2026-12-05T00:00:00Z"
+opentelemetry-exporter-http-transport = "2026-12-05T00:00:00Z"
+opentelemetry-exporter-otlp-common = "2026-12-05T00:00:00Z"
+opentelemetry-exporter-otlp-proto-common = "2026-12-05T00:00:00Z"
+opentelemetry-exporter-otlp-proto-grpc = "2026-12-05T00:00:00Z"
+opentelemetry-exporter-otlp-proto-http = "2026-12-05T00:00:00Z"
+opentelemetry-instrumentation = "2026-12-05T00:00:00Z"
+opentelemetry-instrumentation-aiohttp-client = "2026-12-05T00:00:00Z"
+opentelemetry-instrumentation-asgi = "2026-12-05T00:00:00Z"
+opentelemetry-instrumentation-fastapi = "2026-12-05T00:00:00Z"
+opentelemetry-instrumentation-httpx = "2026-12-05T00:00:00Z"
+opentelemetry-instrumentation-sqlalchemy = "2026-12-05T00:00:00Z"
+opentelemetry-proto = "2026-12-05T00:00:00Z"
+opentelemetry-sdk = "2026-12-05T00:00:00Z"
+opentelemetry-semantic-conventions = "2026-12-05T00:00:00Z"
+opentelemetry-util-http = "2026-12-05T00:00:00Z"
 
 [manifest]
 members = [
@@ -4661,8 +4660,8 @@ version = "7.35.1"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version == '3.14.*' and sys_platform != 'win32'",
     "python_full_version == '3.13.*'",
     "python_full_version < '3.13' and sys_platform == 'win32'",
