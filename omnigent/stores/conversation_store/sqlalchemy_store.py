@@ -658,9 +658,37 @@ def _label_stamp_is_read(key: str) -> bool:
     )
 
 
+def _label_restamp_condition() -> Any:
+    """SQL form of :func:`_label_stamp_is_read` for conflict-time filters."""
+    return or_(
+        SqlConversationLabel.key == _INTERRUPTION_ERROR_LABEL_KEY,
+        SqlConversationLabel.key.startswith(
+            SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX, autoescape=True
+        ),
+    )
+
+
 def _upsert_skips_unchanged_rows(dialect: str) -> bool:
     """Whether the dialect's UPSERT can skip unchanged rows in the same statement."""
     return dialect == "sqlite" or is_postgresql_family(dialect)
+
+
+def _stored_label_values(
+    session: Session, conversation_id: str, keys: list[str]
+) -> dict[str, str]:
+    """Read the stored values of *keys* in one query."""
+    with query_name_scope("omnigent.conversation_store.select_labels_before_upsert"):
+        return dict(
+            session.execute(
+                select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(keys),
+                )
+            )
+            .tuples()
+            .all()
+        )
 
 
 def _upsert_prepared_labels(
@@ -671,27 +699,21 @@ def _upsert_prepared_labels(
 ) -> None:
     """UPSERT label values already normalized for the persistence schema.
 
-    Unchanged values are not rewritten. SQLite and PostgreSQL skip them in
-    the UPSERT itself; other dialects read the requested keys once first,
-    and a call that changes nothing issues no write.
+    Unchanged values keep their row and timestamp. Every dialect decides that
+    at write time, so a batch is never split against a concurrent writer.
+    Dialects without a conflict-time filter first read the keys once and skip
+    the write entirely when the whole batch already matches.
     """
     if not updates:
         return
     dialect = session.bind.dialect.name if session.bind is not None else ""
-    stored: dict[str, str] = {}
     if not _upsert_skips_unchanged_rows(dialect):
-        with query_name_scope("omnigent.conversation_store.select_labels_before_upsert"):
-            stored = dict(
-                session.execute(
-                    select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key.in_(list(updates)),
-                    )
-                )
-                .tuples()
-                .all()
-            )
+        stored = _stored_label_values(session, conversation_id, list(updates))
+        if all(
+            stored.get(key) == value and not _label_stamp_is_read(key)
+            for key, value in updates.items()
+        ):
+            return
     rows = [
         {
             "workspace_id": current_workspace_id(),
@@ -701,10 +723,7 @@ def _upsert_prepared_labels(
             "updated_at": updated_at,
         }
         for key, value in updates.items()
-        if key not in stored or stored[key] != value or _label_stamp_is_read(key)
     ]
-    if not rows:
-        return
     statement = _label_upsert_statement(dialect, rows)
     if statement is not None:
         session.execute(statement)
@@ -717,9 +736,10 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
     """
     Build one multi-row label UPSERT for the session's dialect.
 
-    SQLite and PostgreSQL-family databases use ``INSERT ... ON CONFLICT DO
-    UPDATE ... WHERE`` so unchanged rows are left alone; MySQL and MariaDB use
-    ``INSERT ... ON DUPLICATE KEY UPDATE`` on rows already filtered by the caller.
+    Existing rows whose value is unchanged keep their timestamp, except keys
+    whose timestamp is read as an event time. SQLite and PostgreSQL-family
+    databases skip such rows with ``ON CONFLICT DO UPDATE ... WHERE``; MySQL and
+    MariaDB keep ``updated_at`` in ``ON DUPLICATE KEY UPDATE``.
 
     :param dialect: SQLAlchemy dialect name, e.g. ``"sqlite"``, ``"postgresql"``,
         ``"cockroachdb"`` or ``"mysql"``.
@@ -733,9 +753,22 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
         from sqlalchemy.dialects.mysql import insert as mysql_insert
 
         stmt = mysql_insert(SqlConversationLabel).values(rows)
+        unchanged = and_(
+            SqlConversationLabel.value == stmt.inserted.value,
+            ~_label_restamp_condition(),
+        )
+        # MySQL applies assignments left to right, so compare before ``value`` changes.
         return stmt.on_duplicate_key_update(
-            value=stmt.inserted.value,
-            updated_at=stmt.inserted.updated_at,
+            [
+                (
+                    "updated_at",
+                    case(
+                        (unchanged, SqlConversationLabel.updated_at),
+                        else_=stmt.inserted.updated_at,
+                    ),
+                ),
+                ("value", stmt.inserted.value),
+            ]
         )
     if dialect == "sqlite":
         from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -753,13 +786,9 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
             "value": stmt.excluded.value,
             "updated_at": stmt.excluded.updated_at,
         },
-        # Mirrors ``_label_stamp_is_read`` for rows the UPSERT filters itself.
         where=or_(
             SqlConversationLabel.value != stmt.excluded.value,
-            SqlConversationLabel.key == _INTERRUPTION_ERROR_LABEL_KEY,
-            SqlConversationLabel.key.startswith(
-                SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX, autoescape=True
-            ),
+            _label_restamp_condition(),
         ),
     )
 

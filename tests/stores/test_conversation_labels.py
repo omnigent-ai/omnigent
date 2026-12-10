@@ -516,8 +516,8 @@ def test_set_labels_restamps_keys_read_as_event_times(
 
 
 def test_label_upsert_statement_uses_mysql_duplicate_key_update() -> None:
-    """MySQL gets one multi-row ``INSERT ... ON DUPLICATE KEY UPDATE``
-    that refreshes both value and timestamp."""
+    """MySQL gets one multi-row ``INSERT ... ON DUPLICATE KEY UPDATE`` that
+    compares at write time, keeping the stamp of rows whose value is unchanged."""
     from sqlalchemy.dialects import mysql
 
     from omnigent.stores.conversation_store.sqlalchemy_store import _label_upsert_statement
@@ -530,8 +530,40 @@ def test_label_upsert_statement_uses_mysql_duplicate_key_update() -> None:
     assert sql == (
         "INSERT INTO conversation_labels (workspace_id, conversation_id, `key`, value, updated_at)"
         " VALUES (%s, %s, %s, %s, %s), (%s, %s, %s, %s, %s)"
-        " ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)"
+        " ON DUPLICATE KEY UPDATE updated_at = CASE WHEN"
+        " (conversation_labels.value = VALUES(value) AND NOT (conversation_labels.`key` = %s"
+        " OR (conversation_labels.`key` LIKE concat(%s, '%%') ESCAPE '/')))"
+        " THEN conversation_labels.updated_at ELSE VALUES(updated_at) END,"
+        " value = VALUES(value)"
     )
+
+
+@pytest.mark.parametrize("force_read_first", [False, True])
+def test_label_batch_is_not_split_by_a_write_after_its_read(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    force_read_first: bool,
+) -> None:
+    """A batch whose read predates another writer's commit still writes every
+    key, so fields from two different batches never mix."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    conv = conversation_store.create_conversation()
+    first = {"error.code": "A", "error.title": ""}
+    conversation_store.set_labels(conv.id, first, updated_at=100)
+    conversation_store.set_labels(conv.id, {"error.code": "C", "error.title": "C"}, updated_at=200)
+    if force_read_first:
+        # Replay the read taken before the other writer committed.
+        monkeypatch.setattr(
+            sqlalchemy_store, "_upsert_skips_unchanged_rows", lambda _dialect: False
+        )
+        monkeypatch.setattr(sqlalchemy_store, "_stored_label_values", lambda *_args: first)
+    conversation_store.set_labels(conv.id, {"error.code": "B", "error.title": ""}, updated_at=300)
+    assert conversation_store.get_labels(conv.id, ("error.code", "error.title")) == {
+        "error.code": "B",
+        "error.title": "",
+    }
+    assert _label_stamps(conversation_store, conv.id) == {"error.code": 300, "error.title": 300}
 
 
 def test_archive_stamps_archived_at_once_and_clears_on_unarchive(
