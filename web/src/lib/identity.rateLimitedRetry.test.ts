@@ -105,14 +105,14 @@ describe("authenticatedFetch rate-limited writes", () => {
     });
     // The first window closes at 1 s; the retry is due at 1.125 s.
     await vi.advanceTimersByTimeAsync(1_100);
-    // Another request (the page's health poll, say) gets through: the window's backoff starts over.
+    // Another request (the page's health poll, say) gets through inside the window.
     noteAnswered();
     await vi.runAllTimersAsync();
 
     expect((await pending).status).toBe(200);
-    // The window alone would retry 1.125 s after the second refusal (at 2.25 s); the write's own
-    // backoff, doubled to 2 s, holds it to 3.125 s.
-    expect(sentAt).toEqual([0, 1_125, 3_125]);
+    // That success doesn't start the page's backoff over, so the second refusal doubles the
+    // window: 2.25 s with its jitter, to 3.375 s, past the write's own doubled 2 s (3.125 s).
+    expect(sentAt).toEqual([0, 1_125, 3_375]);
   });
 
   describe("a newer write replacing the same thing", () => {
