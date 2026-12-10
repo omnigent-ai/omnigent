@@ -1385,6 +1385,58 @@ describe("chatStore — send (first-send ordering)", () => {
       expect(useChatStore.getState().queuedMessages).toEqual([]);
     });
 
+    it("keeps a send waiting its turn behind a refused message that ran out of retries", async () => {
+      idleSession();
+      const posts = answerPosts([
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "Slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "120" },
+          }),
+        () => mockResponse({ queued: true, item_id: "item_a" }),
+      ]);
+
+      await Promise.all([
+        useChatStore.getState().send("A", "agent_xyz"),
+        useChatStore.getState().send("B", "agent_xyz"),
+      ]);
+
+      // A waits for the user's Retry, and B waits behind it instead of going first.
+      expect(posts).toHaveLength(1);
+      let queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => [m.text, m.requiresRetry === true])).toEqual([
+        ["A", true],
+        ["B", false],
+      ]);
+      // The user's Retry of A isn't held back by B.
+      useChatStore.getState().steerMessage(queued[0]!.queueId);
+      await vi.waitFor(() => expect(posts).toHaveLength(2));
+      queued = useChatStore.getState().queuedMessages;
+      expect(queued.map((m) => m.text)).toEqual(["B"]);
+    });
+
+    it("keeps a refused message's retries when it waited its turn behind another", async () => {
+      idleSession([
+        { queueId: "q_w", text: "W", conversationId: "conv_existing", agentId: "agent_xyz" },
+        released("q_x", "X", 1),
+      ]);
+      useChatStore.setState((s) => ({
+        queuedMessages: s.queuedMessages.map((m) =>
+          m.queueId === "q_x" ? { ...m, rateLimit: { ...m.rateLimit!, retries: 3 } } : m,
+        ),
+      }));
+      answerPosts([rateLimited, rateLimited]);
+
+      // Send now on W, then on X, before W is answered.
+      useChatStore.getState().steerMessage("q_w");
+      useChatStore.getState().steerMessage("q_x");
+
+      await vi.waitFor(() => expect(useChatStore.getState().queuedMessages).toHaveLength(2));
+      const x = useChatStore.getState().queuedMessages.find((m) => m.text === "X");
+      // X keeps its first refusal's place and counts its earlier retries.
+      expect(x?.rateLimit).toMatchObject({ retries: 4, order: 1 });
+    });
+
     it("keeps sends waiting their turn in order behind a message held for its host", async () => {
       idleSession();
       const hostOffline = () =>

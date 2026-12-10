@@ -2989,7 +2989,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       void (async () => {
         await waitForPrior();
         // A send refused for a rate limit while this one waited: wait behind it.
-        if (rateLimitHoldsQueue(get().queuedMessages, conversationId)) throw new QueueHeldError();
+        if (rateLimitHoldsQueue(get().queuedMessages, conversationId, head.rateLimit?.order)) {
+          throw new QueueHeldError();
+        }
         // Reuse prior successful uploads so cooldown-paced retries do not
         // orphan blobs that already landed.
         const fileBlocks = await uploadFileBlocks(conversationId, head.files ?? []);
@@ -3341,7 +3343,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       opts?.signal?.throwIfAborted();
       if (initialDraft && !initialSendPending()) return;
       // An earlier send refused for a rate limit while this one waited: wait behind it.
-      if (!opts?.external && rateLimitHoldsQueue(get().queuedMessages, submitConversationId)) {
+      if (
+        !opts?.external &&
+        rateLimitHoldsQueue(
+          get().queuedMessages,
+          submitConversationId,
+          opts?.rateLimitRetries?.order,
+        )
+      ) {
         throw new QueueHeldError();
       }
       // `rekey` runs INSIDE the call, the moment `createSession` returns and
@@ -3642,11 +3651,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const waitsBehindHold = err instanceof QueueHeldError && holdTarget !== null;
       if (waitsBehindHold) {
         queueSeq += 1;
+        const prior = opts?.rateLimitRetries;
         queueBehindHold({
           queueId: `q_${queueSeq}`,
           conversationId: holdTarget,
           text,
           stableId,
+          // Refused before: it keeps its retries so far and its place among the refused.
+          ...(prior?.order !== undefined
+            ? { rateLimit: { ...prior, order: prior.order, resendAt: null } }
+            : {}),
           ...(opts?.command ? { command: opts.command } : {}),
           ...(agentId ? { agentId } : {}),
           ...(files && files.length > 0 ? { files } : {}),
@@ -4836,13 +4850,22 @@ function waitsForHost(queuedMessages: QueuedMessage[], conversationId: string | 
   return queuedMessages.some((m) => m.conversationId === conversationId && m.waitingForHost);
 }
 
-/** Whether a message of the conversation is waiting out a rate limit before it sends again. */
+/**
+ * Whether a message of the conversation is waiting out a rate limit, or ran out of
+ * retries and waits for the user's Retry: a send waiting its turn must not overtake it.
+ * A send refused before (`order`) yields only to messages refused before it.
+ */
 function rateLimitHoldsQueue(
   queuedMessages: QueuedMessage[],
   conversationId: string | null,
+  order?: number,
 ): boolean {
   return queuedMessages.some(
-    (m) => m.conversationId === conversationId && (m.rateLimit?.resendAt ?? null) !== null,
+    (m) =>
+      m.conversationId === conversationId &&
+      m.rateLimit !== undefined &&
+      (order === undefined || m.rateLimit.order < order) &&
+      (m.rateLimit.resendAt !== null || m.requiresRetry === true),
   );
 }
 
