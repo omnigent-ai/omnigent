@@ -12,10 +12,10 @@ compaction), then fetches the oldest 1000 items repeatedly. Server CPU per page 
 ``utime + stime`` of every server thread (and any child process) from ``/proc``, net of
 the server's idle CPU over the same wall time.
 
-Correctness always runs: every page must be byte-identical to the page computed in the
-test process from the server's own database rows through the entity path
-(``parse_item_data`` -> ``ConversationItem`` -> ``to_api_dict``), rendered as the route's
-JSON response.
+Correctness always runs: pages must be byte-identical to the page computed in the test
+process from the server's own database rows through the entity path (``parse_item_data``
+-> ``ConversationItem`` -> ``to_api_dict``), rendered as the route's JSON response. The
+CPU run checks every page it measures the same way.
 
 The CPU budget is a constant, identical on every branch. CPU time depends on the
 machine, so the budget assertion runs only with ``OMNIGENT_CPU_BUDGETS=1``:
@@ -278,61 +278,24 @@ def _entity_path_page(db_path: Path, session_id: str) -> bytes:
 
 
 @dataclass
-class Batch:
-    """CPU and latency of ``PAGES_PER_BATCH`` sequential page requests."""
+class SeededServer:
+    """A running server with one seeded session, and the page the entity path renders for it."""
 
-    cpu_ms_per_page: float
-    loop_cpu_ms_per_page: float
-    wall_s: float
-    latencies_ms: list[float]
-
-
-@dataclass
-class Measured:
-    """Everything the module's assertions read."""
-
+    client: httpx.Client
+    pid: int
+    path: str
     seeded: list[tuple[str, dict[str, Any]]]
     expected_body: bytes
-    bodies: list[bytes]
-    batches: list[Batch]
-    idle_cores: float
-
-
-def _measure_batch(
-    client: httpx.Client, path: str, pid: int, idle_rate: float
-) -> tuple[Batch, list[bytes]]:
-    bodies: list[bytes] = []
-    latencies: list[float] = []
-
-    def fetch_pages() -> None:
-        for _ in range(PAGES_PER_BATCH):
-            started = time.monotonic()
-            response = client.get(path, params=PAGE_QUERY)
-            latencies.append((time.monotonic() - started) * 1000)
-            response.raise_for_status()
-            bodies.append(response.content)
-
-    window, _ = measure_cpu(pid, fetch_pages, idle_rate=idle_rate)
-    return (
-        Batch(
-            cpu_ms_per_page=window.cpu_s * 1000 / PAGES_PER_BATCH,
-            loop_cpu_ms_per_page=window.main_thread_cpu_s * 1000 / PAGES_PER_BATCH,
-            wall_s=window.wall_s,
-            latencies_ms=latencies,
-        ),
-        bodies,
-    )
 
 
 @pytest.fixture(scope="module")
-def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
+def seeded_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[SeededServer]:
     tmp_path = tmp_path_factory.mktemp("items-page-cpu")
     with (
         isolated_local_server(tmp_path) as base_url,
         httpx.Client(base_url=base_url, timeout=120, trust_env=False) as client,
     ):
         db_path = tmp_path / "chat.db"
-        pid = server_pid(db_path)
         agents = client.get("/v1/agents").json()
         agents = agents if isinstance(agents, list) else agents.get("data", [])
         agent = next((a for a in agents if a.get("name") == "claude-native-ui"), agents[0])
@@ -355,66 +318,115 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
                 for offset, (item_type, item_data) in enumerate(seeded[start : start + 50])
             ]
             client.post(f"/v1/sessions/{session_id}/events", json=events).raise_for_status()
-        path = f"/v1/sessions/{session_id}/items"
-        expected_body = _entity_path_page(db_path, session_id)
-        for _ in range(WARMUP_PAGES):
-            client.get(path, params=PAGE_QUERY).raise_for_status()
-        idle_rates = [idle_cpu_rate(pid, IDLE_WINDOW_S)]
-        batches: list[Batch] = []
-        bodies: list[bytes] = []
-        for _ in range(BATCHES):
-            batch, batch_bodies = _measure_batch(client, path, pid, idle_rates[0])
-            batches.append(batch)
-            bodies.extend(batch_bodies)
-        idle_rates.append(idle_cpu_rate(pid, IDLE_WINDOW_S))
+        yield SeededServer(
+            client=client,
+            pid=server_pid(db_path),
+            path=f"/v1/sessions/{session_id}/items",
+            seeded=seeded,
+            expected_body=_entity_path_page(db_path, session_id),
+        )
+
+
+def test_items_page_matches_entity_path_bytes(seeded_server: SeededServer) -> None:
+    """The page is the entity path's page, byte for byte, over the seeded transcript."""
+    for _ in range(3):
+        response = seeded_server.client.get(seeded_server.path, params=PAGE_QUERY)
+        response.raise_for_status()
+        assert response.content == seeded_server.expected_body
+    page = json.loads(seeded_server.expected_body)
+    assert page["has_more"] is True
+    assert len(page["data"]) == PAGE_ITEMS
+    assert page["first_id"] == page["data"][0]["id"]
+    assert page["last_id"] == page["data"][-1]["id"]
+    for (item_type, _), item in zip(seeded_server.seeded, page["data"], strict=False):
+        assert item["type"] == item_type
+
+
+@dataclass
+class Batch:
+    """Raw server CPU and latency of ``PAGES_PER_BATCH`` sequential page requests."""
+
+    cpu_s: float
+    loop_cpu_s: float
+    wall_s: float
+    latencies_ms: list[float]
+
+
+@dataclass
+class Measured:
+    """The opted-in measurement: batches, idle rates before and after, and page bytes."""
+
+    batches: list[Batch]
+    idle_rates: list[float]
+    mismatched_pages: int
+
+    def cpu_ms_per_page(self, batch: Batch) -> float:
+        """Batch CPU net of the smaller idle estimate, which never understates the work."""
+        return (batch.cpu_s - min(self.idle_rates) * batch.wall_s) * 1000 / PAGES_PER_BATCH
+
+
+def _measure_batch(server: SeededServer) -> tuple[Batch, list[bytes]]:
+    bodies: list[bytes] = []
+    latencies: list[float] = []
+
+    def fetch_pages() -> None:
+        for _ in range(PAGES_PER_BATCH):
+            started = time.monotonic()
+            response = server.client.get(server.path, params=PAGE_QUERY)
+            latencies.append((time.monotonic() - started) * 1000)
+            response.raise_for_status()
+            bodies.append(response.content)
+
+    window, _ = measure_cpu(server.pid, fetch_pages)
+    return Batch(window.cpu_s, window.main_thread_cpu_s, window.wall_s, latencies), bodies
+
+
+@pytest.fixture(scope="module")
+def measured(seeded_server: SeededServer) -> Measured:
+    for _ in range(WARMUP_PAGES):
+        seeded_server.client.get(seeded_server.path, params=PAGE_QUERY).raise_for_status()
+    idle_rates = [idle_cpu_rate(seeded_server.pid, IDLE_WINDOW_S)]
+    batches: list[Batch] = []
+    mismatched = 0
+    for _ in range(BATCHES):
+        batch, bodies = _measure_batch(seeded_server)
+        batches.append(batch)
+        mismatched += sum(body != seeded_server.expected_body for body in bodies)
+    idle_rates.append(idle_cpu_rate(seeded_server.pid, IDLE_WINDOW_S))
+    result = Measured(batches=batches, idle_rates=idle_rates, mismatched_pages=mismatched)
     loadavg = os.getloadavg()
     for index, batch in enumerate(batches, 1):
         print(
-            f"[items-page-cpu] batch {index}: cpu={batch.cpu_ms_per_page:.1f} ms/page"
-            f" (loop {batch.loop_cpu_ms_per_page:.1f})"
+            f"[items-page-cpu] batch {index}: cpu={result.cpu_ms_per_page(batch):.1f} ms/page"
+            f" (raw {batch.cpu_s * 1000 / PAGES_PER_BATCH:.1f},"
+            f" loop {batch.loop_cpu_s * 1000 / PAGES_PER_BATCH:.1f})"
             f" p50={statistics.median(batch.latencies_ms):.1f} ms"
             f" pages/s={PAGES_PER_BATCH / batch.wall_s:.1f}"
         )
     all_latencies = sorted(latency for batch in batches for latency in batch.latencies_ms)
     print(
-        f"[items-page-cpu] median cpu={statistics.median(b.cpu_ms_per_page for b in batches):.1f}"
+        f"[items-page-cpu] median"
+        f" cpu={statistics.median(result.cpu_ms_per_page(b) for b in batches):.1f}"
         f" ms/page budget={CPU_BUDGET_MS_PER_PAGE} p50={statistics.median(all_latencies):.1f} ms"
         f" p95={all_latencies[int(0.95 * (len(all_latencies) - 1))]:.1f} ms"
-        f" idle={max(idle_rates):.4f} cores bytes={len(expected_body)}"
+        f" idle={min(idle_rates):.4f} cores (before/after"
+        f" {idle_rates[0]:.4f}/{idle_rates[1]:.4f}) bytes={len(seeded_server.expected_body)}"
         f" loadavg={loadavg[0]:.1f}/{loadavg[1]:.1f}/{loadavg[2]:.1f}"
     )
-    yield Measured(
-        seeded=seeded,
-        expected_body=expected_body,
-        bodies=bodies,
-        batches=batches,
-        idle_cores=max(idle_rates),
-    )
-
-
-def test_items_page_matches_entity_path_bytes(measured: Measured) -> None:
-    """Every page is the entity path's page, byte for byte, over the seeded transcript."""
-    assert len(measured.bodies) == BATCHES * PAGES_PER_BATCH
-    mismatched = [
-        index for index, body in enumerate(measured.bodies) if body != measured.expected_body
-    ]
-    assert not mismatched, f"{len(mismatched)} pages differ from the entity path's page"
-    page = json.loads(measured.expected_body)
-    assert page["has_more"] is True
-    assert len(page["data"]) == PAGE_ITEMS
-    assert page["first_id"] == page["data"][0]["id"]
-    assert page["last_id"] == page["data"][-1]["id"]
-    for (item_type, _), item in zip(measured.seeded, page["data"], strict=False):
-        assert item["type"] == item_type
+    return result
 
 
 @requires_cpu_budgets
 def test_items_page_server_cpu_within_budget(measured: Measured) -> None:
-    """Serving the page stays under the server-CPU budget."""
-    per_batch = [round(batch.cpu_ms_per_page, 1) for batch in measured.batches]
+    """Serving the page stays under the server-CPU budget, over byte-identical pages."""
+    assert measured.mismatched_pages == 0, "measured pages differ from the entity path's page"
+    idle = min(measured.idle_rates)
+    # A batch the idle correction dominates measured background noise, not the page.
+    unstable = [b for b in measured.batches if b.cpu_s <= 0 or idle * b.wall_s > 0.05 * b.cpu_s]
+    assert not unstable, f"{len(unstable)} batches are dominated by idle CPU ({idle:.4f} cores)"
+    per_batch = [round(measured.cpu_ms_per_page(batch), 1) for batch in measured.batches]
     cpu = statistics.median(per_batch)
     assert cpu <= CPU_BUDGET_MS_PER_PAGE, (
         f"median server CPU {cpu:.1f} ms per {PAGE_ITEMS}-item page > budget "
-        f"{CPU_BUDGET_MS_PER_PAGE} ms; per batch: {per_batch}; "
-        f"idle {measured.idle_cores:.4f} cores"
+        f"{CPU_BUDGET_MS_PER_PAGE} ms; per batch: {per_batch}; idle {idle:.4f} cores"
     )

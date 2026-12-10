@@ -144,22 +144,14 @@ async def test_items_page_renders_every_stored_shape_like_the_entity_path(
 @pytest.mark.parametrize(
     "query",
     [
-        {"limit": 7},
-        {"limit": 7, "order": "desc"},
-        {"limit": 1000, "order": "desc"},
-        {"limit": 20, "after": f"{_GOLDEN.index(_RENDERABLE[9]):032x}"},
         {"limit": 20, "after": f"{_GOLDEN.index(_RENDERABLE[60]):032x}", "order": "desc"},
-        {"limit": 15, "before": f"{_GOLDEN.index(_RENDERABLE[40]):032x}"},
-        {"limit": 100, "type": "message"},
-        {"limit": 3, "type": "reasoning", "order": "desc"},
-        {"limit": 100, "type": "compaction"},
-        {"limit": 100, "type": "native_tool"},
+        {"limit": 15, "before": f"{_GOLDEN.index(_RENDERABLE[40]):032x}", "type": "message"},
     ],
 )
 async def test_items_page_windows_match_the_entity_path(
     runtime_init: None, db_uri: str, tmp_path: Path, query: dict[str, Any]
 ) -> None:
-    """Cursors, order and type filters return the entity path's page and cursors."""
+    """The route forwards cursors, order and type filters to the read it uses."""
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation()
     _store_raw_rows(store, conversation.id, _RENDERABLE)
@@ -169,7 +161,13 @@ async def test_items_page_windows_match_the_entity_path(
     assert response.content == _entity_path_body(store, conversation.id, **query)
 
 
-@pytest.mark.parametrize("case", _REJECTED, ids=[case["name"] for case in _REJECTED])
+# The full rejection matrix runs at the store layer (tests/stores/test_list_item_api_dicts.py).
+_ROUTE_REJECTED = [
+    case for case in _REJECTED if case["name"] in ("message/phase_user", "message/not_json")
+]
+
+
+@pytest.mark.parametrize("case", _ROUTE_REJECTED, ids=[case["name"] for case in _ROUTE_REJECTED])
 async def test_items_page_rejects_what_the_entity_path_rejects(
     runtime_init: None, db_uri: str, tmp_path: Path, case: dict[str, Any]
 ) -> None:

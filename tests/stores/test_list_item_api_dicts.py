@@ -8,12 +8,16 @@ subclass that wraps :meth:`list_items` must keep its behavior.
 from __future__ import annotations
 
 import base64
+import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import event
 
+from omnigent.db.db_models import SqlConversationItem
+from omnigent.db.enum_codecs import encode_item_status, encode_item_type
 from omnigent.entities import (
     CompactionData,
     ConversationItem,
@@ -283,3 +287,39 @@ def test_maps_data_through_a_subclass_decode_hook(db_uri: str) -> None:
         store.list_item_api_dicts(conversation.id, limit=1000),
         _entity_page(store, conversation.id, limit=1000),
     )
+
+
+_REJECTED = [
+    case
+    for case in json.loads(
+        (Path(__file__).parents[1] / "data" / "session_item_api_golden.json").read_text()
+    )
+    if "error" in case
+]
+
+
+@pytest.mark.parametrize("case", _REJECTED, ids=[case["name"] for case in _REJECTED])
+def test_rejected_rows_raise_like_list_items(
+    conversation_store: SqlAlchemyConversationStore, case: dict[str, Any]
+) -> None:
+    """A stored row the data model refuses fails both reads with the same exception."""
+    conversation = conversation_store.create_conversation()
+    with conversation_store._conv_session("test_setup") as session:
+        session.add(
+            SqlConversationItem(
+                id="a" * 32,
+                conversation_id=conversation.id,
+                response_id="resp_rejected",
+                created_at=1700000000,
+                status=encode_item_status(case["status"]),
+                position=0,
+                type=encode_item_type(case["item_type"]),
+                data=case["data"],
+                search_text="",
+                created_by=case["created_by"],
+            )
+        )
+    for read in (conversation_store.list_items, conversation_store.list_item_api_dicts):
+        with pytest.raises(Exception) as raised:
+            read(conversation.id)
+        assert type(raised.value).__name__ == case["error"], read.__name__
