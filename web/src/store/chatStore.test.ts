@@ -8672,6 +8672,103 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await loop;
   });
 
+  it("drops a waiting stop when a reconcile finds a later turn running", async () => {
+    seedSession("conv_stop_later", []);
+    const sink = pushableStream();
+    let later = false;
+    let interrupts = 0;
+    let answerInterrupt: (response: Response) => void = () => {};
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_later/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      if (url === "/v1/sessions/conv_stop_later/events" && init?.method === "POST") {
+        interrupts += 1;
+        return new Promise<Response>((resolve) => {
+          answerInterrupt = resolve;
+        });
+      }
+      if (url.startsWith("/v1/sessions/conv_stop_later?") && (init?.method ?? "GET") === "GET") {
+        return (async () => {
+          const snapshot = await (await defaultFetchHandler(input, init)).json();
+          return mockResponse({
+            ...snapshot,
+            status: "running",
+            active_response_id: later ? "resp_2" : "resp_1",
+          });
+        })();
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_stop_later", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+    });
+    const loop = startStreamPump("conv_stop_later", controller, bound.set, bound.get);
+    await drainAsync();
+
+    useChatStore.getState().stop();
+    await drainAsync();
+    expect(interrupts).toBe(1);
+    // Another client's turn replaces the stopped one; this stream carries none of its edges.
+    later = true;
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS + 5_000);
+    await drainAsync();
+    expect(bound.get()).toMatchObject({
+      stopRequested: false,
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    // The old interrupt's late answer leaves the newer turn alone.
+    answerInterrupt(mockResponse({ queued: false }));
+    await drainAsync();
+
+    expect(bound.get()).toMatchObject({
+      sessionStatus: "running",
+      activeResponse: { responseId: "resp_2", state: "streaming" },
+    });
+    expect(interrupts).toBe(1);
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("drops a waiting stop when its conversation is disposed", async () => {
+    let interrupts = 0;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_stop_evicted/events" && init?.method === "POST") {
+        interrupts += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    bindConversationForTest("conv_stop_evicted", {
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+    });
+
+    useChatStore.getState().stop();
+    await vi.waitFor(() => expect(interrupts).toBe(1));
+    // Evicted under stream-slot pressure, the conversation can't see a later turn.
+    conversationRegistry.release("conv_stop_evicted");
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(interrupts).toBe(1);
+  });
+
   /**
    * Pump a native conversation mid-turn on `resp_live` with one posted send,
    * over fresh stream sinks, answering status snapshots with `snapshotStatus`,

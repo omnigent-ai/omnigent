@@ -12,7 +12,7 @@ import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitation
 import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { QueryClient, type InfiniteData } from "@tanstack/react-query";
 import { afterEach, beforeEach, vi } from "vitest";
-import { initChatStore, useChatStore } from "./chatStore";
+import { initChatStore, resetPendingInterruptsForTests, useChatStore } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import {
   resetStreamSlotManager,
@@ -497,6 +497,7 @@ afterEach(() => {
   resetLocalElicitationResolutionsForTests();
   // A 429 one test answered must not hold back the next one's retries.
   resetRateLimitWindowForTests();
+  resetPendingInterruptsForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   // Reset the stubbed viewer identity to the default (null) so a value set

@@ -1689,6 +1689,8 @@ const streamTurnEdgeRevisions = new Map<string, number>();
 conversationRegistry.subscribeDisposed((id) => {
   streamEventRevisions.delete(id);
   streamTurnEdgeRevisions.delete(id);
+  // A stop for a conversation no longer on hand could only reach a turn it can't see.
+  cancelPendingInterrupt(id);
 });
 
 // Reconnects share a binding; only one usage request may hydrate it at a time.
@@ -1739,6 +1741,11 @@ function cancelPendingInterrupt(conversationId: string): void {
   if (pending === undefined) return;
   pendingInterrupts.delete(conversationId);
   pending.request.abort();
+}
+
+/** Drop every waiting Interrupt between tests. */
+export function resetPendingInterruptsForTests(): void {
+  for (const id of [...pendingInterrupts.keys()]) cancelPendingInterrupt(id);
 }
 
 /** Whether a turn now running is a later one than the turn a waiting stop was for. */
@@ -7028,8 +7035,11 @@ function reconnectStatusPatch(
   }
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
-  // A turn settled while the stream was away leaves no stop to wait for.
-  if (endsTurn(session.status)) {
+  // A turn settled while the stream was away, or replaced by a later one, ends the stop.
+  if (
+    endsTurn(session.status) ||
+    (session.status === "running" && supersedesPendingStop(session.id, session.activeResponseId))
+  ) {
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
   }
