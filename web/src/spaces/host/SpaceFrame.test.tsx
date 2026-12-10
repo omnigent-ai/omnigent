@@ -971,6 +971,14 @@ describe("SpaceFrame", () => {
         );
       });
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      // The reloaded page gets its answer, not only a fetch on its behalf.
+      await waitFor(() =>
+        expect(
+          port.postMessage.mock.calls
+            .map(([message]) => message as { kind: string; id: string; ok?: boolean })
+            .find((message) => message.kind === "response" && message.id === "r2"),
+        ).toMatchObject({ ok: true }),
+      );
       expect(screen.queryByText("Let this space see your sessions?")).toBeNull();
     });
 

@@ -303,6 +303,8 @@ function parseContent(value: unknown): SpaceContent {
     capabilities: value.capabilities.filter(
       (capability): capability is string => typeof capability === "string",
     ),
+    // Only a literal true counts: anything else keeps a remembered Allow to its own revision.
+    ...(value.published_by_viewer === true ? { published_by_viewer: true } : {}),
     ...(viewer && typeof viewer.id === "string" && viewer.id !== ""
       ? {
           viewer: {
