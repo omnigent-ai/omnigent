@@ -114,10 +114,10 @@ CONTROL_REQUESTS = 40
 # Median over rounds of the server instructions one recycle round retires, over the
 # run's median instructions per bare `GET /health`. Pre-registered from 10
 # calibration runs on separate server starts (5 per side, the rig and a fresh git-archive pair)
-# before any proof run: main's run medians 284.9-291.2, this change's 190.8-201.0. The budget
-# is their geometric midpoint, 19% from each side's worst run. Re-calibrate (fresh separate-start
+# before any proof run: main's run medians 274.8-284.3, this change's 176.6-191.9. The budget
+# is their geometric midpoint, 20% from each side's worst run. Re-calibrate (fresh separate-start
 # runs, then re-prove) after any rebase onto a main that changes idle server work.
-INSTRUCTION_RATIO_BUDGET = 239
+INSTRUCTION_RATIO_BUDGET = 230
 
 
 # ── A proxy that can drop or freeze one stream's connection ────────────────
