@@ -6136,7 +6136,12 @@ export function ConversationMenuItems({
         onSelect={handleProjectSelect}
       />
     ) : (
-      <NestPickerMenu components={C} conversation={conversation} close={() => setMenuOpen(false)} />
+      <NestPickerMenu
+        components={C}
+        conversation={conversation}
+        canMove={canMoveNest}
+        close={() => setMenuOpen(false)}
+      />
     );
   const choices = (["projects", "nests"] as const)
     .filter((target) => (target === "projects" ? canMoveProject : canMoveNest))
@@ -6172,7 +6177,12 @@ export function ConversationMenuItems({
         </C.Sub>
       ),
     );
-  if (isMobile && view !== "main" && (view !== "projects" || canMoveProject))
+  if (
+    isMobile &&
+    view !== "main" &&
+    (view !== "projects" || canMoveProject) &&
+    (view !== "nests" || canMoveNest)
+  )
     return (
       <>
         <C.Item
@@ -8936,10 +8946,12 @@ function ProjectFolderMenu({
 function NestPickerMenu({
   components: C,
   conversation,
+  canMove,
   close,
 }: {
   components: MenuComponents;
   conversation: Conversation;
+  canMove: boolean;
   close: () => void;
 }) {
   const nests = useContext(NestMoveContext)!;
@@ -8962,6 +8974,7 @@ function NestPickerMenu({
       })
     : [];
   const select = (destination: Conversation | null) => {
+    if (!canMove) return;
     nests.move(conversation.id, destination);
     close();
   };
