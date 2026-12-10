@@ -29,10 +29,14 @@ from tests.server.routes.test_factory_routes import (
     _project,
     _share,
 )
+from tests.server.test_factory_lifecycle import _PilotOnlyFlags
 
 pytestmark = pytest.mark.asyncio
 server = test_factory_routes.server
 EXPECTED = {"model": None, "effort": None}
+PLACEMENT_EXPECTED = dict.fromkeys(
+    ("host_id", "workspace", "use_worktree", "base_branch", "agent_id")
+)
 
 
 async def test_unavailable_defaults_and_private_agent_names(
@@ -81,6 +85,7 @@ async def test_unavailable_defaults_and_private_agent_names(
     assert view["host_name"] is None and "host" in view["unavailable"]
 
 
+@pytest.mark.parametrize("route", ["defaults", "placement"])
 @pytest.mark.parametrize(
     ("actor", "get_status", "patch_status"),
     [
@@ -102,9 +107,10 @@ async def test_actor_grid(
     actor: str,
     get_status: int,
     patch_status: int,
+    route: str,
 ) -> None:
     # The grid guards authorization combinations that cross human, grant, and cap boundaries.
-    client, provider, _app = await server("factory")
+    client, provider, app = await server("factory")
     project_id = await _project(client, db_uri)
     headers = AS_ALICE if actor.startswith("owner") else AS_BOB
     if actor not in ("owner", "owner_agent", "unrelated"):
@@ -124,18 +130,39 @@ async def test_actor_grid(
                 headers[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)}
             )
     url = f"/v1/projects/{project_id}/factory/session-defaults"
+    method = "PATCH"
+    expected = EXPECTED
+    changes = {"model": "example-model"}
+    editable = ["model", "effort"]
+    if route == "placement":
+        if actor in ("owner_agent", "manager_agent"):
+            get_status = 403
+        identity = app.state.factory.identities.create_identity(
+            project_id, actor_user_id=ALICE, name="Reviewer"
+        )
+        url = f"/v1/projects/{project_id}/factory/identities/{identity.id}/placement"
+        method, expected, changes, editable = (
+            "PUT",
+            PLACEMENT_EXPECTED,
+            {"placement": {"from": "project"}},
+            ["placement", "agent"],
+        )
     view = await client.get(url, headers=headers)
     assert view.status_code == get_status, view.text
     if get_status == 200:
-        assert view.json()["can_edit"] == ([] if actor.endswith("agent") else ["model", "effort"])
-    write = await client.patch(
-        url, json={"model": "example-model", "expected": EXPECTED}, headers=headers
+        assert view.json()["can_edit"] == ([] if actor.endswith("agent") else editable)
+    write = await client.request(
+        method, url, json={**changes, "expected": expected}, headers=headers
     )
     assert write.status_code == patch_status, write.text
     if patch_status == 200:
-        assert write.json() == {"model": "example-model", "effort": None}
-    forbidden_key = await client.patch(
-        url, json={"workspace": "/not-allowed", "expected": EXPECTED}, headers=headers
+        assert write.json() == (
+            {"model": "example-model", "effort": None}
+            if route == "defaults"
+            else PLACEMENT_EXPECTED
+        )
+    forbidden_key = await client.request(
+        method, url, json={"workspace": "/not-allowed", "expected": expected}, headers=headers
     )
     assert forbidden_key.status_code == (422 if patch_status == 200 else patch_status)
 
@@ -254,23 +281,29 @@ async def test_access_changes_between_read_and_write(
         assert response.status_code == (404 if level is None else 403)
 
 
-@pytest.mark.parametrize("features,opted_in", [("", True), ("factory", False)])
+@pytest.mark.parametrize("route", ["session-defaults", "identities/missing/placement"])
+@pytest.mark.parametrize(
+    "features,opted_in", [("", True), ("factory", False), ("owner-off", True)]
+)
 async def test_off_path_stops_at_the_existing_gate(
     server: Any,
     db_uri: str,
     features: str,
     opted_in: bool,
+    route: str,
 ) -> None:
     # Statement recording detects leaks past a disabled Factory gate, not just 404s.
-    client, _provider, _app = await server(features)
+    client, _provider, _app = await server(
+        _PilotOnlyFlags() if features == "owner-off" else features
+    )
     project_id = await _project(client, db_uri, opted_in=opted_in)
-    url = f"/v1/projects/{project_id}/factory/session-defaults"
+    url = f"/v1/projects/{project_id}/factory/{route}"
     with recorded_statements(db_uri) as gate_statements:
         assert (
             await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
         ).status_code == 404
     with recorded_statements(db_uri) as statements:
-        for method in ("GET", "PATCH"):
+        for method in ("GET", "PUT" if route.endswith("placement") else "PATCH"):
             response = await client.request(
                 method,
                 url,

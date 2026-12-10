@@ -403,10 +403,22 @@ export interface SpaceSessionsConsentMessage {
   pending: boolean;
 }
 
+/**
+ * Whether Omnigent keeps the frame off screen (`hidden`), to show it again later without loading
+ * it anew. While it does, the frame's polls wait; they run once it shows again.
+ */
+export interface SpaceVisibilityMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "ui.visibility";
+  hidden: boolean;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
+  | SpaceVisibilityMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
   | SpacePendingInputFocusMessage

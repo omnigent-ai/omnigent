@@ -1086,8 +1086,8 @@ async def test_list_card_status_preserves_session_privacy(
     expect_respond: bool,
 ) -> None:
     """Guards four-session truncation, independent access and Respond against the panel rules."""
-    from omnigent.db.db_models import SqlProjectTicketSession
-    from omnigent.db.utils import now_epoch
+    from omnigent.db.db_models import SqlConversation, SqlProjectTicketSession
+    from omnigent.db.utils import get_or_create_engine, now_epoch
     from omnigent.factory.ticket_store import EventActor
     from omnigent.server.auth import SharingMode
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -1117,6 +1117,13 @@ async def test_list_card_status_preserves_session_privacy(
                 .values(created_at=now + index)
             )
     sessions.touch_runner_liveness(["roster-runner"], now)
+    # A session the caller can read but that has no title, agent or role name isn't redacted.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.workspace_id == 0, SqlConversation.id == linked[1])
+            .values(title="", agent_id=None)
+        )
     role = board.factory.identities.create_identity(
         board.project, actor_user_id=ALICE, name="Builder"
     )
@@ -1146,26 +1153,29 @@ async def test_list_card_status_preserves_session_privacy(
         "running",
     ]
     assert agents[0]["name"] == "Builder" and agents[0]["raised_ask"] is expect_raised
-    assert agents[0]["identity_id"] == role.id
+    assert agents[0]["identity_id"] == role.id and agents[0]["redacted"] is False
     assert agents[0]["can_respond"] is expect_respond and agents[0]["last_update"] is not None
     assert agents[1] == {
         "session_id": linked[2],
         "name": None,
         "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
         "can_respond": False,
     }
-    assert agents[2]["name"] == "test-agent" and agents[2]["raised_ask"] is False
-    assert agents[2]["identity_id"] is None
+    assert agents[2]["name"] is None and agents[2]["redacted"] is False
+    assert agents[2]["identity_id"] is None and agents[2]["raised_ask"] is False
     # The card's tooltip reads every link's name later, under the same session access.
     named = (await board.request("GET", f"/{ticket['id']}/sessions?names=true"))["data"]
-    assert {row["session_id"]: (row["name"], row["identity_id"]) for row in named} == {
-        linked[3]: ("Builder", role.id),
-        linked[2]: (None, None),
-        linked[1]: ("test-agent", None),
-        linked[0]: ("test-agent", None),
+    assert {
+        row["session_id"]: (row["name"], row["identity_id"], row["redacted"]) for row in named
+    } == {
+        linked[3]: ("Builder", role.id, False),
+        linked[2]: (None, None, True),
+        linked[1]: (None, None, False),
+        linked[0]: ("test-agent", None, False),
     }
     plain = (await board.request("GET", f"/{ticket['id']}/sessions"))["data"]
     assert all("name" not in row for row in plain)
@@ -1393,6 +1403,7 @@ async def test_list_card_session_facts_follow_live_read_access(
         "session_id": session.id,
         "name": None,
         "identity_id": None,
+        "redacted": True,
         "state": "unknown",
         "last_update": None,
         "raised_ask": False,
