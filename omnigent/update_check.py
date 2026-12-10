@@ -1911,3 +1911,27 @@ def _remote_git_head(vcs_url: str) -> str | None:
     first = result.stdout.split("\n", 1)[0].strip()
     sha = first.split("\t", 1)[0].strip() if first else ""
     return sha or None
+
+
+def format_version_line() -> str:
+    """Render this installation's ``omnigent --version`` line.
+
+    :returns: Either ``"omnigent 0.1.0"`` (no build info), or
+        ``"omnigent 0.1.0 (010cf77c, built 2026-05-21T14:34:45Z)"``.
+    """
+    import datetime
+
+    from omnigent.version import VERSION
+
+    version_str = VERSION
+    info = _read_build_info()
+    if info is None:
+        return f"omnigent {version_str}"
+    epoch, sha = info
+    when = datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if sha:
+        # Short SHA (first 8 chars) — enough to disambiguate in bug
+        # reports without making the line unwieldy.
+        return f"omnigent {version_str} ({sha[:8]}, built {when})"
+    # _build_info exists but has no SHA (built without git available).
+    return f"omnigent {version_str} (built {when})"

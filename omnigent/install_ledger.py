@@ -383,6 +383,13 @@ def _version_for(path: str | None) -> str | None:
     return output.splitlines()[0]
 
 
+def _generator_version() -> str:
+    """This CLI's own version line; asking ``omnigent --version`` would start a second CLI."""
+    from omnigent.update_check import format_version_line
+
+    return format_version_line()
+
+
 def _dep(name: str, *, deep: bool, installed_by: str = "unknown") -> DepEntry:
     path = shutil.which(name) if deep else None
     return DepEntry(
@@ -555,7 +562,7 @@ def new_ledger(*, source: str, strategy: str, deep: bool) -> InstallLedger:
         ledger_source=source,
         generator={
             "name": "omnigent",
-            "version": _version_for(shutil.which("omnigent")) or "unknown",
+            "version": _generator_version(),
             "strategy": strategy,
             "os": platform_name(),
             "wrote_at": now,

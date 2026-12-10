@@ -41,9 +41,10 @@ from typing import BinaryIO
 
 import psutil
 
+from omnigent._platform import IS_POSIX
 from omnigent.inner import _proc
-from omnigent.process_logging import child_logging_popen_kwargs
-from omnigent.runner._zygote import ZYGOTE_CONTROL_FD_ENV_VAR
+from omnigent.process_logging import child_logging_popen_kwargs, env_truthy
+from omnigent.runner._zygote import ZYGOTE_CONTROL_FD_ENV_VAR, ZYGOTE_ENABLED_ENV_VAR
 
 logger = logging.getLogger(__name__)
 
@@ -420,3 +421,53 @@ class ZygoteManager:
         if not isinstance(decoded, dict):
             raise ZygoteUnavailable(f"runner zygote sent a non-object reply: {decoded!r}")
         return decoded
+
+
+def runner_zygote_enabled() -> bool:
+    """Whether runners fork from the zygote: POSIX, unless the opt-out env var is falsy."""
+    optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
+    return IS_POSIX and not (optout is not None and not env_truthy(optout))
+
+
+# The zygote a starting host process began early, until its HostProcess claims it.
+_prestarted_zygote: ZygoteManager | None = None
+
+
+def prestart_runner_zygote() -> None:
+    """Begin starting this process's runner zygote on a background thread.
+
+    Called as early as a host process knows it will serve, so the zygote's
+    import of the runner graph overlaps the host's own imports and startup
+    round trips. A failed start is left for the host to retry at first launch.
+    A zygote nobody claims exits with this process, when its socket closes.
+    """
+    global _prestarted_zygote
+    if _prestarted_zygote is not None or not runner_zygote_enabled():
+        return
+    zygote = _prestarted_zygote = ZygoteManager()
+
+    def start() -> None:
+        with contextlib.suppress(ZygoteUnavailable):
+            zygote.start()
+
+    threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
+
+
+def claim_prestarted_runner_zygote() -> ZygoteManager | None:
+    """Hand over the zygote begun by :func:`prestart_runner_zygote`, starting one now if none.
+
+    :returns: The manager for the host to adopt, or ``None`` when the zygote is disabled.
+    """
+    global _prestarted_zygote
+    prestart_runner_zygote()
+    zygote, _prestarted_zygote = _prestarted_zygote, None
+    return zygote
+
+
+def discard_prestarted_runner_zygote() -> None:
+    """Stop a prestarted zygote no host claimed, e.g. when startup failed first."""
+    global _prestarted_zygote
+    zygote, _prestarted_zygote = _prestarted_zygote, None
+    if zygote is not None:
+        with contextlib.suppress(Exception):
+            zygote.stop()

@@ -138,6 +138,30 @@ def test_backfill_skips_write_when_content_is_unchanged(tmp_path: Path, monkeypa
     assert resolved.to_dict() == existing.to_dict()
 
 
+def test_fast_backfill_records_its_own_version_without_starting_a_process(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Every CLI start runs the fast backfill, so it must not start a second CLI to ask."""
+    from omnigent.update_check import format_version_line
+
+    home = tmp_path / "home"
+    state = home / ".omnigent"
+    state.mkdir(parents=True)
+    (state / "installation_id").write_text("install-123\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(state))
+
+    def fail_run(*args, **kwargs) -> None:
+        raise AssertionError(f"fast backfill started a process: {args}")
+
+    monkeypatch.setattr(install_ledger.subprocess, "run", fail_run)
+
+    ledger = install_ledger.backfill_install_ledger(deep=False, apply=True)
+
+    assert ledger is not None
+    assert ledger.generator["version"] == format_version_line()
+
+
 def test_install_ledger_merges_existing_and_observed_external_configs(
     tmp_path: Path, monkeypatch
 ) -> None:

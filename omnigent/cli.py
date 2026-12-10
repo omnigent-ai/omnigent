@@ -1894,23 +1894,9 @@ def _format_version() -> str:
     :returns: Either ``"omnigent 0.1.0"`` (no build info), or
         ``"omnigent 0.1.0 (010cf77c, built 2026-05-21T14:34:45Z)"``.
     """
-    import datetime
+    from omnigent.update_check import format_version_line
 
-    from omnigent.update_check import _read_build_info
-    from omnigent.version import VERSION
-
-    version_str = VERSION
-    info = _read_build_info()
-    if info is None:
-        return f"omnigent {version_str}"
-    epoch, sha = info
-    when = datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if sha:
-        # Short SHA (first 8 chars) — enough to disambiguate in bug
-        # reports without making the line unwieldy.
-        return f"omnigent {version_str} ({sha[:8]}, built {when})"
-    # _build_info exists but has no SHA (built without git available).
-    return f"omnigent {version_str} (built {when})"
+    return format_version_line()
 
 
 def _print_version_callback(ctx: click.Context, _param: click.Parameter, value: bool) -> None:
@@ -10659,6 +10645,17 @@ def host(
         )
         return
 
+    # First, so the zygote imports the runner graph while this process imports
+    # and starts the host.
+    from omnigent.host.runner_zygote import (
+        discard_prestarted_runner_zygote,
+        prestart_runner_zygote,
+    )
+
+    prestart_runner_zygote()
+    # Stops it if this command ends before a host adopts it.
+    ctx.call_on_close(discard_prestarted_runner_zygote)
+
     from omnigent.host.connect import run_host_process
 
     # ``host`` IS the daemon (foreground). With no server URL, start (or
@@ -10697,8 +10694,12 @@ def host(
         # (or a headless invocation) fails loud with the command to run.
         if remote_mode:
             from omnigent.host.daemon_lifecycle import resolve_daemon_workspace_id
+            from omnigent.host.identity_env import HOST_TOKEN_ENV_VAR
 
-            _ensure_databricks_server_auth(server, non_interactive=non_interactive)
+            # A host the server launched signs in with its launch token and has
+            # no terminal to sign in from, so the probe could only delay its dial.
+            if not os.environ.get(HOST_TOKEN_ENV_VAR):
+                _ensure_databricks_server_auth(server, non_interactive=non_interactive)
             from omnigent.cli_auth import pin_databricks_org_id
             from omnigent.util.server_url import is_workspace_hosted_url
 
