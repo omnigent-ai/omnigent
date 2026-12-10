@@ -392,11 +392,14 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   session is busy or has not started. `running`. `needs_input`: a session doing the work waits for the viewer.
   `done`, `failed`, `cancelled`: how the agent reported it ended. `finished_unreported`: its sessions stopped
   without a report. `interrupted`: a session failed or went offline (`reason` says which). `not_found`. Keep a
-  spinner only for `pending`, `queued`, `running` and `needs_input`; treat any other status as ended.
+  spinner only for `pending`, `queued`, `running` and `needs_input`; treat any other status as ended. After a
+  `sent` or `merged` receipt, the SDK reports an older `pending` snapshot as `queued` for a bounded time
+  after the receipt.
 - **Session starting.** While the viewer's space session is being created, requests are refused with
   `UNAVAILABLE`, and the SDK holds clicks on controls marked `data-omnigent-requires="action"`. Show "Starting
   session…" while `agent.starting()` is true; `agent.onStarting(listener)` reports each change and returns an
-  unsubscribe function.
+  unsubscribe function. When creation ends, active action watches report `loading` and refresh before the state
+  clears, including when that refresh fails; `loading` can keep the previous items.
 - **Permissions.** `client.can(requirement)` and `client.ui.blockedReason(requirement)` tell the page what this
   viewer may do. `write` changes shared records. `own-write` changes only the viewer's own records of a per-viewer
   collection, which anyone who can view the space may do (`context.permissions.writeOwnData`). `action` runs a
