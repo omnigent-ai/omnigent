@@ -8,14 +8,17 @@ codex's own catalog plus the gateway-only arms.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
+import psutil  # type: ignore[import-untyped]
 import pytest
 
-from omnigent.inner import codex_executor
+from omnigent.inner import _proc, codex_executor
 from omnigent.inner.codex_executor import (
     extended_model_catalog,
     model_catalog_with_alias,
@@ -190,7 +193,7 @@ def test_the_launch_catalog_is_read_through_the_launch_command(
         captured.update(kwargs)
         return _Completed()
 
-    monkeypatch.setattr(codex_executor.subprocess, "run", _run)
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
 
     path = write_launch_model_catalog(
         tmp_path,
@@ -250,7 +253,7 @@ def test_no_launch_catalog_is_written_without_an_alias(
             raise error
         return _Completed()
 
-    monkeypatch.setattr(codex_executor.subprocess, "run", _run)
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
 
     path = write_launch_model_catalog(
         tmp_path, model, command=["/bin/codex"], env={}, cwd=tmp_path
@@ -262,6 +265,42 @@ def test_no_launch_catalog_is_written_without_an_alias(
     assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_a_timed_out_launch_probe_stops_the_codex_a_wrapper_started(tmp_path: Path) -> None:
+    codex_pid_path = tmp_path / "codex.pid"
+    wrapper = tmp_path / "wrapper"
+    # A wrapper that forwards to a child process instead of exec-ing it.
+    wrapper.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > '{codex_pid_path}'\nwait\n")
+    wrapper.chmod(0o755)
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    codex_pid: int | None = None
+    codex_create_time: float | None = None
+    try:
+        path = write_launch_model_catalog(
+            codex_home,
+            _ROUTE_SLUG,
+            command=[str(wrapper)],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            cwd=tmp_path,
+            timeout=2,
+        )
+
+        assert path is None
+        assert list(codex_home.iterdir()) == []
+        codex_pid = int(codex_pid_path.read_text())
+        codex_create_time = _proc.process_create_time(codex_pid)
+        deadline = time.monotonic() + 5
+        while (codex_alive := _proc.process_alive(codex_pid)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not codex_alive
+    finally:
+        if codex_pid is not None and codex_create_time is not None:
+            with contextlib.suppress(psutil.Error):
+                if _proc.process_create_time(codex_pid) == codex_create_time:
+                    psutil.Process(codex_pid).kill()
+
+
 def test_an_unwritable_launch_catalog_leaves_codex_on_its_own_catalog(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -271,7 +310,7 @@ def test_an_unwritable_launch_catalog_leaves_codex_on_its_own_catalog(
         stderr = ""
         stdout = json.dumps(_listed_catalog())
 
-    monkeypatch.setattr(codex_executor.subprocess, "run", lambda *args, **kwargs: _Completed())
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", lambda *args, **kwargs: _Completed())
 
     missing_home = tmp_path / "missing"
     path = write_launch_model_catalog(
@@ -464,8 +503,8 @@ def test_a_malformed_probe_result_keeps_the_bundled_catalog(
     monkeypatch.setattr(codex_executor, "_MODEL_CATALOG_CACHE", {})
     monkeypatch.setattr(codex_executor, "_MODEL_CATALOG_FAILURES", {})
     monkeypatch.setattr(
-        codex_executor.subprocess,
-        "run",
+        codex_executor._proc,
+        "run_isolated",
         lambda *a, **k: _Completed(stdout),  # type: ignore[arg-type]
     )
 

@@ -2184,14 +2184,13 @@ def _run_codex_debug_models(
 ) -> dict[str, Any] | None:
     """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
     try:
-        completed = subprocess.run(
+        completed = _proc.run_isolated(
             list(argv),
             capture_output=True,
             text=True,
             timeout=timeout,
             env=dict(env),
             cwd=cwd,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("could not read the codex model catalog (%s)", exc)

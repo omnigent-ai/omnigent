@@ -128,6 +128,26 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def loopback_provider_overrides(
+    base_url: str, *, provider_auth: str = "requires_openai_auth=false"
+) -> list[str]:
+    """Return the ``-c`` overrides that send Codex to the loopback provider at ``base_url``."""
+    return [
+        'model_provider="loopback"',
+        (
+            "model_providers.loopback="
+            f'{{name="Loopback",base_url={json.dumps(base_url)},'
+            f'wire_api="responses",{provider_auth},'
+            "request_max_retries=0,stream_max_retries=0}"
+        ),
+        "analytics.enabled=false",
+        "feedback.enabled=false",
+        "features.plugins=false",
+        'otel.metrics_exporter="none"',
+        "check_for_update_on_startup=false",
+    ]
+
+
 def clean_codex_env(home: Path) -> dict[str, str]:
     """Return an isolated environment for the real native subprocess."""
     env = {
@@ -197,20 +217,7 @@ async def run_cold_resume_turn(
         socket_path=bridge_dir / "app-server.sock",
         codex_home=codex_home,
         env=clean_codex_env(child_home),
-        config_overrides=[
-            'model_provider="loopback"',
-            (
-                "model_providers.loopback="
-                f'{{name="Loopback",base_url={json.dumps(provider.base_url)},'
-                'wire_api="responses",requires_openai_auth=false,'
-                "request_max_retries=0,stream_max_retries=0}"
-            ),
-            "analytics.enabled=false",
-            "feedback.enabled=false",
-            "features.plugins=false",
-            'otel.metrics_exporter="none"',
-            "check_for_update_on_startup=false",
-        ],
+        config_overrides=loopback_provider_overrides(provider.base_url),
         cwd=workspace,
         bridge_dir=bridge_dir,
         pinned_model="mock-model",

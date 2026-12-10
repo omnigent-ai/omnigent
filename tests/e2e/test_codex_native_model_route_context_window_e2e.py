@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import json
 import shutil
-import socket
 import subprocess
 import threading
 from pathlib import Path
@@ -29,7 +28,12 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexNativeAppServer,
     client_for_transport,
 )
-from tests.e2e._codex_loopback_resume import LoopbackResponsesProvider, clean_codex_env
+from tests._helpers.live_server import find_free_port
+from tests.e2e._codex_loopback_resume import (
+    LoopbackResponsesProvider,
+    clean_codex_env,
+    loopback_provider_overrides,
+)
 from tests.e2e._harness_probes import cli_unavailable_reason
 
 _LISTED_SLUG = "example_catalog.default.gpt-6-1-sol"
@@ -85,31 +89,18 @@ async def test_route_spelling_uses_the_context_window_its_provider_lists(
         socket_path=bridge_dir / "app-server.sock",
         codex_home=codex_home,
         env=clean_codex_env(child_home),
-        config_overrides=[
-            'model_provider="loopback"',
-            (
-                "model_providers.loopback="
-                f'{{name="Loopback",base_url={json.dumps(provider.base_url)},'
-                'wire_api="responses",'
-                # Command auth is what makes Codex read the provider's /models.
-                'auth={command="sh",args=["-c","echo token"],timeout_ms=5000},'
-                "request_max_retries=0,stream_max_retries=0}"
-            ),
-            "analytics.enabled=false",
-            "feedback.enabled=false",
-            "features.plugins=false",
-            'otel.metrics_exporter="none"',
-            "check_for_update_on_startup=false",
-        ],
+        config_overrides=loopback_provider_overrides(
+            provider.base_url,
+            # Command auth is what makes Codex read the provider's /models.
+            provider_auth='auth={command="sh",args=["-c","echo token"],timeout_ms=5000}',
+        ),
         cwd=workspace,
         bridge_dir=bridge_dir,
         pinned_model=_ROUTE_SLUG,
         reconcile_process_registry=False,
         session_id="conv_route_spelling_window",
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("127.0.0.1", 0))
-        app_server.listen_url = f"ws://127.0.0.1:{probe.getsockname()[1]}"
+    app_server.listen_url = f"ws://127.0.0.1:{find_free_port()}"
     client: CodexAppServerClient | None = None
     windows: list[object] = []
     turn_outcome: object = None
