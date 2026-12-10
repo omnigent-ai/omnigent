@@ -1544,6 +1544,7 @@ function WorkspaceTabsPanelImpl({
               filesTab={tab.role === "files"}
               active={active}
               keyboardTarget={ownsKeyboard}
+              inPane={inPane}
               onNavigate={(next, navigateOptions) =>
                 void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
               }

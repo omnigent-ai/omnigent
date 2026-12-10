@@ -95,6 +95,8 @@ export interface WorkspacePlaceViewProps {
   active: boolean;
   /** Whether app-wide shortcuts and ⌘K rows act here, as the panel's keyboard target. */
   keyboardTarget?: boolean;
+  /** The tab shows as a pane, whose title row names its file. */
+  inPane?: boolean;
   /** Move this tab to `place`: a step in its history, or a correction with `replace`. */
   onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => void;
   /** Open a place elsewhere through the tab store's open rules. */
@@ -209,6 +211,7 @@ function FilesPlaceView({
   registerLeaveGuard,
   filesTab,
   keyboardTarget = true,
+  inPane = false,
 }: WorkspacePlaceViewProps & { place: FilesPlace }) {
   // A visible place shows its file; only the keyboard target's answers its chords and ⌘K rows.
   const commandsActive = active && keyboardTarget;
@@ -314,6 +317,7 @@ function FilesPlaceView({
           path={place.path}
           position={shownPosition}
           active={active}
+          inPane={inPane}
           toolbarTrailing={treeToggle}
           registerLeaveGuard={registerLeaveGuard}
           permissionLevel={files.permissionLevel}

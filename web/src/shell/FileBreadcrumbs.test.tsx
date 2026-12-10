@@ -44,7 +44,7 @@ afterEach(() => {
   rememberBrowseLocation("conv_1", null);
 });
 
-function renderBreadcrumbs(path: string, { canOpen = true } = {}) {
+function renderBreadcrumbs(path: string, { canOpen = true, showFileName = true } = {}) {
   const onOpenFile = vi.fn();
   render(
     <TooltipProvider>
@@ -53,6 +53,7 @@ function renderBreadcrumbs(path: string, { canOpen = true } = {}) {
         path={path}
         workspaceName="repo"
         onOpenFile={canOpen ? onOpenFile : undefined}
+        showFileName={showFileName}
       />
     </TooltipProvider>,
   );
@@ -251,6 +252,17 @@ describe("FileBreadcrumbs", () => {
       expect(within(breadcrumbs).queryByRole("button", { name: "Users" })).toBeNull();
     },
   );
+
+  it("leaves out the file's own name where a pane's title names it, keeping its folders", () => {
+    const { breadcrumbs } = renderBreadcrumbs("Macterm/App/AppState.swift", {
+      showFileName: false,
+    });
+    expect(within(breadcrumbs).getByRole("button", { name: "Macterm" })).toBeInTheDocument();
+    expect(within(breadcrumbs).getByRole("button", { name: "App" })).toBeInTheDocument();
+    expect(within(breadcrumbs).queryByText("AppState.swift")).toBeNull();
+    // The path still copies whole.
+    expect(within(breadcrumbs).getByRole("button", { name: /^Copy/ })).toBeInTheDocument();
+  });
 
   it("shows plain segments when the viewer can't open other files", () => {
     const { breadcrumbs } = renderBreadcrumbs("src/viewer.ts", { canOpen: false });

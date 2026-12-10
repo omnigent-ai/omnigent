@@ -2781,6 +2781,26 @@ describe("a tab shown as a pane", () => {
     expect(stripWidthCounts.latest).toBe(before - 1);
   });
 
+  it("tells a Files view it's in a pane while shown there, and not once back in the sidebar", async () => {
+    const conversationId = "s-app-pane-files";
+    renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);
+    const session = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "files", path: "src/a.ts" } }, { opener: "user" });
+    });
+    const view = () => placeViews.latest.get("files:src/a.ts");
+    expect(view()?.inPane).toBe(false);
+    const tabId = session.store.snapshot().selectedTabId!;
+    const host = newHost();
+    act(() => {
+      openTabAsPane(conversationId, tabId, { agentKey: AGENT_KEY });
+      setAppPaneHost(conversationId, tabId, host);
+    });
+    expect(view()?.inPane).toBe(true);
+    act(() => setAppPaneHost(conversationId, tabId, null));
+    expect(view()?.inPane).toBe(false);
+  });
+
   it("renders in its pane while shown there, and back in the strip once its pane goes", async () => {
     const conversationId = "s-app-pane";
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY }]);

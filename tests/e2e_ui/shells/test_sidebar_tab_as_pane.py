@@ -3,7 +3,8 @@
 In the panes view, a shell opened in a sidebar tab can leave the sidebar for a pane of the
 session's split: from Move out of sidebar in its tab menu, or by dragging its tab out of the strip
 onto the panes, which previews the spot it takes. The tab then leaves the strip. The session,
-flag and page setup are the panes view's own (``test_panes_view.py``). The previews here are
+flag and page setup are the panes view's own (``test_panes_view.py``). A Files tab shown as a
+pane names its file once, in the pane's title row. The previews here are
 checked only to sit over the pane or chat they split; their exact areas, and the other tab
 kinds and edge cases, are in the component tests (``WorkspaceTabsPanel``, ``paneMove``).
 """
@@ -20,6 +21,7 @@ from tests.e2e_ui.shells.test_panes_view import (
     _AGENT_PANE,
     _TWO_FRAMES,
     _capture,
+    _capture_both_schemes,
     _connected,
     _main_panes,
     _open,
@@ -336,3 +338,47 @@ def test_a_browser_tab_shown_as_a_pane_hides_its_page_while_another_pane_is_maxi
     expect(browser_pane).not_to_have_attribute("data-pane-hidden", "", timeout=10_000)
     expect(native_view).to_be_visible(timeout=10_000)
     assert _inside(_box(native_view), _box(browser_pane)), (_box(native_view), _box(browser_pane))
+
+
+def test_a_files_tab_shown_as_a_pane_names_its_file_once(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A Files tab's breadcrumbs end in the file's name in the sidebar; moved out as a pane, the
+    pane's title row names the file and the breadcrumbs show only its folders."""
+    base_url, session_id = panes_session
+    page.set_viewport_size({"width": 1440, "height": 900})
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "chat")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
+
+    # The session's workspace starts empty, so a sidebar shell writes the file to show.
+    sidebar, _ = _open_sidebar_shell(page)
+    shell = _connected(sidebar.get_by_test_id("terminal-view").last)
+    shell.focus()
+    page.keyboard.type("mkdir -p src && printf 'export const answer = 42;\\n' > src/answer.ts")
+    page.keyboard.press("Enter")
+    # The shell draws to a canvas, so there's no text to wait on; the write is local and quick.
+    page.wait_for_timeout(1_000)
+    # The tree lists the workspace as it loads, so a reload shows the new file.
+    page.reload()
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    strip = sidebar.get_by_role("tablist", name="Workspace tabs")
+    strip.get_by_role("tab", name="Files", exact=True).click()
+    sidebar.get_by_role("treeitem", name="src", exact=True).click(timeout=30_000)
+    sidebar.get_by_role("treeitem", name="answer.ts", exact=True).click(timeout=30_000)
+    path = sidebar.get_by_role("navigation", name="File path")
+    expect(path).to_contain_text("answer.ts", timeout=30_000)
+    _capture_both_schemes(page, "files-tab-in-sidebar")
+
+    tab = sidebar.get_by_role("tab", selected=True)
+    tab.click(button="right")
+    page.get_by_role("menuitem", name="Move out of sidebar").click()
+
+    panes = _main_panes(page)
+    files_pane = panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")
+    expect(files_pane).to_have_count(1, timeout=30_000)
+    expect(files_pane.locator("[data-pane-strip]")).to_contain_text("answer.ts")
+    pane_path = files_pane.get_by_role("navigation", name="File path")
+    expect(pane_path).to_contain_text("src", timeout=30_000)
+    _capture_both_schemes(page, "files-tab-as-pane")
+    expect(pane_path).not_to_contain_text("answer.ts")

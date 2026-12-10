@@ -34,6 +34,8 @@ interface FileBreadcrumbsProps {
   onOpenFile?: (path: string) => void;
   /** Whether this viewer may root the Files tree outside the workspace. */
   canBrowseOutside?: boolean;
+  /** Whether the path ends in the file's own name; off where a title beside it names the file. */
+  showFileName?: boolean;
 }
 
 const SEGMENT_CLASS =
@@ -45,8 +47,10 @@ export function FileBreadcrumbs({
   workspaceName,
   onOpenFile,
   canBrowseOutside = false,
+  showFileName = true,
 }: FileBreadcrumbsProps) {
-  const segments = breadcrumbSegments(path);
+  const allSegments = breadcrumbSegments(path);
+  const segments = showFileName ? allSegments : allSegments.filter((segment) => !segment.isFile);
   const browsable = onOpenFile !== undefined && canBrowseBreadcrumbs(path);
   // The segment whose tree is open; another file or conversation closes it for good.
   const viewedFile = `${conversationId}\0${path}`;
@@ -56,11 +60,13 @@ export function FileBreadcrumbs({
     setTreeFile(viewedFile);
     setOpenSegment(null);
   }
-  // A new file's name replaces the old one without resizing the strip, so show it here.
+  // A new file's name replaces the old one without resizing the strip, so show it here, or
+  // its folder where the name is left out.
   const navRef = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    scrollTabIntoView(navRef.current?.querySelector<HTMLElement>('[aria-current="page"]') ?? null);
-  }, [viewedFile]);
+    const segmentsShown = navRef.current?.querySelectorAll<HTMLElement>("[data-breadcrumb]");
+    scrollTabIntoView(segmentsShown?.[segmentsShown.length - 1] ?? null);
+  }, [viewedFile, showFileName]);
   const dark = useResolvedThemeMode() === "dark";
   const { root: workspaceRoot } = useWorkspacePaths();
   const browsed = useRememberedBrowseLocation(conversationId);
@@ -103,7 +109,11 @@ export function FileBreadcrumbs({
     const className = cn(SEGMENT_CLASS, segment.isFile && "text-foreground");
     if (!browsable) {
       return (
-        <span className={className} aria-current={segment.isFile ? "page" : undefined}>
+        <span
+          data-breadcrumb
+          className={className}
+          aria-current={segment.isFile ? "page" : undefined}
+        >
           {segment.label}
         </span>
       );
@@ -118,6 +128,7 @@ export function FileBreadcrumbs({
             <PopoverTrigger asChild>
               <button
                 type="button"
+                data-breadcrumb
                 className={className}
                 aria-current={segment.isFile ? "page" : undefined}
                 title={`Show items beside ${segment.label}`}

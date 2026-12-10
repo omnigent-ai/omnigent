@@ -212,6 +212,22 @@ describe("FilesPageViewer", () => {
     expect(actions.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("names the file in its breadcrumbs in the sidebar, and leaves the name to a pane's title", () => {
+    const path = () => screen.getByRole("navigation", { name: "File path" });
+    renderViewer("src/a.ts", { data: file("src/a.ts", "const a = 1;") });
+    expect(within(path()).getByText("a.ts")).toBeInTheDocument();
+    cleanup();
+    renderViewer("src/a.ts", { data: file("src/a.ts", "const a = 1;") }, { inPane: true });
+    expect(within(path()).getByText("src")).toBeInTheDocument();
+    expect(within(path()).queryByText("a.ts")).toBeNull();
+    cleanup();
+    // A rich file's row is the app viewer's, which shows the same breadcrumbs.
+    renderViewer("docs/guide.md", { data: file("docs/guide.md", "# Guide") }, { inPane: true });
+    render(<div>{captured.viewer?.pathHeader}</div>, { wrapper: Providers });
+    expect(within(path()).getByText("docs")).toBeInTheDocument();
+    expect(within(path()).queryByText("guide.md")).toBeNull();
+  });
+
   it("offers no Show changes button where the file has no changes view", () => {
     renderViewer("a.ts", { data: file("a.ts", "x") });
     expect(screen.queryByRole("button", { name: "Show changes" })).toBeNull();

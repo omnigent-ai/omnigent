@@ -67,6 +67,8 @@ export interface FilesPageViewerProps {
   position?: FilePosition;
   /** The tab is selected and the sidebar is open, so the file stays current. */
   active: boolean;
+  /** The file shows in a pane, whose title row already names it. */
+  inPane?: boolean;
   /** Shown last in the toolbar, over the tree it toggles. */
   toolbarTrailing?: ReactNode;
   onClose: () => void;
@@ -100,6 +102,7 @@ export function FilesPageViewer({
   path,
   position,
   active,
+  inPane = false,
   toolbarTrailing,
   onClose,
   onShowChanges,
@@ -110,7 +113,7 @@ export function FilesPageViewer({
   onOpenComment,
 }: FilesPageViewerProps) {
   const { root: workspaceRoot } = useWorkspacePaths();
-  // The path as breadcrumbs, each folder listing the files beside it.
+  // The path as breadcrumbs, each folder listing the files beside it; a pane's title names the file.
   const breadcrumbs = (
     <TooltipProvider>
       <FileBreadcrumbs
@@ -119,6 +122,7 @@ export function FilesPageViewer({
         workspaceName={workspaceFolderName(workspaceRoot)}
         onOpenFile={onOpenFile}
         canBrowseOutside={isOwnerLevel(permissionLevel ?? null)}
+        showFileName={!inPane}
       />
     </TooltipProvider>
   );

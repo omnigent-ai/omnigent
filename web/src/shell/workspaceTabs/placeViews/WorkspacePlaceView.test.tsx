@@ -122,6 +122,7 @@ function renderView(
     registerLeaveGuard,
     permissionLevel,
     keyboardTarget,
+    inPane,
     files = {},
   }: Partial<
     Pick<
@@ -132,6 +133,7 @@ function renderView(
       | "position"
       | "registerLeaveGuard"
       | "keyboardTarget"
+      | "inPane"
     > & {
       permissionLevel: number | null;
       files: Partial<WorkspacePlaceViewProps["files"]>;
@@ -157,6 +159,7 @@ function renderView(
         place={place}
         filesTab={filesTab}
         active={active}
+        inPane={inPane}
         onNavigate={onNavigate}
         onOpen={onOpen}
         onCommentOnFile={onCommentOnFile}
@@ -266,6 +269,14 @@ describe("Files tab", () => {
       [{ kind: "files", path: "src/d.ts" }, { replace: false }],
     ]);
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells its file viewer whether it shows in a pane, whose title names the file", () => {
+    renderView({ kind: "files", path: "a.ts" });
+    expect(captured.viewer?.inPane).toBeFalsy();
+    cleanup();
+    renderView({ kind: "files", path: "a.ts" }, { inPane: true });
+    expect(captured.viewer?.inPane).toBe(true);
   });
 
   it("shows the file at its cited lines and opens its changes there for Show changes", () => {
