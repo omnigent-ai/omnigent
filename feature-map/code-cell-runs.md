@@ -43,14 +43,13 @@ code. Change the block to `raise SystemExit(2)` in a new reply and confirm
 and confirm the approval card appears and that nothing runs until it is
 approved. Restart without the flag and confirm the button is gone.
 
-- Desktop chat with a mocked API, run and gate:
-  `tests/browser_ui/chat/test_code_cell_runs.py::test_run_cell_shows_output_under_the_python_block`
-  and `tests/browser_ui/chat/test_code_cell_runs.py::test_run_cell_is_absent_without_the_feature`.
+- Desktop chat with a mocked API, run:
+  `tests/browser_ui/chat/test_code_cell_runs.py::test_run_cell_shows_output_under_the_python_block`.
 - Server route, permissions, policy deny and held approval:
   `tests/server/routes/test_session_cell_runs.py`.
 - Code reaching Python verbatim through a real OS environment:
   `tests/server/routes/test_session_cell_runs.py::test_python_cell_command_runs_code_verbatim`.
-- Component states and editor gating: `web/src/components/ai-elements/message.test.tsx`
+- Component states, editor and feature gating: `web/src/components/ai-elements/message.test.tsx`
   and `web/src/shell/AppShell.test.tsx`.
 - Mobile: no automated test; open the session at a phone viewport and repeat
   the run above.

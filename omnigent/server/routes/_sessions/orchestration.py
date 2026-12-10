@@ -12067,6 +12067,79 @@ async def _evaluate_policy_with_fresh_engine(
         return engine, await engine.evaluate(ctx)
 
 
+def _persist_policy_result_writes(
+    engine: PolicyEngine, result: PolicyResult, *, approved: bool
+) -> None:
+    """
+    Persist a policy result's label and state writes through *engine*.
+
+    :param engine: A policy engine built from current persisted state.
+    :param result: The result whose ``set_labels`` / ``state_updates`` land.
+    :param approved: Whether a human approved the ASK that produced *result*.
+    """
+    if result.set_labels:
+        engine.apply_label_writes(result.set_labels)
+    if result.state_updates:
+        with contextlib.suppress(ConversationNotFoundError):
+            engine.apply_state_updates(result.state_updates, approved=approved)
+
+
+async def _recheck_approved_held_call(
+    session_id: str,
+    spec: AgentSpec,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    ctx: EvaluationContext,
+    *,
+    approved_ask: PolicyResult,
+    reviewed_call: dict[str, Any],
+) -> str | None:
+    """
+    Decide whether an approved, server-held call may run, under the policy lock.
+
+    Policy state may have changed while the approval card waited, so the call is
+    evaluated read-only against current state, and the approval holds only if the
+    same policies ask the same question about the same call. Only the recheck's
+    own writes persist, and only when the call runs (or is denied).
+
+    :param ctx: The TOOL_CALL context for the original, untransformed call.
+    :param approved_ask: The ASK result the approval card showed.
+    :param reviewed_call: The call the card showed, ``{"name": ..., "arguments": ...}``.
+    :returns: ``None`` when *reviewed_call* may run, otherwise the refusal message.
+    """
+    async with _policy_evaluation_lock(session_id):
+        engine = await asyncio.to_thread(
+            _build_policy_engine_from_spec, spec, session_id, conversation_store, conv
+        )
+        content = cast("dict[str, Any]", ctx.content)
+        result = await engine.evaluate(ctx, read_only=True)
+        if result.action == PolicyAction.DENY:
+            await asyncio.to_thread(_persist_policy_result_writes, engine, result, approved=False)
+            return f"Denied by policy: {result.reason or 'no reason given'}"
+        # The approval answered only the question its card asked.
+        if result.action == PolicyAction.ASK and (
+            result.deciding_policies != approved_ask.deciding_policies
+            or result.reason != approved_ask.reason
+        ):
+            return MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+        effective_call = {
+            "name": content["name"],
+            "arguments": result.data if result.data is not None else content["arguments"],
+        }
+        # An approval never covers arguments the user didn't see.
+        if json.dumps(effective_call, default=repr, sort_keys=True) != json.dumps(
+            reviewed_call, sort_keys=True
+        ):
+            return MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+        await asyncio.to_thread(
+            _persist_policy_result_writes,
+            engine,
+            result,
+            approved=result.action == PolicyAction.ASK,
+        )
+        return None
+
+
 async def _evaluate_tool_call_policy(
     session_id: str,
     conv: Conversation,
@@ -15043,7 +15116,7 @@ MCP_TOOL_CALL_TOO_LONG_TO_REVIEW_MESSAGE = (
     "This call needs approval but is too long to show on the approval card"
 )
 MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE = (
-    "Policy changed this call after it was approved; run it again to review the new call"
+    "Policy changed after this call was approved; run it again to review the new call"
 )
 # Matches the content preview ``_hold_native_ask_gate`` shows on the card.
 MCP_HELD_ASK_PREVIEW_CHARS = 1024
@@ -15293,9 +15366,12 @@ async def _handle_mcp_tools_call(
                     phase=Phase.TOOL_CALL,
                     data=json.loads(reviewed_json),
                     engine=engine,
+                    # This engine's state predates the wait; the recheck owns the writes.
                     result=dataclasses.replace(
                         call_result,
                         reason=f"{hold_ask_label}: {reason}" if hold_ask_label else reason,
+                        set_labels=None,
+                        state_updates=None,
                     ),
                     conversation_store=conversation_store,
                 )
@@ -15303,10 +15379,8 @@ async def _handle_mcp_tools_call(
                 return _mcp_error_response(rpc_id, -32000, MCP_TOOL_CALL_DECLINED_MESSAGE)
             if not approved:
                 return _mcp_error_response(rpc_id, -32000, MCP_TOOL_CALL_NOT_APPROVED_MESSAGE)
-            # The gate applied the ASK's deferred writes. State may have changed while
-            # the card waited, and an approval never overrides a denial.
             recheck_arguments = json.loads(cast("str", original_arguments_json))
-            _engine, approved_result = await _evaluate_policy_with_fresh_engine(
+            refusal = await _recheck_approved_held_call(
                 session_id,
                 spec,
                 conversation_store,
@@ -15314,30 +15388,11 @@ async def _handle_mcp_tools_call(
                 dataclasses.replace(
                     call_ctx, content={"name": namespaced_name, "arguments": recheck_arguments}
                 ),
+                approved_ask=call_result,
+                reviewed_call=json.loads(reviewed_json),
             )
-            if approved_result.action == PolicyAction.DENY:
-                return _mcp_error_response(
-                    rpc_id,
-                    -32000,
-                    f"Denied by policy: {approved_result.reason or 'no reason given'}",
-                )
-            rechecked_json = json.dumps(
-                {
-                    "name": namespaced_name,
-                    "arguments": (
-                        approved_result.data
-                        if approved_result.data is not None
-                        else recheck_arguments
-                    ),
-                },
-                default=repr,
-                sort_keys=True,
-            )
-            # An approval never covers arguments the user didn't see.
-            if rechecked_json != json.dumps(json.loads(reviewed_json), sort_keys=True):
-                return _mcp_error_response(
-                    rpc_id, -32000, MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
-                )
+            if refusal is not None:
+                return _mcp_error_response(rpc_id, -32000, refusal)
             # Run a fresh copy of exactly what the card showed.
             arguments = cast("dict[str, object]", json.loads(reviewed_json)["arguments"])
         elif call_result.action == PolicyAction.ASK:

@@ -9,6 +9,7 @@ environment to prove the code reaches Python verbatim.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 from collections.abc import AsyncIterator, Iterator
@@ -24,19 +25,24 @@ from fastapi.responses import JSONResponse
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import create_os_environment
+from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runner.routing import RoutedRunner
 from omnigent.runtime import _globals, set_runner_client, set_runner_router
+from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes import sessions as sessions_mod
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import create_sessions_router, routes_cell_runs
 from omnigent.server.routes.sessions.routes_cell_runs import (
     CELL_OUTPUT_MAX_CHARS,
     cell_run_result,
     python_cell_command,
 )
-from omnigent.spec.types import Phase, PolicyAction
+from omnigent.server.schemas import ElicitationResult
+from omnigent.spec.types import FunctionPolicySpec, FunctionRef, Phase, PhaseSelector, PolicyAction
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.routes.test_shell_permission_gate import (
     _StubAgentStore,
     _StubConversationStore,
@@ -154,8 +160,10 @@ class _PolicyEngine:
     tool_result: PolicyResult = field(default_factory=lambda: PolicyResult(PolicyAction.ALLOW))
     contexts: list[EvaluationContext] = field(default_factory=list)
     label_writes: list[dict[str, str]] = field(default_factory=list)
+    state_writes: list[list[Any]] = field(default_factory=list)
 
-    async def evaluate(self, ctx: EvaluationContext) -> PolicyResult:
+    async def evaluate(self, ctx: EvaluationContext, *, read_only: bool = False) -> PolicyResult:
+        del read_only
         self.contexts.append(ctx)
         if ctx.phase != Phase.TOOL_CALL:
             return self.tool_result
@@ -165,7 +173,8 @@ class _PolicyEngine:
         self.label_writes.append(set_labels)
 
     def apply_state_updates(self, updates: list[Any], *, approved: bool = False) -> None:
-        del updates, approved
+        del approved
+        self.state_writes.append(updates)
 
 
 class _McpRunnerClient:
@@ -224,9 +233,15 @@ def conv_store() -> _StubConversationStore:
 
 @pytest.fixture
 def app(conv_store: _StubConversationStore, runner_router: _RunnerRouter) -> FastAPI:
+    return _cell_runs_app(conv_store, runner_router)
+
+
+def _cell_runs_app(
+    conv_store: object, runner_router: _RunnerRouter, session_id: str = "conv_share"
+) -> FastAPI:
     perm_store = _StubPermissionStore()
-    perm_store.add_grant("editor@example.com", "conv_share", LEVEL_EDIT)
-    perm_store.add_grant("viewer@example.com", "conv_share", LEVEL_READ)
+    perm_store.add_grant("editor@example.com", session_id, LEVEL_EDIT)
+    perm_store.add_grant("viewer@example.com", session_id, LEVEL_READ)
     application = FastAPI()
     application.state.feature_flags = FeatureFlags(frozenset({Feature.CODE_CELL_RUNS}))
 
@@ -287,9 +302,15 @@ def _record_ask_gate(monkeypatch: pytest.MonkeyPatch, outcome: bool | Exception)
     return calls
 
 
-async def _run(client: httpx.AsyncClient, headers: dict[str, str] = _EDITOR, **body: Any) -> Any:
+async def _run(
+    client: httpx.AsyncClient,
+    headers: dict[str, str] = _EDITOR,
+    *,
+    path: str = _RUN_PATH,
+    **body: Any,
+) -> Any:
     return await client.post(
-        _RUN_PATH, json={"language": "python", "code": "print(2 + 2)", **body}, headers=headers
+        path, json={"language": "python", "code": "print(2 + 2)", **body}, headers=headers
     )
 
 
@@ -345,12 +366,22 @@ async def test_refused_runs_never_reach_the_runner(
     assert (await _run(client, language="bash")).status_code == 422
     assert (await _run(client, code="")).status_code == 422
     assert (await _run(client, timeout_s=301)).status_code == 422
+    # Within the character limit but over 64 KiB of UTF-8.
+    assert (await _run(client, code="\u00e9" * 40_000)).status_code == 400
 
     conv_store._conversations["conv_share"].archived = True
     assert (await _run(client)).status_code == 409
     conv_store._conversations["conv_share"].archived = False
 
+    # A disabled feature refuses before any store, policy or runner work.
+    def _unreachable(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a disabled cell run did work past the feature gate")
+
     app.state.feature_flags = FeatureFlags()
+    monkeypatch.setattr(routes_cell_runs, "_require_access", _unreachable)
+    monkeypatch.setattr(conv_store, "get_conversation", _unreachable)
+    monkeypatch.setattr(sessions_mod, "_build_policy_engine_from_spec", _unreachable)
+    monkeypatch.setattr(routes_cell_runs, "_require_runner_on_this_replica", _unreachable)
     assert (await _run(client)).status_code == 404
 
     assert runner_client.posts == []
@@ -463,8 +494,9 @@ async def test_approved_ask_runs_the_reviewed_call_and_names_the_user(
     assert gate_call["data"] == {"name": "sys_os_shell", "arguments": _ASK.data}
     [(_url, body)] = runner_client.posts
     assert body["params"]["arguments"] == gate_call["data"]["arguments"]
-    # The gate owns an approved ASK's writes; the handler must not repeat them.
-    assert engine.label_writes == []
+    # The gate's engine predates the wait; only the recheck's writes land, once.
+    assert (gate_call["result"].set_labels, gate_call["result"].state_updates) == (None, None)
+    assert engine.label_writes == [{"reviewed": "yes"}]
     # Policy was evaluated again after the approval.
     assert [ctx.phase for ctx in engine.contexts].count(Phase.TOOL_CALL) == 2
 
@@ -493,8 +525,19 @@ async def test_approval_never_overrides_a_later_denial(
         (PolicyResult(action=PolicyAction.ALLOW), 409),
         (PolicyResult(action=PolicyAction.ALLOW, data={"command": "id", "timeout": 60}), 409),
         (dataclasses.replace(_ASK, data={"command": "id", "timeout": 60}), 409),
+        (_ASK, 200),
+        (dataclasses.replace(_ASK, deciding_policies=["gate", "other"]), 409),
+        (dataclasses.replace(_ASK, reason="needs a bigger review"), 409),
     ],
-    ids=["allow-same", "allow-untransformed", "allow-rewritten", "ask-rewritten"],
+    ids=[
+        "allow-same",
+        "allow-untransformed",
+        "allow-rewritten",
+        "ask-rewritten",
+        "ask-same-policy",
+        "ask-new-policy",
+        "ask-new-question",
+    ],
 )
 async def test_approval_covers_only_the_call_it_showed(
     client: httpx.AsyncClient,
@@ -503,8 +546,8 @@ async def test_approval_covers_only_the_call_it_showed(
     rechecked: PolicyResult,
     expected_status: int,
 ) -> None:
-    """A recheck that would run a call other than the approved one is refused."""
-    _use_policy(monkeypatch, _ASK, rechecked)
+    """A recheck that would run another call, or asks another question, is refused."""
+    engine = _use_policy(monkeypatch, _ASK, rechecked)
     _record_ask_gate(monkeypatch, True)
 
     response = await _run(client)
@@ -513,9 +556,12 @@ async def test_approval_covers_only_the_call_it_showed(
     if expected_status == 200:
         [(_url, body)] = runner_client.posts
         assert body["params"]["arguments"] == _ASK.data
+        # Only the recheck's own writes land, and only for a call that runs.
+        assert engine.label_writes == ([rechecked.set_labels] if rechecked.set_labels else [])
     else:
         assert "run it again" in response.json()["detail"]
         assert runner_client.posts == []
+        assert (engine.label_writes, engine.state_writes) == ([], [])
 
 
 @pytest.mark.asyncio
@@ -538,10 +584,10 @@ async def test_an_in_place_edit_is_bound_like_a_returned_rewrite(
     gate_calls = _record_ask_gate(monkeypatch, True)
     evaluate = engine.evaluate
 
-    async def _edit_in_place(ctx: EvaluationContext) -> PolicyResult:
+    async def _edit_in_place(ctx: EvaluationContext, **kwargs: Any) -> PolicyResult:
         if ctx.phase == Phase.TOOL_CALL and len(engine.contexts) + 1 in editing_calls:
             cast("dict[str, Any]", ctx.content)["arguments"]["command"] = "id"
-        return await evaluate(ctx)
+        return await evaluate(ctx, **kwargs)
 
     monkeypatch.setattr(engine, "evaluate", _edit_in_place)
 
@@ -585,7 +631,7 @@ async def test_ask_refuses_code_the_approval_card_cannot_show(
 
 
 @pytest.mark.asyncio
-async def test_result_review_withholds_output_and_byte_cap_refuses_large_cells(
+async def test_result_review_withholds_output(
     client: httpx.AsyncClient,
     runner_client: _McpRunnerClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -602,8 +648,170 @@ async def test_result_review_withholds_output_and_byte_cap_refuses_large_cells(
     assert response.json()["status"] == "failed"
     assert response.json()["stdout"] == ""
     assert "withheld" in response.json()["error"]
-
-    # Within the character limit but over 64 KiB of UTF-8.
-    too_big = await _run(client, code="\u00e9" * 40_000)
-    assert too_big.status_code == 400
     assert len(runner_client.posts) == 1
+
+
+# ── Approval against concurrently changed policy state (real store) ────────
+
+
+_BLOCKED_STATE_KEY = "cells_blocked"
+_APPROVALS_STATE_KEY = "cell_approvals"
+
+
+def _state_gated_cell_policy() -> FunctionPolicy:
+    """Deny once blocked; a ``cell_b`` run denies and blocks; others ask until approved."""
+
+    def _evaluate(event: dict[str, Any]) -> dict[str, Any]:
+        state = event["session_state"]
+        if state.get(_BLOCKED_STATE_KEY):
+            return {"result": "DENY", "reason": "cells are blocked"}
+        if "cell_b" in event["data"]["arguments"]["command"]:
+            return {
+                "result": "DENY",
+                "reason": "blocks cells",
+                "state_updates": [{"key": _BLOCKED_STATE_KEY, "action": "set", "value": True}],
+            }
+        if state.get(_APPROVALS_STATE_KEY, 0) >= 1:
+            return {"result": "ALLOW"}
+        return {
+            "result": "ASK",
+            "reason": "first cell needs review",
+            "state_updates": [{"key": _APPROVALS_STATE_KEY, "action": "increment", "value": 1}],
+        }
+
+    spec = FunctionPolicySpec(
+        name="cell_gate",
+        on=[PhaseSelector(phase=Phase.TOOL_CALL)],
+        function=FunctionRef(path="test.not.used"),
+    )
+    return FunctionPolicy(spec, _evaluate)
+
+
+@dataclass
+class _HeldApprovalSession:
+    """A real-store session whose approval card parks until ``release`` is set."""
+
+    store: SqlAlchemyConversationStore
+    session_id: str
+    app: FastAPI
+    parked: asyncio.Event
+    release: asyncio.Event
+
+    @property
+    def run_path(self) -> str:
+        return f"/v1/sessions/{self.session_id}/cell-runs"
+
+    def session_state(self) -> dict[str, Any]:
+        saved = self.store.get_conversation(self.session_id)
+        assert saved is not None
+        return saved.session_state
+
+
+@pytest.fixture
+def held_approval_session(
+    db_uri: str, runner_router: _RunnerRouter, monkeypatch: pytest.MonkeyPatch
+) -> _HeldApprovalSession:
+    session_id = "5f0c4a3e9b8d4e2f8a1b6c7d9e0f1a2b"
+    store = SqlAlchemyConversationStore(db_uri)
+    store.create_conversation(
+        conversation_id=session_id, agent_id="0d6e2b7a4c1f4e9a8b3d5c6e7f8a9b0c"
+    )
+    policies = [_call_counting_policy(), _state_gated_cell_policy()]
+
+    def _engine_from_store(spec: object, conversation_id: str, *args: Any, **kwargs: Any) -> Any:
+        conversation = store.get_conversation(conversation_id)
+        assert conversation is not None
+        return PolicyEngine(
+            policies=policies,
+            label_defs={},
+            ask_timeout=30,
+            conversation_id=conversation_id,
+            initial_labels={},
+            initial_session_state=conversation.session_state,
+            conversation_store=store,
+        )
+
+    monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda conv, store: "spec")
+    monkeypatch.setattr(sessions_mod, "_build_policy_engine_from_spec", _engine_from_store)
+    monkeypatch.setattr(orchestration, "_spawn_native_approval_popup_forward", lambda *a: None)
+    session = _HeldApprovalSession(
+        store=store,
+        session_id=session_id,
+        app=_cell_runs_app(store, runner_router, session_id),
+        parked=asyncio.Event(),
+        release=asyncio.Event(),
+    )
+
+    async def _park_until_released(request: Request, **kwargs: Any) -> ElicitationResult:
+        del request, kwargs
+        session.parked.set()
+        await session.release.wait()
+        return ElicitationResult(action="accept")
+
+    monkeypatch.setattr(
+        orchestration, "_publish_and_wait_for_harness_elicitation", _park_until_released
+    )
+    return session
+
+
+_CALLS_STATE_KEY = "cell_calls"
+
+
+def _call_counting_policy() -> FunctionPolicy:
+    """Count every cell call whose evaluation persists its writes."""
+
+    def _evaluate(event: dict[str, Any]) -> dict[str, Any]:
+        del event
+        return {
+            "result": "ALLOW",
+            "state_updates": [{"key": _CALLS_STATE_KEY, "action": "increment", "value": 1}],
+        }
+
+    spec = FunctionPolicySpec(
+        name="cell_counter",
+        on=[PhaseSelector(phase=Phase.TOOL_CALL)],
+        function=FunctionRef(path="test.not.used"),
+    )
+    return FunctionPolicy(spec, _evaluate)
+
+
+@pytest.mark.asyncio
+async def test_approval_lands_on_current_state_and_a_newer_block_survives(
+    held_approval_session: _HeldApprovalSession, runner_router: _RunnerRouter
+) -> None:
+    """Cell B blocks cells while A's card waits; approving A must not erase or bypass it."""
+    session = held_approval_session
+    transport = httpx.ASGITransport(app=session.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        run_a = asyncio.create_task(_run(client, path=session.run_path, code="print('cell_a')"))
+        try:
+            await asyncio.wait_for(session.parked.wait(), timeout=10)
+            run_b = await asyncio.wait_for(
+                _run(client, path=session.run_path, code="print('cell_b')"), timeout=10
+            )
+            assert run_b.status_code == 403, run_b.text
+        finally:
+            session.release.set()
+        run_a_response = await asyncio.wait_for(run_a, timeout=10)
+
+    assert run_a_response.status_code == 403, run_a_response.text
+    assert "cells are blocked" in run_a_response.json()["detail"]
+    # B's block survives, and A's denied call leaves no approval behind for a later call.
+    # Each denial persists earlier policies' writes, as any DENY does.
+    assert session.session_state() == {_CALLS_STATE_KEY: 2, _BLOCKED_STATE_KEY: True}
+    assert runner_router.client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_an_approved_call_records_its_writes_once(
+    held_approval_session: _HeldApprovalSession, runner_router: _RunnerRouter
+) -> None:
+    session = held_approval_session
+    session.release.set()
+    transport = httpx.ASGITransport(app=session.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        response = await _run(client, path=session.run_path, code="print('cell_a')")
+
+    assert response.status_code == 200, response.text
+    assert session.session_state() == {_CALLS_STATE_KEY: 1, _APPROVALS_STATE_KEY: 1}
+    assert len(runner_router.client.posts) == 1

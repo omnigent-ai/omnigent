@@ -16,8 +16,8 @@ _REPLY = (
 )
 
 
-def _seed(chat: ChatSessionContract, *, enabled: bool) -> list[dict[str, Any]]:
-    chat.features = {"code_cell_runs": enabled}
+def _seed(chat: ChatSessionContract) -> list[dict[str, Any]]:
+    chat.features = {"code_cell_runs": True}
     chat.set_items([message_item("cell-reply", "assistant", _REPLY, response_id="cell-turn")])
     runs: list[dict[str, Any]] = []
 
@@ -51,7 +51,7 @@ def test_run_cell_shows_output_under_the_python_block(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
     chat = chat_session_contract
-    runs = _seed(chat, enabled=True)
+    runs = _seed(chat)
     page.goto(chat.url)
 
     run = page.get_by_role("button", name="Run cell")
@@ -64,15 +64,3 @@ def test_run_cell_shows_output_under_the_python_block(
     expect(output.get_by_role("status")).to_have_text("Finished in 0.4 s")
     expect(output.get_by_label("Standard output")).to_have_text("6")
     assert runs == [{"language": "python", "code": _CODE}]
-
-
-def test_run_cell_is_absent_without_the_feature(
-    page: Page, chat_session_contract: ChatSessionContract
-) -> None:
-    chat = chat_session_contract
-    runs = _seed(chat, enabled=False)
-    page.goto(chat.url)
-
-    expect(page.get_by_role("button", name="Copy Code").first).to_be_visible()
-    expect(page.get_by_role("button", name="Run cell")).to_have_count(0)
-    assert runs == []

@@ -23,13 +23,23 @@ export interface CellRunAction {
 }
 
 const IDLE: CodeCellRunState = { phase: "idle" };
+/** Finished runs kept for remounting blocks; the oldest beyond this are forgotten. */
+export const MAX_RETAINED_CELL_RUNS = 50;
 // Shared by session and source, so a remounted block keeps its run and can't start a second one.
 const cellRuns = new Map<string, CodeCellRunState>();
 const cellRunListeners = new Set<() => void>();
 
 function setCellRun(key: string, state: CodeCellRunState): void {
-  if (state.phase === "idle") cellRuns.delete(key);
-  else cellRuns.set(key, state);
+  // Re-inserting keeps the map ordered from least to most recently updated.
+  cellRuns.delete(key);
+  if (state.phase !== "idle") cellRuns.set(key, state);
+  // Runs in flight or of unknown outcome stay, so a remount can't silently repeat one.
+  for (const [retainedKey, retained] of cellRuns) {
+    if (cellRuns.size <= MAX_RETAINED_CELL_RUNS) break;
+    if (retained.phase === "done" || (retained.phase === "error" && !retained.outcomeUnknown)) {
+      cellRuns.delete(retainedKey);
+    }
+  }
   for (const listener of cellRunListeners) listener();
 }
 

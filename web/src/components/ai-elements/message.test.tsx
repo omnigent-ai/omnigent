@@ -1,6 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import type { Element as HastElement, Root as HastRoot } from "hast";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -22,6 +23,7 @@ import { MermaidPreview } from "@/shell/MermaidPreview";
 import { CellRunOutcomeUnknownError, type CellRunResult } from "@/lib/cellRunsApi";
 import { CellRunContext } from "@/shell/CellRunContext";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
+import { MAX_RETAINED_CELL_RUNS, useCodeCellRun } from "./CodeCellRun";
 import { Reasoning, ReasoningContent } from "./reasoning";
 import {
   hasOpenCodeFence,
@@ -1035,6 +1037,47 @@ describe("MessageResponse cell runs", () => {
       await waitFor(() => expect(within(output).getByRole("status")).toHaveTextContent(summary));
       expect(output).toHaveTextContent(detail);
     }
+  });
+
+  it("forgets the oldest finished runs but never one in flight or of unknown outcome", async () => {
+    let finish: (value: CellRunResult) => void = () => {};
+    const pending = vi.fn(
+      () =>
+        new Promise<CellRunResult>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const done = vi.fn(() => Promise.resolve(result()));
+    const sessionId = "conv_retention";
+    const inFlight = renderHook(() => useCodeCellRun({ sessionId, run: pending }, "print('busy')"));
+    act(() => inFlight.result.current.start());
+    const lost = vi.fn(() => Promise.reject(new CellRunOutcomeUnknownError()));
+    const unknown = renderHook(() => useCodeCellRun({ sessionId, run: lost }, "print('lost')"));
+    act(() => unknown.result.current.start());
+    await waitFor(() => expect(unknown.result.current.state.phase).toBe("error"));
+    const finished = Array.from({ length: MAX_RETAINED_CELL_RUNS + 1 }, (_, index) =>
+      renderHook(() => useCodeCellRun({ sessionId, run: done }, `print(${index})`)),
+    );
+    // One at a time, so runs finish in start order.
+    for (const hook of finished) {
+      await act(async () => hook.result.current.start());
+      expect(hook.result.current.state.phase).toBe("done");
+    }
+
+    // Running and unknown runs stay; the oldest finished ones go first (earlier tests' runs
+    // share the cache, so only the order and the minimum count are fixed).
+    const phases = finished.map((hook) => hook.result.current.state.phase);
+    const evicted = phases.indexOf("done");
+    expect(evicted).toBeGreaterThanOrEqual(3);
+    expect(phases.slice(0, evicted).every((phase) => phase === "idle")).toBe(true);
+    expect(phases.slice(evicted).every((phase) => phase === "done")).toBe(true);
+    expect(unknown.result.current.state).toMatchObject({ phase: "error", outcomeUnknown: true });
+    expect(finished.at(-1)?.result.current.state.phase).toBe("done");
+    expect(inFlight.result.current.state.phase).toBe("running");
+    act(() => inFlight.result.current.start());
+    expect(pending).toHaveBeenCalledTimes(1);
+    await act(async () => finish(result()));
+    expect(inFlight.result.current.state.phase).toBe("done");
   });
 
   it("offers no Run action for other languages, streaming text or empty code", async () => {
