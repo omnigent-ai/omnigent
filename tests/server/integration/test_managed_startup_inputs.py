@@ -1960,6 +1960,42 @@ async def test_host_scan_visits_only_labelled_sessions_from_batched_pages(
     assert [item.id for item in delivered] == [saved.id, unlabelled.id]
 
 
+async def test_label_filter_kill_switch_makes_every_host_scan_a_full_sweep(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the filter off, every scan visits every session; turning it on takes effect live."""
+    env = startup_env
+    host_id = uuid4().hex
+    _connect_host(env, host_id)
+    startup = env.app.state.startup_inputs
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "-host_saved_input_label_filter"}
+    )
+    sweeps: list[bool] = []
+    scan_page = startup._scan_host_page
+
+    async def record_scan(*args: Any, sweep: bool, **kwargs: Any) -> Any:
+        sweeps.append(sweep)
+        return await scan_page(*args, sweep=sweep, **kwargs)
+
+    monkeypatch.setattr(startup, "_scan_host_page", record_scan)
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    try:
+        for passes in (2, 3):
+            wake_startup_worker(host_id)
+            await poll_until_async(lambda passes=passes: len(sweeps) >= passes, timeout_s=10)
+        assert all(sweeps)
+        env.app.state.feature_flags = resolve_feature_flags({})
+        filtered_from = len(sweeps)
+        wake_startup_worker(host_id)
+        await poll_until_async(lambda: len(sweeps) > filtered_from, timeout_s=10)
+        assert sweeps[filtered_from:] == [False]
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def _listed_status(env: _Env, session_id: str) -> str:
     response = await env.client.get("/v1/sessions")
     assert response.status_code == 200, response.text

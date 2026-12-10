@@ -86,6 +86,7 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    HOST_SAVED_INPUT_LABEL_FILTER = "host_saved_input_label_filter"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -121,6 +122,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.32.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.HOST_SAVED_INPUT_LABEL_FILTER,
+        description=(
+            "Host saved-input scans visit only sessions labelled with startup work, "
+            "with a full sweep every 10 minutes; turning this off makes every scan a full sweep"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.HOST_SAVED_INPUT_SCAN,

@@ -958,7 +958,10 @@ class ManagedStartupInputs:
                 try:
                     housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
                     if after is None:
-                        sweeping = time.monotonic() >= next_sweep
+                        # Off, every scan visits every session, as before the label filter.
+                        sweeping = not _feature_enabled(
+                            app, Feature.HOST_SAVED_INPUT_LABEL_FILTER
+                        ) or (time.monotonic() >= next_sweep)
                     scanned = await self._scan_host_page(
                         app,
                         connection,
