@@ -14,6 +14,17 @@ export function projectSessionPanelSearch(sessionId: string): string {
   return `?${new URLSearchParams({ [PROJECT_PANEL_SESSION_PARAM]: sessionId })}`;
 }
 
+/** The board search with its Lead session open and conflicting side surfaces closed. */
+export function projectLeadPanelSearch(search: URLSearchParams, sessionId: string): string {
+  const next = new URLSearchParams(search);
+  next.set(PROJECT_PANEL_SESSION_PARAM, sessionId);
+  next.delete(PROJECT_PANEL_TICKET_PARAM);
+  next.delete(PROJECT_PANEL_CHAT_PARAM);
+  next.delete(PROJECT_TOOL_PARAM);
+  next.delete("tab");
+  return next.toString();
+}
+
 /** The project home's query parameter naming the ticket in its side panel. */
 export const PROJECT_PANEL_TICKET_PARAM = "ticket";
 /** Reserved panel state; real ticket IDs are hexadecimal. */
@@ -23,6 +34,7 @@ export const FACTORY_NEW_TICKET = "new";
 export function projectTicketPanelSearch(ticketId: string, search = new URLSearchParams()): string {
   const next = new URLSearchParams(search);
   next.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
+  next.delete(PROJECT_PANEL_SESSION_PARAM);
   next.delete(PROJECT_PANEL_CHAT_PARAM);
   next.delete("event");
   return `?${next}`;
@@ -49,6 +61,9 @@ export const PROJECT_TOOL_PARAM = "tool";
 /** Marks the project's ⋯ menu trigger, where focus returns when a phone closes a tool. */
 export const PROJECT_ACTIONS_TRIGGER_ATTRIBUTE = "data-project-actions-trigger";
 
+/** Marks the Lead chat trigger, where focus returns after its panel closes. */
+export const PROJECT_LEAD_TRIGGER_ATTRIBUTE = "data-project-lead-trigger";
+
 /**
  * *search* with *tool* open. Files also closes the ticket and chat, since Files hides while
  * a ticket is open; the other tools share the board with a ticket.
@@ -56,6 +71,7 @@ export const PROJECT_ACTIONS_TRIGGER_ATTRIBUTE = "data-project-actions-trigger";
 export function projectToolSearch(search: URLSearchParams, tool: string): URLSearchParams {
   const next = new URLSearchParams(search);
   next.set(PROJECT_TOOL_PARAM, tool);
+  next.delete(PROJECT_PANEL_SESSION_PARAM);
   if (tool === "files") {
     next.delete(PROJECT_PANEL_TICKET_PARAM);
     next.delete(PROJECT_PANEL_CHAT_PARAM);

@@ -4,6 +4,7 @@ import {
   PROJECT_PANEL_SESSION_PARAM,
   PROJECT_TOOL_PARAM,
   projectHomePath,
+  projectLeadPanelSearch,
   projectNameFromHomePath,
   projectSessionPanelSearch,
   projectToolSearch,
@@ -27,6 +28,15 @@ describe("project home navigation", () => {
     expect(new URLSearchParams(search).get(PROJECT_PANEL_SESSION_PARAM)).toBe("a b/c&d");
   });
 
+  it("opens the Lead panel on the board and closes conflicting side surfaces", () => {
+    const search = new URLSearchParams(
+      "tab=summary&ticket=t1&chat=s1&tool=team&owner=owner%40example.com",
+    );
+    expect(projectLeadPanelSearch(search, "lead/1")).toBe(
+      "owner=owner%40example.com&session=lead%2F1",
+    );
+  });
+
   it("rewrites an old Files view to the Files tool in its place, keeping its folder", () => {
     const rewritten = withLegacyFilesTool(new URLSearchParams("view=files&folder=design%2Fnotes"));
     expect(rewritten?.toString()).toBe("tool=files&folder=design%2Fnotes");
@@ -44,7 +54,7 @@ describe("project home navigation", () => {
   });
 
   it("opens a tool, and Files also closes a ticket and its chat", () => {
-    const search = new URLSearchParams("tab=summary&ticket=t1&chat=s1&folder=notes");
+    const search = new URLSearchParams("tab=summary&ticket=t1&chat=s1&session=lead-1&folder=notes");
     expect(projectToolSearch(search, "team").toString()).toBe(
       "tab=summary&ticket=t1&chat=s1&folder=notes&tool=team",
     );
