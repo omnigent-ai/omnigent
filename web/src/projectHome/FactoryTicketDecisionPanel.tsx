@@ -17,9 +17,9 @@ import {
   askAttentionText,
   askRecommendation,
   decisionComment,
+  choiceLines,
   decisionOptions,
   questionStem,
-  type DecisionOption,
 } from "./factoryTicketDecision";
 import { personLabel } from "./factoryTicketLabels";
 
@@ -79,18 +79,6 @@ function FoldedQuestion({
         </Button>
       )}
     </div>
-  );
-}
-
-function sameOptions(left: readonly DecisionOption[], right: readonly DecisionOption[]): boolean {
-  return (
-    left.length === right.length &&
-    left.every(
-      (option, index) =>
-        option.label === right[index].label &&
-        option.detail === right[index].detail &&
-        option.text === right[index].text,
-    )
   );
 }
 
@@ -195,15 +183,16 @@ export function FactoryTicketDecision({
   const options = isQuestion && canAnswer ? decisionOptions(question) : [];
   const recommendation = askRecommendation(question, options);
   const stem = questionStem(question, recommendation?.line ?? null, options.length > 0);
-  // The whole ask hides its choice lines only when its choices are exactly the buttons shown,
-  // so a choice that continues past the stored cut stays readable as text.
+  // The whole ask hides only the exact lines the buttons were built from, so a choice that
+  // continues past the stored cut, or a later line repeating a choice, stays readable.
   const wholeStem =
     askText === null
       ? null
       : questionStem(
           askText,
           recommendation?.line ?? null,
-          options.length > 0 && sameOptions(decisionOptions(askText), options),
+          options.length > 0,
+          options.length > 0 ? choiceLines(question) : [],
         );
   return (
     <section

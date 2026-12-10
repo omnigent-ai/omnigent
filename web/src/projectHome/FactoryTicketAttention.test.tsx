@@ -1,7 +1,7 @@
 // Routed asks must never make another person's question look like the viewer's approval.
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import type { Ticket, TicketAsk } from "@/lib/factoryApi";
 import type * as IdentityModule from "@/lib/identity";
@@ -42,10 +42,12 @@ function Attention({
   ask,
   post,
   askText = null,
+  onShowAsk,
 }: {
   ask: Ticket["ask"];
   post: (text: string) => Promise<unknown>;
   askText?: string | null;
+  onShowAsk?: (position: number) => void;
 }) {
   const answer = useMutation({ mutationFn: post });
   return (
@@ -62,6 +64,7 @@ function Attention({
           canAnswer
           answer={answer}
           askText={askText}
+          onShowAsk={onShowAsk}
         />
       )}
     </>
@@ -131,11 +134,28 @@ it("retains the ask after a comment until the server clears it, then removes att
   expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
 });
 
+// Following See the full ask links the page to the ask's position, as the ticket panel does.
+function LinkedAsk({ ask, askText }: { ask: TicketAsk; askText: string | null }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  return (
+    <>
+      <Attention
+        ask={ask}
+        post={vi.fn(async () => ({}))}
+        askText={askText}
+        onShowAsk={(position) => navigate({ search: `?event=${position}` })}
+      />
+      <output data-testid="location">{location.search}</output>
+    </>
+  );
+}
+
 const renderAsk = (ask: TicketAsk, askText: string | null = null) =>
   render(
     <MemoryRouter>
       <QueryClientProvider client={new QueryClient()}>
-        <Attention ask={ask} post={vi.fn(async () => ({}))} askText={askText} />
+        <LinkedAsk ask={ask} askText={askText} />
       </QueryClientProvider>
     </MemoryRouter>,
   );
@@ -152,6 +172,9 @@ it.each([
   const showMore = within(detail).queryByRole("button", { name: "Show more" });
   expect(showMore !== null).toBe(more);
   expect(detail.textContent?.includes("…")).toBe(more);
+  // Short or long, an ask with a position links to it.
+  fireEvent.click(within(detail).getByRole("button", { name: "See the full ask" }));
+  expect(screen.getByTestId("location")).toHaveTextContent("?event=3");
   if (!showMore) return;
   fireEvent.click(showMore);
   expect(detail).toHaveTextContent("The rest of this question hasn’t loaded here.");
@@ -168,6 +191,18 @@ it.each([
     "B. Spacious, with room for two panes side by side",
   ],
   ["with only choices", emptyStemAsk, 500, "Tail retained only in the full comment."],
+  [
+    "with a later line repeating a choice",
+    `Which layout?\nA. Compact\nB. Spacious\n${"Background detail. ".repeat(30)}\nB. Spacious: Preserve a rollback window before choosing this option.`,
+    500,
+    "B. Spacious: Preserve a rollback window before choosing this option.",
+  ],
+  [
+    "with a repeated choice inside the stored copy",
+    `Which layout?\nA. Compact\nB. Spacious\nB. Spacious: Preserve a rollback window.\n${"Background detail. ".repeat(30)}Tail retained only in the full comment.`,
+    500,
+    "Tail retained only in the full comment.",
+  ],
 ])(
   "keeps a choice that continues past the stored cut readable when expanded, %s",
   (_case, whole, cut, tail) => {
@@ -175,8 +210,20 @@ it.each([
     renderAsk({ ...question, question: stored }, whole);
     const detail = screen.getByRole("region", { name: "Question for you" });
     expect(detail).not.toHaveTextContent(tail);
-    fireEvent.click(within(detail).getByRole("button", { name: "Show more" }));
-    expect(detail).toHaveTextContent(tail);
+    const repeatsInStored = stored.includes("rollback window.");
+    if (repeatsInStored)
+      expect(detail).toHaveTextContent("B. Spacious: Preserve a rollback window.");
+    const showMore = within(detail).getByRole("button", { name: "Show more" });
+    fireEvent.click(showMore);
+    const folded = document.getElementById(showMore.getAttribute("aria-controls")!)!;
+    expect(folded).toHaveTextContent(tail);
+    // The lines the buttons show stay out of the text; a repeated choice isn't a button.
+    expect(folded).not.toHaveTextContent("A. Compact");
+    if (whole.includes("rollback window")) {
+      expect(folded).toHaveTextContent("B. Spacious: Preserve a rollback window");
+      // The button's own "B. Spacious" line stays hidden beside the repeat.
+      expect(folded.textContent).not.toMatch(/B\. Spacious(?!:)/);
+    }
   },
 );
 
