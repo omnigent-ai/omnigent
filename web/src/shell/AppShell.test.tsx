@@ -7914,13 +7914,46 @@ describe("code cell runs", () => {
     ) : null;
   }
 
-  it.each([
-    { enabled: true, permission: 2, offered: true },
-    { enabled: true, permission: 1, offered: false },
-    { enabled: false, permission: 4, offered: false },
+  // `direct` opens a session the sidebar list omits, at its own URL, so only its
+  // snapshot (or "loading", none yet) can say whether it is a side chat.
+  const forkedSideChat = {
+    labels: { "omnigent.side_chat": "1" },
+    sideChatParentId: "conv_parent",
+  };
+  const codexSideChat = {
+    kind: "sub_agent",
+    parentSessionId: "conv_parent",
+    sideChatParentId: "conv_parent",
+  } as Partial<Session>;
+  it.each<{
+    name: string;
+    enabled: boolean;
+    permission: number;
+    direct?: Partial<Session> | "loading";
+    offered: boolean;
+  }>([
+    { name: "editor", enabled: true, permission: 2, offered: true },
+    { name: "viewer", enabled: true, permission: 1, offered: false },
+    { name: "flag off", enabled: false, permission: 4, offered: false },
+    { name: "direct session", enabled: true, permission: 4, direct: {}, offered: true },
+    {
+      name: "direct side chat",
+      enabled: true,
+      permission: 4,
+      direct: forkedSideChat,
+      offered: false,
+    },
+    {
+      name: "direct /side child",
+      enabled: true,
+      permission: 4,
+      direct: codexSideChat,
+      offered: false,
+    },
+    { name: "direct, loading", enabled: true, permission: 4, direct: "loading", offered: false },
   ])(
-    "binds runs to the open session for editors (enabled=$enabled, permission=$permission)",
-    ({ enabled, permission, offered }) => {
+    "binds runs to the open session for editors ($name)",
+    ({ enabled, permission, direct, offered }) => {
       vi.mocked(runSessionCell).mockClear().mockResolvedValue({
         status: "completed",
         exitCode: 0,
@@ -7931,7 +7964,19 @@ describe("code cell runs", () => {
         durationMs: 1,
         error: null,
       });
-      mockConversations([{ id: "conv_cells", permission_level: permission }]);
+      if (direct === undefined) {
+        mockConversations([{ id: "conv_cells", permission_level: permission }]);
+      } else {
+        mockConversations([]);
+        useSessionMock.mockImplementation((sessionId) => ({
+          session:
+            sessionId === "conv_cells" && direct !== "loading"
+              ? sessionSnapshot({ id: "conv_cells", permissionLevel: permission, ...direct })
+              : null,
+          isLoading: direct === "loading",
+          error: null,
+        }));
+      }
       render(
         <CapabilitiesProvider info={serverInfo({ features: { code_cell_runs: enabled } })}>
           {sessionShellTree(new QueryClient(), "/c/conv_cells", <CellRunProbe />)}

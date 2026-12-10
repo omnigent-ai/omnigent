@@ -179,6 +179,7 @@ import { holdsInitialDraft, isTempConvId, useChatStore } from "@/store/chatStore
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
+import { SIDE_CHAT_LABEL_KEY } from "@/lib/sessionListCache";
 import { subagentTabId } from "@/lib/subagentTabs";
 import {
   STARTING_GRACE_S,
@@ -2915,15 +2916,21 @@ function AppShellImpl() {
   ]);
 
   // Grid panes show several sessions, so a run bound to this one stays off there.
+  // Side chats stay off too, even opened at their own URL, where the sidebar has no
+  // row and only the snapshot (once loaded) says it is a side chat.
   const cellRunsEnabled = isFeatureEnabled(serverInfo, "code_cell_runs");
+  const mayBeSideChat =
+    (activeSession == null && activeConv == null) ||
+    sessionLabels[SIDE_CHAT_LABEL_KEY] !== undefined ||
+    activeSession?.sideChatParentId != null;
   const cellRunAction = useMemo(() => {
-    if (!cellRunsEnabled || !serverConversationId || gridRoute) return null;
+    if (!cellRunsEnabled || !serverConversationId || gridRoute || mayBeSideChat) return null;
     if (!isEditorLevel(permissionLevel)) return null;
     return {
       sessionId: serverConversationId,
       run: (code: string) => runSessionCell(serverConversationId, code),
     };
-  }, [cellRunsEnabled, serverConversationId, gridRoute, permissionLevel]);
+  }, [cellRunsEnabled, serverConversationId, gridRoute, mayBeSideChat, permissionLevel]);
 
   // Desktop Close (⌘W / Ctrl+W), once the workspace rail has passed on it:
   // leave the open session or page for the new-session page; from the

@@ -1,3 +1,5 @@
+// Unit tests for `cellRunsApi.ts`: the cell-run request, its result mapping, and
+// which failures read as an unknown outcome rather than a refusal.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CellRunOutcomeUnknownError, runSessionCell } from "./cellRunsApi";
 import { authenticatedFetch } from "./identity";
