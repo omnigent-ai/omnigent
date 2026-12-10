@@ -30,7 +30,7 @@ class CardSocket {
   static instances: CardSocket[] = [];
   readyState = 0;
   onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
   onerror: (() => void) | null = null;
   onmessage: ((event: MessageEvent) => void) | null = null;
   sent: { session_ids: string[] }[] = [];
@@ -46,7 +46,7 @@ class CardSocket {
   }
   close() {
     this.readyState = 3;
-    this.onclose?.();
+    this.onclose?.({ code: 1000, reason: "" } as CloseEvent);
   }
   emit(frame: unknown) {
     this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent);
