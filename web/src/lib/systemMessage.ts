@@ -57,6 +57,8 @@ export type SystemMessageKind =
   | "session_resumed"
   | "subagent_wake"
   | "interrupted"
+  | "system_reminder"
+  | "tool_loaded"
   | "generic";
 
 export interface ParsedSystemMessage {
@@ -91,7 +93,68 @@ const TASK_KIND_LABEL: Record<string, string> = {
   client_tool: "Client tool",
 };
 
+// Standalone harness-injected `<system-reminder>` blocks and `Tool loaded.`
+// notices arrive on role="user" in some native CLI transcripts. Match only when
+// the entire message consists of those blocks/lines so user prompts that quote
+// `<system-reminder>` or mention "Tool loaded." still render as normal bubbles.
+const SYSTEM_REMINDER_BLOCK_RE =
+  /<system-reminder(?:\s+id="[^"<>\r\n]{1,240}")?>([\s\S]*?)<\/system-reminder>/g;
+const TOOL_LOADED_LINE_RE = /^Tool loaded(?:\.|: [A-Za-z_][\w.-]*\.?)$/;
+
+function parseSystemReminderBlocks(text: string): ParsedSystemMessage | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("<system-reminder")) return null;
+  const bodies: string[] = [];
+  let count = 0;
+  let cursor = 0;
+  for (const match of trimmed.matchAll(SYSTEM_REMINDER_BLOCK_RE)) {
+    const start = match.index ?? 0;
+    if (trimmed.slice(cursor, start).trim().length > 0) return null;
+    count += 1;
+    const inner = match[1].trim();
+    if (inner.length > 0) bodies.push(inner);
+    cursor = start + match[0].length;
+  }
+  if (count === 0) return null;
+  if (trimmed.slice(cursor).trim().length > 0) return null;
+  return {
+    kind: "system_reminder",
+    label: count === 1 ? "System reminder" : `${count} system reminders`,
+    body: bodies.join("\n\n"),
+  };
+}
+
+function parseToolLoadedLines(text: string): ParsedSystemMessage | null {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("Tool loaded")) return null;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0 || !lines.every((line) => TOOL_LOADED_LINE_RE.test(line))) {
+    return null;
+  }
+  if (lines.length === 1) {
+    return {
+      kind: "tool_loaded",
+      label: lines[0].replace(/\.$/, ""),
+      body: "",
+    };
+  }
+  return {
+    kind: "tool_loaded",
+    label: `${lines.length} tools loaded`,
+    body: lines.join("\n"),
+  };
+}
+
 export function parseSystemMessage(text: string): ParsedSystemMessage | null {
+  const reminder = parseSystemReminderBlocks(text);
+  if (reminder !== null) return reminder;
+
+  const toolLoaded = parseToolLoadedLines(text);
+  if (toolLoaded !== null) return toolLoaded;
+
   const newlineIdx = text.indexOf("\n");
   const firstLine = newlineIdx === -1 ? text : text.slice(0, newlineIdx);
   const body = newlineIdx === -1 ? "" : text.slice(newlineIdx + 1);

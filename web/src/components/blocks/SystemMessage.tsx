@@ -22,6 +22,8 @@ const KIND_ICON: Record<
   timer_fired: BellIcon,
   terminal_idle: TerminalIcon,
   interrupted: BanIcon,
+  system_reminder: InfoIcon,
+  tool_loaded: InfoIcon,
   generic: InfoIcon,
 };
 

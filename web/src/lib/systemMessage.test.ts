@@ -313,6 +313,60 @@ describe("Claude background-task notifications", () => {
   });
 });
 
+describe("system-reminder and tool-loaded markers", () => {
+  it("parses standalone system-reminder blocks and excludes mixed user prose", () => {
+    expect(
+      parseSystemMessage("<system-reminder>\nThe file foo.py was modified.\n</system-reminder>"),
+    ).toEqual({
+      kind: "system_reminder",
+      label: "System reminder",
+      body: "The file foo.py was modified.",
+    });
+    expect(
+      parseSystemMessage(
+        '<system-reminder id="r1">First</system-reminder>\n<system-reminder>Second</system-reminder>',
+      ),
+    ).toEqual({
+      kind: "system_reminder",
+      label: "2 system reminders",
+      body: "First\n\nSecond",
+    });
+    expect(
+      isSystemUserContent([
+        { type: "input_text", text: "<system-reminder>Hook reminder</system-reminder>" },
+      ]),
+    ).toBe(true);
+    // User prompts that merely quote a system reminder stay ordinary user messages.
+    expect(
+      parseSystemMessage("Why did I see <system-reminder>foo</system-reminder> in my log?"),
+    ).toBeNull();
+    expect(parseSystemMessage("<system-reminder>unterminated")).toBeNull();
+    expect(
+      parseSystemMessage("<system-reminder>ok</system-reminder>\nPlease fix this."),
+    ).toBeNull();
+  });
+
+  it("parses standalone Tool loaded lines and leaves ordinary user prompts alone", () => {
+    expect(parseSystemMessage("Tool loaded.")).toEqual({
+      kind: "tool_loaded",
+      label: "Tool loaded",
+      body: "",
+    });
+    expect(parseSystemMessage("Tool loaded: mcp__github__list_issues.")).toEqual({
+      kind: "tool_loaded",
+      label: "Tool loaded: mcp__github__list_issues",
+      body: "",
+    });
+    expect(parseSystemMessage("Tool loaded.\nTool loaded: search_files.")).toEqual({
+      kind: "tool_loaded",
+      label: "2 tools loaded",
+      body: "Tool loaded.\nTool loaded: search_files.",
+    });
+    expect(isSystemUserContent([{ type: "input_text", text: "Tool loaded." }])).toBe(true);
+    expect(parseSystemMessage("Tool loaded. Now please run the tests.")).toBeNull();
+  });
+});
+
 describe("stripAutomationContext", () => {
   it("preserves ordinary and incomplete messages", () => {
     for (const text of [
