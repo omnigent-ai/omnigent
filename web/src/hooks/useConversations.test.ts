@@ -1616,6 +1616,64 @@ describe("useRenameConversation cache patching", () => {
     expect(toasts).toEqual([]);
   });
 
+  it("rolls back to the saved title when a rename that replaced a refused one fails", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const listTitle = () =>
+      queryClient
+        .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+        .pages[0].data.find((c) => c.id === "conv_x")!.title;
+    const saved = {
+      list: listTitle(),
+      session: queryClient.getQueryData<Session>(["session", "conv_x"])?.title,
+      backfill: queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_x"])?.title,
+    };
+    const titles: string[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      // "First" is refused and waits; "Second", which replaces it, fails outright.
+      return Promise.resolve(
+        titles.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({ detail: "boom" }, { ok: false, status: 500 }),
+      );
+    });
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent<{ content: unknown }>).detail);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First"]));
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+    // Past the refused rename's retry time: it must not go out.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    // Neither rename reached the server, so every cache shows the saved title, not "First".
+    expect(titles).toEqual(["First", "Second"]);
+    expect({
+      list: listTitle(),
+      session: queryClient.getQueryData<Session>(["session", "conv_x"])?.title,
+      backfill: queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_x"])?.title,
+    }).toEqual(saved);
+    // Only the failed replacement reports.
+    expect(toasts).toHaveLength(1);
+  });
+
   it("patches the new title into every cached list variant in place", async () => {
     const { queryClient, rendered } = seedAndRename();
 

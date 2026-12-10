@@ -1114,6 +1114,20 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
  * polls. Callers (the sidebar row) trigger this on blur / Enter in
  * the inline-edit input.
  */
+/** The title a session's caches held, by source, for a rename to roll back to. */
+interface TitleSnapshot {
+  list: string | null | undefined;
+  session: string | null | undefined;
+  backfill: string | null | undefined;
+}
+
+/**
+ * Per session, the title before its oldest rename still pending, and how many are pending. A
+ * rename that replaced one refused with 429 rolls back past it to this title, since the one it
+ * replaced never reached the server. A rename that lands moves it to the server's title.
+ */
+const renameBaselines = new Map<string, { previous: TitleSnapshot; pending: number }>();
+
 export function useRenameConversation() {
   const queryClient = useQueryClient();
 
@@ -1152,21 +1166,27 @@ export function useRenameConversation() {
         }
         if (listTitle !== undefined) break;
       }
-      const previous = {
+      const previous: TitleSnapshot = {
         list: listTitle,
         session: queryClient.getQueryData<Session>(["session", id])?.title,
         backfill: queryClient.getQueryData<Conversation | null>(["conversation-backfill", id])
           ?.title,
       };
+      const chain = renameBaselines.get(id);
+      renameBaselines.set(id, {
+        previous: chain?.previous ?? previous,
+        pending: (chain?.pending ?? 0) + 1,
+      });
       overlayTitle(id, title);
       return previous;
     },
-    onError: (err, { id, title }, previous) => {
+    onError: (err, { id, title }, snapshot) => {
       // Superseded by a newer rename, which has painted its title and reports for itself.
       if (isSupersededWrite(err)) return;
-      // Restore the first title we managed to snapshot. A snapshotted null
-      // (previously-untitled row) is a real value to restore; only skip
-      // when we never captured a title at all (all sources undefined).
+      // Restore the first title we managed to snapshot, from before any rename this one
+      // replaced. A snapshotted null (previously-untitled row) is a real value to restore;
+      // only skip when we never captured a title at all (all sources undefined).
+      const previous = renameBaselines.get(id)?.previous ?? snapshot;
       const restored =
         previous?.list !== undefined
           ? previous.list
@@ -1188,6 +1208,14 @@ export function useRenameConversation() {
       markConversationSeen(updated.id, updated.updated_at);
       // Reconcile with the server-confirmed title + authoritative updated_at.
       overlayTitle(updated.id, updated.title, updated.updated_at);
+      const chain = renameBaselines.get(updated.id);
+      if (chain) {
+        chain.previous = { list: updated.title, session: updated.title, backfill: updated.title };
+      }
+    },
+    onSettled: (_data, _error, { id }) => {
+      const chain = renameBaselines.get(id);
+      if (chain !== undefined && --chain.pending === 0) renameBaselines.delete(id);
     },
   });
 }
