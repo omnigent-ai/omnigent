@@ -12,6 +12,7 @@ import pytest
 
 from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.inner.databricks_executor import DatabricksAuthError
+from omnigent.util import http_retry
 from tests.harnesses.codex_native.forwarder._support import (
     _RaisingPostClient,
     _RecordingClient,
@@ -718,3 +719,76 @@ def test_post_retry_delay_waits_for_retry_after_and_spreads_out() -> None:
     # A short hint is a floor: the eighth attempt still waits half to all of 12.8 s.
     short_hint = httpx.Response(429, headers={"Retry-After": "1"})
     assert all(6.4 <= fwd._post_retry_delay(8, short_hint) <= 12.8 for _ in range(20))
+
+
+def _rate_limited_client(
+    monkeypatch: pytest.MonkeyPatch, statuses: list[int]
+) -> tuple[httpx.AsyncClient, list[str], list[float]]:
+    """Return a client answering *statuses* in order, the posted event types, and the sleeps.
+
+    Sleeps advance the rate-limit gate's clock instead of waiting, and jitter is pinned so
+    each wait equals its backoff step.
+    """
+    monkeypatch.setattr(http_retry.random, "random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    slept: list[float] = []
+    posted: list[str] = []
+    replies = iter(statuses)
+
+    async def _advance(delay: float) -> None:
+        slept.append(round(delay, 3))
+        now[0] += delay
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content)["type"])
+        return httpx.Response(next(replies), json={})
+
+    monkeypatch.setattr(fwd, "_sleep", _advance)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handle), base_url="http://test")
+    return client, posted, slept
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_is_one_backoff_for_every_post_on_the_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 holds back the client's next post too, whose own 429 keeps doubling the wait."""
+    client, posted, slept = _rate_limited_client(monkeypatch, [429, 429, 202])
+    async with client:
+        delta = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_output_text_delta", data={}, max_attempts=1
+        )
+        # A one-shot post isn't sent while the gate is closed.
+        skipped = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_output_text_delta", data={}, max_attempts=1
+        )
+        status = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_session_status", data={"status": "running"}
+        )
+
+    assert delta.response is not None and delta.response.status_code == 429
+    assert skipped.response is None
+    assert status.response is not None and status.response.status_code == 202
+    assert posted == [
+        "external_output_text_delta",
+        "external_session_status",
+        "external_session_status",
+    ]
+    assert slept == [1.0, 2.0]
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_event_outlasts_its_attempts_while_rate_limited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """429s don't use up a status event's three attempts, so a rate limit can't drop it."""
+    client, posted, slept = _rate_limited_client(monkeypatch, [429, 429, 429, 429, 202])
+    async with client:
+        result = await fwd._post_session_event_inner(
+            client, "conv_x", event_type="external_session_status", data={"status": "running"}
+        )
+
+    assert result.response is not None and result.response.status_code == 202
+    assert len(posted) == 5
+    assert slept == [1.0, 2.0, 4.0, 8.0]

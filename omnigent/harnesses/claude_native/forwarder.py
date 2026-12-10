@@ -92,7 +92,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
-from omnigent.util.http_retry import retry_wait_seconds
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -1132,6 +1132,7 @@ class _PostRetryTracker:
         max_not_confirmed_attempts: int = _SUBAGENT_DELIVERY_NOT_CONFIRMED_MAX_ATTEMPTS,
         base_delay_s: float = _HTTP_POST_RETRY_BASE_DELAY_S,
         max_delay_s: float = _HTTP_POST_RETRY_MAX_DELAY_S,
+        rate_limit_gate: RateLimitGate | None = None,
     ) -> None:
         """
         Initialize an empty retry tracker.
@@ -1142,8 +1143,11 @@ class _PostRetryTracker:
             ``subagent_delivery_not_confirmed`` 503 is exhausted.
         :param base_delay_s: Initial retry delay in seconds.
         :param max_delay_s: Maximum retry delay in seconds.
+        :param rate_limit_gate: Gate shared with the session's other trackers: a 429 on
+            any of their posts holds back all of them.
         :returns: None.
         """
+        self._rate_limit_gate = rate_limit_gate
         self._max_permanent_attempts = max(1, max_permanent_attempts)
         self._max_not_confirmed_attempts = max(1, max_not_confirmed_attempts)
         self._base_delay_s = max(0.0, base_delay_s)
@@ -1158,10 +1162,10 @@ class _PostRetryTracker:
         :returns: Remaining seconds to wait, or ``None`` when the
             caller may attempt the post now.
         """
+        remaining = 0.0 if self._rate_limit_gate is None else self._rate_limit_gate.remaining_s()
         entry = self._entries.get(key)
-        if entry is None:
-            return None
-        remaining = entry.next_attempt_at - time.monotonic()
+        if entry is not None:
+            remaining = max(remaining, entry.next_attempt_at - time.monotonic())
         if remaining <= 0:
             return None
         return remaining
@@ -1186,6 +1190,8 @@ class _PostRetryTracker:
         :returns: None.
         """
         self.discard(key)
+        if self._rate_limit_gate is not None:
+            self._rate_limit_gate.reset()
         # A cleared key means the post got through (or was ambiguously
         # delivered); reset process-level forward-sync health (#1120).
         _note_forward_success()
@@ -1260,6 +1266,9 @@ class _PostRetryTracker:
         # limited together don't retry together.
         response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
         delay_s = retry_wait_seconds(response, backoff=backoff_s)
+        if self._rate_limit_gate is not None and response is not None:
+            if response.status_code == 429:
+                delay_s = max(delay_s, self._rate_limit_gate.record_rate_limit(response))
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
@@ -1439,12 +1448,14 @@ async def forward_claude_transcript_to_session(
     # prevents re-reads on the normal path.
     delta_state = _read_delta_forward_state(bridge_dir)
     seen_delta_keys: dict[tuple[str, int], None] = {}
-    item_retries = _PostRetryTracker()
-    status_retries = _PostRetryTracker()
+    # One rate limit applies to every post this forwarder makes, whichever tracker sends it.
+    rate_limit_gate = RateLimitGate()
+    item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     compaction_retries = _PostRetryTracker()
-    subagent_start_retries = _PostRetryTracker()
-    subagent_item_retries = _PostRetryTracker()
-    subagent_status_retries = _PostRetryTracker()
+    subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    subagent_status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     session_event_batch_capability = _SessionEventBatchCapability()
     delta_batch_capability = _SessionEventBatchCapability()
     subagent_status_capability = _SubagentStatusCapability()
@@ -1570,12 +1581,14 @@ async def forward_claude_transcript_to_session(
                         # under the rotated session's dir.
                         subagent_state = SubagentForwardState(subagents={})
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
-                        item_retries = _PostRetryTracker()
-                        status_retries = _PostRetryTracker()
+                        item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         compaction_retries = _PostRetryTracker()
-                        subagent_start_retries = _PostRetryTracker()
-                        subagent_item_retries = _PostRetryTracker()
-                        subagent_status_retries = _PostRetryTracker()
+                        subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_status_retries = _PostRetryTracker(
+                            rate_limit_gate=rate_limit_gate
+                        )
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
@@ -1614,12 +1627,14 @@ async def forward_claude_transcript_to_session(
                         # under the rotated session's dir.
                         subagent_state = SubagentForwardState(subagents={})
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
-                        item_retries = _PostRetryTracker()
-                        status_retries = _PostRetryTracker()
+                        item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         compaction_retries = _PostRetryTracker()
-                        subagent_start_retries = _PostRetryTracker()
-                        subagent_item_retries = _PostRetryTracker()
-                        subagent_status_retries = _PostRetryTracker()
+                        subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_status_retries = _PostRetryTracker(
+                            rate_limit_gate=rate_limit_gate
+                        )
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
