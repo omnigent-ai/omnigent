@@ -66,18 +66,17 @@ class _FakeServer:
 @pytest.fixture()
 def server(monkeypatch: pytest.MonkeyPatch) -> _FakeServer:
     """Route the CLI's real API client to :class:`_FakeServer`."""
+    from omnigent.server_rejection import RateLimitRetryingClient
     from omnigent.util.server_url import ServerUrl
 
     fake = _FakeServer()
-    real_client = httpx.Client
     monkeypatch.setattr(
         cli_mod, "_resolve_attach_server_url", lambda server, configured: ServerUrl("http://t")
     )
     monkeypatch.setattr("omnigent.chat._remote_headers", lambda **kwargs: {})
     monkeypatch.setattr(
-        httpx,
-        "Client",
-        lambda **kwargs: real_client(
+        "omnigent.server_rejection.RateLimitRetryingClient",
+        lambda **kwargs: RateLimitRetryingClient(
             transport=httpx.MockTransport(fake), base_url=kwargs["base_url"]
         ),
     )
