@@ -114,17 +114,27 @@ export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null)
 /** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
 const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
 
+export async function fetchHostDetail(hostId: string, signal: AbortSignal): Promise<Host> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
 export function useHostFileMentions(hostId: string | null) {
-  return useQuery({
-    queryKey: HOSTS_QUERY_KEY,
-    queryFn: () => fetchHosts(true),
+  const query = useQuery({
+    queryKey: ["hosts", { fileMentionsHostId: hostId }],
+    queryFn: async ({ signal }) => [await fetchHostDetail(hostId!, signal)],
     enabled: !!hostId,
     select: (hosts: Host[]) =>
-      hosts.find((host) => host.host_id === hostId)?.workspace_file_mentions ?? null,
+      hosts.find((host) => host.host_id === hostId && host.status === "online")
+        ?.workspace_file_mentions ?? null,
     staleTime: Infinity,
     retry: false,
     retryOnMount: false,
-  }).data;
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  return hostId && query.isSuccess && !query.isFetching ? query.data : null;
 }
 
 /**

@@ -137,6 +137,7 @@ import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/ide
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import {
+  useHostFileMentions,
   useHostModelOptions,
   fetchHosts,
   useHosts,
@@ -307,6 +308,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
   const fetchHostsMock = vi.fn(async (_includeSandbox?: boolean): Promise<Host[]> => []);
   return {
     useHosts: vi.fn(),
+    useHostFileMentions: vi.fn(),
     useHostModelOptions: vi.fn(),
     fetchHosts: fetchHostsMock,
     // The on-demand refresh reads through the mocked fetch; filtering stays real.
@@ -1329,6 +1331,7 @@ function setupLandingMocks() {
   resolveIdentityMock.mockReset();
   resolveIdentityMock.mockResolvedValue(null);
   useHostsMock.mockReset();
+  vi.mocked(useHostFileMentions).mockReset();
   useConversationsMock.mockReset();
   useConversationsMock.mockReturnValue({ data: undefined });
   useProjectsMock.mockReset();
@@ -10787,9 +10790,12 @@ describe("NewChatLandingScreen @-file-mention", () => {
       {
         ...host("online"),
         configured_harnesses: { "acp:demo": true },
-        workspace_file_mentions: { "acp:demo": true },
+        workspace_file_mentions: null,
       },
     ]);
+    vi.mocked(useHostFileMentions).mockImplementation((id) =>
+      id === "host_1" ? { "acp:demo": true } : null,
+    );
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_acp" }),

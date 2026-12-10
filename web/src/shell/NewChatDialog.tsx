@@ -344,6 +344,7 @@ import {
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
+  useHostFileMentions,
   useHostModelOptions,
   useHosts,
   withoutSandboxHosts,
@@ -5831,9 +5832,13 @@ function NewChatLandingContent({
   // workspace API; each tagged path is delivered as an "[Attached: …]" marker
   // prepended to the first message, which the runner reads from that workspace.
   const [mention, setMention] = useState<MentionState | null>(null);
+  const advertisedMentions = useHostFileMentions(
+    selectedAcpHarness?.startsWith("acp:") && !sandboxSelected && workspaceValid
+      ? selectedHostId
+      : null,
+  );
   const mentionEnabled =
-    (isNativeTerminalAgent ||
-      hostAllowsAcpFileMentions(selectedAcpHarness, selectedHost?.workspace_file_mentions)) &&
+    (isNativeTerminalAgent || hostAllowsAcpFileMentions(selectedAcpHarness, advertisedMentions)) &&
     !sandboxSelected &&
     !!selectedHostId &&
     workspaceValid;

@@ -12,6 +12,7 @@ import {
   refreshHarnessAccountsOnHost,
   startHarnessLogin,
   useDetectedCredentials,
+  useHostFileMentions,
   useHostModelOptions,
   useHosts,
   useRefreshHarnessAccounts,
@@ -207,6 +208,40 @@ describe("useRefreshHarnessAccounts", () => {
 });
 
 describe("useHosts", () => {
+  it("reads file mentions only from the selected host and fails closed", async () => {
+    const advertised = { "acp:demo": true };
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ host_id: "host/1", status: "online", workspace_file_mentions: advertised }),
+      )
+      .mockResolvedValueOnce(mockResponse({ host_id: "older", status: "online" }))
+      .mockResolvedValueOnce(mockResponse({}, 503));
+    const client = new QueryClient();
+    const { result, rerender } = renderHook(({ id }) => useHostFileMentions(id), {
+      initialProps: { id: null as string | null },
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    rerender({ id: "host/1" });
+    await waitFor(() => expect(result.current).toEqual(advertised));
+    const checkUnavailable = async (id: string, status: "success" | "error") => {
+      rerender({ id });
+      await waitFor(() =>
+        expect(client.getQueryState(["hosts", { fileMentionsHostId: id }])?.status).toBe(status),
+      );
+      expect(result.current).toBeNull();
+    };
+    await checkUnavailable("older", "success");
+    await checkUnavailable("offline", "error");
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/v1/hosts/host%2F1",
+      "/v1/hosts/older",
+      "/v1/hosts/offline",
+    ]);
+  });
+
   it("does not fetch while disabled", async () => {
     renderHook(() => useHosts({ enabled: false }), { wrapper });
     await Promise.resolve();
