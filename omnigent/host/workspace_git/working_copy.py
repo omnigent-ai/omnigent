@@ -570,15 +570,26 @@ def _is_object_present(name: str) -> bool:
     return is_object_name(name) and any(character != "0" for character in name)
 
 
-def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[ChangedFile], int]:
-    """Changed files from ``diff --raw -z``, and how many names weren't UTF-8.
+@dataclass(frozen=True)
+class UnlistedFile:
+    """A changed file the listing leaves out because its name isn't UTF-8."""
+
+    name: bytes
+    # Its blobs on each side that has one.
+    objects: tuple[str, ...]
+
+
+def parse_raw_diff(
+    output: bytes, *, committed_head: bool
+) -> tuple[list[ChangedFile], list[UnlistedFile]]:
+    """Changed files from ``diff --raw -z``, and the ones whose names weren't UTF-8.
 
     With ``committed_head``, each record's new object is the head's blob.
     :raises ComparisonUnavailableError: TOO_MANY_FILES past the listing's limit.
     """
     records = iter(output.split(b"\0"))
     entries: list[ChangedFile] = []
-    unrepresentable = 0
+    unlisted: list[UnlistedFile] = []
     for header in records:
         if not header:
             continue
@@ -592,7 +603,9 @@ def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[Changed
         try:
             path_text = path.decode("utf-8")
         except UnicodeDecodeError:
-            unrepresentable += 1
+            present = (old_object, *([new_object] if committed_head else []))
+            objects = tuple(name for name in present if _is_object_present(name))
+            unlisted.append(UnlistedFile(name=path, objects=objects))
             continue
         if not is_inside(path_text):
             continue
@@ -614,7 +627,7 @@ def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[Changed
     for entry in entries:
         if not unique or unique[-1].path != entry.path:
             unique.append(entry)
-    return unique, unrepresentable
+    return unique, unlisted
 
 
 async def object_sizes(
@@ -842,7 +855,8 @@ async def list_changes(
             stdout_bytes=LISTING_OUTPUT_BYTES,
         ),
     )
-    entries, unrepresentable = parse_raw_diff(diff_output, committed_head=False)
+    entries, unlisted = parse_raw_diff(diff_output, committed_head=False)
+    unrepresentable = len(unlisted)
     listed_by_diff = list(entries)
     conflicted = _conflicted_paths(unmerged_output)
     for entry in entries:
@@ -912,7 +926,7 @@ def _is_utf8(content: bytes) -> bool:
     return True
 
 
-def validated_relative_path(path: str) -> str:
+def _validated_relative_path(path: str) -> str:
     try:
         relative = _validate_path(path)
     except InvalidPath as error:
@@ -1039,7 +1053,7 @@ async def read_base_file(
     """
     if not (is_object_name(request.commit) and is_object_name(request.object)):
         raise ConnectError(Code.INVALID_ARGUMENT, "commit and object must be full object names")
-    relative = validated_relative_path(request.path)
+    relative = _validated_relative_path(request.path)
     content_type = guess_content_type(relative) or ""
     deadline = Deadline(READ_DEADLINE_S)
     try:

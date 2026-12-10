@@ -52,6 +52,7 @@ from omnigent.host.workspace_git.working_copy import (
     LISTING_DEADLINE_S,
     ComparisonBase,
     ComparisonUnavailableError,
+    UnlistedFile,
     WorkingCopyChanges,
     as_unavailable,
     connect_error,
@@ -234,10 +235,10 @@ def git_order() -> str:
 
 async def committed_changes(
     repository: GitRepository, base: str, head: str, deadline: Deadline
-) -> tuple[list[ChangedFile], int]:
+) -> tuple[list[ChangedFile], list[UnlistedFile]]:
     """The files that differ between two commits beneath the folder, in Git's order.
 
-    :returns: Their entries, and how many names weren't UTF-8.
+    :returns: Their entries, and the files whose names weren't UTF-8.
     """
     output = await repository.run(
         [
@@ -271,7 +272,7 @@ async def list_revision_changes(
     """
     if base.head_is_working_copy:
         return await list_changes(repository, base, deadline)
-    entries, unrepresentable = await committed_changes(repository, base.base, base.head, deadline)
+    entries, unlisted = await committed_changes(repository, base.base, base.head, deadline)
     await mark_base_objects(repository, entries, deadline)
     await mark_committed_objects(repository, entries, deadline)
     await mark_filtered(repository, entries, deadline)
@@ -294,7 +295,7 @@ async def list_revision_changes(
         ],
     )
     entries.sort(key=lambda entry: entry.path)
-    return WorkingCopyChanges(base=base, files=entries, unrepresentable_names=unrepresentable)
+    return WorkingCopyChanges(base=base, files=entries, unrepresentable_names=len(unlisted))
 
 
 def _is_remote_head(full_name: str, symbolic_target: str) -> bool:

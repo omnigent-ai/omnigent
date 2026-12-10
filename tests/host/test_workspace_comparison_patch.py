@@ -248,16 +248,53 @@ async def test_the_users_configuration_doesnt_change_the_pages(
     assert _joined(configured) == _joined(plain)
 
 
-async def test_a_blob_past_the_read_limit_is_never_diffed(tmp_path: Path) -> None:
+def _recorded_pathspecs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Each patch call's pathspecs, as the host hands them to Git."""
+    pathspecs: list[list[str]] = []
+    real_run = GitRepository.run_unchecked
+
+    async def recorded(self: GitRepository, arguments: Any, **options: Any) -> Any:
+        if arguments[0] == "diff" and "--patch" in arguments:
+            pathspecs.append(list(arguments[arguments.index("--") + 1 :]))
+        return await real_run(self, arguments, **options)
+
+    monkeypatch.setattr(GitRepository, "run_unchecked", recorded)
+    return pathspecs
+
+
+@pytest.mark.parametrize(
+    "shape", ["default-attributes", "forced-text", "forced-text-beneath-a-replaced-file"]
+)
+async def test_a_blob_past_the_read_limit_is_never_diffed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """The repository's attributes can make Git diff any blob, so its size is checked first."""
     root = _repository(tmp_path / "repo")
-    base = _git(root, "rev-parse", "HEAD").strip()
-    (root / "big.txt").write_text("line\n" * (11 * 1024 * 1024 // 5))
+    big = "x/big.txt" if shape.endswith("replaced-file") else "big.txt"
+    if shape != "default-attributes":
+        (root / ".gitattributes").write_text("*.txt diff\n")
+    (root / "x").write_text("a file first\n")
+    (root / "small.txt").write_text("small\n")
+    base = _commit_all(root, "base")
+    if big.startswith("x/"):
+        (root / "x").unlink()
+        (root / "x").mkdir()
+    (root / big).write_text("line\n" * (11 * 1024 * 1024 // 5))
+    (root / "small.txt").write_text("small changed\n")
     head = _commit_all(root, "big")
+    pathspecs = _recorded_pathspecs(monkeypatch)
 
     files, _ = await _all_pages(root, base=base, head=head)
+    alone, _ = await _page(root, ReadComparisonPatchRequest(base=base, head=head, paths=[big]))
 
-    assert files[0].path == "big.txt" and not files[0].too_large
-    assert b"Binary files /dev/null and b/big.txt differ" in files[0].patch
+    by_path = {file.path: file for file in files}
+    oversized = {big, "x"} if big.startswith("x/") else {big}
+    assert {path for path, file in by_path.items() if file.too_large} == oversized
+    assert all(by_path[path].patch == b"" for path in oversized)
+    assert by_path["small.txt"].patch.endswith(b"+small changed\n")
+    assert [(file.path, file.too_large) for file in alone] == [(big, True)]
+    # Git is never asked for the big blob, even by its folder's name, nor run with no files.
+    assert pathspecs == [["small.txt"]]
 
 
 @pytest.mark.parametrize("shape", ["bytes", "lines"])
@@ -297,15 +334,7 @@ async def test_each_page_starts_git_after_the_cursor(
     root = tmp_path / "repo"
     base, head = _changed_repository(root)
     whole, _ = await _all_pages(root, base=base, head=head)
-    pathspecs: list[list[str]] = []
-    real_run = GitRepository.run_unchecked
-
-    async def recorded(self: GitRepository, arguments: Any, **options: Any) -> Any:
-        if arguments[0] == "diff" and "--patch" in arguments:
-            pathspecs.append(list(arguments[arguments.index("--") + 1 :]))
-        return await real_run(self, arguments, **options)
-
-    monkeypatch.setattr(GitRepository, "run_unchecked", recorded)
+    pathspecs = _recorded_pathspecs(monkeypatch)
 
     paged, pages = await _all_pages(root, base=base, head=head, maximum_bytes=300)
 
@@ -326,7 +355,27 @@ async def test_each_page_starts_git_after_the_cursor(
     with pytest.raises(ConnectError) as refused:
         await _page(root, ReadComparisonPatchRequest(base=base, head=head, start_after="../x"))
     assert refused.value.code == Code.INVALID_ARGUMENT
-    assert refused.value.message.startswith("path:")  # refused as a path, before any lookup
+    # Refused as a way out of the folder, before any lookup.
+    assert refused.value.message == "start_after: name a file beneath the folder"
+
+
+async def test_a_name_starting_with_two_dots_is_a_file_not_a_way_out(tmp_path: Path) -> None:
+    root = _repository(tmp_path / "repo")
+    base = _git(root, "rev-parse", "HEAD").strip()
+    (root / "..notes").write_text("notes\n")
+    (root / "other.txt").write_text("other\n")
+    head = _commit_all(root, "dots")
+
+    # One file a page: the first page's cursor is `..notes`, and the next page follows it.
+    paged, pages = await _all_pages(root, base=base, head=head, maximum_bytes=1)
+    alone, _ = await _page(
+        root, ReadComparisonPatchRequest(base=base, head=head, paths=["..notes"])
+    )
+
+    assert [[file.path for file in page] for page in pages] == [["..notes"], ["other.txt"]]
+    assert _joined(paged) == _reference_patch(root, base, head)
+    assert [file.path for file in alone] == ["..notes"]
+    assert alone[0].patch == paged[0].patch
 
 
 async def test_pathspecs_go_to_git_in_batches_under_the_argument_budget(
@@ -463,23 +512,33 @@ async def test_a_call_past_its_deadline_stops(
     assert refused.value.code == Code.DEADLINE_EXCEEDED
 
 
+@pytest.mark.parametrize("raw_name", [False, True], ids=["utf-8-names", "a-raw-name-beneath"])
 @pytest.mark.parametrize("direction", ["file-becomes-folder", "folder-becomes-file"])
 async def test_a_file_whose_path_a_folder_takes_is_read_alone_and_across_batches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direction: str, raw_name: bool
 ) -> None:
-    """A pathspec for `x` also matches `x/y`, so Git writes both when only `x` is asked."""
+    """A pathspec for `x` also matches `x/y`, so Git writes both when only `x` is asked.
+
+    It matches a name the listing leaves out as not UTF-8 too, which no page sends.
+    """
     root = _repository(tmp_path / "repo")
     (root / "w.txt").write_text("w\n")
+    raw = root / os.fsdecode(b"x/raw-\xff.txt")
+
+    def fill_folder(text: str) -> None:
+        (root / "x").mkdir()
+        (root / "x" / "y").write_text(text)
+        if raw_name:
+            raw.write_text(text)
+
     if direction == "file-becomes-folder":
         (root / "x").write_text("a file first\n")
     else:
-        (root / "x").mkdir()
-        (root / "x" / "y").write_text("in a folder first\n")
+        fill_folder("in a folder first\n")
     base = _commit_all(root, "base")
     if direction == "file-becomes-folder":
         (root / "x").unlink()
-        (root / "x").mkdir()
-        (root / "x" / "y").write_text("now in a folder\n")
+        fill_folder("now in a folder\n")
     else:
         shutil.rmtree(root / "x")
         (root / "x").write_text("now a file\n")
@@ -496,7 +555,9 @@ async def test_a_file_whose_path_a_folder_takes_is_read_alone_and_across_batches
     assert [file.path for file in alone] == ["x"]
     assert alone[0].patch == next(file for file in whole if file.path == "x").patch
     assert [file.path for file in batched] == ["w.txt", "x", "x/y"]
-    assert _joined(batched) == _joined(whole) == _reference_patch(root, base, head)
+    reference = _reference_patch(root, base, head).split(b"diff --git ")
+    listed_only = b"diff --git ".join(block for block in reference if b"\xff" not in block)
+    assert _joined(batched) == _joined(whole) == listed_only
 
 
 async def test_the_page_output_limit_ends_a_page_before_a_file_under_its_own_limit(
@@ -604,8 +665,8 @@ async def test_the_listing_is_walked_once_a_call_however_many_batches_it_takes(
 
     real_descendants = comparison_patch.folder_matches
 
-    def counted(listed: Any) -> Any:
-        return real_descendants(CountedList(listed))
+    def counted(listed: Any, unlisted: Any = ()) -> Any:
+        return real_descendants(CountedList(listed), unlisted)
 
     monkeypatch.setattr(comparison_patch, "folder_matches", counted)
     monkeypatch.setattr(comparison_patch, "ARGUMENT_BUDGET_BYTES", 40)  # many batches
@@ -616,11 +677,11 @@ async def test_the_listing_is_walked_once_a_call_however_many_batches_it_takes(
     assert walks[0] == 1
 
 
-def test_a_batch_drops_only_listed_files_beneath_its_own_paths() -> None:
+def test_a_batch_finds_only_the_changed_files_beneath_its_own_paths() -> None:
     listed = ["a", "a/b", "a/b/c", "ab", "x/y", "z"]
-    matches = comparison_patch.folder_matches(listed)
+    matches = comparison_patch.folder_matches(listed, [b"a/\xff", b"\xff/a", b"z\xff/q"])
 
-    assert matches(["a"]) == frozenset({"a/b", "a/b/c"})
-    assert matches(["a", "a/b"]) == frozenset({"a/b/c"})
-    assert matches(["ab", "x/y", "z"]) == frozenset()
-    assert comparison_patch.folder_matches(["p/q", "r"])(["p/q", "r"]) == frozenset()
+    assert matches(["a"]) == {"a": [b"a/b", b"a/b/c", b"a/\xff"]}
+    assert matches(["a/b", "z"]) == {"a/b": [b"a/b/c"]}
+    assert matches(["ab", "x/y", "z"]) == {}
+    assert comparison_patch.folder_matches(["p/q", "r"])(["p/q", "r"]) == {}

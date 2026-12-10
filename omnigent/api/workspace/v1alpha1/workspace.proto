@@ -1020,7 +1020,8 @@ message FilePatch {
   // shows no change for it, e.g. one in whitespace alone with `ignore_whitespace`.
   bytes patch = 2;
 
-  // Its patch is over the server's limit for one file, so none is sent.
+  // None is sent: its patch is over the server's limit for one file, or one of
+  // its blobs is over ReadBaseFile's read limit and Git isn't asked for it.
   bool too_large = 3;
 }
 

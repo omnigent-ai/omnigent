@@ -17,6 +17,7 @@ from connectrpc.errors import ConnectError
 
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     CHANGE_STATUS_TYPE_CHANGED,
+    ChangedFile,
     FilePatch,
     PatchPage,
     ReadComparisonPatchRequest,
@@ -24,6 +25,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
 )
 from omnigent.host.workspace_git import comparison
 from omnigent.host.workspace_git.comparison import git_order
+from omnigent.host.workspace_git.files import is_inside
 from omnigent.host.workspace_git.runner import (
     CheckedRepository,
     Deadline,
@@ -39,7 +41,7 @@ from omnigent.host.workspace_git.working_copy import (
     ComparisonUnavailableError,
     argument_batches,
     connect_error,
-    validated_relative_path,
+    object_sizes,
 )
 
 # A page's patch bytes, and one file's bytes and lines, at most.
@@ -53,12 +55,8 @@ ARGUMENT_BUDGET_BYTES = 24 * 1024
 _PAGE_OUTPUT_BYTES = 256 * 1024 * 1024
 
 _HEADER_START = b"diff --git "
-# Pinned so the user's configuration can't change the format the header check expects. A
-# blob past ReadBaseFile's limit is "Binary files differ", never loaded or diffed.
-_CONFIGURATION = (
-    "core.quotePath=false",
-    f"core.bigFileThreshold={DEFAULT_MAXIMUM_READ_BYTES}",
-)
+# Pinned so the user's configuration can't change the format the header check expects.
+_CONFIGURATION = ("core.quotePath=false",)
 
 
 class _PageFull(Exception):
@@ -87,9 +85,9 @@ def _quoted(name: bytes) -> bytes:
     return bytes(quoted + b'"')
 
 
-def expected_header(path: str) -> bytes:
+def expected_header(path: str | bytes) -> bytes:
     """The ``diff --git`` line Git writes for ``path``, with no renames."""
-    name = path.encode()
+    name = path.encode() if isinstance(path, str) else path
     return _HEADER_START + _quoted(b"a/" + name) + b" " + _quoted(b"b/" + name) + b"\n"
 
 
@@ -109,9 +107,11 @@ class _Splitter:
     received: int = 0
     # Files the page holds from its earlier batches; a page always holds at least one.
     earlier_files: int = 0
-    # Listed files a pathspec of this batch also matches, as `x` matches `x/y`: their
-    # blocks are dropped here, and their own batch sends them.
-    descendants: frozenset[str] = frozenset()
+    # Changed files outside the batch a pathspec of it also matches, as `x` matches `x/y`:
+    # their blocks are dropped here, and their own batch sends them if they're listed.
+    descendants: frozenset[bytes] = frozenset()
+    # Files sent too large without asking Git, as a blob in them is past the read limit.
+    oversized: frozenset[str] = frozenset()
     files: list[FilePatch] = field(default_factory=list)
     _next: int = 0
     _path: str | None = None
@@ -165,8 +165,7 @@ class _Splitter:
             self._carry = b""
         self._end_file()
         while self._next < len(self.expected):
-            self._emit(FilePatch(path=self.expected[self._next]))
-            self._next += 1
+            self._skip()
 
     def _header(self, line: bytes) -> None:
         if (
@@ -187,14 +186,19 @@ class _Splitter:
         while self._next < len(self.expected) and line != expected_header(
             self.expected[self._next]
         ):
-            self._emit(FilePatch(path=self.expected[self._next]))
-            self._next += 1
+            self._skip()
         if self._next == len(self.expected):
             raise _Mismatch
         self._path = self.expected[self._next]
         self._next += 1
         self._blocks = 1
         self._append(line, ended=True)
+
+    def _skip(self) -> None:
+        """The next expected file has no block: Git wasn't asked for it, or wrote nothing."""
+        path = self.expected[self._next]
+        self._emit(FilePatch(path=path, too_large=path in self.oversized))
+        self._next += 1
 
     def _append(self, data: bytes, *, ended: bool) -> None:
         if self._too_large or self._dropping:
@@ -256,39 +260,77 @@ async def _require_commits(repository: GitRepository, deadline: Deadline, *names
         raise ConnectError(Code.NOT_FOUND, "This clone doesn't have both commits")
 
 
-def folder_matches(listed: Iterable[str]) -> Callable[[Sequence[str]], frozenset[str]]:
-    """For a batch, the listed files outside it beneath one of its paths, which Git matches too.
+def folder_matches(
+    listed: Iterable[str], unlisted: Iterable[bytes] = ()
+) -> Callable[[Sequence[str]], dict[str, list[bytes]]]:
+    """For a batch, the changed files beneath each of its paths, which Git's pathspec matches.
 
     The listing is walked once. Only files with a listed ancestor are indexed, as when a file
-    was replaced by a folder of its name, so the index is usually empty.
+    was replaced by a folder of its name, so the index is usually empty. ``unlisted`` are the
+    names the listing leaves out as not UTF-8: Git matches those too.
     """
     paths = list(listed)
     present = set(paths)
-    beneath: dict[str, list[str]] = {}
-    for path in paths:
-        parts = path.split("/")
+    beneath: dict[str, list[bytes]] = {}
+    for name in [path.encode() for path in paths] + list(unlisted):
+        parts = name.split(b"/")
         for depth in range(1, len(parts)):
-            ancestor = "/".join(parts[:depth])
+            try:
+                ancestor = b"/".join(parts[:depth]).decode()
+            except UnicodeDecodeError:
+                break  # no listed path names this folder or one inside it
             if ancestor in present:
-                beneath.setdefault(ancestor, []).append(path)
+                beneath.setdefault(ancestor, []).append(name)
 
-    def matches(batch: Sequence[str]) -> frozenset[str]:
-        if not beneath:
-            return frozenset()
-        asked = set(batch)
-        return frozenset(
-            path for ancestor in batch for path in beneath.get(ancestor, ()) if path not in asked
-        )
+    def matches(batch: Sequence[str]) -> dict[str, list[bytes]]:
+        return {path: beneath[path] for path in batch if path in beneath}
 
     return matches
 
 
+async def _oversized(
+    repository: GitRepository,
+    batch: Sequence[str],
+    beneath: dict[str, list[bytes]],
+    objects: dict[bytes, tuple[str, ...]],
+    deadline: Deadline,
+) -> frozenset[str]:
+    """The batch's files whose blobs, or those of files beneath them, pass the read limit.
+
+    The repository's attributes can make Git load and diff any blob, so Git is never asked for
+    these. Each path's pathspec matches the files beneath it too.
+    """
+    blobs = {
+        path: [blob for name in (path.encode(), *beneath.get(path, ())) for blob in objects[name]]
+        for path in batch
+    }
+    sizes = await object_sizes(
+        repository, sorted({blob for group in blobs.values() for blob in group}), deadline
+    )
+    return frozenset(
+        path
+        for path, group in blobs.items()
+        if any((sizes.get(blob) or 0) > DEFAULT_MAXIMUM_READ_BYTES for blob in group)
+    )
+
+
+def _objects(entry: ChangedFile) -> tuple[str, ...]:
+    return tuple(name for name in (entry.base_object, entry.committed.object) if name)
+
+
+def _matched_name(path: str, field_name: str) -> str:
+    """``path`` as the listing would name it; a name with a way out of the folder is refused."""
+    if not is_inside(path):
+        raise ConnectError(Code.INVALID_ARGUMENT, f"{field_name}: name a file beneath the folder")
+    return path
+
+
 def _selected(listed: Sequence[str], request: ReadComparisonPatchRequest) -> list[str]:
     """The listed files the request asks for, after its cursor, in Git's order."""
-    wanted = {validated_relative_path(path) for path in request.paths}
+    wanted = {_matched_name(path, "paths") for path in request.paths}
     start = 0
     if request.start_after:
-        cursor = validated_relative_path(request.start_after)
+        cursor = _matched_name(request.start_after, "start_after")
         if cursor not in listed:
             raise ConnectError(
                 Code.INVALID_ARGUMENT, "start_after isn't a file of this comparison"
@@ -325,7 +367,7 @@ async def read_comparison_patch(
         # A snapshot head lives in the host's store, seen from the same folder.
         repository = await snapshot_reader(repository, request.head, deadline) or repository
         await _require_commits(repository, deadline, request.base, request.head)
-        entries, _unrepresentable = await comparison.committed_changes(
+        entries, unlisted = await comparison.committed_changes(
             repository, request.base, request.head, deadline
         )
         listed = [entry.path for entry in entries]
@@ -336,8 +378,13 @@ async def read_comparison_patch(
         if any(len(path.encode()) + 1 > ARGUMENT_BUDGET_BYTES for path in selected):
             raise ConnectError(Code.INVALID_ARGUMENT, "A path is too long to compare")
         page_used = received = 0
-        matched_beneath = folder_matches(listed)
+        matched_beneath = folder_matches(listed, (file.name for file in unlisted))
+        objects = {entry.path.encode(): _objects(entry) for entry in entries}
+        objects.update((file.name, file.objects) for file in unlisted)
         for batch in argument_batches(selected, ARGUMENT_BUDGET_BYTES):
+            beneath = matched_beneath(batch)
+            asked = {path.encode() for path in batch}
+            oversized = await _oversized(repository, batch, beneath, objects, deadline)
             splitter = _Splitter(
                 batch,
                 type_changed,
@@ -345,26 +392,31 @@ async def read_comparison_patch(
                 page_used,
                 received,
                 len(files),
-                matched_beneath(batch),
+                frozenset(name for names in beneath.values() for name in names) - asked,
+                oversized,
             )
+            pathspecs = [path for path in batch if path not in oversized]
             full = False
+            output = None
             try:
-                output = await repository.run_unchecked(
-                    _diff_arguments(
-                        request.base,
-                        request.head,
-                        batch,
-                        ignore_whitespace=request.ignore_whitespace,
-                    ),
-                    deadline=deadline,
-                    stdout_bytes=_PAGE_OUTPUT_BYTES + 1,
-                    stdout_sink=splitter.feed,
-                    configuration=_CONFIGURATION,
-                )
+                # With no pathspecs, Git would diff every file.
+                if pathspecs:
+                    output = await repository.run_unchecked(
+                        _diff_arguments(
+                            request.base,
+                            request.head,
+                            pathspecs,
+                            ignore_whitespace=request.ignore_whitespace,
+                        ),
+                        deadline=deadline,
+                        stdout_bytes=_PAGE_OUTPUT_BYTES + 1,
+                        stdout_sink=splitter.feed,
+                        configuration=_CONFIGURATION,
+                    )
             except _PageFull:
                 full = True
             else:
-                if not output.success:
+                if output is not None and not output.success:
                     raise failure(output, "diff")
                 try:
                     splitter.finish()

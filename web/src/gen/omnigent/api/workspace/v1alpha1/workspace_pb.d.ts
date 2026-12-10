@@ -1467,7 +1467,8 @@ export declare type FilePatch = Message<"omnigent.api.workspace.v1alpha1.FilePat
   patch: Uint8Array;
 
   /**
-   * Its patch is over the server's limit for one file, so none is sent.
+   * None is sent: its patch is over the server's limit for one file, or one of
+   * its blobs is over ReadBaseFile's read limit and Git isn't asked for it.
    *
    * @generated from field: bool too_large = 3;
    */
