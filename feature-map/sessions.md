@@ -914,7 +914,11 @@ the header menu), and each place is a separate entry point.
   Omnigent desktop app?**; **Open in app** opens it there and makes later links
   move on their own. Turn it on or off under Settings → General → Conversation
   links → **Open conversations in the desktop app**. Links to a file or to
-  Canvas stay in the browser.
+  Canvas stay in the browser. On a Databricks account's shared host, which
+  serves several workspaces, the address's `?o=<workspace id>` picks the
+  workspace: the app opens the conversation there if it is connected to that
+  workspace, and otherwise (or when the address names none) the conversation
+  stays in the browser.
 
 **Pop out a session (desktop layouts):** open a session's header ⋯ menu, or a
 sidebar row's menu or right-click menu, and choose **Open in new window**. A
