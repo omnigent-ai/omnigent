@@ -2867,7 +2867,11 @@ def create_app(
         )
         # Gated per project inside the provider; it reads nothing with the flag off.
         unregister_factory_instructions = (
-            register_session_instructions_provider(FactoryInstructionsProvider(app.state.factory))
+            register_session_instructions_provider(
+                FactoryInstructionsProvider(
+                    app.state.factory, spaces_on=lambda: app.state.spaces_available()
+                )
+            )
             if app.state.factory is not None
             else None
         )

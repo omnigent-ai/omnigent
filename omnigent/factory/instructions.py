@@ -25,7 +25,7 @@ import functools
 import html
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 from omnigent.factory import role_guidance
@@ -187,8 +187,11 @@ class FactoryInstructionsProvider:
     :param runtime: The server's :class:`~omnigent.factory.runtime.FactoryRuntime`.
     """
 
-    def __init__(self, runtime: FactoryRuntime) -> None:
+    def __init__(
+        self, runtime: FactoryRuntime, *, spaces_on: Callable[[], bool] | None = None
+    ) -> None:
         self._runtime = runtime
+        self._spaces_on = spaces_on or (lambda: False)
 
     def applies(self, conversation: Conversation) -> bool:
         """Skip the worker only when no project exists or the flag is globally off.
@@ -231,6 +234,11 @@ class FactoryInstructionsProvider:
                     "action, or remove any structured gate.\n\n"
                     f"<project_start_guidance>\n{_inert(guidance)}\n</project_start_guidance>"
                 )
+        # Lead-only and read live: the sharing check reads grant pages, so it runs for the Lead.
+        spaces_on = project_shared = False
+        if identity is not None and identity.is_lead and self._spaces_on():
+            spaces_on = True
+            project_shared = self._runtime.project_has_other_editors(project)
         # Sessions with Factory tools also receive guidance when they have no role.
         from omnigent.factory.identities import router_identity
 
@@ -239,5 +247,13 @@ class FactoryInstructionsProvider:
             if identity is not None and not identity.is_lead
             else None
         )
-        blocks.append(role_guidance.for_session(identity, router_id=router_id, settings=settings))
+        blocks.append(
+            role_guidance.for_session(
+                identity,
+                router_id=router_id,
+                settings=settings,
+                spaces_on=spaces_on,
+                project_shared=project_shared,
+            )
+        )
         return "\n\n".join((UNTRUSTED_INPUT_NOTICE, *blocks))
