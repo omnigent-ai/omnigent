@@ -260,8 +260,11 @@ the header menu), and each place is a separate entry point.
   member can start from a role template (**Blank**, **Reviewer**, **Designer**,
   **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
-  fold under **Agent & model**, marked **Project defaults** or **Custom**. With
-  beta available, a selected role other than the Lead also shows its own KPI
+  fold under **Agent & model**, marked **Project defaults** or **Custom**. Human
+  Managers can also use that section for owner-authorized placement and
+  agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
+  is available from the phone's project tool picker → Team → Edit team or No session.
+  With beta available, a selected role other than the Lead also shows its own KPI
   values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
@@ -625,10 +628,11 @@ the header menu), and each place is a separate entry point.
   the `sidebar_grouping_ui` release flag, on by default; with
   `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps Owner and Archived controls and the tooltip keeps its plain layout.
 - `mobile-drawer-swipe`: on phone layouts, swiping left on the open sidebar
-  drawer or the dimmed chat strip beside it drags the drawer shut. Lifting past
-  a third of its width, or after a quick flick, closes it; a shorter drag springs
-  back. List scrolling, row taps, long-press reordering and horizontal scrollers
-  keep their own touch handling.
+  drawer or the dimmed chat strip beside it drags the drawer shut. In docked
+  wide-mobile layouts, the gesture can also start within 24px on the content
+  side of the divider. Lifting past a third of its width, or after a quick flick,
+  closes it; a shorter drag springs back. List scrolling, row taps, long-press
+  reordering and horizontal scrollers keep their own touch handling.
 - `session-overview`: behind the `session_overview` release flag (off by
   default), the desktop chat header shows the session cost as a `$x.xx` chip
   beside the right-panel toggle, styled as selected while the card shows.
@@ -656,9 +660,11 @@ the header menu), and each place is a separate entry point.
   linked to the space and gets the action. On a phone, the session header's menu
   lists each linked space by name; choosing one opens it in a drawer over the
   session, and **Close** shows the session again. New spaces start on the
-  Spaces page's **New** button (also at `/space/new`): describe one and press
-  **Build**, or open a template's **Preview** and press **Use template**; Blank
-  is made in one click. Hill climber starts with a target chosen from scanned
+  Spaces page's **New** button (also at `/space/new`): describe one, choose the
+  host or sandbox, directory and agent its session runs with, and press
+  **Build**, which starts that session and opens it with the space beside it;
+  or open a template's **Preview** and press **Use template**. Blank is made in
+  one click and opens New session, where it is described. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   plan step lists the proposed hypotheses, and the person can add an idea with
   **Add** there. The person can revise the plan or approve it with **Go**, then follow the climb,
@@ -1558,6 +1564,10 @@ feature overrides cannot enable unavailable ticket routes.
   These touch-drive the built SPA in desktop Chromium at a phone viewport with
   mocked APIs and a stubbed iOS bridge. Thresholds, multi-touch and long-press
   hand-off are covered in `web/src/hooks/useSidebarSwipeToClose.test.tsx`.
+  In landscape and other wide mobile viewports, the same gestures resize the
+  docked sidebar under the finger before settling it open or closed, and a close
+  swipe may begin within 24px on the content side of its divider. Component
+  coverage lives in `web/src/shell/Sidebar.mobileDrawer.test.tsx`.
 - **`archive`:**
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_archive_moves_session_to_archived`,
   `tests/e2e_ui/sessions/test_archived_project_filter.py::test_archived_project_filter_narrows_and_resets`,
@@ -2185,7 +2195,8 @@ its discoverability.
   then answer another from the session and check **Answer** goes from the space.
 - **Stopped evaluations in the space templates:** `hillClimberTemplate.test.ts`, `bugBurndownTemplate.test.ts` and `kpiKeeperTemplate.test.ts` (recovery shown only after a finished evaluation) and `templateKit.test.ts` (`latest action`). By hand: with `OMNIGENT_FEATURES=spaces`, make a Hill climber and name a target; reload while its evaluation runs, and **Evaluate again** and **Pick a different target** stay unavailable. Then end the evaluation before its verdict and reload: its failure text and **Evaluate again** appear.
 - **`spaces`:** `tests/e2e_ui/spaces/` drives Where was I, pending input, and unbuilt
-  drafts (Build, leave, reload, Discard). `web/src/shell/AppShell.test.tsx`
+  drafts (Resume building, leave, reload, Discard) and the direct Build
+  (`test_space_build_direct.py`: Build starts the session and opens it). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;

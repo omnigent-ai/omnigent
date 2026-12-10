@@ -2,6 +2,7 @@
 // viewer's own login makes the reads, and the results are the bounded overview shape only. Identical
 // reads of one project share a result for a few seconds, so a polling page costs one read per window.
 
+import { stageOutcome } from "@/lib/factoryStages";
 import {
   getFactorySettings,
   getTicketSummary,
@@ -119,7 +120,7 @@ async function loadSummary(projectId: string): Promise<SpaceTicketSummary> {
     return {
       id: stage.id,
       name: stage.name,
-      outcome: stage.outcome ?? null,
+      outcome: stageOutcome(settings.stages.stages, stage),
       count: count?.count ?? null,
       more: count?.more ?? false,
     };

@@ -50,6 +50,7 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
     push,
+    slow_changes,
     take_pull_request_off_branch,
     write_fake_gh,
 )
@@ -96,6 +97,8 @@ _REVISIONS = {
 }
 
 
+_UPDATED_AT = "2026-12-01T00:00:00Z"
+
 _FEATURES = "workspace_api_server_access,workspace_sidebar_v2,pull_requests_v2"
 
 
@@ -117,6 +120,7 @@ def _pull_request_stack(
     head_ref: str | None = None,
     body: str | None = None,
     comments: list[dict[str, Any]] | None = None,
+    size: dict[str, Any] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -134,6 +138,7 @@ def _pull_request_stack(
     :param head_ref: The head branch's name as GitHub reports it.
     :param body: The PR's description, in place of the stand-in's own.
     :param comments: The PR's conversation comments.
+    :param size: The diff size and update time the PR's overview reports.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -171,6 +176,7 @@ def _pull_request_stack(
         head_ref=head_ref,
         body=body,
         comments=comments,
+        size=size,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -480,6 +486,33 @@ def test_the_overview_names_base_then_head_and_copies_the_head_branch(
 
 
 @pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_the_overview_shows_the_size_github_reports_before_the_changes_load(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """The PR's own read reports its diff size, which shows while its files and patch load."""
+    page.emulate_media(color_scheme=color_scheme)
+    size = {"additions": 120, "deletions": 7, "changedFiles": 4, "updatedAt": _UPDATED_AT}
+    with _pull_request_stack(tmp_path, size=size) as session:
+        slow_changes(session.gh_binary)
+        sidebar = _open_pull_request_list(page, session)
+        # The list's row shows the size and update time from the same read; with room, the
+        # list lays out its Diff column.
+        sidebar.get_by_role("button", name="Full screen").click()
+        row = sidebar.get_by_role("row").filter(has_text=_TITLE)
+        expect(row.get_by_text("+120").filter(visible=True).first).to_be_visible(timeout=60_000)
+        page.screenshot(path=str(tmp_path / f"list-size-{color_scheme}.png"))
+        _open_listed_pull_request(sidebar, _NUMBER)
+        overview = sidebar.get_by_role("tabpanel", name="Overview").filter(visible=True)
+        # The files take 20 s; the size and the Changes count show well before then.
+        expect(overview.get_by_text("+120", exact=True)).to_be_visible(timeout=15_000)
+        expect(overview.get_by_text("−7", exact=True)).to_be_visible()
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes")).filter(visible=True)
+        expect(changes).to_contain_text("4")
+        page.screenshot(path=str(tmp_path / f"overview-size-{color_scheme}.png"))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
 def test_the_header_refreshes_the_pull_request_from_its_own_button(
     page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
 ) -> None:
@@ -596,6 +629,78 @@ def test_activity_add_a_comment_opens_the_pinned_comment_box(
         page.keyboard.type("Ship it once CI passes")
         expect(box).to_have_value("Ship it once CI passes")
         page.screenshot(path=str(tmp_path / f"activity-add-comment-open-{color_scheme}.png"))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+def _visible_rings(box_shadow: str) -> list[tuple[float, int]]:
+    """Each visible layer of a computed ``box-shadow``: its color's alpha and its spread in px.
+
+    Chromium reports each layer as ``<color> 0px 0px 0px <spread>px``, the color as ``rgba(…)``,
+    ``rgb(…)`` or a function with ``/ <alpha>``, such as ``oklab(0.94 -0.002 -0.006 / 0.5)``.
+    """
+    rings = []
+    for layer in re.split(r"(?<=px),\s*", box_shadow):
+        color, _, offsets = layer.rpartition(")")
+        spread = int(offsets.split()[-1].removesuffix("px"))
+        if "/" in color:
+            alpha = float(color.rsplit("/", 1)[1])
+        elif color.startswith("rgba("):
+            alpha = float(color.rsplit(",", 1)[1])
+        else:
+            alpha = 1.0
+        if alpha > 0 and spread > 0:
+            rings.append((alpha, spread))
+    return rings
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_section_tab_shows_keyboard_focus_as_a_soft_ring_alone(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """A section tab with keyboard focus, after full screen's shortcut, shows it as a soft ring,
+    without the solid border and outline that framed it."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        # A rail wide enough for the sections to show as tabs.
+        set_rail_width(page, sidebar, 620)
+        changes = sidebar.get_by_role("tab", name=re.compile(r"^Changes")).filter(visible=True)
+        changes.click()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        # The reader then takes the workspace full screen with its shortcut.
+        page.keyboard.press("ControlOrMeta+Shift+F")
+        expect(sidebar.get_by_role("button", name="Exit full screen")).to_be_visible()
+        expect(changes).to_be_focused()
+        # The arrow keys move between tabs, which marks the focus as the keyboard's.
+        commits = sidebar.get_by_role("tab", name=re.compile(r"^Commits")).filter(visible=True)
+        page.keyboard.press("ArrowLeft")
+        expect(commits).to_be_focused()
+        page.keyboard.press("ArrowRight")
+        expect(changes).to_be_focused()
+        expect(changes).to_have_attribute("aria-selected", "true")
+        page.screenshot(
+            path=str(tmp_path / f"section-tab-focus-{color_scheme}.png"), animations="disabled"
+        )
+        focus = changes.evaluate(
+            """tab => {
+                const style = getComputedStyle(tab);
+                return {
+                    focusVisible: tab.matches(":focus-visible"),
+                    outline: style.outlineStyle,
+                    border: style.borderTopColor,
+                    ring: style.boxShadow,
+                };
+            }"""
+        )
+        assert focus["focusVisible"], focus
+        assert focus["outline"] == "none", focus
+        assert focus["border"] == "rgba(0, 0, 0, 0)", focus
+        # One visible ring, 3 px wide, in a translucent color: soft, not a heavy frame.
+        rings = _visible_rings(focus["ring"])
+        assert len(rings) == 1, focus
+        alpha, spread = rings[0]
+        assert spread == 3 and 0 < alpha < 1, focus
         _assert_no_gh_call_failed(session.gh_binary)
 
 

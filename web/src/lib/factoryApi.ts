@@ -114,6 +114,75 @@ export function getFactorySessionDefaults(projectId: string): Promise<FactorySes
   return request(projectPath(projectId, "/factory/session-defaults"));
 }
 
+export type IdentityPlacementChoice =
+  { from: "project" } | { from: "identity"; identity_id: string };
+
+export type IdentityAgentChoice = IdentityPlacementChoice | { from: "server"; agent_id: string };
+
+export interface IdentityPlacementValues {
+  host_id: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_id: string | null;
+}
+
+export interface IdentityPlacementView {
+  host_name: string | null;
+  host_id: string | null;
+  workspace: string | null;
+  use_worktree: boolean | null;
+  base_branch: string | null;
+  agent_name: string | null;
+  agent_next_after: string | null;
+  identity_next_after: string | null;
+  expected: IdentityPlacementValues;
+  unavailable: Record<string, string>;
+  can_edit: ("placement" | "agent")[];
+  choices: {
+    placement: {
+      choice: IdentityPlacementChoice;
+      label: string;
+      host_name: string | null;
+      workspace: string | null;
+      online: boolean | null;
+      unavailable?: string;
+    }[];
+    agent: { choice: IdentityAgentChoice; label: string }[];
+  };
+}
+
+export function getIdentityPlacement(
+  projectId: string,
+  identityId: string,
+  agentAfter?: string,
+  identityAfter?: string,
+): Promise<IdentityPlacementView> {
+  const search = new URLSearchParams();
+  if (agentAfter) search.set("agent_after", agentAfter);
+  if (identityAfter) search.set("identity_after", identityAfter);
+  return request(
+    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`) +
+      (search.size ? `?${search}` : ""),
+  );
+}
+
+export function updateIdentityPlacement(
+  projectId: string,
+  identityId: string,
+  body: {
+    placement?: IdentityPlacementChoice;
+    agent?: IdentityAgentChoice;
+    expected: IdentityPlacementValues;
+  },
+): Promise<IdentityPlacementValues> {
+  return send(
+    projectPath(projectId, `/factory/identities/${encodeURIComponent(identityId)}/placement`),
+    "PUT",
+    body,
+  );
+}
+
 export function updateFactorySessionDefaults(
   projectId: string,
   body: {
@@ -333,6 +402,8 @@ export interface TicketCardStatus {
         name: string | null;
         /** The role the session is the current session of; older servers leave it out. */
         identity_id?: string | null;
+        /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+        redacted?: boolean;
         state: string;
         last_update: number | null;
         raised_ask: boolean;
@@ -397,6 +468,8 @@ export interface TicketSession {
 export interface NamedTicketSession extends TicketSession {
   name: string | null;
   identity_id: string | null;
+  /** Hidden from the viewer, unlike a session with no name; older servers leave it out. */
+  redacted?: boolean;
 }
 
 /**

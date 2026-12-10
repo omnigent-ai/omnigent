@@ -395,18 +395,19 @@ describe("ownership", () => {
 
   it("keeps owner keys apart between projects", async () => {
     const reader = createSpaceTicketReader(clock().now);
+    const owners = (...ids: string[]) =>
+      pageOf(...ids.map((owner_id, index) => ticket({ id: `t${index}`, owner_id })));
     vi.mocked(listProjectTickets)
-      .mockResolvedValueOnce(pageOf(ticket({ owner_id: "ann@example.com" })))
-      .mockResolvedValueOnce(pageOf(ticket({ owner_id: "bo@example.com" })))
-      .mockResolvedValueOnce(pageOf(ticket({ owner_id: "ann@example.com" })));
+      .mockResolvedValueOnce(owners("ann@example.com", "bo@example.com"))
+      .mockResolvedValueOnce(owners("bo@example.com", "ann@example.com"));
 
     const inFirst = await listedItems(reader, { projectId: "project-1", viewerId: VIEWER });
     const inSecond = await listedItems(reader, { projectId: "project-2", viewerId: VIEWER });
-    const again = await listedItems(reader, { projectId: "project-2", viewerId: VIEWER }, 21);
 
-    // In project 2 the owner seen in project 1 is a new owner, apart from the one already keyed there.
-    expect(inFirst[0].ownerKey).toEqual(expect.any(String));
-    expect(again[0].ownerKey).toEqual(expect.any(String));
-    expect(again[0].ownerKey).not.toBe(inSecond[0].ownerKey);
+    // Each project keys its owners in the order it met them, so the same person is keyed
+    // differently in the two: a key from one project says nothing about the other.
+    const keys = (items: typeof inFirst) => items.map((item) => item.ownerKey);
+    expect(keys(inSecond)).toEqual(keys(inFirst));
+    expect(inSecond[0].ownerKey).not.toBe(inFirst[1].ownerKey);
   });
 });
