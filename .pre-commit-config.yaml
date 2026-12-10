@@ -100,29 +100,28 @@ repos:
       - id: web-tsc
         name: web TypeScript type check
         language: system
-        # The full build sits near Node's default heap; keep any NODE_OPTIONS and raise the limit.
-        entry: bash -c 'test -x web/node_modules/.bin/tsc && cd web && NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=8192" node_modules/.bin/tsc -b'
+        entry: bash -c 'test -x web/node_modules/.bin/bun && cd web && node_modules/.bin/bun check -b'
         files: ^(web/.*\.[cm]?[jt]sx?|web/tsconfig(?:\.[^.]+)?\.json|web/package\.json|pnpm-(?:lock|workspace)\.yaml)$
         pass_filenames: false
 
       - id: vscode-tsc
         name: VS Code extension TypeScript type check
         language: system
-        entry: bash -c 'test -x editors/vscode/node_modules/.bin/tsc && cd editors/vscode && node_modules/.bin/tsc --noEmit'
+        entry: bash -c 'test -x editors/vscode/node_modules/.bin/bun && cd editors/vscode && node_modules/.bin/bun check'
         files: ^(editors/vscode/.*\.[cm]?[jt]sx?|editors/vscode/tsconfig\.json|editors/vscode/package\.json|pnpm-(?:lock|workspace)\.yaml)$
         pass_filenames: false
 
       - id: web-extension-sdk-tsc
         name: Web extension SDK TypeScript type check
         language: system
-        entry: bash -c 'test -x web/node_modules/.bin/tsc && web/node_modules/.bin/tsc -p sdks/web-extension/tsconfig.json --noEmit'
+        entry: bash -c 'test -x web/node_modules/.bin/bun && web/node_modules/.bin/bun check -p sdks/web-extension/tsconfig.json'
         files: ^(sdks/web-extension/.*\.[cm]?[jt]sx?|sdks/web-extension/tsconfig\.json|sdks/web-extension/package\.json|pnpm-(?:lock|workspace)\.yaml)$
         pass_filenames: false
 
       - id: hello-extension-tsc
         name: Hello extension TypeScript type check
         language: system
-        entry: bash -c 'test -x web/node_modules/.bin/tsc && web/node_modules/.bin/tsc -p examples/extensions/hello-page/web/tsconfig.json --noEmit'
+        entry: bash -c 'test -x web/node_modules/.bin/bun && web/node_modules/.bin/bun check -p examples/extensions/hello-page/web/tsconfig.json'
         files: ^(examples/extensions/hello-page/web/.*|sdks/web-extension/.*|pnpm-(?:lock|workspace)\.yaml)$
         pass_filenames: false
 

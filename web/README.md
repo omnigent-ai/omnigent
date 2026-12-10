@@ -82,7 +82,7 @@ pnpm run lint          # oxlint .
 pnpm run lint:fix      # oxlint --fix .
 pnpm run format        # prettier --write .
 pnpm run format:check  # prettier --check .
-pnpm run type-check    # tsc -b
+pnpm run type-check    # bun check -b
 ```
 
 `pnpm run type-check` runs in CI as part of the `Pre-commit checks`
