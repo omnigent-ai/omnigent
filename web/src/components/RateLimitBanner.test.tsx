@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import {
   RATE_LIMITED_AFTER_REFUSALS,
+  RATE_LIMIT_MAX_MS,
   noteAnswered,
   noteRateLimited,
   resetRateLimitWindowForTests,
@@ -81,6 +82,7 @@ it("clears once a request gets through and refreshes only what failed", async ()
   expect(screen.getByRole("status")).toBeInTheDocument();
 
   await act(async () => {
+    vi.advanceTimersByTime(RATE_LIMIT_MAX_MS);
     noteAnswered();
     await vi.runOnlyPendingTimersAsync();
   });
@@ -96,4 +98,26 @@ it("clears once a request gets through and refreshes only what failed", async ()
   });
   expect(reads).toBe(2);
   expect(retryRateLimitedConversationLoads).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the notice and refreshes nothing when a stray success lands mid-limit", async () => {
+  const client = new QueryClient();
+  render(
+    <QueryClientProvider client={client}>
+      <FailedRead />
+      <RateLimitBanner />
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    await vi.runOnlyPendingTimersAsync();
+  });
+  refuse(RATE_LIMITED_AFTER_REFUSALS, 5_000);
+
+  await act(async () => {
+    noteAnswered();
+    await vi.runOnlyPendingTimersAsync();
+  });
+  expect(screen.getByRole("status")).toBeInTheDocument();
+  expect(reads).toBe(1);
+  expect(retryRateLimitedConversationLoads).not.toHaveBeenCalled();
 });

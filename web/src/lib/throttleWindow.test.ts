@@ -155,9 +155,23 @@ describe("whether the page is rate limited", () => {
     expect(isPageRateLimited()).toBe(true);
     expect(rateLimitRemainingMs()).toBe(5_000);
 
+    vi.advanceTimersByTime(5_000);
     noteAnswered();
     noteAnswered();
     expect(isPageRateLimited()).toBe(false);
+    expect(heard).toEqual([true, false]);
+  });
+
+  it("stays limited through a success that arrives while the window is open", () => {
+    const heard: boolean[] = [];
+    subscribePageRateLimit((limited) => heard.push(limited));
+    for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
+      noteRateLimited(5_000);
+    // A request sent before the limit hit, or to a route that isn't limited.
+    noteAnswered();
+    expect(isPageRateLimited()).toBe(true);
+    vi.advanceTimersByTime(5_000);
+    noteAnswered();
     expect(heard).toEqual([true, false]);
   });
 

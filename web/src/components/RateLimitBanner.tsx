@@ -21,9 +21,9 @@ export function RateLimitBanner() {
       subscribePageRateLimit((limited) => {
         setRateLimited(limited);
         if (limited) return;
-        // Reads that succeeded or recovered on their own need no extra request.
+        // Only reads that gave up; ones still retrying keep their own paced schedule.
         void queryClient.invalidateQueries({
-          predicate: (query) => query.state.status === "error" || query.state.fetchFailureCount > 0,
+          predicate: (query) => query.state.status === "error",
         });
         retryRateLimitedConversationLoads();
       }),

@@ -83,11 +83,13 @@ export function noteRateLimited(retryAfterMs: number | null): void {
   if (refusalsInARow >= RATE_LIMITED_AFTER_REFUSALS) setPageRateLimited(true);
 }
 
-/** A request got through: the limit has lifted, and a 429 after the window starts over. */
+/** A request got through; after the window, that lifts the limit and restarts the backoff. */
 export function noteAnswered(): void {
-  // A success inside the window can be a request sent before the limit hit.
-  if (Date.now() >= limitedUntil) refusals = 0;
   refusalsInARow = 0;
+  // A success inside the window can be a request sent before the limit hit, or
+  // one to a route that isn't limited; it doesn't lift the page's limit.
+  if (Date.now() < limitedUntil) return;
+  refusals = 0;
   setPageRateLimited(false);
 }
 
