@@ -6,11 +6,9 @@ import asyncio
 import contextvars
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock
 
 import pytest
 
-from omnigent.util import dedicated_executor
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from tests.budgets import budget
 
@@ -21,15 +19,17 @@ def _pool_threads(prefix: str) -> list[threading.Thread]:
     return [thread for thread in threading.enumerate() if thread.name.startswith(f"{prefix}_")]
 
 
-async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    watch = Mock(wraps=dedicated_executor.watch_thread_pool)
-    monkeypatch.setattr(dedicated_executor, "watch_thread_pool", watch)
+async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use() -> None:
+    # A usable pool can silently lose diagnostics if its watchdog starts early or twice.
+    watchdog_name = "omnigent-runner-pool-watchdog"
+    watchdogs = {thread for thread in threading.enumerate() if thread.name == watchdog_name}
     executor = DedicatedExecutor(max_workers=1, thread_name_prefix="dedicated-test")
     # No worker exists until first use, so a process can still fork safely.
     assert _pool_threads("dedicated-test") == []
-    watch.assert_not_called()
+    assert (
+        not {thread for thread in threading.enumerate() if thread.name == watchdog_name}
+        - watchdogs
+    )
     request_id.set("req-123")
 
     def observe() -> tuple[str, str]:
@@ -39,10 +39,16 @@ async def test_runs_with_caller_context_on_its_own_threads_started_on_first_use(
         thread_name, seen_request_id = await executor.run(observe)
         assert thread_name == "dedicated-test_0"
         assert seen_request_id == "req-123"
-        await executor.run(observe)
-        watch.assert_called_once_with(executor._executor, thread_name_prefix="dedicated-test")
+        [watchdog] = {
+            thread for thread in threading.enumerate() if thread.name == watchdog_name
+        } - watchdogs
+        assert watchdog.is_alive() and watchdog.daemon
+        assert await executor.run(observe) == (thread_name, seen_request_id)
+        assert {
+            thread for thread in threading.enumerate() if thread.name == watchdog_name
+        } - watchdogs == {watchdog}
     finally:
-        executor._get_executor().shutdown(wait=True)
+        executor.close(wait=True)
 
 
 async def test_runs_while_the_default_executor_is_full() -> None:
@@ -56,4 +62,45 @@ async def test_runs_while_the_default_executor_is_full() -> None:
     finally:
         release.set()
         await default_job
-        executor._get_executor().shutdown(wait=True)
+        executor.close(wait=True)
+
+
+async def test_close_releases_the_pool_without_starting_unused_workers() -> None:
+    executor = DedicatedExecutor(max_workers=1, thread_name_prefix="dedicated-close-test")
+    executor.close()
+    assert executor._executor is None
+    assert await executor.run(lambda: 1) == 1
+    first = executor._executor
+    executor.close(wait=True)
+    assert first is not None and first._shutdown
+    assert executor._executor is None
+    assert await executor.run(lambda: 2) == 2
+    assert executor._executor is not first
+    executor.close(wait=True)
+    assert _pool_threads("dedicated-close-test") == []
+
+    entered, release = threading.Event(), threading.Event()
+
+    def blocking() -> None:
+        entered.set()
+        assert release.wait(budget(10)), "Running call was not released"
+
+    running = asyncio.create_task(executor.run(blocking))
+    queued = None
+    try:
+        assert await asyncio.to_thread(entered.wait, budget(2))
+        queued = asyncio.create_task(executor.run(lambda: pytest.fail("Queued call ran")))
+        # The queue is populated before close, and the worker cannot finish yet.
+        await asyncio.sleep(0)
+        assert not queued.done()
+        await asyncio.wait_for(asyncio.to_thread(executor.close), timeout=budget(2))
+        assert not release.is_set() and not running.done()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert executor._executor is None
+    finally:
+        release.set()
+        await running
+        if queued is not None and not queued.done():
+            queued.cancel()
+            await asyncio.gather(queued, return_exceptions=True)

@@ -386,6 +386,11 @@ export function hasOpenCodeFence(text: string): boolean {
 }
 
 const StreamingTextContext = createContext(false);
+
+/** Whether the Markdown being rendered is still streaming in. */
+export function useIsStreamingText(): boolean {
+  return useContext(StreamingTextContext);
+}
 const ChartFenceContext = createContext(false);
 
 // Streamdown marks a block's open fence only while `isAnimating`, which also

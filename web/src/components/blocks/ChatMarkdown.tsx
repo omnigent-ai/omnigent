@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { cloneElement, createContext, useContext, useId, useMemo, useState } from "react";
+import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -26,8 +26,11 @@ import {
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
 import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
-import { MessageResponse } from "@/components/ai-elements/message";
+import { MessageResponse, useIsStreamingText } from "@/components/ai-elements/message";
 import {
   parsePullRequestRefHref,
   pullRequestRefUrl,
@@ -81,13 +84,12 @@ import {
 import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import {
-  type ChatPullRequestLinkBehavior,
-  useChatPullRequestLinkBehavior,
-} from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import {
   type PlainReferenceLook,
   PullRequestReferenceLink,
+  type PullRequestReferenceLinkBehavior,
+  usePullRequestClickDescription,
 } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
@@ -707,6 +709,8 @@ function WithChatPullRequestMenu({
   const sessionId = scopedConversationId ?? viewerConversationId;
   const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
   const referenceScope = usePullRequestReferenceScope();
+  // A URL still streaming in may name another PR once it's whole, so its PR behavior waits.
+  const active = !useIsStreamingText();
   // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
   const pullRequest = useMemo(() => {
     if (!pullRequestsV2) return null;
@@ -716,7 +720,7 @@ function WithChatPullRequestMenu({
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
   if (!reference || !referenceScope?.hostSession || typeof href !== "string") {
     return (
-      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest}>
+      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest} active={active}>
         {children}
       </ChatPullRequestPlainLink>
     );
@@ -728,13 +732,14 @@ function WithChatPullRequestMenu({
       pullRequest={pullRequest}
       href={href}
       reference={reference}
+      active={active}
     />
   );
 }
 
 /** The link's own click, after the PR opens where the user chose on a plain click. */
 function openedFirst(
-  behavior: ChatPullRequestLinkBehavior,
+  behavior: PullRequestReferenceLinkBehavior,
   pullRequest: CodeHostPullRequest,
   onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined,
 ): React.MouseEventHandler<HTMLAnchorElement> {
@@ -744,41 +749,21 @@ function openedFirst(
   };
 }
 
-/**
- * Where a plain click opens a chat PR link, when that isn't the link itself: in its title beside
- * the URL, and as its accessible description, given by the hidden `description` element.
- */
-function useClickDescription(
-  behavior: ChatPullRequestLinkBehavior,
-  pullRequest: CodeHostPullRequest,
-  title: string | undefined,
-): { title: string | undefined; describedBy: string | undefined; description: React.ReactNode } {
-  const id = useId();
-  const where = behavior.clickTitle(pullRequest);
-  if (!where) return { title, describedBy: undefined, description: null };
-  return {
-    title: title ? `${where} · ${title}` : where,
-    describedBy: id,
-    description: (
-      <span id={id} hidden>
-        {where}
-      </span>
-    ),
-  };
-}
-
 /** A chat PR link with no status to show: the chat's menu around it, and its click. */
 function ChatPullRequestPlainLink({
   sessionId,
   pullRequest,
+  active,
   children,
 }: {
   sessionId: string;
   pullRequest: CodeHostPullRequest;
+  /** False while its reply streams in, which leaves the link as written. */
+  active: boolean;
   children: React.ReactElement<React.ComponentProps<"a">>;
 }) {
-  const behavior = useChatPullRequestLinkBehavior(sessionId);
-  const click = useClickDescription(behavior, pullRequest, children.props.title);
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
+  const click = usePullRequestClickDescription(behavior, pullRequest, children.props.title);
   return (
     <>
       {behavior.wrapTrigger(
@@ -805,16 +790,19 @@ function ChatPullRequestReferenceLink({
   pullRequest,
   href,
   reference,
+  active,
 }: {
   sessionId: string;
   hostSession: string;
   pullRequest: CodeHostPullRequest;
   href: string;
   reference: ChatPullRequestReferenceLook;
+  /** False while its reply streams in: nothing is read, and it shows neither status nor card. */
+  active: boolean;
 }) {
   const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
-  const behavior = useChatPullRequestLinkBehavior(sessionId);
-  const click = useClickDescription(behavior, pullRequest, reference.plain.title);
+  const behavior = useChatPullRequestLinkBehavior(sessionId, { active });
+  const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (
     <>
       <PullRequestReferenceLink
@@ -830,6 +818,7 @@ function ChatPullRequestReferenceLink({
         plain={{ ...reference.plain, title: click.title }}
         wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
         cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
+        settled={active}
       >
         {reference.written}
       </PullRequestReferenceLink>
@@ -1137,11 +1126,15 @@ const STREAM_MARKDOWN_THROTTLE_MS = 100;
 // `MAX_MARKDOWN_TEXT_LENGTH`: total size above which we never run markdown.
 // `MAX_UNBROKEN_TOKEN_LENGTH`: longest run of non-whitespace chars above which
 //   layout becomes pathological regardless of total size (base64, long URLs).
+//   The `](url)` tail of an http(s) link is not counted: it only fills an
+//   href and is never laid out. Bare URLs, images and link text still count.
 // `MAX_PLAINTEXT_DISPLAY_LENGTH`: hard cap on what we paint even as plain text,
 //   so a multi-MB payload can't blow up the DOM; the rest is elided.
 const MAX_MARKDOWN_TEXT_LENGTH = 50_000;
 const MAX_UNBROKEN_TOKEN_LENGTH = 5_000;
 const MAX_PLAINTEXT_DISPLAY_LENGTH = 200_000;
+const MAX_PARSED_LINK_TAILS = 200;
+const MAX_PARSED_DELIMITERS = 2_000;
 
 /**
  * Longest run of consecutive non-whitespace characters in `text`. ASCII
@@ -1167,11 +1160,63 @@ function longestUnbrokenRun(text: string): number {
 /**
  * Whether `text` should bypass the markdown pipeline because rendering it
  * there would risk locking the tab. See the constants above for the why.
+ * `text` must be exactly what the renderer gets, math delimiters already
+ * normalized to `$$`.
  */
-function isPathologicalText(text: string): boolean {
-  return (
-    text.length > MAX_MARKDOWN_TEXT_LENGTH || longestUnbrokenRun(text) > MAX_UNBROKEN_TOKEN_LENGTH
-  );
+export function isPathologicalText(text: string): boolean {
+  if (text.length > MAX_MARKDOWN_TEXT_LENGTH) return true;
+  if (longestUnbrokenRun(text) <= MAX_UNBROKEN_TOKEN_LENGTH) return false;
+  // Math lays out its whole source unbroken, link syntax included.
+  if (text.includes("$$")) return true;
+  // Reject known parser-amplification shapes before parsing.
+  if ((text.match(/\]\(<?https?:\/\//gi)?.length ?? 0) > MAX_PARSED_LINK_TAILS) return true;
+  if ((text.match(/[[\]*_`~<|]/g)?.length ?? 0) > MAX_PARSED_DELIMITERS) return true;
+  // Only parse when cutting every `](http…` tail, link or not, could bring the runs under the limit.
+  const linkTailsCut = text.replace(/\]\(<?https?:\/\/\S*/gi, "");
+  if (longestUnbrokenRun(linkTailsCut) > MAX_UNBROKEN_TOKEN_LENGTH) return true;
+  try {
+    return longestUnbrokenRun(withoutLinkDestinations(text)) > MAX_UNBROKEN_TOKEN_LENGTH;
+  } catch {
+    return true;
+  }
+}
+
+/** Exported only so tests can count parses. */
+export const linkDestinationParser = unified().use(remarkParse).use(remarkGfm);
+
+interface PositionedNode {
+  type: string;
+  url?: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: PositionedNode[];
+}
+
+/**
+ * `text` with each inline http(s) link's `](url "title")` tail cut out. Throws
+ * when a link lacks source offsets, so the caller fails closed.
+ */
+function withoutLinkDestinations(text: string): string {
+  const cuts: [number, number][] = [];
+  const visit = (node: PositionedNode) => {
+    const lastChild = node.children?.at(-1);
+    if (node.type === "link" && lastChild && /^https?:\/\//i.test(node.url ?? "")) {
+      const from = lastChild.position?.end.offset;
+      const to = node.position?.end.offset;
+      if (from === undefined || to === undefined) throw new Error("link without offsets");
+      // An autolink's cut is empty, or its closing `>`, which isn't laid out either.
+      cuts.push([from, to]);
+      return;
+    }
+    node.children?.forEach(visit);
+  };
+  visit(linkDestinationParser.parse(text) as PositionedNode);
+  let kept = "";
+  let at = 0;
+  for (const [from, to] of cuts) {
+    kept += text.slice(at, from);
+    at = to;
+  }
+  return kept + text.slice(at);
 }
 
 /**
@@ -1241,9 +1286,10 @@ function remarkHtmlAsText() {
  * block rendering too, stripping `<pre>` and collapsing whitespace.
  *
  * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
- * instead of collapsing to spaces per CommonMark. Used for user bubbles,
- * where people type multi-line messages without blank-line paragraph
- * separators and expect their line breaks preserved. NOTE: Streamdown's
+ * instead of collapsing to spaces per CommonMark. Used for user bubbles
+ * (people type multi-line messages without blank-line paragraph separators)
+ * and assistant text (terminal-style harnesses emit •-bullet lines single-
+ * newline separated). NOTE: Streamdown's
  * `remarkPlugins` prop *replaces* its defaults rather than merging, so we
  * extend `defaultRemarkPlugins` (which carries remark-gfm) — passing
  * `[remarkBreaks]` alone would silently drop GFM tables / strikethrough.
@@ -1317,9 +1363,11 @@ export function FilePathAwareMessageResponse({
   // stream) would lock the tab in the markdown pipeline + layout. Render it as
   // plain break-anywhere text instead. Both call sites (assistant text blocks
   // and the user bubble) flow through here, so this one guard covers both.
+  // It checks the throttled text, the exact string the renderer gets, so its
+  // parse runs at most once per throttle window.
   const pathological = useMemo(
-    () => isString && isPathologicalText(children as string),
-    [isString, children],
+    () => isString && isPathologicalText(throttledText),
+    [isString, throttledText],
   );
   if (pathological) {
     return <PlainTextFallback text={children as string} className={props.className} />;

@@ -86,11 +86,23 @@ export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
 
 export const OPEN_LINKS_IN_APP_ENTRY = settingsEntry({
   id: "open-links-in-app",
-  available: (availability) => availability.inAppBrowser,
+  // With the Chrome browser, Default browser takes this switch's place.
+  available: (availability) => availability.inAppBrowser && !availability.chromeBrowser,
   section: "general",
   label: "Open links in the in-app browser",
   description: `Open chat links in-app, reusing matching tabs. ${MOD_KEY}+click also opens in-app; Shift+click opens your default browser.`,
   keywords: ["links", "browser", "in-app", "tabs", "click"],
+});
+
+export const DEFAULT_BROWSER_ENTRY = settingsEntry({
+  id: "default-browser",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Default browser",
+  description: `Where chat links and the workspace's new browser tab open. ${MOD_KEY}+click also opens there; Shift+click opens your system browser.`,
+  keywords: ["links", "browser", "in-app", "chrome", "tabs", "click", "open links"],
+  // As the preference select names them; a plain browser offers no in-app browser.
+  choices: ["System browser", "In-app browser", "Chrome browser"],
 });
 
 export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
@@ -259,6 +271,7 @@ export const GENERAL_SETTINGS = [
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
+  DEFAULT_BROWSER_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   ADMIN_VIEW_ENTRY,

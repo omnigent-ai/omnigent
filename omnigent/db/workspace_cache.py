@@ -205,6 +205,11 @@ class WorkspaceScopedCache(Generic[K, V]):
         with self._lock:
             self._backing.clear()
 
+    def all_items(self) -> list[tuple[tuple[int, K], V]]:
+        """Snapshot every workspace's entries for a context-free background sweep."""
+        with self._lock:
+            return list(self._backing.items())
+
     def all_values(self) -> list[V]:
         """Every workspace's values — the cross-workspace escape hatch.
 

@@ -92,6 +92,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
+from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -1251,10 +1252,14 @@ class _PostRetryTracker:
                 permanent=permanent,
             )
         exponent = min(max(0, entry.attempts - 1), _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
-        delay_s = min(
+        backoff_s = min(
             self._base_delay_s * (2**exponent),
             self._max_delay_s,
         )
+        # Honor a rate limit's Retry-After and jitter every wait, so sessions
+        # limited together don't retry together.
+        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+        delay_s = retry_wait_seconds(response, backoff=backoff_s)
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,

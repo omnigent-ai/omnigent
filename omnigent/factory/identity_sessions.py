@@ -1,8 +1,11 @@
 """Starting or resuming the session an identity, the Lead included, works in.
 
 An identity's sessions run with the project owner's credentials. The owner starts
-any identity's session in person; the owner's verified agent sessions in the project
-start any but the Lead's. Each start goes through the server's own session create
+any identity's session in person; Managers may also start the Lead in person and
+get one initial start for a role they create. The
+owner's verified agent sessions and the current router session in the project start
+any but the Lead's. Each start
+goes through the server's own session create
 with the identity named, so it gets the identity's overrides, label and
 active-session binding, and the usual create-time checks, and takes no creator's
 placement or mode. No identity's session starts with an agent or sub-agent whose spec
@@ -14,16 +17,26 @@ replaces a live identity session; this route resumes it.
 # annotations, which are local to the router factory, as real objects.
 import asyncio
 import logging
+from collections.abc import Callable
+from contextlib import ExitStack, nullcontext
+from dataclasses import replace
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Path, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Request
 
+from omnigent.db.account_authority import current_account_user, target_account_scope
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
-from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
+from omnigent.factory.identities import router_identity
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    ProjectIdentity,
+    api_identity_id,
+    identity_key,
+)
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
@@ -35,7 +48,7 @@ from omnigent.planes.api import (
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
@@ -147,7 +160,7 @@ async def _adopt_role_session(
                     expected=None,
                 )
     except OmnigentError as exc:
-        if exc.code == ErrorCode.UNAUTHORIZED:
+        if exc.code in {ErrorCode.UNAUTHORIZED, ErrorCode.CONFLICT}:
             await discard_candidate()
         raise
     if not bound:
@@ -173,7 +186,87 @@ def default_project_agent(request: Request, factory: FactoryRuntime) -> Agent | 
 
 
 async def start_identity_session(
-    request: Request, factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    created_identity_id: str | None = None,
+) -> dict[str, Any]:
+    def is_live_router(*, refresh_project: bool = False) -> bool:
+        project = (
+            factory.project(caller.project.id, refresh_gate=False)
+            if refresh_project
+            else caller.project
+        )
+        if project is None:
+            return False
+        router_id = router_identity(factory, project)
+        router = (
+            factory.identities.get_identity(project.id, router_id)
+            if router_id is not None
+            else None
+        )
+        live = (
+            factory.live_identity_session(project, router, read_only=True)
+            if router is not None
+            else None
+        )
+        return live is not None and live.id == caller.source_session_id
+
+    router_start = (
+        not caller.is_owner
+        and caller.source_session_id is not None
+        and await asyncio.to_thread(is_live_router)
+    )
+    manager_start = (
+        not caller.is_owner
+        and (identity_key(identity_id) == LEAD_IDENTITY_UUID or identity_id == created_identity_id)
+        and caller.level >= LEVEL_MANAGE
+        and caller.source_session_id is None
+        and caller.level_cap is None
+    )
+    if not caller.is_owner and not manager_start and not router_start:
+        raise OmnigentError(
+            "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
+        )
+    # The role transport owns the shared create flight and its borrowed candidates.
+    scope = (
+        await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
+        if manager_start or router_start or current_account_user() is None
+        else nullcontext()
+    )
+    starter_authority = RoleSessionAuthority.capture() if manager_start or router_start else None
+    with ExitStack() as stack:
+        if starter_authority is not None:
+            stack.enter_context(
+                target_account_scope(starter_authority.user_id, starter_authority.generation)
+            )
+        stack.enter_context(scope)
+        return await _start_identity_session(
+            request,
+            factory,
+            replace(caller, user_id=caller.project.user_id)
+            if manager_start or router_start
+            else caller,
+            identity_id,
+            started_by=caller.user_id if manager_start or router_start else None,
+            starter_authority=starter_authority,
+            router_start=router_start,
+            router_check=(lambda: is_live_router(refresh_project=True)) if router_start else None,
+        )
+
+
+async def _start_identity_session(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    identity_id: str,
+    *,
+    started_by: str | None = None,
+    starter_authority: RoleSessionAuthority | None = None,
+    router_start: bool = False,
+    router_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Resume the identity's live session, or start one.
 
@@ -181,13 +274,13 @@ async def start_identity_session(
     the one that won.
 
     :raises OmnigentError: ``FORBIDDEN`` for anyone but the owner or, for any
-        identity but the Lead, the owner's verified agent sessions in the project;
+        identity but the Lead, the owner's verified agents or current router session;
         ``NOT_FOUND`` without the identity; ``INVALID_INPUT`` for a retired identity
         or settings the session can't start with.
     """
-    # Only the project's user and their own agents: a Manager's agents act as that Manager,
-    # and a capped session works for someone else.
-    if not caller.is_owner:
+    # Only a person may start the Lead: its owner or a Manager. Other roles also allow
+    # the owner's verified agents and the project's current router session.
+    if not caller.is_owner and not router_start:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
@@ -200,6 +293,20 @@ async def start_identity_session(
         factory.require_coordination, caller.source_session_id, "Starting identity sessions"
     )
     project = caller.project
+
+    async def require_starter_access() -> None:
+        if router_check is not None and not await asyncio.to_thread(router_check):
+            raise OmnigentError(
+                "Only the project owner or current router can start this identity's session",
+                code=ErrorCode.FORBIDDEN,
+            )
+        if started_by is not None and not router_start:
+            level = await asyncio.to_thread(factory.project_level, project, started_by)
+            if level is None or level < LEVEL_MANAGE:
+                raise OmnigentError(
+                    "Only the project owner or a Manager can start the Lead in person",
+                    code=ErrorCode.FORBIDDEN,
+                )
 
     def check_existing_start() -> ProjectIdentity:
         identity = factory.identities.get_identity(project.id, identity_id)
@@ -290,7 +397,9 @@ async def start_identity_session(
     # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
     client_surface = resolve_session_surface(request.headers)
-    browser_labels = browser_agent_tools_creation_labels(request.headers)
+    browser_labels = (
+        browser_agent_tools_creation_labels(request.headers) if started_by is None else {}
+    )
 
     def prepare(
         identity: ProjectIdentity,
@@ -364,14 +473,31 @@ async def start_identity_session(
             authority=RoleSessionAuthority.capture(),
             client_surface=client_surface,
             browser_agent_tools=browser_labels.get(BROWSER_AGENT_TOOLS_LABEL),
+            started_by=started_by,
+            starter_authority=starter_authority,
         )
 
     expected, create_request = await asyncio.to_thread(
         factory.identities.prepare_session_start, project.id, identity_id, prepare
     )
     if isinstance(create_request, RoleSessionReply):
+        await require_starter_access()
         started = await _ready_role_session(factory, project.id, snapshot.id, create_request)
+        if (
+            not isinstance(request.app.state.role_sessions, HttpRoleSessions)
+            and factory._sessions is not None
+        ):
+            session = await asyncio.to_thread(
+                factory._sessions.get_conversation, started.session_id
+            )
+            if session is not None and session.host_id is not None:
+                from omnigent.planes.inprocess import ensure_role_session_runner
+
+                await ensure_role_session_runner(
+                    request, session, factory._sessions, snapshot.name
+                )
     else:
+        await require_starter_access()
         role_sessions = request.app.state.role_sessions
         pending = asyncio.create_task(role_sessions.create(create_request))
 
@@ -387,7 +513,7 @@ async def start_identity_session(
                     # Retry only this key; an HTTP reply can no longer prove private creation.
                     await asyncio.sleep(1)
                     try:
-                        ready = await role_sessions.create(create_request)
+                        ready = await role_sessions.create(create_request, recovering=True)
                         break
                     except OmnigentError as retry:
                         if retry.code != ErrorCode.RUNNER_UNAVAILABLE:
@@ -451,10 +577,95 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Resume the identity's live session, or start one.
 
-        The owner may, in person; the owner's verified agents in the project may for
-        any identity but the Lead (``orchestrator``).
+        The owner may start any identity in person, and Managers may start the Lead.
+        The owner's verified agents in the project may start any identity but the Lead.
         """
         factory = factory_for(request, caller.project.user_id)
+        if await request.body():
+            try:
+                empty_object = await request.json() == {}
+            except (ValueError, RecursionError):
+                empty_object = False
+            if not empty_object:
+                raise HTTPException(status_code=422, detail="This route accepts no launch fields")
         return await start_identity_session(request, factory, caller, identity_id)
+
+    @router.post("/projects/{project_id}/identities/{identity_id}/session/stop")
+    async def stop_session(
+        request: Request,
+        identity_id: Annotated[str, Path(max_length=_ID_MAX_CHARS)],
+        caller: owner,
+    ) -> dict[str, Any]:
+        factory = factory_for(request, caller.project.user_id)
+        if (
+            identity_key(identity_id) != LEAD_IDENTITY_UUID
+            or caller.level < LEVEL_MANAGE
+            or caller.source_session_id is not None
+            or caller.level_cap is not None
+        ):
+            raise OmnigentError(
+                "Only the project owner or a Manager can stop the Lead in person",
+                code=ErrorCode.FORBIDDEN,
+            )
+        identity = await asyncio.to_thread(
+            factory.identities.get_identity, caller.project.id, identity_id
+        )
+        if identity is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        conversations = factory.conversation_store
+        if conversations is None:
+            raise OmnigentError(
+                "Session storage is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+        session = (
+            await asyncio.to_thread(
+                conversations.get_conversation,
+                identity.active_session_id,
+                label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+            )
+            if identity.active_session_id
+            else None
+        )
+        stopped = False
+        if session is not None:
+            if (
+                session.project_id != caller.project.id
+                or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
+            ):
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            if not caller.is_owner:
+                level = await asyncio.to_thread(
+                    factory.project_level, caller.project, caller.user_id
+                )
+                if level is None or level < LEVEL_MANAGE:
+                    raise OmnigentError(
+                        "Only the project owner or a Manager can stop the Lead in person",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+            actor = RoleSessionAuthority.capture()
+            with ExitStack() as stack:
+                if actor is not None and not caller.is_owner:
+                    stack.enter_context(target_account_scope(actor.user_id, actor.generation))
+                if not caller.is_owner or current_account_user() is None:
+                    stack.enter_context(
+                        await asyncio.to_thread(
+                            request.app.state.factory_owner_scope, caller.project.user_id
+                        )
+                    )
+                stopped = await request.app.state.session_archive(
+                    request,
+                    caller.project.user_id,
+                    session.id,
+                    expected_runner=session,
+                    expected_identity=(caller.project.id, identity.id),
+                    stopped_by=caller.user_id if not caller.is_owner else None,
+                )
+            if not stopped:
+                raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+        return {
+            "object": "project.identity.session",
+            "session_id": session.id if session else None,
+            "stopped": stopped,
+        }
 
     return router
