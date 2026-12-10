@@ -467,20 +467,23 @@ def _shell_query(
     if any(name in _INFORMATIONAL_FLAGS for name, _ in flags):
         return None
 
-    def locate(locator: DataQueryLocator) -> str | None:
+    def locate(locator: DataQueryLocator, *, statements: bool) -> str | None:
         if locator.flag:
             values = [value for name, value in flags if name in locator.flag and value.strip()]
-            return _join_statements(values) if values else None
+            if not values:
+                return None
+            # Repeated SQL flags all run; a repeated source flag's last value wins.
+            return _join_statements(values) if statements else values[-1]
         if locator.positional is not None:
             if locator.positional < len(positionals) and positionals[locator.positional].strip():
                 return positionals[locator.positional]
             return None
         return locator.value
 
-    sql = _first(rule.sql, locate)
+    sql = _first(rule.sql, functools.partial(locate, statements=True))
     if rule.sql and sql is None:
         return None
-    source = _first(rule.source, locate)
+    source = _first(rule.source, functools.partial(locate, statements=False))
     return _query(rule, origin, "shell", sql, source, _ResultDocuments(result))
 
 
@@ -494,7 +497,8 @@ def _query(
 ) -> DataQuery:
     row_count = None
     for locator in rule.row_count:
-        row_count = documents.row_count(locator)
+        # A built-in CLI's scalar stdout is a query value (``count(*)``), not a row count.
+        row_count = documents.row_count(locator, scalar_counts=origin == "spec")
         if row_count is not None:
             break
     return DataQuery(
@@ -611,12 +615,14 @@ class _ResultDocuments:
     def __init__(self, result: str | None) -> None:
         self._result = result
         self._documents: list[object] | None = None
+        # Non-JSON texts at the root or inside envelopes, e.g. ``"12"`` from a text block.
+        self._scalars: list[str] = []
 
     def _all(self) -> list[object]:
         if self._documents is None:
             self._documents = []
             if self._result is not None:
-                _collect_documents(self._result, self._documents, 0)
+                _collect_documents(self._result, self._documents, self._scalars, 0)
         return self._documents
 
     def text(self, path: str) -> str | None:
@@ -633,7 +639,13 @@ class _ResultDocuments:
                 return document["stdout"]
         return self._result or ""
 
-    def row_count(self, locator: DataQueryLocator) -> int | None:
+    def row_count(self, locator: DataQueryLocator, *, scalar_counts: bool) -> int | None:
+        """
+        The rows *locator* reports, or ``None``.
+
+        :param scalar_counts: Read a whole result that is only a number (``12``)
+            as the count; set for spec rules, whose author declared the result one.
+        """
         if locator.output_pattern is not None:
             matches = re.findall(locator.output_pattern, self.output_text())
             return _small_int(matches[-1]) if matches else None
@@ -652,33 +664,53 @@ class _ResultDocuments:
             count = _count(_lookup(document, locator.result), whole=whole)
             if count is not None:
                 return count
+        if failed:
+            return None
         # A lone text block is a message (an error, "0 rows affected"), not a row.
-        return block_rows if block_rows is not None and block_rows > 1 and not failed else None
+        if block_rows is not None and block_rows > 1:
+            return block_rows
+        if whole and scalar_counts:
+            return next(
+                (count for text in self._scalars if (count := _small_int(text)) is not None),
+                None,
+            )
+        return None
 
 
-def _collect_documents(value: object, documents: list[object], depth: int) -> None:
-    """Append *value*'s JSON documents to *documents*: itself, then its envelope payloads."""
+def _collect_documents(
+    value: object, documents: list[object], scalars: list[str], depth: int
+) -> None:
+    """
+    Append *value*'s JSON documents to *documents*: itself, then its envelope payloads.
+
+    Texts that aren't a JSON object or array go to *scalars*, a JSON string decoded.
+    """
     if depth > _MAX_RESULT_DEPTH:
         return
     if isinstance(value, str):
         text = value.strip()
-        if text[:1] not in ("{", "["):
+        if text[:1] not in ("{", "[", '"'):
+            if text:
+                scalars.append(text)
             return
         try:
             parsed = json.loads(text)
         except (ValueError, RecursionError):
             return
-        _collect_documents(parsed, documents, depth + 1)
+        if isinstance(parsed, str):
+            scalars.append(parsed.strip())
+        else:
+            _collect_documents(parsed, documents, scalars, depth + 1)
         return
     documents.append(value)
     if isinstance(value, dict):
         for key in _RESULT_ENVELOPE_KEYS:
             if key in value:
-                _collect_documents(value[key], documents, depth + 1)
+                _collect_documents(value[key], documents, scalars, depth + 1)
     elif _is_content_blocks(value):
         for block in value:
             if _is_text_block(block):
-                _collect_documents(block["text"], documents, depth + 1)
+                _collect_documents(block["text"], documents, scalars, depth + 1)
 
 
 def _is_text_block(block: object) -> TypeGuard[dict[str, object]]:

@@ -89,6 +89,13 @@ def _spec(*rules: dict[str, object], builtins: bool = True) -> DataQueriesSpec:
         ("psql -c 'select 1' 2>/dev/null shop", "psql", "select 1", "shop"),
         ('psql -d db -c "it\'s" \\\n  -X', "psql", "it's", "db"),
         ("psql -c 'select 1' -c 'select 2;'", "psql", "select 1;\nselect 2;", None),
+        pytest.param(
+            "psql -d first --dbname=second -c 'select 1' -c 'select 2'",
+            "psql",
+            "select 1;\nselect 2;",
+            "second",
+            id="repeated-source-flag-last-wins",
+        ),
         ("sudo -u postgres psql -c \"SELECT 'it''s'\"", "psql", "SELECT 'it''s'", None),
         ('psql -c \'SELECT "Name" FROM "T"\'', "psql", 'SELECT "Name" FROM "T"', None),
         ('psql -c "SELECT \\"Name\\" FROM t"', "psql", 'SELECT "Name" FROM t', None),
@@ -250,6 +257,19 @@ def test_recorded_json_arguments_are_parsed() -> None:
             id="rows-with-object-type-column",
         ),
         ("sqlite3 -json app.db 'select 1'", "[]", 0),
+        pytest.param("sqlite3 app.db 'select count(*) from t'", "12\n", None, id="scalar-value"),
+        pytest.param(
+            "duckdb -c 'select count(*) from t'",
+            json.dumps({"stdout": "12\n", "exit_code": 0}),
+            None,
+            id="scalar-value-in-envelope",
+        ),
+        pytest.param(
+            "sqlite3 app.db 'select count(*) from t'",
+            json.dumps([{"type": "text", "text": "12"}]),
+            None,
+            id="scalar-value-in-text-block",
+        ),
     ],
 )
 def test_builtin_row_counts(command: str, result: str, rows: int | None) -> None:
@@ -313,6 +333,23 @@ def test_spec_can_turn_the_builtins_off() -> None:
     assert _shell("psql -c 'select 1'", spec=spec) is None
     query = _shell("mycli --profile=prod query 'select 1'", spec=spec)
     assert query is not None and (query.rule, query.sql) == ("mycli", "select 1")
+
+
+def test_spec_shell_rule_reads_a_scalar_whole_result_as_its_count() -> None:
+    """A spec's explicit ``result: ""`` takes a plain-number stdout; the built-in doesn't."""
+    spec = _spec(
+        {
+            "name": "counts",
+            "shell": "sqlite3",
+            "sql": {"positional": 1},
+            "row_count": {"result": ""},
+        }
+    )
+    command = "sqlite3 app.db 'select count(*) from t'"
+    declared = _shell(command, "12\n", spec=spec)
+    assert declared is not None and (declared.rule, declared.row_count) == ("counts", 12)
+    builtin = _shell(command, "12\n")
+    assert builtin is not None and (builtin.rule, builtin.row_count) == ("sqlite3", None)
 
 
 def test_spec_shell_rule_with_subcommand_and_value_flags() -> None:
@@ -426,27 +463,47 @@ def test_source_only_rules_mark_data_source_reads() -> None:
 
 
 @pytest.mark.parametrize(
-    ("result", "rows"),
+    ("locator", "result", "rows"),
     [
-        (json.dumps({"rows": [{"a": 1}, {"a": 2}, {"a": 3}]}), 3),
-        (json.dumps({"rows": 7}), 7),
-        (json.dumps({"rows": True}), None),
-        (json.dumps({"rows": -1}), None),
-        (json.dumps({"rows": 2**63 - 1}), 2**63 - 1),
-        (json.dumps({"rows": 2**63}), None),
-        (json.dumps({"structuredContent": {"rows": 4}, "content": []}), 4),
-        ("not json", None),
-        (None, None),
+        ("rows", json.dumps({"rows": [{"a": 1}, {"a": 2}, {"a": 3}]}), 3),
+        ("rows", json.dumps({"rows": 7}), 7),
+        ("rows", json.dumps({"rows": True}), None),
+        ("rows", json.dumps({"rows": -1}), None),
+        ("rows", json.dumps({"rows": 2**63 - 1}), 2**63 - 1),
+        ("rows", json.dumps({"rows": 2**63}), None),
+        ("rows", json.dumps({"structuredContent": {"rows": 4}, "content": []}), 4),
+        ("rows", "not json", None),
+        ("rows", None, None),
+        pytest.param("", "12", 12, id="root-number"),
+        pytest.param("", json.dumps("12"), 12, id="root-json-string"),
+        pytest.param(
+            "", json.dumps({"content": [{"type": "text", "text": "12"}]}), 12, id="root-text-block"
+        ),
+        pytest.param("", json.dumps({"stdout": "12\n", "exit_code": 0}), 12, id="root-stdout"),
+        pytest.param(
+            "",
+            json.dumps({"content": [{"type": "text", "text": "12"}], "isError": True}),
+            None,
+            id="root-error",
+        ),
+        pytest.param("", "12 rows", None, id="root-message"),
+        pytest.param(
+            "",
+            json.dumps({"content": [{"type": "text", "text": n} for n in ("12", "34")]}),
+            2,
+            id="blocks-are-rows-not-a-scalar",
+        ),
+        pytest.param("", "-3", None, id="root-negative"),
     ],
 )
-def test_result_row_count_shapes(result: str | None, rows: int | None) -> None:
+def test_result_row_count_shapes(locator: str, result: str | None, rows: int | None) -> None:
     """Row counts accept integers, digit strings and row lists, and nothing else."""
     spec = _spec(
         {
             "name": "q",
             "mcp": {"tool": "run_sql"},
             "sql": {"argument": "q"},
-            "row_count": {"result": "rows"},
+            "row_count": {"result": locator},
         }
     )
     query = classify_tool_call("run_sql", {"q": "SELECT 1"}, result, spec=spec)

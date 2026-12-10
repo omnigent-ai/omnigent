@@ -1480,9 +1480,9 @@ Each rule has a unique `name` and exactly one matcher:
 | --- | --- | --- |
 | `argument: path` | `mcp` | A dotted path into the arguments, e.g. `params.sql`. |
 | `arguments: [paths]` | `mcp` (source) | Several argument paths joined with `.`. |
-| `flag: -c` or `[-c, --command]` | `shell` | A flag's value: `--flag value` or `--flag=value`. |
+| `flag: -c` or `[-c, --command]` | `shell` | A flag's value: `--flag value` or `--flag=value`. Repeated SQL flags join into one script; a repeated source flag reads its last value. |
 | `positional: N` | `shell` | The Nth word after the prefix that isn't a flag, a flag's value or a redirection. |
-| `result: path` | source and row_count (`mcp`); row_count (`shell`) | A dotted path into the JSON result (`""` is the whole result). |
+| `result: path` | source and row_count (`mcp`); row_count (`shell`) | A dotted path into the JSON result (`""` is the whole result; as a spec's `row_count`, a plain-number result or stdout such as `12` is the count). |
 | `value: text` | source | A fixed name. |
 
 A rule with `sql` matches only calls whose SQL it finds; otherwise the next
