@@ -7,6 +7,7 @@ packages contribute additional harnesses through the
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import importlib.metadata
 import logging
@@ -773,6 +774,12 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
 # same generic wrap as the "acp" harness, so they share its declared profile.
 for _acp_cli_name in ACP_CLI_HARNESSES:
     _BUILTIN_CAPABILITIES[_acp_cli_name] = _BUILTIN_CAPABILITIES["acp"]
+# agy receives the composed instructions once, appended to its system prompt.
+_BUILTIN_CAPABILITIES["antigravity-acp"] = dataclasses.replace(
+    _BUILTIN_CAPABILITIES["acp"],
+    instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
+    shell_tool_name="run_command",
+)
 
 
 _BUILTIN_CONTRIBUTION = HarnessContribution(
@@ -813,6 +820,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         # Every catalog row runs the shared generic ACP wrap...
         **dict.fromkeys(ACP_CLI_HARNESSES, "omnigent.inner.acp_harness"),
         "acp": "omnigent.inner.acp_harness",
+        # ...except Antigravity, whose wrap adds its extension.
+        "antigravity-acp": "omnigent.inner.antigravity_acp.harness",
         "devin-native": "omnigent.inner.devin_native_harness",
         "antigravity": "omnigent.inner.antigravity_harness",
         "antigravity-native": "omnigent.inner.antigravity_native_harness",
@@ -924,6 +933,12 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
     },
     model_env_keys={
         "acp": "HARNESS_ACP_MODEL",
+        # Catalog rows that forward a model share the generic ACP wrap's variable.
+        **{
+            name: "HARNESS_ACP_MODEL"
+            for name, row in ACP_CLI_HARNESSES.items()
+            if row.forwards_model
+        },
         "antigravity": "HARNESS_ANTIGRAVITY_MODEL",
         "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",
         "codex": "HARNESS_CODEX_MODEL",

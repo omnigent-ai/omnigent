@@ -55,7 +55,7 @@ import secrets
 import shlex
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
@@ -261,6 +261,12 @@ class AcpAgentConfig:
     :param default_model: Model to restore when a per-turn override is cleared.
         ``None`` preserves the launch-model fallback; an empty string uses the
         model originally reported by the ACP session.
+    :param auth_method_id: ACP auth method to send when ``session/new`` requires
+        authentication. ``None`` picks the first advertised method that does not
+        need a browser.
+    :param spawn_env: Variables set in the agent's environment on top of the
+        allowlisted host environment, e.g. a credential resolved by a vendor
+        extension.
     """
 
     command: str
@@ -275,6 +281,8 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    auth_method_id: str | None = None
+    spawn_env: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class _AcpModelSwitchError(RuntimeError):
@@ -352,6 +360,20 @@ def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
     if not mime.startswith("image/") or not payload:
         return None
     return mime, payload
+
+
+def _tool_name(tool_call: _AcpJsonObject) -> str | None:
+    """The tool's machine name from a ``tool_call`` (or permission ``toolCall``).
+
+    Antigravity sends the tool's own name in ``name`` (``run_command``) and display
+    text in ``title`` (the command line), so ``name`` wins when present; the
+    portable ``title`` / ``kind`` cover agents that send only those.
+    """
+    for key in ("name", "title", "kind"):
+        value = tool_call.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def _is_auth_required_error(error: object) -> bool:
@@ -548,6 +570,9 @@ class AcpExecutor(Executor):
         # actually reports that authentication is required.
         self._auth_advertisement: _AcpJsonObject = {}
         self._system_prompt_sent: bool = False
+        # Set when session/new carried the system prompt through the extension's
+        # ``_meta``, so the first turn does not fold it in again.
+        self._system_prompt_in_session: bool = False
         # Model ids the agent listed in ``session/new.models.availableModels``.
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
@@ -833,7 +858,7 @@ class AcpExecutor(Executor):
         read defensively rather than assumed present.
         """
         config = getattr(self, "_config", None)
-        return clean_agent_env(
+        env = clean_agent_env(
             allow_prefixes=(),
             extra_allowed=(
                 *getattr(config, "env_passthrough", ()),
@@ -841,6 +866,8 @@ class AcpExecutor(Executor):
             ),
             deny_exact=getattr(config, "env_unset", ()),
         )
+        env.update(getattr(config, "spawn_env", {}))
+        return env
 
     def _warn_initialize_failed(self, reason: str) -> None:
         """Point a failed handshake at the env allowlist.
@@ -857,6 +884,10 @@ class AcpExecutor(Executor):
             reason,
         )
 
+    @property
+    def _delegates_fs_writes(self) -> bool:
+        return self._fs_delegation and self._extension.delegate_fs_writes
+
     async def _ensure_initialized(self) -> None:
         """Perform the ``initialize`` handshake if not already done."""
         if self._initialized:
@@ -870,7 +901,7 @@ class AcpExecutor(Executor):
                     "clientCapabilities": {
                         "fs": {
                             "readTextFile": self._fs_delegation,
-                            "writeTextFile": self._fs_delegation,
+                            "writeTextFile": self._delegates_fs_writes,
                         },
                         "terminal": False,
                     },
@@ -932,7 +963,9 @@ class AcpExecutor(Executor):
         a login that cannot succeed on a headless host. With no advertised
         methods at all, return the original error untouched.
         """
-        method_id = _unattended_auth_method_id(self._auth_advertisement)
+        method_id = self._config.auth_method_id or _unattended_auth_method_id(
+            self._auth_advertisement
+        )
         if method_id is None:
             if self._auth_advertisement.get("authMethods"):
                 error = resp["error"]
@@ -946,13 +979,14 @@ class AcpExecutor(Executor):
         await self._authenticate(method_id)
         return await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
 
-    async def _ensure_session(self) -> str:
+    async def _ensure_session(self, system_prompt: str = "") -> str:
         """Create (or reuse) an ACP session, returning the session id.
 
         In ``server`` mode we send only ``cwd`` + ``mcpServers`` and adopt the id
         the agent returns. In ``client`` mode we generate the id and send it.
         ``mcpServers`` carries Omnigent's builtin tools (via the shared serve-mcp
-        relay) unless disabled — see :class:`OmnigentAcpMcp`.
+        relay) unless disabled — see :class:`OmnigentAcpMcp`. When the extension
+        can carry *system_prompt* in ``session/new`` ``_meta``, it goes there.
         """
         if self._session_id is not None:
             return self._session_id
@@ -969,6 +1003,14 @@ class AcpExecutor(Executor):
             params["sessionId"] = client_id
         if self._config.send_model_in_session_new and self._config.model:
             params["model"] = self._config.model
+        prompt_meta = self._extension.system_prompt_meta
+        session_meta = (
+            prompt_meta(self._auth_advertisement, system_prompt)
+            if prompt_meta is not None and system_prompt and self._config.inject_system_prompt
+            else None
+        )
+        if session_meta is not None:
+            params["_meta"] = session_meta
 
         resp = await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
         if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
@@ -985,6 +1027,7 @@ class AcpExecutor(Executor):
                 "ACP session/new response missing sessionId: " + json.dumps(resp)[:200]
             )
         self._session_id = session_id
+        self._system_prompt_in_session = session_meta is not None
         # Capture the agent's advertised model from session/new's config options, so a
         # turn's usage can name it. Agents that report the model here (e.g. jcode) would
         # otherwise leave it unknown until a later config_option_update, leaving the
@@ -1082,7 +1125,7 @@ class AcpExecutor(Executor):
                 result = self._permission_outcome(params, allow=allow, option_id=option_id)
             elif method == "fs/read_text_file" and self._fs_delegation:
                 result = await self._handle_fs_read(params)
-            elif method == "fs/write_text_file" and self._fs_delegation:
+            elif method == "fs/write_text_file" and self._delegates_fs_writes:
                 result = await self._handle_fs_write(params)
             else:
                 error = {
@@ -1182,10 +1225,7 @@ class AcpExecutor(Executor):
         call_id = tool_call.get("toolCallId")
         call_id = call_id if isinstance(call_id, str) else None
         name = (
-            tool_call.get("title")
-            or tool_call.get("kind")
-            or (self._tool_names.get(call_id) if call_id else None)
-            or "tool"
+            _tool_name(tool_call) or (self._tool_names.get(call_id) if call_id else None) or "tool"
         )
         args = tool_call.get("rawInput")
         if not isinstance(args, dict):
@@ -1552,7 +1592,13 @@ class AcpExecutor(Executor):
                 (inner.get("toolName", "") if isinstance(inner, dict) else "")
                 or goose.get("toolName", "")
             )
-        candidates = {c for c in (name, raw_tool, meta_tool) if c}
+        # Antigravity's generic MCP tool names the server and tool in its input.
+        routed_tool = ""
+        if isinstance(raw, dict):
+            server, tool = raw.get("ServerName"), raw.get("ToolName")
+            if isinstance(server, str) and isinstance(tool, str) and server and tool:
+                routed_tool = f"mcp_{server}_{tool}"
+        candidates = {c for c in (name, raw_tool, meta_tool, routed_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
 
     def _reset_session_state(self) -> None:
@@ -1560,6 +1606,7 @@ class AcpExecutor(Executor):
         self._session_id = None
         self._initial_model = None
         self._system_prompt_sent = False
+        self._system_prompt_in_session = False
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
@@ -1616,7 +1663,7 @@ class AcpExecutor(Executor):
                 events.append(ReasoningChunk(delta=text, event_type="reasoning_text"))
         elif update_type == _UPDATE_TOOL_CALL:
             call_id = update.get("toolCallId")
-            name = update.get("title") or update.get("kind") or "tool"
+            name = _tool_name(update) or "tool"
             raw_input = update.get("rawInput")
             args = raw_input if isinstance(raw_input, dict) else {}
             if isinstance(call_id, str) and call_id:
@@ -1896,7 +1943,7 @@ class AcpExecutor(Executor):
             if self._proc is None or self._proc.returncode is not None:
                 await self._start_process()
             await self._ensure_initialized()
-            session_id = await self._ensure_session()
+            session_id = await self._ensure_session(system_prompt)
         except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1971,7 +2018,11 @@ class AcpExecutor(Executor):
         # injection to avoid prepending text that confuses the agent's internal
         # Claude model into emitting XML tool-call fragments (#4917).
         if fresh_session:
-            if system_prompt and self._config.inject_system_prompt:
+            if (
+                system_prompt
+                and self._config.inject_system_prompt
+                and not self._system_prompt_in_session
+            ):
                 user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
             self._system_prompt_sent = True
 
@@ -2006,6 +2057,7 @@ class AcpExecutor(Executor):
 
         deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
         accumulated_text: list[str] = []
+        turn_error: str | None = None
 
         while True:
             remaining = deadline - loop.time()
@@ -2029,6 +2081,9 @@ class AcpExecutor(Executor):
                         self._reset_session_state()
                     yield ExecutorError(message=error_msg, retryable=True)
                     return
+                if turn_error is not None:
+                    yield ExecutorError(message=turn_error, retryable=True)
+                    return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
@@ -2048,6 +2103,10 @@ class AcpExecutor(Executor):
                 update = params.get("update", {})
                 for event in self._handle_session_update(update):
                     if isinstance(event, TextChunk):
+                        error_text = self._turn_error_text(event.text)
+                        if error_text is not None:
+                            turn_error = error_text
+                            continue
                         accumulated_text.append(event.text)
                     yield event
             elif notification.get("id") is not None and notification.get("method"):
@@ -2057,6 +2116,11 @@ class AcpExecutor(Executor):
 
             # Inbound message = progress; reset the idle deadline.
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+
+    def _turn_error_text(self, text: str) -> str | None:
+        """The error an extension reads from a message chunk, if the agent wrote one."""
+        classify = self._extension.turn_error_text
+        return classify(text) if classify is not None else None
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
