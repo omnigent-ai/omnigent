@@ -54,7 +54,6 @@ import html
 import logging
 import os
 import secrets
-import threading
 import time
 from collections.abc import Callable
 
@@ -412,10 +411,14 @@ def create_oauth_token_router(
     router = APIRouter()
     # Throttle for the opportunistic grant purge (bounds the table without a
     # separate scheduler). Mutable one-field dict so the closures can update
-    # it. ``0.0`` forces a purge on the first refresh after boot. Refreshes run
-    # in worker threads, so the check-and-set is locked.
+    # it. ``0.0`` forces a purge on the first refresh after boot.
     _last_purge = {"at": 0.0}
-    _purge_lock = threading.Lock()
+    # Grant exchanges (device-code, refresh, revoke) run their store work in a
+    # worker so a slow database doesn't stall the event loop, but one at a time
+    # per process, as they did inline: replay revocation, the device poll
+    # interval and the purge throttle each assume one exchange finishes before
+    # the next starts. Waiters queue on the loop, not in worker threads.
+    _grant_exchange_lock = asyncio.Lock()
 
     def _maybe_purge() -> None:
         """Purge expired/aged grants at most once per interval.
@@ -426,10 +429,9 @@ def create_oauth_token_router(
         one row per login. Piggyback the purge on refresh instead.
         """
         now_wall = time.time()
-        with _purge_lock:
-            if now_wall - _last_purge["at"] < _PURGE_MIN_INTERVAL_SECONDS:
-                return
-            _last_purge["at"] = now_wall
+        if now_wall - _last_purge["at"] < _PURGE_MIN_INTERVAL_SECONDS:
+            return
+        _last_purge["at"] = now_wall
         try:
             device_grant_store.purge_expired(
                 int(now_wall), max_lifetime_seconds=_grant_max_lifetime
@@ -469,9 +471,9 @@ def create_oauth_token_router(
         ``invalid_grant``, ``invalid_client``, ``unsupported_grant_type``.
 
         The device-code and refresh grants run their store reads and writes in
-        a worker thread, so a slow database doesn't stall the server. A
-        cancelled request still waits for them, so a rotation or redemption is
-        never left half done.
+        a worker thread, one exchange at a time, so a slow database doesn't
+        stall the server. A cancelled request still waits for them, so a
+        rotation or redemption is never left half done.
         """
         form = await request.form()
         grant_type = str(form.get("grant_type") or "")
@@ -487,16 +489,18 @@ def create_oauth_token_router(
             if handle_device_code is None:
                 return _oauth_error("unsupported_grant_type")
             try:
-                return await to_thread_joined(
-                    handle_device_code, str(form.get("device_code") or "")
-                )
+                async with _grant_exchange_lock:
+                    return await to_thread_joined(
+                        handle_device_code, str(form.get("device_code") or "")
+                    )
             except OmnigentError:
                 return _oauth_error("invalid_grant")
         if grant_type == "refresh_token":
             try:
-                return await to_thread_joined(
-                    _handle_refresh_grant, str(form.get("refresh_token") or "")
-                )
+                async with _grant_exchange_lock:
+                    return await to_thread_joined(
+                        _handle_refresh_grant, str(form.get("refresh_token") or "")
+                    )
             except OmnigentError:
                 return _oauth_error("invalid_grant")
         if grant_type == "client_credentials":
@@ -607,9 +611,10 @@ def create_oauth_token_router(
         """
         form = await request.form()
         refresh_token = str(form.get("refresh_token") or "")
-        revoked_id = await to_thread_joined(
-            _revoke_presented_grant, refresh_token, _grant_id_from_bearer(request)
-        )
+        async with _grant_exchange_lock:
+            revoked_id = await to_thread_joined(
+                _revoke_presented_grant, refresh_token, _grant_id_from_bearer(request)
+            )
         if revoked_id is None:
             # Idempotent: nothing to revoke is still "revoked" from the
             # caller's perspective. Don't leak which tokens exist.

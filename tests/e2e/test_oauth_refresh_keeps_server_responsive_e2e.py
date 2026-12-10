@@ -21,6 +21,7 @@ Run: uv run --no-sync pytest tests/e2e/test_oauth_refresh_keeps_server_responsiv
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -178,3 +179,46 @@ def test_a_token_refresh_while_the_grant_store_is_slow_keeps_other_requests_fast
     print(json.dumps({"refresh_s": round(ended - started, 3), "grant_faults": len(in_window)}))
     print(json.dumps(window.as_dict()))
     assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
+
+
+def test_two_refreshes_of_one_token_at_once_still_revoke_the_grant(
+    stack: tuple[ServerRunner, Path, Path],
+) -> None:
+    """Replay detection survives refreshes that overlap while the grant store is slow.
+
+    Two clients present the same refresh token at the same time, as a thief
+    racing the legitimate client would. One rotates the grant. The other then
+    presents a rotated-out token, which must revoke the whole grant, so the
+    winner's fresh token dies too. The slow store makes the two requests
+    overlap for seconds, so any interleaving of their lookups would show.
+    """
+    owned, delay_file, _ = stack
+    with httpx.Client(base_url=owned.base_url, trust_env=False, timeout=60) as client:
+        token = _device_grant_refresh_token(client)
+
+    start = threading.Barrier(2)
+    results: list[httpx.Response] = []
+
+    def present() -> None:
+        start.wait()
+        results.append(_refresh(owned.base_url, token))
+
+    delay_file.write_text(str(_GRANT_DELAY_S))
+    try:
+        threads = [threading.Thread(target=present) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+    finally:
+        delay_file.unlink(missing_ok=True)
+
+    statuses = sorted(r.status_code for r in results)
+    assert statuses == [200, 400], [r.text for r in results]
+    winner = next(r for r in results if r.status_code == 200)
+    loser = next(r for r in results if r.status_code == 400)
+    assert loser.json()["error"] == "invalid_grant", loser.text
+    # The loser presented a rotated-out token, so the grant is revoked and the
+    # winner's replacement token no longer works.
+    after = _refresh(owned.base_url, winner.json()["refresh_token"])
+    assert after.status_code == 400 and after.json()["error"] == "invalid_grant", after.text
