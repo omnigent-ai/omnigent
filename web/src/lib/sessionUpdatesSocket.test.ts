@@ -608,3 +608,169 @@ describe("SessionUpdatesSocket.isWatching", () => {
     socket.stop();
   });
 });
+
+describe("sharing the updates socket between tabs", () => {
+  /** Lock and channel names the page asked for; no lock is ever granted. */
+  let names: string[];
+  let releaseIdentity: () => void;
+  let requestedPaths: string[];
+
+  function stubBrowser(flagOn: boolean): void {
+    names = [];
+    requestedPaths = [];
+    const identityGate = new Promise<void>((resolve) => {
+      releaseIdentity = resolve;
+    });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      requestedPaths.push(path);
+      if (path.endsWith("/v1/me")) {
+        await identityGate;
+        return new Response(JSON.stringify({ user_id: "user-1" }));
+      }
+      return new Response(
+        JSON.stringify({
+          features: { shared_session_updates_socket: flagOn, factory: true },
+          ticket_activity_push: true,
+        }),
+      );
+    });
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: (name: string) => {
+          names.push(name);
+          return new Promise(() => {});
+        },
+        query: async () => ({ held: [] }),
+      },
+    });
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        onmessage = null;
+        constructor(name: string) {
+          names.push(name);
+        }
+        postMessage(): void {}
+        close(): void {}
+      },
+    );
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+  }
+
+  /** A fresh page: its own module state, as each browser tab has. */
+  async function loadTab(webSocketQuery = "") {
+    vi.resetModules();
+    const host = await import("./host");
+    if (webSocketQuery !== "") {
+      host.setOmnigentHostConfig({
+        resolveWebSocketUrl: (path) =>
+          `wss://embed.example${path}${path.includes("?") ? "&" : "?"}${webSocketQuery}`,
+      });
+    }
+    return import("./sessionUpdatesSocket");
+  }
+
+  /** Let the server-info and identity requests, and what waits on them, settle. */
+  async function settle(): Promise<void> {
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.resetModules();
+    vi.useRealTimers();
+  });
+
+  it("joins once the signed-in user loads after the server's features", async () => {
+    stubBrowser(true);
+    const { sessionUpdatesSocket: socket } = await loadTab();
+    socket.start();
+    await settle();
+    // The flag is known but the user is not: the tab is still on its own socket.
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(names).toEqual([]);
+
+    releaseIdentity();
+    await settle();
+    expect(names.some((name) => name.includes("user-1"))).toBe(true);
+    socket.stop();
+  });
+
+  it("gives the Factory socket the same late join, in a group of its own", async () => {
+    stubBrowser(true);
+    const { factoryUpdatesSocket: factory, sessionUpdatesSocket: sessions } = await loadTab();
+    // The Factory socket only opens once the server's capabilities are known.
+    const { resolveServerInfo } = await import("./capabilities");
+    await resolveServerInfo();
+    factory.start();
+    await settle();
+    // The user is still unknown: the tab runs its own Factory socket meanwhile.
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    expect(names).toEqual([]);
+
+    releaseIdentity();
+    await settle();
+    expect(names.length).toBeGreaterThan(0);
+    expect(names.every((name) => name.includes("/v1/factory/updates"))).toBe(true);
+
+    const factoryNames = [...names];
+    sessions.start();
+    await settle();
+    expect(names.slice(factoryNames.length).some((name) => factoryNames.includes(name))).toBe(
+      false,
+    );
+    factory.stop();
+    sessions.stop();
+  });
+
+  it("keeps its own socket and asks for nothing more while the flag is off", async () => {
+    stubBrowser(false);
+    const { sessionUpdatesSocket: socket } = await loadTab();
+    socket.start();
+    releaseIdentity();
+    await settle();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(names).toEqual([]);
+    // The socket itself never asks who is signed in.
+    expect(requestedPaths.filter((path) => path.endsWith("/v1/me"))).toEqual([]);
+    socket.stop();
+  });
+
+  it("groups tabs by endpoint and routing key, never by a host's token", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    async function namesFor(query: string, hostId: string): Promise<string[]> {
+      stubBrowser(true);
+      const { sessionUpdatesSocket: socket } = await loadTab(query);
+      const { resolveModalHost } = await import("./sessionHost");
+      resolveModalHost([hostId]);
+      socket.start();
+      releaseIdentity();
+      await settle();
+      // The socket itself still carries the token; only the group name drops it.
+      expect(latestWs().url).toContain(query);
+      socket.stop();
+      // A tab's own lock ends in its random id; the rest name the group.
+      return names.filter((name) => !name.includes(":tab:"));
+    }
+
+    const first = await namesFor("csrf=token-one", "host_a");
+    const second = await namesFor("csrf=token-two", "host_a");
+    expect(first.length).toBeGreaterThan(0);
+    expect(second).toEqual(first);
+    expect(first.join(" ")).not.toContain("token-one");
+    expect(first.join(" ")).toContain("host_a");
+
+    // A different routing key is a different replica, so a different group.
+    const otherHost = await namesFor("csrf=token-one", "host_b");
+    expect(otherHost).not.toEqual(first);
+  });
+});
