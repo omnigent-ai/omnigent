@@ -154,10 +154,12 @@ def list_cli_profile_hosts(*, skip_validate: bool = False) -> dict[str, str] | N
         return None
     if not isinstance(payload, dict):
         return None
-    profiles = payload.get("profiles")
-    if not isinstance(profiles, list):
+    if "profiles" in payload and payload["profiles"] is None:
         # ``{"profiles": null}`` is what the CLI prints when no profile has a host.
         return {}
+    profiles = payload.get("profiles")
+    if not isinstance(profiles, list):
+        return None
     out: dict[str, str] = {}
     for entry in profiles:
         if (
