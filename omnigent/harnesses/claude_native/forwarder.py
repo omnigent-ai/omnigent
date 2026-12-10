@@ -5731,6 +5731,8 @@ async def _forward_available_items(
         if result.line_cursor == state.line_cursor and result.byte_offset == (
             state.byte_offset or 0
         ):
+            # Nothing new to post, so a backlog behind a failed post is drained.
+            retry_tracker.draining = False
             # A quiet poll can activate a pending settle once the file is
             # present and its last complete record reaches EOF.
             promoted = _promote_pending_settle(
@@ -5987,8 +5989,11 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
-    # Everything read was posted, so a backlog behind a failed post is drained.
-    retry_tracker.draining = False
+    # Everything read was posted. Pacing continues while the session wrote more meanwhile.
+    if retry_tracker.draining and (
+        _transcript_end_offset(state.transcript_path) <= result.byte_offset
+    ):
+        retry_tracker.draining = False
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(

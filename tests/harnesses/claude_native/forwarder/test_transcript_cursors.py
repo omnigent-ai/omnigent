@@ -1499,17 +1499,21 @@ def _assistant_lines(indexes: range) -> str:
 async def test_a_rate_limited_backlog_drains_at_a_steady_pace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate_limited: bool
 ) -> None:
-    """A backlog built up behind a 429 posts one item per interval, in one ordered pass."""
+    """A backlog built up behind a 429 posts one item per interval until it catches up."""
     pauses: list[float] = []
+    transcript = tmp_path / "sid.jsonl"
 
     async def _record_pause(seconds: float) -> None:
         pauses.append(seconds)
+        if len(pauses) == 1:
+            # The session keeps writing while the backlog drains.
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(_assistant_lines(range(4, 6)))
 
     monkeypatch.setattr(forwarder, "_drain_pause", _record_pause)
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
-    transcript = tmp_path / "sid.jsonl"
-    transcript.write_text(_assistant_lines(range(4)), encoding="utf-8")
+    transcript.write_text(_assistant_lines(range(4 if rate_limited else 6)), encoding="utf-8")
     state = forwarder.TranscriptForwardState(
         transcript_path=transcript,
         line_cursor=0,
@@ -1546,18 +1550,22 @@ async def test_a_rate_limited_backlog_drains_at_a_steady_pace(
         await _poll()
         limited = False
         await _poll()
-        # The whole backlog posted within that one call, and the cursor moved past it.
+        # The first backlog posted within that one call, but the session wrote more meanwhile,
+        # so the next pass is paced too and then the drain is over.
+        assert tracker.draining is rate_limited
+        await _poll()
         drained = list(posted)
         drain_pauses = list(pauses)
         assert tracker.draining is False
         assert state.byte_offset == transcript.stat().st_size
         # New output after the drain posts at full speed again.
         with transcript.open("a", encoding="utf-8") as fh:
-            fh.write(_assistant_lines(range(4, 6)))
+            fh.write(_assistant_lines(range(6, 8)))
         await _poll()
 
-    assert drained == [f"a-{index}:0:message" for index in range(4)]
+    assert drained == [f"a-{index}:0:message" for index in range(6)]
     interval = forwarder._DRAIN_ITEM_INTERVAL_S
-    assert drain_pauses == ([interval] * 3 if rate_limited else [])
-    assert posted == [f"a-{index}:0:message" for index in range(6)]
+    # Three pauses in the first paced pass and one in the next; none without a limit.
+    assert drain_pauses == ([interval] * 4 if rate_limited else [])
+    assert posted == [f"a-{index}:0:message" for index in range(8)]
     assert pauses == drain_pauses
