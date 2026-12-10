@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
+import sys
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -3732,3 +3735,41 @@ async def test_a_runner_rebind_invalidates_the_routing_catalog() -> None:
     await fetch_runner_models("conv_overlay", client)
 
     assert client.get.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "runner_step",
+    [
+        # Session init records the server's routing answer, which builds the default caps.
+        "from omnigent import runtime\n"
+        "runtime.set_remote_routing_available(True)\n"
+        "runtime.routing_stamp()\n",
+        # A routed claude-native launch pins Claude Code's aliases to the router's arms.
+        "from omnigent.server.smart_routing import task_v1_claude_arms\n"
+        "assert task_v1_claude_arms()\n",
+    ],
+    ids=["session_init_caps", "routed_claude_launch"],
+)
+def test_runner_routing_steps_do_not_import_the_database_layer(runner_step: str) -> None:
+    """Runner-side routing steps leave ``omnigent.db`` (SQLAlchemy and every ORM model) unloaded.
+
+    Runners reach this module on a relaunched runner's session init and on routed Claude
+    launches, before their first request. Only the server's catalog caches need the database
+    layer, so they are created on first use. Runs in a fresh subprocess so another test's
+    imports can't mask the regression.
+    """
+    probe = (
+        "import sys\n"
+        "import omnigent.runner.app\n"
+        f"{runner_step}"
+        "loaded = sorted(m for m in ('omnigent.db', 'sqlalchemy') if m in sys.modules)\n"
+        "assert not loaded, f'runner routing step imported {loaded}'\n"
+    )
+    # Hand the child this process's import roots so ``omnigent`` resolves to the code under test.
+    child_env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+
+    result = subprocess.run(
+        [sys.executable, "-c", probe], env=child_env, capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stderr

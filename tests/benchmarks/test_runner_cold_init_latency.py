@@ -67,7 +67,18 @@ def _is_session_init(span: dict[str, Any]) -> bool:
 
 
 def _session_inits(collector: OtlpTraceCollector) -> list[dict[str, Any]]:
-    return [span for span in collector.snapshot() if _is_session_init(span)]
+    """One span per session-init request, in start order.
+
+    The runner can export its own span for the same request into the same trace, so keep each
+    trace's longest matching span: the server's round trip.
+    """
+    by_trace: dict[str, dict[str, Any]] = {}
+    for span in collector.snapshot():
+        if _is_session_init(span):
+            kept = by_trace.get(span["trace_id"])
+            if kept is None or span["duration_ms"] > kept["duration_ms"]:
+                by_trace[span["trace_id"]] = span
+    return sorted(by_trace.values(), key=lambda span: span["start_unix_nano"])
 
 
 async def _measure(collector: OtlpTraceCollector) -> list[ColdRun]:
@@ -77,16 +88,19 @@ async def _measure(collector: OtlpTraceCollector) -> list[ColdRun]:
         for _ in range(RUNS):
             seen = len(_session_inits(collector))
             result = await run_latency(journey, env, iterations=ITERATIONS, warmup=WARMUP)
-            # Setup's first launch, the warmup relaunch, then one per measured relaunch.
-            expected = seen + 1 + WARMUP + ITERATIONS
+            if result.failures or result.n_success < ITERATIONS:
+                # Report the journey's own failure rather than a span-wait timeout.
+                runs.append(ColdRun(result, []))
+                continue
+            # The warmup relaunch, then one per measured relaunch, each a fresh runner.
+            expected = seen + WARMUP + ITERATIONS
             await asyncio.to_thread(
                 poll_until,
                 lambda expected=expected: len(_session_inits(collector)) >= expected,
                 timeout_s=30,
                 interval_s=0.2,
             )
-            spans = sorted(_session_inits(collector)[seen:], key=lambda s: s["start_unix_nano"])
-            measured = spans[1 + WARMUP :]
+            measured = _session_inits(collector)[seen:][-ITERATIONS:]
             runs.append(ColdRun(result, [span["duration_ms"] for span in measured]))
     return runs
 
@@ -99,10 +113,11 @@ def runs() -> list[ColdRun]:
             patch.setenv(key, value)
         results = asyncio.run(_measure(collector))
     for index, run in enumerate(results, 1):
+        inits = run.session_init_ms or [float("nan")]
         print(
             f"[runner-cold-init-latency] r{index}:"
-            f" session_init p50={statistics.median(run.session_init_ms):.1f} ms"
-            f" (n={len(run.session_init_ms)}, max={max(run.session_init_ms):.1f})"
+            f" session_init p50={statistics.median(inits):.1f} ms"
+            f" (n={len(run.session_init_ms)}, max={max(inits):.1f})"
             f" relaunch_to_first_token p50={run.result.percentile(50):.1f} ms"
             f" failures={dict(run.result.failures)} loadavg={os.getloadavg()[0]:.1f}"
         )
