@@ -34,11 +34,20 @@ _COLUMN = "pull_request_summary"
 _MAX_STORED_BYTES = 2_048
 
 
+def _publish_schema_changes() -> None:
+    """Commit each CockroachDB schema step before starting the next one."""
+    bind = op.get_bind()
+    if bind.dialect.name == "cockroachdb":
+        bind.commit()
+        bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+
+
 def upgrade() -> None:
     """Add ``pull_request_summary`` to ``omnigent_conversation_metadata``.
 
     Skips the DDL when the column already exists, so a resumed upgrade does not fail.
     """
+    _publish_schema_changes()
     existing = {column["name"] for column in sa.inspect(op.get_bind()).get_columns(_TABLE)}
     if _COLUMN not in existing:
         op.add_column(
@@ -49,6 +58,7 @@ def upgrade() -> None:
                 nullable=True,
             ),
         )
+        _publish_schema_changes()
 
 
 def downgrade() -> None:
