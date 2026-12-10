@@ -2855,28 +2855,31 @@ def register_resources_routes(
                     file_store=file_store,
                     sizes=[stored.bytes for stored in filesystem_sources],
                 )
-            # Commit the copies one file at a time (read → create → put) so peak
-            # memory is a single blob, not the whole batch. If any step fails
-            # mid-batch, roll back the rows/blobs already created.
-            mapping, copied = await to_thread_joined(
-                _copy_file_blobs, file_store, artifact_store, session_id, sources
-            )
 
-        # Resource events fire only after every write lands. Publishing them
-        # inside the copy loop would emit (and persist as transcript items)
-        # ``session.resource.created`` for early files, then a later write
-        # failure would roll back the file rows/blobs without compensating
-        # those events — clients would see phantom files that no longer
-        # exist. Keep the create + event all-or-nothing together.
-        for new in copied:
-            _publish_and_persist_resource_event(
-                session_id,
-                "session.resource.created",
-                resource_id=new.id,
-                resource_type="file",
-                conversation_store=conversation_store,
-                resource=_stored_file_to_resource(session_id, new),
-            )
+            async def _copy_and_announce(
+                files: FileStore, blobs: ArtifactStore
+            ) -> dict[str, CopiedFile]:
+                # Commit the copies one file at a time (read → create → put) so peak
+                # memory is a single blob, not the whole batch. If any step fails
+                # mid-batch, roll back the rows/blobs already created before any
+                # resource event fires.
+                mapping, copied = await asyncio.to_thread(
+                    _copy_file_blobs, files, blobs, session_id, sources
+                )
+                for new in copied:
+                    await _publish_and_persist_resource_event_off_loop(
+                        session_id,
+                        "session.resource.created",
+                        resource_id=new.id,
+                        resource_type="file",
+                        conversation_store=conversation_store,
+                        resource=_stored_file_to_resource(session_id, new),
+                    )
+                return mapping
+
+            # Joined as one unit so cancellation can't separate copied files from
+            # their resource events or release the quota lock before both land.
+            mapping = await await_joined(_copy_and_announce(file_store, artifact_store))
 
         return CopyFilesResponse(
             session_id=session_id,

@@ -100,6 +100,7 @@ async def agents_client(agents_app: FastAPI) -> AsyncIterator[httpx.AsyncClient]
 async def test_list_builtin_agents_returns_registered_templates(
     agent_store: SqlAlchemyAgentStore,
     agents_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ``GET /v1/agents`` surfaces built-in agents registered in the store,
@@ -121,9 +122,13 @@ async def test_list_builtin_agents_returns_registered_templates(
         "01bda0a6f702a638bbee8d871441e659/bundle",
     )
 
-    resp = await agents_client.get("/v1/agents")
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, agent_store, "list")
+        resp = await agents_client.get("/v1/agents")
 
     assert resp.status_code == 200, resp.text
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
     body = resp.json()
     assert {a["id"] for a in body["data"]} == {
         "2d2cd1e48ffdf8a4c7195e954e2e912c",
@@ -434,18 +439,3 @@ async def test_catalog_description_prefers_stored_row_over_spec(
     # Stored value present → it wins; the differing spec description
     # proves the route didn't blindly overwrite with the bundle's.
     assert entry["description"] == "Curated catalog label."
-
-
-async def test_list_builtin_agents_reads_the_store_off_the_event_loop(
-    agent_store: SqlAlchemyAgentStore,
-    agents_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``GET /v1/agents`` lists the store in a worker thread, not on the event loop."""
-    calling_threads = record_calling_threads(monkeypatch, agent_store, "list")
-
-    resp = await agents_client.get("/v1/agents")
-
-    assert resp.status_code == 200, resp.text
-    assert calling_threads
-    assert threading.get_ident() not in calling_threads
