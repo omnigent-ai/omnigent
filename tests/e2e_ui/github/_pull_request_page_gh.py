@@ -130,6 +130,9 @@ if repo_lookup and not subprocess.run(["git", "remote"], capture_output=True, te
     finish(1, err="no git remotes found")
 if branch_view and not on_branch():
     finish(1, err="no pull requests found for branch")
+# GitHub's own rate limit, as `gh pr view` reports it once the account's budget is spent.
+if args[:2] == ["pr", "view"] and state.get("rate_limited"):
+    finish(1, err="GraphQL: API rate limit exceeded for user ID 1.")
 if args[:2] == ["pr", "view"]:
     fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
     named = [pr for pr in config.get("others", []) if {pr["url"], str(pr["number"])} & set(args)]
@@ -264,6 +267,12 @@ def take_pull_request_off_branch(binary: Path) -> None:
     """From now on, the checkout's branch has no PR; it can still be read by number."""
     state = fake_state(binary)
     (binary / "pending.json").write_text(json.dumps({**state, "on_branch": False}))
+
+
+def rate_limit_pull_request_reads(binary: Path) -> None:
+    """From now on, every ``gh pr view`` fails as GitHub's rate limit makes it fail."""
+    state = fake_state(binary)
+    (binary / "pending.json").write_text(json.dumps({**state, "rate_limited": True}))
 
 
 def slow_label_list(binary: Path) -> None:

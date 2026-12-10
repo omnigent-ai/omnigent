@@ -86,11 +86,29 @@ describe("parseServerMessage", () => {
     expect(parseServerMessage('{"type":"ready","read_only":true}')).toEqual({
       type: "ready",
       readOnly: true,
+      tabControls: false,
+    });
+    expect(parseServerMessage('{"type":"ready","read_only":false,"tab_controls":true}')).toEqual({
+      type: "ready",
+      readOnly: false,
+      tabControls: true,
     });
     expect(parseServerMessage('{"type":"notice","message":"hi"}')).toEqual({
       type: "notice",
       message: "hi",
     });
+    expect(
+      parseServerMessage(
+        '{"type":"notice","message":"no","failed_tab_action":"close_tab","tab_id":"t2"}',
+      ),
+    ).toEqual({ type: "notice", message: "no", failed: { action: "close_tab", tabId: "t2" } });
+    expect(
+      parseServerMessage('{"type":"notice","message":"no","failed_tab_action":"zoom"}'),
+    ).toEqual({ type: "notice", message: "no" });
+    // A new tab that didn't open has no tab yet.
+    expect(
+      parseServerMessage('{"type":"notice","message":"no","failed_tab_action":"new_tab"}'),
+    ).toEqual({ type: "notice", message: "no", failed: { action: "new_tab" } });
     expect(parseServerMessage('{"type":"future"}')).toBeNull();
     expect(parseServerMessage("not json")).toBeNull();
   });

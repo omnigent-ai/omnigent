@@ -45,6 +45,11 @@ import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import {
+  lostLoadedPullRequest,
+  lostPullRequestReason,
+  PullRequestRefreshFailedError,
+} from "@/lib/pullRequestRefreshFailure";
+import {
   rowBackstopAfter,
   rowBackstopIn,
   rowFollowsSnapshot,
@@ -459,6 +464,13 @@ export interface PullRequestInfo {
   remote_host?: string;
   /** Client time this read was sent; set by the client, which orders status reads by it. */
   dispatched_at?: number;
+  /**
+   * `"failed"` when one of the host's sign-in checks for this read gave no answer (timed out or
+   * rate limited), so its accounts may be the last good ones. Never a sign-out.
+   */
+  accounts_check?: "failed";
+  /** Set on the page only, once an account switch made this read's account unknown. */
+  account_changed?: true;
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
   restored?: true;
   /**
@@ -946,7 +958,15 @@ export function pullRequestInfoQueryOptions(
           });
         return options?.prUrl ? readSettlingMerge(options.prUrl, read) : read();
       });
-      return { ...info, dispatched_at: dispatchedAt };
+      const answered = { ...info, dispatched_at: dispatchedAt };
+      // Once the PR has shown, a read that lost it fails instead: the query keeps the PR, the
+      // page says the update failed, and the failed read's backoff paces the next ones.
+      const previous = client.getQueryData<PullRequestInfo>(queryKey);
+      const next = normalizePullRequestInfo(answered);
+      if (lostLoadedPullRequest(previous && normalizePullRequestInfo(previous), next)) {
+        throw new PullRequestRefreshFailedError(lostPullRequestReason(next));
+      }
+      return answered;
     },
     enabled: readable && !!readSession && mayAskHost,
     retry: (failureCount, error) =>

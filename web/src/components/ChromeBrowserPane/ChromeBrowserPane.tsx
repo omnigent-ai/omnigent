@@ -39,6 +39,7 @@ import {
   SETUP_NOT_SUPPORTED_TEXT,
 } from "./ChromeBrowserSetupCard";
 import { ChromeBrowserAddSignInsDialog, type SignInMethod } from "./ChromeBrowserAddSignInsDialog";
+import { ChromeBrowserNotConfiguredHint } from "./ChromeBrowserNotConfiguredHint";
 import {
   CopyingSignInsCard,
   CopyRefusedCard,
@@ -1172,6 +1173,12 @@ export function ChromeBrowserPane({
         {status !== "live" && status !== "setting-up" && (
           <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground text-sm">
             <p role="status">{STATUS_TEXT[status]}</p>
+            {status === "not-configured" && !viewOnly && (
+              <ChromeBrowserNotConfiguredHint
+                sessionId={conversationId}
+                onRetry={() => setAttempt((count) => count + 1)}
+              />
+            )}
             {status === "offline" && (
               <button
                 type="button"

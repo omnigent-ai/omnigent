@@ -14,6 +14,8 @@ import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { useViewerId } from "./useViewerId";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import { isStaleCursorError } from "@/lib/staleCursor";
+import { ApiError } from "@/lib/sessionsApi";
+import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import {
   fetchConversationsPage,
   retryListFetch,
@@ -206,6 +208,16 @@ export function useScopeCache(
     pagination.variables?.controller.signal.aborted || isStaleCursorError(pagination.error)
       ? null
       : pagination.error;
+  // A next page refused with 429 isn't in the query cache; the page's recovery retries it.
+  const pageRateLimited = pageError instanceof ApiError && pageError.status === 429;
+  useEffect(() => {
+    if (!pageRateLimited) return undefined;
+    return registerRateLimitRecovery(async () => {
+      const refusalsBefore = rateLimitRefusalCount();
+      await fetchNextPage().catch(() => {});
+      return rateLimitRefusalCount() > refusalsBefore;
+    });
+  }, [pageRateLimited, fetchNextPage]);
   const { isError: pageFailed, reset: resetPage } = pagination;
   const refetch = useCallback(() => {
     if (!enabled) return Promise.resolve();
