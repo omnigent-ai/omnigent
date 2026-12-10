@@ -316,13 +316,18 @@ def test_zygote_serves_a_request_that_follows_the_startup_ping_before_importing(
         daemon_side.sendall(b'{"cmd": "ping"}\n')
         assert json.loads(replies.readline()) == {"pong": True}
         assert order == ["reply", "reply"]
-        assert imported.wait(timeout=5)
+        # A live runner's exit-status polls must not keep the import waiting forever.
+        while not imported.is_set():
+            daemon_side.sendall(b'{"cmd": "poll", "pid": 1}\n')
+            assert "returncode" in json.loads(replies.readline())
+            time.sleep(0.05)
     finally:
         replies.close()
         daemon_side.close()
         thread.join(timeout=5)
 
-    assert order == ["reply", "reply", "import"]
+    assert order[:2] == ["reply", "reply"]
+    assert order.count("import") == 1
 
 
 def test_failed_deferred_preload_does_not_stop_the_zygote(monkeypatch) -> None:

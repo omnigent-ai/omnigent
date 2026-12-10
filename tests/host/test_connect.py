@@ -11095,36 +11095,52 @@ async def test_run_prestarts_zygote_before_first_launch(
 
 
 def test_startup_begins_the_zygote_before_the_host_exists(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The zygote's import overlaps startup's network waits, and the host adopts it."""
+    """Startup begins the zygote ahead of its network waits; the host adopts and stops it."""
     from omnigent.host import connect as host_connect
     from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
 
     started = threading.Event()
+    zygotes: list[_FakeZygote] = []
+    started_before_credentials: list[bool] = []
 
     class _StartingZygote(_FakeZygote):
+        unreaped_pid = None
+
         def start(self) -> None:
             super().start()
             started.set()
 
+    def _build_zygote() -> _FakeZygote:
+        zygotes.append(_StartingZygote(fail_at="none", running=True))
+        return zygotes[-1]
+
+    def _begin_github_setup(*_args: object) -> Callable[[], None]:
+        started_before_credentials.append(started.wait(timeout=10))
+        return lambda: None
+
+    monkeypatch.setattr(host_connect, "ZygoteManager", _build_zygote)
     monkeypatch.setattr(
-        host_connect, "ZygoteManager", lambda: _StartingZygote(fail_at="none", running=True)
+        "omnigent.git_credential_github.begin_host_github_setup", _begin_github_setup
     )
     # Disabled: nothing is started and the host builds none of its own.
     assert host_connect._prestart_runner_zygote() is None
+    assert zygotes == []
 
+    # The zygote is POSIX-only; pin the platform so the handoff runs everywhere.
+    monkeypatch.setattr(host_connect, "IS_POSIX", True)
     monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
-    zygote = host_connect._prestart_runner_zygote()
-
-    assert zygote is not None
-    assert started.wait(timeout=10)
-    host = HostProcess(
-        HostIdentity(host_id="host_test_connect", name="test-laptop"),
-        "https://omnigent.example.com",
-        zygote=zygote,
+    _patch_connect(monkeypatch, _ConnectSpy([asyncio.CancelledError()]))
+    run_host_process(
+        server_url="https://omnigent.example.com",
+        config_path=tmp_path / "config.yaml",
     )
-    assert host._zygote is zygote
+
+    assert started_before_credentials == [True]
+    assert len(zygotes) == 1
+    assert zygotes[0].start_calls >= 1
+    assert zygotes[0].stop_calls == 1
 
 
 class _CollectingWs:

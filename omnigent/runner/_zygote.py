@@ -206,7 +206,7 @@ def _import_runner_graph() -> None:
     from omnigent.runtime.harnesses import _runner as _harness_runner  # noqa: F401
 
 
-# How long the control sockets must stay quiet before the deferred import runs.
+# How long no launch (anything but an exit-status poll) may arrive before the deferred import runs.
 _DEFERRED_IMPORT_IDLE_S: float = 3.0
 
 
@@ -486,13 +486,15 @@ class _ZygoteServer:
         self._control_socks: set[socket.socket] = {control_sock}
         self._buffers: dict[int, bytearray] = {}
         self._deferred_imported = False
+        # Exit-status polls arrive all the time a runner lives, so they don't count.
+        self._last_launch_traffic_at = time.monotonic()
         self._forking_disabled = False
         self._sel.register(control_sock, selectors.EVENT_READ, "daemon")
         self._buffers[control_sock.fileno()] = bytearray()
 
     def serve(self) -> None:
         """Run the select loop until the daemon socket closes (daemon exit)."""
-        last_request_at = time.monotonic()
+        self._last_launch_traffic_at = time.monotonic()
         try:
             while True:
                 self._reap()
@@ -501,14 +503,12 @@ class _ZygoteServer:
                 if not self._deferred_imported:
                     # The import blocks the loop, so it waits for a quiet spell: a
                     # cold host's first fork arrives right after the startup ping.
-                    quiet_for = time.monotonic() - last_request_at
+                    quiet_for = time.monotonic() - self._last_launch_traffic_at
                     if quiet_for >= _DEFERRED_IMPORT_IDLE_S:
                         self._import_deferred()
                         continue
                     timeout = min(timeout, _DEFERRED_IMPORT_IDLE_S - quiet_for)
                 events = self._sel.select(timeout=timeout)
-                if events:
-                    last_request_at = time.monotonic()
                 for key, _mask in events:
                     # Only sockets are ever registered, so key.fileobj (typed
                     # HasFileno | int by selectors) is always a socket here.
@@ -636,6 +636,8 @@ class _ZygoteServer:
             _send(conn, {"error": "request must be a JSON object"})
             return
         cmd = request.get("cmd")
+        if cmd != "poll":
+            self._last_launch_traffic_at = time.monotonic()
         if cmd == "ping":
             _send(conn, {"pong": True})
         elif cmd == "poll":
