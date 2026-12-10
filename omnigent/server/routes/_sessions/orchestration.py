@@ -3106,6 +3106,16 @@ async def _resolve_elicitation(
     # matches, no resolved event published) rather than 500-ing the
     # client — the runner forward still fires so the runner can reject.
     elicitation_id = data.get("elicitation_id", "")
+    from omnigent.server.terminal_prompts import is_terminal_prompt_id
+
+    # Only answering the dialog in the terminal ends such a prompt; a verdict here
+    # would clear it while the agent still waits, and a decline could stop its turn.
+    # It's acknowledged and ignored, not refused: older clients decline every prompt.
+    if isinstance(elicitation_id, str) and is_terminal_prompt_id(elicitation_id):
+        _logger.info(
+            "Ignored a verdict for terminal prompt %s on session %s", elicitation_id, session_id
+        )
+        return
     content = data.get("content")
     if (
         isinstance(elicitation_id, str)
@@ -10501,6 +10511,10 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
+    from omnigent.server.terminal_prompts import terminal_prompts
+
+    # The new owner tracks the session's terminal prompt; this replica mustn't publish it.
+    terminal_prompts.relinquish(session_id)
 
 
 def _runner_stamp_is_live_elsewhere(
@@ -12700,7 +12714,9 @@ def configure_subagent_block_notifier(
     :func:`_wake_parent_for_blocked_child`). Top-level sessions (no
     parent) are no-ops; multi-user safety is inherent because the wake
     is delivered to the recorded ``parent_conversation_id`` only, never
-    fanned out to collaborators or unrelated sessions.
+    fanned out to collaborators or unrelated sessions. The same observer
+    lets the terminal-prompt tracker withdraw a prompt once the harness's
+    own card for it arrives.
 
     :param conversation_store: Store used to resolve a child's
         ``parent_conversation_id`` and to persist the wake message.
@@ -12740,7 +12756,14 @@ def configure_subagent_block_notifier(
         wake_dispatch=_wake_dispatch,
         loop=loop,
     )
-    _pending_elicitations.set_elicitation_observer(notifier.observe)
+    from omnigent.server.terminal_prompts import terminal_prompts
+
+    def _observe(conversation_id: str, event: dict[str, Any]) -> None:
+        # The one observer slot also lets a harness card take over from a terminal prompt.
+        terminal_prompts.observe(conversation_id, event)
+        notifier.observe(conversation_id, event)
+
+    _pending_elicitations.set_elicitation_observer(_observe)
 
     def _uninstall() -> None:
         """Remove the observer and cancel any outstanding wake futures."""

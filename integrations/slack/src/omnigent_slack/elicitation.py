@@ -32,6 +32,7 @@ from omnigent_slack.approvals import (
     resolved_card_blocks,
 )
 from omnigent_slack.models import SlackTurn, ThreadKey
+from omnigent_slack.notifications import session_web_link
 from omnigent_slack.omnigent import ElicitationRequest, OmnigentClient
 
 if TYPE_CHECKING:
@@ -39,6 +40,11 @@ if TYPE_CHECKING:
 
 # Posts a plain thread reply (used for the unsupported-elicitation web link).
 PostReply = Callable[["SlackClientProtocol", ThreadKey, str], Awaitable[None]]
+
+
+def _slack_escape(text: str) -> str:
+    """Show ``text`` literally in a Slack message: no mentions, links or entities."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 @dataclass
@@ -185,15 +191,27 @@ class ElicitationController:
             )
             return
         if not request.is_supported:
-            await self._post_reply(
-                client,
-                key,
-                (
+            if request.terminal_prompt:
+                # The session page, not the approve page: only the session can open the
+                # agent's terminal, which is where this is answered.
+                link = session_web_link(self._server_url, request.session_id)
+                # The terminal's text is shown as is, never as mentions or links.
+                waiting_on = (
+                    f" ({_slack_escape(request.content_preview)})"
+                    if request.content_preview
+                    else ""
+                )
+                text = (
+                    f":computer: The agent is waiting for an answer in its terminal{waiting_on}. "
+                    f"Open the session to answer it there:\n{link}"
+                )
+            else:
+                link = self._approve_link(request.session_id, request.elicitation_id)
+                text = (
                     ":link: Omnigent needs input I can't collect here "
-                    f"({request.message}). Open the session to respond:\n"
-                    f"{self._approve_link(request.session_id, request.elicitation_id)}"
-                ),
-            )
+                    f"({request.message}). Open the session to respond:\n{link}"
+                )
+            await self._post_reply(client, key, text)
             self._logger.info(
                 "Unsupported elicitation surfaced as web link thread=%s elicitation_id=%s mode=%s",
                 key.display(),

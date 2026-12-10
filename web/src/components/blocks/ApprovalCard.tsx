@@ -83,6 +83,7 @@ import { type FileEditDiff, getFileEditDiff } from "@/lib/toolEditDiff";
 import type { AgyPermission, CodexPersistMode, FileEditRequest, RememberScope } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { childPrimaryLabel } from "@/shell/subagentLabel";
+import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { useChatStore } from "@/store/chatStore";
 import {
   ConversationScopeContext,
@@ -395,6 +396,8 @@ interface ApprovalCardProps {
   /** The verdict the server didn't take, kept so the card can offer Retry. */
   sendFailure?: ApprovalSendFailure | null;
   nativeDelivery?: NativePermissionDelivery;
+  /** A prompt only the agent's terminal shows, answered there rather than on this card. */
+  terminalPrompt?: boolean;
   elicitationId: string;
   message: string;
   phase: string;
@@ -499,6 +502,7 @@ export function ApprovalCard({
   answerable: answerableProp,
   sendFailure = null,
   nativeDelivery,
+  terminalPrompt = false,
   elicitationId,
   message,
   phase,
@@ -525,6 +529,7 @@ export function ApprovalCard({
 }: ApprovalCardProps) {
   // Only the prompt that ⌘↵ and Esc act on names them on its buttons.
   const hotkeyTarget = useApprovesOnHotkey(elicitationId, status === "pending");
+  const terminalFirst = useTerminalFirst();
   useApprovalPromptOnScreen(elicitationId, inChat && status === "pending");
   const approveKeys = hotkeyTarget ? APPROVE_KEYS : undefined;
   const declineKeys = hotkeyTarget && inChat ? DECLINE_KEYS : undefined;
@@ -904,6 +909,48 @@ export function ApprovalCard({
         </Button>
       </div>
     ) : null;
+
+  if (status === "pending" && terminalPrompt) {
+    // The toggle opens the terminal of the chat it sits in, so only that chat's own card gets
+    // the button: not a copy in a pending list or popover, which can show another session's
+    // prompt, and not a mirrored or scoped child's card (a sub-agent tab).
+    const openTerminal =
+      inChat && terminalFirst?.isTerminalFirst && !requester && !scopedConversationId
+        ? () => terminalFirst.setView("terminal")
+        : null;
+    return (
+      <Alert
+        data-testid="approval-card"
+        data-state="terminal-prompt"
+        className={cn("flex flex-col gap-2", className)}
+      >
+        <AlertTitle className="flex items-center gap-2 text-ui">
+          <TerminalIcon className="size-4 text-muted-foreground" />
+          Waiting for an answer in the terminal
+        </AlertTitle>
+        <AlertDescription className="flex flex-col gap-2 text-sm">
+          {requesterLine}
+          <span>
+            The agent stopped on a prompt that only its terminal shows. Answer it there; this clears
+            once it's answered.
+          </span>
+          {formattedPreview && (
+            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+              {formattedPreview}
+            </pre>
+          )}
+          {openTerminal && (
+            <div>
+              <Button size="sm" onClick={openTerminal} componentId="approval.open_terminal">
+                <TerminalIcon className="mr-1 size-3.5" />
+                Open terminal
+              </Button>
+            </div>
+          )}
+        </AlertDescription>
+      </Alert>
+    );
+  }
 
   if (status === "pending" && nativeDelivery && nativeDelivery.state !== "ready") {
     const unconfirmed = nativeDelivery.state === "unconfirmed";
@@ -1341,6 +1388,7 @@ export function ElicitationCard({
       inChat
       elicitationId={item.elicitationId}
       nativeDelivery={item.nativeDelivery}
+      terminalPrompt={item.terminalPrompt === true}
       message={item.message}
       phase={item.phase}
       policyName={item.policyName}

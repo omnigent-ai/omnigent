@@ -333,6 +333,15 @@ card within about a second. A dialog the user opens during a turn, such as
 `/model`, leaves Claude reporting working, so after about 15 seconds the row
 shows "May need input" in Needs attention until the dialog closes. Claude
 reports done after the turn, so a dialog opened then leaves the row unchanged.
+A prompt only the terminal shows, such as a hook asking for confirmation, also
+becomes a pending question after about 15 seconds, so the Inbox and an
+orchestrating session see it; a sub-agent's also shows in its parent's chat and
+pending count. Its card says to answer in the terminal, offers
+**Open terminal** for the chat's own session, takes no verdict (the server
+ignores one, and Slack, the SDK's session chat and the REPL send none), and clears once it's answered.
+If its parent agent was told it's blocked, the follow-up says only that the prompt is
+no longer shown, not that the sub-agent is continuing.
+A provider retry status is not such a prompt.
 
 **Pi Smart Routing:** enable Smart Routing for the session, then send a task
 from Chat or type it into the native Pi terminal. Follow a completed tool call

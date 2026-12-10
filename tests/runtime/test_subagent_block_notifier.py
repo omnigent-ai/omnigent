@@ -722,6 +722,44 @@ async def test_resolution_notice_without_verdict_says_not_approved(
         assert "NOT approved" in resolution.notice
 
 
+@pytest.mark.asyncio
+async def test_a_terminal_prompt_going_away_claims_no_verdict_or_progress(
+    conv_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    A woken terminal prompt's card going away isn't told to the parent as the child continuing.
+
+    The card also goes when the harness's own card replaces it or another
+    server takes the session over, so its resolve shows neither a verdict nor
+    that the child resumed.
+    """
+    parent = conv_store.create_conversation(kind="default", title="parent")
+    child = conv_store.create_conversation(
+        kind="sub_agent", title="claude_code:geo", parent_conversation_id=parent.id
+    )
+    dispatch = _RecordingDispatch()
+    notifier = SubagentBlockNotifier(
+        conversation_store=conv_store,
+        wake_dispatch=dispatch,
+        loop=asyncio.get_event_loop(),
+    )
+    request = _request_event("elicit_terminal_geo", message="Bash command: make")
+    request["params"]["terminal_prompt"] = True
+
+    notifier.observe(child.id, request)
+    await _wait_for_calls(dispatch, expected=1)
+    notifier.observe(child.id, _resolved_event("elicit_terminal_geo"))
+    await _wait_for_calls(dispatch, expected=2)
+
+    follow_up = dispatch.calls[1].notice
+    assert dispatch.calls[1].parent_id == parent.id
+    assert "claude_code/geo's terminal prompt is no longer shown" in follow_up
+    assert "still waiting" in follow_up
+    for claim in ("continuing", "No action is needed", "action:", "resolved"):
+        assert claim not in follow_up
+    assert not elicitation_armed(notifier, "elicit_terminal_geo")
+
+
 class _ResolveDuringDispatch:
     """
     Dispatch double that resolves the block while its wake is in flight.

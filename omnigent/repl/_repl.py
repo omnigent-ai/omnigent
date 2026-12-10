@@ -1337,6 +1337,7 @@ def _server_event_to_sdk_event(event: object) -> object | None:
             # verdict is POSTed back to the child that parked on it, not
             # the ancestor stream the event was relayed onto.
             target_session_id=params.target_session_id,
+            terminal_prompt=bool(getattr(params, "terminal_prompt", False)),
         )
     if isinstance(event, CompactionInProgressEvent):
         return CompactionInProgress()
@@ -4150,6 +4151,14 @@ async def run_repl(
                 host.output(item)
             if tape_entry is not None and items_out:
                 _event_tape.mark_rendered(tape_entry, len(items_out))  # type: ignore[union-attr]
+            if tape_entry is not None:
+                _maybe_log_tape_entry(tape_entry)
+            return
+
+        if isinstance(sdk_ev, _Elicit) and sdk_ev.terminal_prompt:
+            # Answered in the agent's terminal: say so, with no approval prompt.
+            waiting_on = f": {sdk_ev.content_preview}" if sdk_ev.content_preview else ""
+            host.output(Text(f"The agent is waiting for an answer in its terminal{waiting_on}"))
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return

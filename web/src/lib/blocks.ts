@@ -648,6 +648,8 @@ export interface ElicitationBlock {
   elicitationId: string;
   /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
   isBlocking?: false;
+  /** A prompt only the agent's terminal shows: it's answered there, not on this card. */
+  terminalPrompt?: true;
   /**
    * Session whose resolve endpoint should receive the verdict.
    * Present when a child/sub-agent prompt is mirrored into an
@@ -836,6 +838,17 @@ export function pendingWorkflowQuestions(
     const step = workflowQuestionStep(block, sessionId);
     return step === null ? [] : [[step, block.elicitationId]];
   });
+}
+
+/** Like `hasPendingOwnElicitation`, but only for a card answered in the chat, not in the terminal. */
+export function hasPendingOwnChatAnswer(
+  blocks: readonly AnyBlock[],
+  sessionId: string | null,
+): boolean {
+  return hasPendingOwnElicitation(
+    blocks.filter((block) => !(block.type === "elicitation" && block.terminalPrompt)),
+    sessionId,
+  );
 }
 
 /** Whether a pending blocking card answers `sessionId`'s own prompt, not a mirrored sub-agent's. */
