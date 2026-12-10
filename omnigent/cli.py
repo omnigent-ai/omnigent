@@ -2281,7 +2281,13 @@ def _extract_global_logging_flags(argv: list[str]) -> tuple[list[str], bool, boo
     help="Show the version and exit.",
 )
 def cli() -> None:
-    """Omnigent CLI."""
+    """Omnigent CLI.
+
+    \b
+    Exit codes, besides 0 for success and 1 for an error:
+      75  Rate limited for longer than the command waits; retry later.
+      77  An administrator has disabled execution for this account; don't retry.
+    """
 
 
 # Names of every subcommand the click group owns. Used by

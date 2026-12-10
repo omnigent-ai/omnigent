@@ -247,3 +247,19 @@ def test_streamed_body_is_not_resent(virtual_time: _VirtualTime) -> None:
 
     assert response.status_code == 429
     assert (len(sent), virtual_time.sleeps) == (1, [])
+
+
+def test_cli_help_documents_the_rejection_exit_codes() -> None:
+    """``omnigent --help`` names both exit codes so scripts can act on them.
+
+    :returns: None.
+    """
+    from click.testing import CliRunner
+
+    from omnigent.cli import cli
+
+    result = CliRunner().invoke(cli, ["--help"])
+
+    assert result.exit_code == 0, result.output
+    assert f"{RATE_LIMITED_EXIT_CODE}  Rate limited for longer than" in result.output
+    assert f"{BANNED_EXIT_CODE}  An administrator has disabled execution" in result.output
