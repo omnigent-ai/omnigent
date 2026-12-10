@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -445,10 +446,11 @@ def _worker_policy(tmp_path: Path) -> SandboxPolicy:
     return SandboxPolicy("linux_bwrap", True, [], [workspace], [], False)
 
 
-def _fake_cli(directory: Path) -> Path:
+def _fake_cli(directory: Path, content: bytes = b"\x7fELF\x02\x01\x01") -> Path:
+    # Never executed: tests fake the SDK subprocess boundary.
     directory.mkdir(parents=True, exist_ok=True)
     cli = directory / "databricks"
-    cli.write_text("#!/bin/sh\n")
+    cli.write_bytes(content)
     cli.chmod(0o755)
     return cli
 
@@ -477,24 +479,28 @@ def _use_managed_provider(
     return profiles
 
 
-def test_gateway_databricks_source_refreshes_without_token_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("auth_type", ["pat", "oauth-m2m"])
+def test_gateway_databricks_source_delegates_every_request_to_the_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, auth_type: str
 ) -> None:
     _clear_databricks_auth_env(monkeypatch)
-    fake = _FakeConfig("https://workspace.example.com", ["token-1", "token-2"])
-    profiles = _use_managed_provider(monkeypatch, tmp_path, fake, refresh_interval=0.0)
+    # Each SDK call stands in for a token that expired inside a former cache window.
+    fake = _FakeConfig(
+        "https://workspace.example.com", ["token-1", "token-2"], auth_type=auth_type
+    )
+    profiles = _use_managed_provider(monkeypatch, tmp_path, fake)
     spec = _managed_gateway_spec()
 
     with pytest.raises(ValueError, match="reserved for the managed Codex gateway"):
         prepare_credential_proxy_runtime(spec, parent_env={})
-    runtime = prepare_credential_proxy_runtime(
+    rule = prepare_credential_proxy_runtime(
         spec, parent_env={}, allow_managed_codex_gateway=True
-    )
+    ).rewrites[0]
 
-    rule = runtime.rewrites[0]
     assert rule.real_secret is None
     assert rule.resolve_secret() == "token-1"
     assert rule.resolve_secret() == "token-2"
+    assert fake.authenticate_calls == 2
     assert profiles == ["security-profile"]
 
 
@@ -552,24 +558,6 @@ def test_gateway_databricks_pat_profile_authenticates_through_sdk(
     ).rewrites[0]
 
     assert rule.resolve_secret() == "profile-token"
-
-
-def test_gateway_databricks_oauth_tokens_are_revalidated_on_every_request(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _clear_databricks_auth_env(monkeypatch)
-    # Each SDK call stands in for a token that expired inside the old cache window.
-    fake = _FakeConfig(
-        "https://workspace.example.com", ["token-1", "token-2"], auth_type="oauth-m2m"
-    )
-    _use_managed_provider(monkeypatch, tmp_path, fake)
-    rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
-    ).rewrites[0]
-
-    assert rule.resolve_secret() == "token-1"
-    assert rule.resolve_secret() == "token-2"
-    assert fake.authenticate_calls == 2
 
 
 @pytest.mark.parametrize(
@@ -636,16 +624,33 @@ def test_gateway_databricks_cli_auth_stays_pinned_to_profile(
     assert token_commands == (expected if supported else [])
 
 
+@pytest.mark.parametrize(
+    "cli_location,diagnostic",
+    [
+        ("workspace", "trusted executable outside sandbox-writable"),
+        # A trusted wrapper whose interpreter (or PATH lookup) the agent controls.
+        ("wrapper-writable-interpreter", "native `databricks` executable"),
+        ("wrapper-env-lookup", "native `databricks` executable"),
+    ],
+)
 def test_gateway_databricks_cli_in_sandbox_writable_path_is_rejected_before_running(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cli_location: str, diagnostic: str
 ) -> None:
     credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
     _clear_databricks_auth_env(monkeypatch)
     run_cli = Mock(side_effect=AssertionError("CLI must not run"))
     monkeypatch.setattr(credentials_provider, "_run_subprocess", run_cli)
     policy = _worker_policy(tmp_path)
-    # The agent could replace a workspace-installed CLI that the parent then runs.
-    cli = _fake_cli(policy.write_roots[0] / ".venv" / "bin")
+    writable_bin = policy.write_roots[0] / ".venv" / "bin"
+    if cli_location == "workspace":
+        # The agent could replace a workspace-installed CLI that the parent then runs.
+        cli = _fake_cli(writable_bin)
+    elif cli_location == "wrapper-writable-interpreter":
+        interpreter = _fake_cli(writable_bin)
+        cli = _fake_cli(tmp_path / "bin", f"#!{interpreter}\n".encode())
+    else:
+        monkeypatch.setenv("PATH", f"{writable_bin}{os.pathsep}{os.environ['PATH']}")
+        cli = _fake_cli(tmp_path / "bin", b"#!/usr/bin/env python3\n")
     _write_profile(
         monkeypatch,
         tmp_path,
@@ -653,7 +658,7 @@ def test_gateway_databricks_cli_in_sandbox_writable_path_is_rejected_before_runn
         f"databricks_cli_path = {cli}\n",
     )
 
-    with pytest.raises(OmnigentError, match="trusted executable outside sandbox-writable"):
+    with pytest.raises(OmnigentError, match=re.escape(diagnostic)):
         prepare_credential_proxy_runtime(
             _managed_gateway_spec(),
             parent_env={},

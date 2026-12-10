@@ -150,6 +150,18 @@ def _https_origin_key(value: str) -> tuple[str, str, int]:
     return ("https", parsed.hostname.lower(), 443)
 
 
+# ELF, Mach-O (thin and universal), and PE headers. Scripts are rejected because
+# their interpreter is resolved at exec time and can sit outside these checks.
+_NATIVE_EXECUTABLE_MAGIC = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"MZ",
+)
+
 # Methods whose credentials live only in the profile file or the Databricks CLI
 # cache, both of which the managed sandbox keeps unreachable.
 _MANAGED_DATABRICKS_AUTH_TYPES = frozenset({"pat", "oauth-m2m", "databricks-cli"})
@@ -188,8 +200,16 @@ def _trusted_databricks_cli(configured: str | None, sandbox: SandboxPolicy | Non
         )
         _validate_launcher_write_grants(sandbox, entries, set())
         _validate_trusted_hardlink_aliases(sandbox, entries, set())
+        with executable.path.open("rb") as binary:
+            header = binary.read(4)
     except OSError:
         raise OmnigentError(untrusted, code=ErrorCode.INVALID_INPUT) from None
+    if not header.startswith(_NATIVE_EXECUTABLE_MAGIC):
+        raise OmnigentError(
+            "The Databricks CLI must be the native `databricks` executable, not a script "
+            "or wrapper.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     return executable
 
 
