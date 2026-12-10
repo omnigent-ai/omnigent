@@ -255,7 +255,8 @@ function AskAgainButton({ kind, space }: { kind: SpaceConsentKind; space: Space 
       componentId="spaces.details.consent_forget"
       onClick={() => {
         forgetSpaceConsentEverywhere(kind, space.viewer_id, space.id);
-        setRemembered(false);
+        // Stays when the browser refused the write, since the Allow is then still stored.
+        setRemembered(hasRememberedSpaceConsent(kind, space.viewer_id, space.id));
       }}
     >
       Ask again

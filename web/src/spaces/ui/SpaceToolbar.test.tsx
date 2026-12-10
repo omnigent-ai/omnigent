@@ -268,6 +268,29 @@ describe("Ask again in Space details", () => {
     expect(hasRememberedSpaceConsent("tickets", BOARD.viewer_id, BOARD.id)).toBe(false);
   });
 
+  it("keeps Ask again when the browser refuses to forget the Allow", async () => {
+    rememberSpaceConsent({
+      kind: "sessions",
+      viewerId: BOARD.viewer_id,
+      spaceId: BOARD.id,
+      revisionId: "rev-1",
+      publishedByViewer: false,
+    });
+    const capabilities = await openDetails();
+    const blocked = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+
+    const sessions = within(capabilities).getByText("Read your sessions").closest("li");
+    fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
+    blocked.mockRestore();
+
+    expect(
+      within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }),
+    ).toBeVisible();
+    expect(hasRememberedSpaceConsent("sessions", BOARD.viewer_id, BOARD.id)).toBe(true);
+  });
+
   it("forgets a remembered sessions Allow", async () => {
     rememberSpaceConsent({
       kind: "sessions",
