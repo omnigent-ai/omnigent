@@ -88,6 +88,12 @@ const ProjectHomePage = withPageView(
     lazy(() => import("@/pages/ProjectHomePage").then((m) => ({ default: m.ProjectHomePage }))),
   ),
 );
+const TicketLinkPage = withPageView(
+  "ticket_link",
+  withPaneLoading(
+    lazy(() => import("@/pages/TicketLinkPage").then((m) => ({ default: m.TicketLinkPage }))),
+  ),
+);
 const TasksPage = withPaneLoading(
   lazy(() => import("@/pages/TasksPage").then((m) => ({ default: m.TasksPage }))),
 );
@@ -306,6 +312,14 @@ function AppRoutes({ basename }: AppProps) {
           />
           <Route path={`${prefix}/inbox`} element={<InboxPage />} />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
+          <Route
+            path={`${prefix}/projects/:projectId/:ticketRef`}
+            element={
+              <FeatureGatedPage feature="factory">
+                <TicketLinkPage />
+              </FeatureGatedPage>
+            }
+          />
           <Route
             path={`${prefix}/canvas`}
             element={
