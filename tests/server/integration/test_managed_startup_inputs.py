@@ -1953,9 +1953,9 @@ async def test_host_scan_visits_only_labelled_sessions_from_batched_pages(
         assert _TEXT in json.dumps(turns()[0])
         assert len(env.conv_store.list_pending_inputs(unlabelled_session)) == 1
 
-        # Another filtered scan neither delivers the first input again nor finds the second.
+        # Another filtered scan starts no delivery: the first input is consumed and the
+        # second, unlabelled, isn't visited.
         assert await scan(sweep=False) == (False, None)
-        await asyncio.sleep(0.1)
         assert len(turns()) == 1
         assert await scan(sweep=True) == (True, None)
         await poll_until_async(
