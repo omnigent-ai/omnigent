@@ -1862,6 +1862,8 @@ describe("useRenameConversation cache patching", () => {
   it.each([
     // The server wrote "First" before "Second", but its answer reached the page last.
     ["keeps the newer title when an older rename's answer arrives after it", 200, "Second"],
+    // Both in the same second (updated_at is in seconds): the later rename made wins.
+    ["keeps the newer title when both renames land in the same second", 300, "Second"],
     // The server wrote "First" last, so its title is what it holds.
     ["shows the title the server wrote last when the answers arrive out of order", 400, "First"],
   ] as const)("%s", async (_name, firstUpdatedAt, shown) => {
