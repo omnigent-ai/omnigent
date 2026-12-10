@@ -378,23 +378,6 @@ describe("PermissionsModal", () => {
     expect(screen.getAllByRole("combobox")).toHaveLength(2); // bob + grant form
   });
 
-  it("toggles public access via grant/revoke of __public__ sentinel", async () => {
-    listMock.mockResolvedValue(grantList([]));
-    grantMock.mockResolvedValue({ user_id: "__public__", conversation_id: "conv_abc", level: 1 });
-
-    render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
-      wrapper: createWrapper(),
-    });
-
-    await waitFor(() => expect(listMock).toHaveBeenCalled());
-
-    await setGeneralAccess(true);
-
-    await waitFor(() => {
-      expect(grantMock).toHaveBeenCalledWith("conv_abc", "__public__", 1);
-    });
-  });
-
   it("displays server error messages from failed grant", async () => {
     listMock.mockResolvedValue(grantList([]));
     let failGrant!: () => void;
@@ -1097,17 +1080,55 @@ describe("PermissionsModal", () => {
 
     const publicViewer = { user_id: "__public__", conversation_id: "conv_abc", level: 1 };
 
-    it("turns general access on as Viewer, even where Editor is allowed", async () => {
-      listMock.mockResolvedValue(grantList([]));
-      grantMock.mockResolvedValue(publicViewer);
-      render(<PermissionsModal sessionId="conv_abc" open onOpenChange={() => {}} />, {
-        wrapper: createInfoWrapper({ public_sharing_max_level: "edit" }),
-      });
-      // While it's off there is nothing to pick a role for.
-      await setGeneralAccess(true);
-      expect(screen.queryByRole("combobox", { name: "General access role" })).toBeNull();
-      await waitFor(() => expect(grantMock).toHaveBeenCalledWith("conv_abc", "__public__", 1));
-    });
+    it.each([
+      ["Viewer", "read", false],
+      ["Editor", "edit", true],
+    ] as const)(
+      "turns on as Viewer and back off under a %s ceiling, leaving people's roles alone",
+      async (_ceiling, maxLevel, offersRole) => {
+        const people = [
+          { user_id: "bob@example.com", conversation_id: "conv_abc", level: 2 },
+          { user_id: "mia@example.com", conversation_id: "conv_abc", level: 3 },
+        ];
+        // Each change refetches the list, so it answers with the grants the change made.
+        listMock.mockResolvedValue(grantList(people));
+        grantMock.mockImplementation(async () => {
+          listMock.mockResolvedValue(grantList([...people, publicViewer]));
+          return publicViewer;
+        });
+        revokeMock.mockImplementation(async () => {
+          listMock.mockResolvedValue(grantList(people));
+        });
+        render(<PermissionsModal sessionId="conv_abc" open onOpenChange={() => {}} />, {
+          wrapper: createInfoWrapper({ public_sharing_max_level: maxLevel }),
+        });
+        const toggle = await screen.findByRole("switch", { name: "General access" });
+        // While it's off there is nothing to pick a role for.
+        expect(screen.queryByRole("combobox", { name: "General access role" })).toBeNull();
+
+        await setGeneralAccess(true);
+        await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "true"));
+        expect(grantMock).toHaveBeenCalledExactlyOnceWith("conv_abc", "__public__", 1);
+        if (offersRole) {
+          expect(
+            await screen.findByRole("combobox", { name: "General access role" }),
+          ).toHaveTextContent(/^Viewer$/);
+        } else {
+          expect(screen.queryByRole("combobox", { name: "General access role" })).toBeNull();
+        }
+
+        await setGeneralAccess(false);
+        await waitFor(() => expect(toggle).toHaveAttribute("aria-checked", "false"));
+        expect(revokeMock).toHaveBeenCalledExactlyOnceWith("conv_abc", "__public__");
+        expect(screen.queryByRole("combobox", { name: "General access role" })).toBeNull();
+        // Only the public grant changed: Bob is still an Editor and Mia still a Manager.
+        expect(grantMock).toHaveBeenCalledTimes(1);
+        expect(
+          screen.getByRole("combobox", { name: "Permission level for bob@example.com" }),
+        ).toHaveTextContent(/^Editor$/);
+        expect(screen.getByText("Manager")).toBeInTheDocument();
+      },
+    );
 
     it("grants public Edit only when the server explicitly permits it", async () => {
       listMock.mockResolvedValue(grantList([publicViewer]));
