@@ -32,6 +32,11 @@ describe("Factory person mentions", () => {
     };
     expect(identityRoleMentions(undefined)).toEqual([]);
     expect(identityRoleMentions({ ...page, next_cursor: "more" })).toEqual([]);
+    for (const invalidName of ["", "x".repeat(321)]) {
+      expect(
+        identityRoleMentions({ ...page, data: [...page.data, role("invalid", invalidName)] }),
+      ).toEqual([]);
+    }
     expect(identityRoleMentions(page)).toEqual([
       { form: "Omnigent Engineer", label: "Omnigent Engineer", roleId: "engineer" },
       { form: "Engineer Lead", label: "Engineer Lead", roleId: null },

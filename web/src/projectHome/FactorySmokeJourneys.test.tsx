@@ -1209,7 +1209,10 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   fireEvent.keyDown(box, { key: "Enter" });
   expect(box).toHaveValue("Ask @Engineer ");
   fireEvent.keyDown(box, { key: "Enter" });
-  expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
+  const postedMention = await screen.findByTestId("role-mention-pill");
+  expect(postedMention).toBeVisible();
+  expect(postedMention).toHaveTextContent("@Engineer");
+  expect(postedMention.closest("p")).toHaveTextContent(/^Ask .*@Engineer$/);
   expect(box).toHaveValue("");
 
   const prs = await screen.findByRole("region", { name: "Pull requests" });
@@ -1285,7 +1288,10 @@ it.each([
       1,
     );
     await act(async () => release());
-    expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
+    const postedMention = await screen.findByTestId("role-mention-pill");
+    expect(postedMention).toBeVisible();
+    expect(postedMention).toHaveTextContent("@Engineer");
+    expect(postedMention.closest("p")).toHaveTextContent(/^Ask .*@Engineer$/);
     expect(box).toHaveValue("Next draft");
     expect(server.ticket.comment_count).toBe(1);
 
