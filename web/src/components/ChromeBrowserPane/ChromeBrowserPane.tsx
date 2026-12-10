@@ -33,6 +33,7 @@ import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { getSessionHost, isHostKeyless, markHostKeyless } from "@/lib/sessionHost";
 import { cn } from "@/lib/utils";
+import { userBlocked } from "@/lib/throttleWindow";
 import {
   ChromeBrowserSetupCard,
   SERVER_SETUP_NOT_SUPPORTED_TEXT,
@@ -418,6 +419,8 @@ export function ChromeBrowserPane({
     let keyless = false;
 
     const connect = () => {
+      // A blocked user's page dials nothing more until it is reloaded.
+      if (userBlocked() !== null) return;
       const socket = new WebSocket(attachUrl(conversationId, readOnly, keyless));
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;

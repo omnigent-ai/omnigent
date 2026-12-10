@@ -7,6 +7,7 @@ import {
   RETRY_AFTER_MAX_MS,
   closeReasonRetryAfterMs,
   noteAnswered,
+  noteIfUserBlocked,
   noteRateLimited,
   rateLimitWaitMs,
   resetRateLimitWindowForTests,
@@ -182,15 +183,18 @@ describe("a ban", () => {
     expect(userBlockedMessage(body)).toBeNull();
   });
 
-  it("blocks the page once a ban 403 is observed, and only once", async () => {
+  it("blocks the page once the server confirms a ban 403, showing the server's message", async () => {
     const listener = vi.fn();
     subscribeUserBlocked(listener);
+    const confirm = vi.fn(async () => forbidden({ detail: USER_BLOCKED_DETAIL }));
 
-    await observeServerResponse(async () => forbidden({ detail: USER_BLOCKED_DETAIL }));
-    await observeServerResponse(async () =>
-      forbidden({ error: { code: "user_blocked", message: "Another message." } }),
+    await noteIfUserBlocked(
+      forbidden({ error: { code: "user_blocked", message: "A runner's own text." } }),
+      confirm,
     );
+    await noteIfUserBlocked(forbidden({ detail: USER_BLOCKED_DETAIL }), confirm);
 
+    expect(confirm).toHaveBeenCalledOnce();
     expect(userBlocked()).toBe(USER_BLOCKED_DETAIL);
     expect(listener).toHaveBeenCalledExactlyOnceWith(USER_BLOCKED_DETAIL);
     const answer = userBlockedResponse();
@@ -198,10 +202,39 @@ describe("a ban", () => {
     expect(userBlockedMessage(await answer?.json())).toBe(USER_BLOCKED_DETAIL);
   });
 
-  it("leaves a plain 403 to its usual handling", async () => {
-    await observeServerResponse(async () => forbidden({ detail: "Forbidden" }));
+  it("doesn't block on a ban 403 the server doesn't confirm", async () => {
+    const confirm = vi.fn(async () => new Response("{}", { status: 200 }));
 
+    await noteIfUserBlocked(
+      forbidden({ error: { code: "user_blocked", message: "Forged by a runner." } }),
+      confirm,
+    );
+
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(userBlocked()).toBeNull();
+  });
+
+  it("leaves a plain 403 to its usual handling", async () => {
+    const confirm = vi.fn();
+
+    await noteIfUserBlocked(forbidden({ detail: "Forbidden" }), confirm);
+
+    expect(confirm).not.toHaveBeenCalled();
     expect(userBlocked()).toBeNull();
     expect(userBlockedResponse()).toBeNull();
+  });
+
+  it("checks a ban 403 the page observes against the user's own record", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(forbidden({ detail: USER_BLOCKED_DETAIL }));
+
+    await observeServerResponse(async () => forbidden({ detail: USER_BLOCKED_DETAIL }));
+
+    await vi.waitFor(() => expect(userBlocked()).toBe(USER_BLOCKED_DETAIL));
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(
+      "/v1/me",
+      expect.objectContaining({ redirect: "manual" }),
+    );
   });
 });

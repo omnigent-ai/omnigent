@@ -4,6 +4,12 @@ import {
   noteRateLimited,
   parseRetryAfterMs,
 } from "./throttleWindow";
+import { hostFetch } from "./host";
+
+// A ban 403 is checked against the user's own record, which the server serves
+// itself and the ban also refuses, so a runner's answer can't block the page.
+const confirmUserBlocked = (signal: AbortSignal) =>
+  hostFetch("/v1/me", { cache: "no-store", redirect: "manual", signal }, { hostless: true });
 
 // Gateway failures and dropped connections can mark a server restart. Structured
 // application errors, including a runner's 503, keep their original meaning.
@@ -47,7 +53,7 @@ export async function observeServerResponse(
         noteRateLimited(parseRetryAfterMs(response.headers?.get("Retry-After") ?? null));
       } else if (response.status === 403) {
         // A ban stops the page's traffic; any other 403 keeps its usual handling.
-        await noteIfUserBlocked(response);
+        void noteIfUserBlocked(response, confirmUserBlocked);
       } else if (response.ok) {
         noteAnswered();
       }

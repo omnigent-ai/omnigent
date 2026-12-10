@@ -5,6 +5,7 @@ import type * as HostModule from "@/lib/host";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { noteUserBlocked, resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import {
   cancelChromeBrowserSetup,
@@ -183,6 +184,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  resetRateLimitWindowForTests();
 });
 
 describe("ChromeBrowserPane", () => {
@@ -428,6 +430,18 @@ describe("ChromeBrowserPane", () => {
     });
     await goLiveOn(2);
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("stops redialing once an administrator has blocked the user", () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    noteUserBlocked("Execution is temporarily disabled by an administrator.");
+    act(() => socket().drop(1006));
+    act(() => {
+      vi.advanceTimersByTime(10 * 60_000);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
   it("dials again at once on Retry while the session isn't running", async () => {

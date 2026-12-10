@@ -100,6 +100,7 @@ export function resetRateLimitWindowForTests(): void {
   refusals = 0;
   blockedMessage = null;
   blockedListeners.clear();
+  banCheck = null;
 }
 
 /** The `error.code` of a ban 403. */
@@ -144,17 +145,51 @@ export function noteUserBlocked(message: string): void {
   for (const listener of blockedListeners) listener(message);
 }
 
-/** Block the page if *response* is a ban 403. */
-export async function noteIfUserBlocked(response: Response): Promise<void> {
-  if (blockedMessage !== null) return;
-  let body: unknown;
+/** How long a ban check may wait for the server before it gives up. */
+export const USER_BLOCKED_CHECK_TIMEOUT_MS = 10_000;
+
+let banCheck: Promise<void> | null = null;
+
+/** The ban message in *response*'s body, or `null` when it isn't a ban 403. */
+export async function userBlockedMessageOf(response: Response): Promise<string | null> {
+  if (response.status !== 403) return null;
   try {
-    body = await response.clone().json();
+    return userBlockedMessage(await response.clone().json());
   } catch {
-    return;
+    return null;
   }
-  const message = userBlockedMessage(body);
-  if (message !== null) noteUserBlocked(message);
+}
+
+/**
+ * Check a ban 403 with the server, and block the page if it confirms. Any 403
+ * can carry a runner's answer (a proxied file read, say), so only *confirm*'s
+ * answer, from a server-owned endpoint the ban also refuses, blocks the page,
+ * and its message is the one shown.
+ *
+ * @param response - A 403 the page received.
+ * @param confirm - Reads the server-owned endpoint; aborts on its signal.
+ */
+export async function noteIfUserBlocked(
+  response: Response,
+  confirm: (signal: AbortSignal) => Promise<Response>,
+): Promise<void> {
+  if (blockedMessage !== null || banCheck !== null) return;
+  if ((await userBlockedMessageOf(response)) === null) return;
+  if (blockedMessage !== null || banCheck !== null) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), USER_BLOCKED_CHECK_TIMEOUT_MS);
+  banCheck = (async () => {
+    try {
+      const message = await userBlockedMessageOf(await confirm(controller.signal));
+      if (message !== null) noteUserBlocked(message);
+    } catch {
+      // An unanswered check leaves the page as it is; the next ban 403 checks again.
+    } finally {
+      clearTimeout(timer);
+      banCheck = null;
+    }
+  })();
+  await banCheck;
 }
 
 /** The ban's message while the page is blocked, else `null`. */

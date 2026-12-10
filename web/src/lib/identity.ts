@@ -16,7 +16,7 @@
  */
 
 import { observeServerResponse } from "./serverRestart";
-import { userBlocked } from "./throttleWindow";
+import { userBlockedMessageOf } from "./throttleWindow";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { getCachedServerInfo } from "./capabilities";
@@ -960,7 +960,7 @@ export async function isSignInExpired(signal?: AbortSignal): Promise<boolean> {
       signal,
     );
     // A ban's 403 is not an expired sign-in; signing in again can't lift it.
-    if (userBlocked() !== null) return false;
+    if ((await userBlockedMessageOf(res)) !== null) return false;
     return res.type === "opaqueredirect" || res.status === 401 || res.status === 403;
   } catch {
     return false;
