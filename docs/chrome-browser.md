@@ -81,8 +81,8 @@ Chromium binary.
 
 Each session works in its own tabs of that one Chrome:
 
-- A session opens its own blank tab the first time its tab is shown, and its
-  tab picker lists only its own tabs.
+- A session opens its own blank tab the first time its tab is shown, and the
+  workspace rail lists, opens and closes only its own tabs.
 - Pop-ups and links opened in a new tab belong to the session whose tab opened
   them.
 - A tab no session owns, such as one an agent opened directly, goes to the next
@@ -127,7 +127,7 @@ choice, kept on this device, for where Omnigent opens a page for you:
   tabs, as the switch did.
 - **Chrome browser** opens them in the session's Chrome browser tab, opening
   the tab if it isn't open. In the desktop app, the workspace's new browser tab
-  (⌘T) opens the Chrome browser tab too.
+  (⌘T) opens a new Chrome tab.
 
 The switch's setting carries over: on becomes **In-app browser** and off
 becomes **System browser**. In a plain browser, which has no in-app browser,
@@ -496,10 +496,11 @@ warning. Page addresses are never logged above debug level.
   **Retry** to dial at once.
 - A managed profile's policy can stop the tab showing some pages, such as a
   force-installed extension's New Tab page. Those tabs are left out of the
-  picker until they show another page; if no other tab is open, the pane opens
+  rail until they show another page; if no other tab is open, the pane opens
   a blank one.
-- The pane follows one tab at a time; pick another from the toolbar when Chrome
-  has several. When the same Chrome is open in several windows, the last one
+- Each Chrome tab is a tab in the workspace rail; the pane shows the one picked
+  there. The rail refreshes the list while the Chrome browser is on screen, so
+  tabs opened meanwhile appear the next time it is. When the same Chrome is open in several windows, the last one
   resized sets the page size for all of them.
 - The picture is a stream of JPEG frames relayed through the server, so expect
   more delay than a local browser, growing with the distance to the host.

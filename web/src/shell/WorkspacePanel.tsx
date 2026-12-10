@@ -78,6 +78,9 @@ import {
   CHROME_BROWSER_LABEL,
   useChromeBrowserTab,
 } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
+import { queueChromeBrowserCommand } from "@/components/ChromeBrowserPane/chromeBrowserCommands";
+import { navigableStartUrl } from "@/components/ChromeBrowserPane/chromeBrowserProtocol";
+import { browserPageLabel } from "@/lib/browserPageLabel";
 import {
   effectiveDefaultBrowser,
   queueChromeBrowserLink,
@@ -1164,7 +1167,8 @@ interface WorkspacePanelProps {
 type ClosedTab =
   | { kind: "file"; path: string }
   | { kind: "panel"; tab: DefaultWorkspaceTab }
-  | { kind: "browser"; url: string | undefined };
+  | { kind: "browser"; url: string | undefined }
+  | { kind: "chrome-browser"; url: string | undefined };
 
 // Newest last, per session. Shells and side chats end when closed, so they aren't kept.
 const closedTabsBySession = new Map<string, ClosedTab[]>();
@@ -1353,10 +1357,53 @@ function WorkspacePanelImpl({
   );
   const { browserSelected, chromeBrowserSelected, sideChatSelected, spaceSelected } = activeView;
   const chromeBrowserTabShown = chromeBrowserAllowed && chromeBrowser.open;
+  // Once the host lists them, each of the session's Chrome tabs is a rail tab, as browser
+  // pages are; until then, or with a host that can't open or close tabs, one tab stands
+  // for the Chrome browser.
+  const chromeRailTabs: { key: string; tabId: string | null; label: string; url?: string }[] =
+    !chromeBrowserTabShown
+      ? []
+      : chromeBrowser.tabs && chromeBrowser.tabs.length > 0
+        ? chromeBrowser.tabs.map((tab) => ({
+            key: `chrome-tab:${tab.id}`,
+            tabId: tab.id,
+            label: browserPageLabel(tab, "New tab"),
+            url: tab.url,
+          }))
+        : [{ key: "chrome-browser", tabId: null, label: CHROME_BROWSER_LABEL }];
+  const chromeRailTabActive = (tabId: string | null) =>
+    chromeBrowserSelected && (tabId === null || tabId === chromeBrowser.selectedTabId);
   const openChromeBrowser = () => {
     chromeBrowser.setOpen(true);
     onRightRailTabChange("chrome-browser");
     onReveal?.();
+  };
+  const showChromeTab = (tabId: string | null) => {
+    if (tabId !== null) chromeBrowser.select(tabId);
+    openChromeBrowser();
+  };
+  // A new Chrome tab, as Open new and ⌘T make one: the host opens it once the pane is live.
+  // A first open shows what the session already has, or the host's own blank tab.
+  const openNewChromeTab = (url?: string) => {
+    if (url !== undefined || (chromeBrowser.open && (chromeBrowser.tabs?.length ?? 0) > 0)) {
+      chromeBrowser.select(null);
+      queueChromeBrowserCommand(
+        conversationId,
+        url === undefined ? { type: "new_tab" } : { type: "new_tab", url },
+      );
+    }
+    openChromeBrowser();
+  };
+  const closeChromeTab = (tabId: string | null) => {
+    const tab = tabId === null ? undefined : chromeBrowser.tabs?.find((each) => each.id === tabId);
+    if (tabId === null || tab === undefined) {
+      chromeBrowser.setOpen(false);
+      return;
+    }
+    rememberClosedTab(conversationId, { kind: "chrome-browser", url: tab.url });
+    chromeBrowser.close(tabId);
+    // A live pane sends it now, before closing the last tab unmounts the pane.
+    queueChromeBrowserCommand(conversationId, { type: "close_tab", id: tabId });
   };
   // With Chrome browser as the default browser, links opened in this session land in its tab.
   const openChromeBrowserRef = useRef(openChromeBrowser);
@@ -1428,7 +1475,7 @@ function WorkspacePanelImpl({
   const activeBrowserRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     scrollTabIntoView(activeBrowserRef.current);
-  }, [browsers.selected, rightRailTab]);
+  }, [browsers.selected, chromeBrowser.selectedTabId, rightRailTab]);
   const guardFileNavigation = useContext(FileViewerContext)?.guardFileNavigation;
   // The browser page that took keyboard focus from this page, if any. Clicking into
   // a page leaves this page's focus where it was, so only the shell can tell.
@@ -1527,7 +1574,7 @@ function WorkspacePanelImpl({
     showBrowserTab && !pending && !contained
       ? (event) => {
           // The new browser tab is the default browser's kind.
-          if (chromeBrowserAllowed && effectiveDefaultBrowser() === "chrome") openChromeBrowser();
+          if (chromeBrowserAllowed && effectiveDefaultBrowser() === "chrome") openNewChromeTab();
           else addBrowser(event.browserViewId);
         }
       : null,
@@ -1807,7 +1854,7 @@ function WorkspacePanelImpl({
     ...openFiles.map((path) => `file:${path}`),
     ...openTerminals,
     ...(showBrowserTab ? browsers.tabs : []).map((tabId) => `browser:${tabId}`),
-    ...(chromeBrowserTabShown ? ["chrome-browser"] : []),
+    ...chromeRailTabs.map((tab) => tab.key),
     ...sideChats.tabs.map((childId) => `sidechat:${childId}`),
     ...spaceRail.tabs.map((tab) => `space:${tab.key}`),
   ];
@@ -1842,7 +1889,7 @@ function WorkspacePanelImpl({
       panels={unpinnedTabs}
       onOpenPanel={selectPermanentTab}
       onOpenBrowser={showBrowserTab ? addBrowserFromMenu : undefined}
-      onOpenChromeBrowser={chromeBrowserAllowed ? openChromeBrowser : undefined}
+      onOpenChromeBrowser={chromeBrowserAllowed ? () => openNewChromeTab() : undefined}
       onOpen={noteMenuOrigin}
       onOpenSideChat={onNewSideChat}
       extraItems={spaceRail.newItems}
@@ -1953,17 +2000,13 @@ function WorkspacePanelImpl({
       },
       disabled: false,
     })),
-    ...(chromeBrowserTabShown
-      ? [
-          {
-            key: "chrome-browser",
-            label: CHROME_BROWSER_LABEL,
-            active: chromeBrowserSelected,
-            select: openChromeBrowser,
-            disabled: false,
-          },
-        ]
-      : []),
+    ...chromeRailTabs.map((tab) => ({
+      key: tab.key,
+      label: tab.label,
+      active: chromeRailTabActive(tab.tabId),
+      select: () => showChromeTab(tab.tabId),
+      disabled: false,
+    })),
     ...sideChats.tabs.map((childId) => ({
       key: `sidechat:${childId}`,
       label: chatTabLabels[childId] ?? childId,
@@ -2051,7 +2094,7 @@ function WorkspacePanelImpl({
       } else if (scopeView === "browser" && browsers.selected !== null) {
         void closeBrowserTab(browsers.selected);
       } else if (scopeView === "chrome-browser") {
-        chromeBrowser.setOpen(false);
+        closeChromeTab(chromeRailTabs.find((tab) => chromeRailTabActive(tab.tabId))?.tabId ?? null);
       } else if (openPanel !== undefined) {
         closePanel(openPanel);
       } else if (onHide) {
@@ -2143,9 +2186,7 @@ function WorkspacePanelImpl({
       key: `browser:${tabId}`,
       closeNow: () => void closeBrowserTab(tabId),
     })),
-    ...(chromeBrowserTabShown
-      ? [{ key: "chrome-browser", closeNow: () => chromeBrowser.setOpen(false) }]
-      : []),
+    ...chromeRailTabs.map((tab) => ({ key: tab.key, closeNow: () => closeChromeTab(tab.tabId) })),
     ...sideChats.tabs.map((childId) => ({
       key: `sidechat:${childId}`,
       closeNow: () => void closeSideChat(childId),
@@ -2268,7 +2309,10 @@ function WorkspacePanelImpl({
       shownReopenRef.current = reopenId;
       if (closed.kind === "file") openFileViewer(closed.path);
       else if (closed.kind === "panel") selectPermanentTab(closed.tab);
-      else {
+      else if (closed.kind === "chrome-browser") {
+        // A page the address bar couldn't open again reopens as a blank tab.
+        openNewChromeTab(navigableStartUrl(closed.url ?? "") ?? undefined);
+      } else {
         browsers.add();
         onRightRailTabChange("browser");
       }
@@ -2449,17 +2493,22 @@ function WorkspacePanelImpl({
                       />
                     );
                   })}
-                {chromeBrowserTabShown && (
-                  <OpenTab
-                    label={CHROME_BROWSER_LABEL}
-                    icon={MonitorPlayIcon}
-                    active={chromeBrowserSelected}
-                    labelClassName="max-w-44"
-                    onSelect={openChromeBrowser}
-                    onClose={() => chromeBrowser.setOpen(false)}
-                    closeActions={closeActionsFor("chrome-browser")}
-                  />
-                )}
+                {chromeRailTabs.map((tab) => {
+                  const active = chromeRailTabActive(tab.tabId);
+                  return (
+                    <OpenTab
+                      key={tab.key}
+                      label={tab.label}
+                      icon={MonitorPlayIcon}
+                      active={active}
+                      tabRef={active ? activeBrowserRef : undefined}
+                      labelClassName="max-w-44"
+                      onSelect={() => showChromeTab(tab.tabId)}
+                      onClose={() => closeChromeTab(tab.tabId)}
+                      closeActions={closeActionsFor(tab.key)}
+                    />
+                  );
+                })}
                 {sideChats.tabs.map((childId) => {
                   const active = sideChatSelected && sideChats.selected === childId;
                   return (
@@ -2752,6 +2801,9 @@ function WorkspacePanelImpl({
                   readOnly={!isOwnerLevel(permissionLevel)}
                   active={open && !inert}
                   className="min-h-0 flex-1"
+                  requestedTabId={chromeBrowser.requestedTabId}
+                  closingTabIds={chromeBrowser.closing}
+                  onTabsChange={chromeBrowser.applyReport}
                 />
               </RenderErrorBoundary>
             ) : scopeView === "github" ? (

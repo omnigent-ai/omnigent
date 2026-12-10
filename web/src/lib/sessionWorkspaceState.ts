@@ -47,6 +47,12 @@ export interface SessionWorkspaceState {
   selectedBrowserId?: string | null;
   /** Whether the Chrome browser tab is open in the rail's tab strip. */
   chromeBrowserOpen?: boolean;
+  /** The session's Chrome tabs as the host last listed them, each a rail tab. */
+  chromeBrowserTabs?: SavedChromeBrowserTab[];
+  /** The Chrome tab the rail shows; null follows the tab the host shows. */
+  selectedChromeBrowserTab?: string | null;
+  /** Chrome tabs closed from the rail whose close the host hasn't confirmed yet. */
+  closingChromeBrowserTabs?: string[];
   /** Last page of each open browser tab, keyed by tab ID, for restoring its address and label. */
   browserPages?: Record<string, SavedBrowserPage>;
   /** Ordered list of open side-chat tabs (child conversation ids). */
@@ -61,6 +67,33 @@ export interface SessionWorkspaceState {
   selectedSpaceKey?: string | null;
   /** Split panes of the main terminal view; absent while unsplit. */
   terminalSplit?: TerminalSplitState;
+}
+
+/** One of the session's Chrome tabs, as the host listed it. */
+export interface SavedChromeBrowserTab {
+  id: string;
+  title: string;
+  url: string;
+}
+
+// Bounds what a stored Chrome tab list may hold.
+const MAX_SAVED_CHROME_TABS = 100;
+const MAX_SAVED_CHROME_TAB_TEXT = 8192;
+
+function sanitizeSavedChromeBrowserTabs(value: unknown): SavedChromeBrowserTab[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const tabs: SavedChromeBrowserTab[] = [];
+  for (const raw of value.slice(0, MAX_SAVED_CHROME_TABS)) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const { id, title, url } = raw as Record<string, unknown>;
+    if (typeof id !== "string" || id === "" || tabs.some((tab) => tab.id === id)) continue;
+    tabs.push({
+      id,
+      title: typeof title === "string" ? title.slice(0, MAX_SAVED_CHROME_TAB_TEXT) : "",
+      url: typeof url === "string" ? url.slice(0, MAX_SAVED_CHROME_TAB_TEXT) : "",
+    });
+  }
+  return tabs;
 }
 
 /** A browser tab's last http(s) page. */
@@ -224,6 +257,17 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (Array.isArray(record.openBrowsers)) state.openBrowsers = uniqueIds(record.openBrowsers);
   if (typeof record.chromeBrowserOpen === "boolean") {
     state.chromeBrowserOpen = record.chromeBrowserOpen;
+  }
+  const chromeBrowserTabs = sanitizeSavedChromeBrowserTabs(record.chromeBrowserTabs);
+  if (chromeBrowserTabs) state.chromeBrowserTabs = chromeBrowserTabs;
+  if (
+    record.selectedChromeBrowserTab === null ||
+    typeof record.selectedChromeBrowserTab === "string"
+  ) {
+    state.selectedChromeBrowserTab = record.selectedChromeBrowserTab;
+  }
+  if (Array.isArray(record.closingChromeBrowserTabs)) {
+    state.closingChromeBrowserTabs = uniqueIds(record.closingChromeBrowserTabs);
   }
   if (record.selectedBrowserId === null || typeof record.selectedBrowserId === "string") {
     state.selectedBrowserId = record.selectedBrowserId;

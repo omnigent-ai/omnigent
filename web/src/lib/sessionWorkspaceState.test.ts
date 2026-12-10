@@ -51,6 +51,39 @@ describe("sessionWorkspaceState", () => {
     expect(readSessionWorkspaceState("conv_space")).toEqual({});
   });
 
+  it("remembers the Chrome tabs the host listed, dropping malformed entries", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "conv_chrome",
+          state: {
+            chromeBrowserOpen: true,
+            chromeBrowserTabs: [
+              { id: "t1", title: "Docs", url: "https://example.com/" },
+              { id: "t1", title: "Duplicate", url: "https://example.com/again" },
+              { id: "", title: "No id" },
+              { id: "t2", title: 7 },
+              "not a tab",
+            ],
+            selectedChromeBrowserTab: "t2",
+            closingChromeBrowserTabs: ["t3", 4, "t3"],
+          },
+        },
+      ]),
+    );
+
+    expect(readSessionWorkspaceState("conv_chrome")).toEqual({
+      chromeBrowserOpen: true,
+      chromeBrowserTabs: [
+        { id: "t1", title: "Docs", url: "https://example.com/" },
+        { id: "t2", title: "", url: "" },
+      ],
+      selectedChromeBrowserTab: "t2",
+      closingChromeBrowserTabs: ["t3"],
+    });
+  });
+
   it("remembers a selected GitHub tab", () => {
     writeSessionWorkspaceState("conv_github", { rightRailTab: "github" });
     expect(readSessionWorkspaceState("conv_github").rightRailTab).toBe("github");
