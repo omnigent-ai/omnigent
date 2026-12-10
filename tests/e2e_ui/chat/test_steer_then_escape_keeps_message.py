@@ -19,12 +19,18 @@ _COMPOSER_LABEL = "Message the agent"
 _PENDING_STEER_HINT = "The agent will read this after its current step"
 
 
-def _transcript_contains(base_url: str, session_id: str, text: str) -> bool:
+def _saved_user_messages_containing(base_url: str, session_id: str, text: str) -> int:
     response = httpx.get(
         f"{base_url}/v1/sessions/{session_id}/items", params={"limit": 1000}, timeout=10.0
     )
     response.raise_for_status()
-    return text in json.dumps(response.json())
+    return sum(
+        1
+        for item in response.json()["data"]
+        if item.get("type") == "message"
+        and item.get("role") == "user"
+        and text in json.dumps(item.get("content"))
+    )
 
 
 @pytest.mark.timeout(300)
@@ -79,7 +85,7 @@ def test_codex_steer_interrupted_with_escape_is_still_processed(
         page.reload()
         expect(steer_bubble).to_have_count(1, timeout=30_000)
         expect(page.locator(_ASSISTANT, has_text=answer)).to_be_visible(timeout=30_000)
-        assert _transcript_contains(base_url, session_id, steer)
+        assert _saved_user_messages_containing(base_url, session_id, steer) == 1
     finally:
         with contextlib.suppress(httpx.HTTPError):
             httpx.post(f"{mock_llm_server_url}/gate/release", timeout=5.0)
