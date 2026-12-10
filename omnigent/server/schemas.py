@@ -2858,6 +2858,44 @@ class UpdateSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class BestOfNKeepRequest(BaseModel):
+    """
+    Keep one attempt of a best-of-N run and archive the others.
+
+    :param archive_session_ids: The other attempts of the run the caller
+        confirmed, e.g. ``["conv_b", "conv_c"]``. Each must be an attempt of
+        the kept attempt's run the caller owns.
+    :param delete_worktrees: Also remove the archived attempts' server-created
+        worktree directories after the archive Undo grace. Branches are kept.
+    :param expected_kept_session_id: The run's kept attempt the caller
+        confirmed against, from the ``omnigent.best_of_n.kept`` label; ``None``
+        before any Keep. The Keep is refused (409) when the run's decision
+        changed since.
+    """
+
+    archive_session_ids: list[str] = Field(default_factory=list, max_length=16)
+    delete_worktrees: bool = False
+    expected_kept_session_id: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class BestOfNKeepResponse(BaseModel):
+    """
+    Result of an accepted best-of-N Keep.
+
+    :param kept_session_id: The attempt the run kept.
+    :param archived_session_ids: Attempts this request archived; empty when a
+        repeated Keep found them archived already.
+    :param updated_at: Epoch seconds of the Keep, the archived attempts' new
+        ``updated_at``.
+    """
+
+    kept_session_id: str
+    archived_session_ids: list[str]
+    updated_at: int
+
+
 class AutomaticSessionRenameRequest(BaseModel):
     """Proposed title for a framework or agent-initiated rename."""
 

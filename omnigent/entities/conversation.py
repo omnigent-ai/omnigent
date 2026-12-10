@@ -88,6 +88,17 @@ def humanize_mention_markers(text: str) -> str:
 DEFAULT_GENERATED_TITLE_MAX_CHARS = 100
 USER_SESSION_TITLE_MAX_CHARS = 200
 
+# Marks an attempt of one best-of-N run; the value is the run's id. The sessions
+# API accepts it only when a nested session is created, so it names sessions
+# their owner put in the run.
+BEST_OF_N_GROUP_LABEL_KEY = "omnigent.best_of_n.group"
+# The run's attempt ids, comma-separated, for finding them; an editable hint
+# that never proves membership.
+BEST_OF_N_ATTEMPTS_LABEL_KEY = "omnigent.best_of_n.attempts"
+# The attempt a best-of-N run kept, written by the server on the run's sessions
+# when Keep is accepted. A later Keep must be confirmed against the current decision.
+BEST_OF_N_KEPT_LABEL_KEY = "omnigent.best_of_n.kept"
+
 # ── Conversation ──────────────────────────────────────
 
 

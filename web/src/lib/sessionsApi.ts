@@ -526,6 +526,10 @@ function postEventResponseFromWire(wire: {
  * @param options.terminalLaunchArgs - Native CLI flags, e.g. a permission mode.
  * @param options.modelOverride - Model to pin, e.g. "claude-opus-4-7".
  * @param options.reasoningEffort - Effort to pin, e.g. "high".
+ * @param options.siblingSourceId - Session whose family the new session
+ *   joins as a nested agent, e.g. "conv_source123".
+ * @param options.git - New worktree branch on `hostId`, created from the
+ *   repository at `workspace`, and the ref it starts from.
  */
 export async function createSession(
   agentId: string,
@@ -550,6 +554,8 @@ export async function createSession(
     terminalLaunchArgs?: string[];
     modelOverride?: string;
     reasoningEffort?: string;
+    siblingSourceId?: string;
+    git?: { branchName: string; baseBranch?: string };
   } = {},
 ): Promise<Session> {
   const body: {
@@ -562,7 +568,7 @@ export async function createSession(
     workflow_id?: string;
     host_id?: string;
     workspace?: string | null;
-    git?: null;
+    git?: null | { branch_name: string; base_branch?: string };
     host_type?: "managed";
     sandbox_provider?: string;
     sandbox_profile_id?: string;
@@ -573,6 +579,7 @@ export async function createSession(
     terminal_launch_args?: string[];
     model_override?: string;
     reasoning_effort?: string;
+    sibling_source_id?: string;
   } = { agent_id: agentId, initial_items: initialItems };
   if (options.workflowId !== undefined) body.workflow_id = options.workflowId;
   if (options.projectId !== undefined) {
@@ -602,6 +609,7 @@ export async function createSession(
   if (options.title !== undefined) {
     body.title = options.title;
   }
+  if (options.siblingSourceId !== undefined) body.sibling_source_id = options.siblingSourceId;
   if (options.hostId !== undefined) body.host_id = options.hostId;
   if (options.workspace !== undefined) body.workspace = options.workspace;
   if (options.labels !== undefined) body.labels = options.labels;
@@ -610,6 +618,12 @@ export async function createSession(
   }
   if (options.modelOverride !== undefined) body.model_override = options.modelOverride;
   if (options.reasoningEffort !== undefined) body.reasoning_effort = options.reasoningEffort;
+  if (options.git !== undefined) {
+    body.git = {
+      branch_name: options.git.branchName,
+      ...(options.git.baseBranch ? { base_branch: options.git.baseBranch } : {}),
+    };
+  }
   const res = await authenticatedFetch("/v1/sessions", {
     method: "POST",
     headers: {
@@ -1116,6 +1130,50 @@ export async function fetchRewindPrompts(
   return { prompts, olderCursor: cursor };
 }
 
+/** Pages of 100 messages {@link fetchFirstUserPrompt} reads before giving up. */
+export const FIRST_USER_PROMPT_PAGE_BUDGET = 5;
+
+/**
+ * The text of a session's first user prompt, or `null` when it has none.
+ *
+ * Reads message items oldest first (`GET /v1/sessions/{id}/items?type=message`),
+ * page by page until a user prompt with text turns up, the history ends, or
+ * {@link FIRST_USER_PROMPT_PAGE_BUDGET} pages were read. Hidden context
+ * messages are skipped, like {@link fetchRewindPrompts}.
+ *
+ * @param sessionId - Session to read, e.g. "conv_abc".
+ * @param signal - Aborts the requests.
+ */
+export async function fetchFirstUserPrompt(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  let cursor: string | null = null;
+  // Each page needs the previous page's cursor.
+  /* oxlint-disable no-await-in-loop */
+  for (let page = 0; page < FIRST_USER_PROMPT_PAGE_BUDGET; page++) {
+    const params = new URLSearchParams({ limit: "100", order: "asc", type: "message" });
+    if (cursor) params.set("after", cursor);
+    const res = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`,
+      { signal },
+    );
+    const body = await readJsonOrThrow<SessionItemsResponseWire>(res);
+    for (const item of body.data) {
+      if (!isMessageItem(item) || item.role !== "user" || item.is_meta) continue;
+      const text = item.content
+        .flatMap((part) => (part.type === "input_text" ? [part.text] : []))
+        .join("\n");
+      if (text.trim()) return text;
+    }
+    // Stop too if the cursor doesn't move, so a server ignoring `after` can't loop forever.
+    if (!body.has_more || body.last_id == null || body.last_id === cursor) return null;
+    cursor = body.last_id;
+  }
+  /* oxlint-enable no-await-in-loop */
+  return null;
+}
+
 /** A file the chosen `/rewind` prompt attached, as the rewound session holds it. */
 export interface RewindAttachment {
   /** The prompt's content block type. */
@@ -1536,6 +1594,55 @@ export interface GetSessionSlimOptions {
   refreshState?: boolean;
   /** Cancel this request when the owning operation ends or times out. */
   signal?: AbortSignal;
+}
+
+export interface BestOfNKeepResult {
+  keptSessionId: string;
+  /** Attempts this request archived; empty when a repeated Keep found them archived. */
+  archivedSessionIds: string[];
+  /** Epoch seconds of the Keep, the archived attempts' new `updated_at`. */
+  updatedAt: number;
+}
+
+/**
+ * Keep one best-of-N attempt and archive the others in one server decision.
+ * The server refuses with a 409 `ApiError`, archiving nothing, when the run's
+ * recorded decision is no longer `expectedKeptId`, e.g. another tab kept a
+ * different attempt first.
+ *
+ * @param keptId - The attempt to keep, e.g. "conv_a".
+ * @param archiveSessionIds - The confirmed other attempts, e.g. ["conv_b"].
+ * @param options.deleteWorktrees - Also remove the archived attempts' worktrees.
+ * @param options.expectedKeptId - The run's kept attempt the user confirmed
+ *   against, or null before any Keep.
+ */
+export async function keepBestOfNAttempt(
+  keptId: string,
+  archiveSessionIds: readonly string[],
+  { deleteWorktrees, expectedKeptId }: { deleteWorktrees: boolean; expectedKeptId: string | null },
+): Promise<BestOfNKeepResult> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(keptId)}/best-of-n/keep`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        archive_session_ids: archiveSessionIds,
+        delete_worktrees: deleteWorktrees,
+        expected_kept_session_id: expectedKeptId,
+      }),
+    },
+  );
+  const body = await readJsonOrThrow<{
+    kept_session_id: string;
+    archived_session_ids: string[];
+    updated_at: number;
+  }>(res);
+  return {
+    keptSessionId: body.kept_session_id,
+    archivedSessionIds: body.archived_session_ids,
+    updatedAt: body.updated_at,
+  };
 }
 
 export async function getSessionSlim(

@@ -116,6 +116,8 @@ from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    BEST_OF_N_GROUP_LABEL_KEY,
+    BEST_OF_N_KEPT_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -144,6 +146,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
+    BestOfNKeepResult,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -965,6 +968,25 @@ def _read_session_recovery(session: Session, conversation_id: str) -> SessionRec
     except (TypeError, ValueError):
         # These keys could be user-authored before recovery reserved the prefix.
         return None
+
+
+def _archive_locked_row(session: Session, row: SqlConversation, now: int) -> None:
+    """
+    Archive a conversation row the caller has locked, stopping its recovery.
+
+    The archive time is recorded on the false->true transition only, so a
+    redundant re-archive can't reset the retention clock.
+
+    :param session: The AP transaction holding the row lock.
+    :param row: The locked conversation row.
+    :param now: Epoch seconds to record as the archive time.
+    """
+    if not row.archived:
+        _upsert_labels(session, row.id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+    recovery = _read_session_recovery(session, row.id)
+    if recovery is not None:
+        _write_session_recovery(session, row.id, replace(recovery, phase="stopped"))
+    row.archived = True
 
 
 def _write_session_recovery(
@@ -4658,6 +4680,110 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._conv_session_immediate, "arm_loop", write)
 
+    def keep_best_of_n_attempt(
+        self,
+        kept_id: str,
+        archive_ids: Sequence[str],
+        *,
+        expected_kept_id: str | None = None,
+        peer_ids: Sequence[str] = (),
+    ) -> BestOfNKeepResult:
+        """Decide a best-of-N run under its rows' locks. See base class for contract."""
+        from omnigent.util.uuid import normalize_uuid
+
+        kept_id = normalize_uuid(kept_id) or kept_id
+        expected_kept_id = normalize_uuid(expected_kept_id)
+        others = list(dict.fromkeys(normalize_uuid(cid) or cid for cid in archive_ids))
+        peers = [
+            pid
+            for pid in dict.fromkeys(normalize_uuid(cid) or cid for cid in peer_ids)
+            if pid != kept_id and pid not in others
+        ]
+        if kept_id in others:
+            raise OmnigentError(
+                "The kept attempt can't also be archived", code=ErrorCode.INVALID_INPUT
+            )
+        run_keys = (BEST_OF_N_GROUP_LABEL_KEY, BEST_OF_N_KEPT_LABEL_KEY)
+
+        def write(session: Session) -> BestOfNKeepResult:
+            # Lock every touched row in id order, so opposite Keeps of one run
+            # serialize here instead of deadlocking; SQLite's immediate
+            # transaction already serializes writers.
+            query = (
+                select(SqlConversation)
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_([kept_id, *others, *peers]),
+                )
+                .order_by(SqlConversation.id)
+            )
+            if self._supports_for_update:
+                query = query.with_for_update()
+            rows = {row.id: row for row in session.scalars(query)}
+            labels = _fetch_labels_bulk(session, list(rows), keys=run_keys)
+            missing = next((cid for cid in (kept_id, *others) if cid not in rows), None)
+            if missing is not None:
+                raise ConversationNotFoundError(missing)
+            group = labels.get(kept_id, {}).get(BEST_OF_N_GROUP_LABEL_KEY)
+            if not group:
+                raise OmnigentError(
+                    f"Session {kept_id!r} is not an attempt of a best-of-N run",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            stray = next(
+                (
+                    cid
+                    for cid in others
+                    if labels.get(cid, {}).get(BEST_OF_N_GROUP_LABEL_KEY) != group
+                ),
+                None,
+            )
+            if stray is not None:
+                raise OmnigentError(
+                    f"Session {stray!r} is not an attempt of the same best-of-N run",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # Peers outside the run are left alone; the rest share its decision.
+            run_rows = [kept_id, *others] + [
+                pid
+                for pid in peers
+                if pid in rows and labels.get(pid, {}).get(BEST_OF_N_GROUP_LABEL_KEY) == group
+            ]
+            # Compare-and-set: every touched row must still record the decision
+            # the caller confirmed against, or this Keep's own repeat.
+            chosen = sorted(
+                {
+                    value
+                    for cid in run_rows
+                    if (value := labels.get(cid, {}).get(BEST_OF_N_KEPT_LABEL_KEY))
+                    and value not in (kept_id, expected_kept_id)
+                }
+            )
+            if chosen:
+                raise OmnigentError(
+                    f"Another Keep already chose attempt {chosen[0]!r} for this run",
+                    code=ErrorCode.CONFLICT,
+                )
+            if rows[kept_id].archived:
+                raise OmnigentError(
+                    f"Attempt {kept_id!r} is archived, so it can't be kept",
+                    code=ErrorCode.CONFLICT,
+                )
+            now = now_epoch()
+            # Every attempt, archived ones too, records the same decision, so a
+            # later Keep confirms against one value.
+            for cid in run_rows:
+                if labels.get(cid, {}).get(BEST_OF_N_KEPT_LABEL_KEY) != kept_id:
+                    _upsert_labels(session, cid, {BEST_OF_N_KEPT_LABEL_KEY: kept_id}, now)
+            newly_archived = tuple(cid for cid in others if not rows[cid].archived)
+            for cid in newly_archived:
+                _archive_locked_row(session, rows[cid], now)
+                self._clear_stuck_tool_call_labels(cid, session=session)
+                rows[cid].updated_at = now
+            return BestOfNKeepResult(newly_archived=newly_archived, updated_at=now)
+
+        return run_write_transaction(self._conv_session_immediate, "keep_best_of_n_attempt", write)
+
     def replace_label_if(
         self,
         conversation_id: str,
@@ -5701,14 +5827,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ap_changed = True
             if archived is not None:
                 # archived lives on the AP conversations row; a visible state change.
-                # Record the archive time as a label on the false->true transition
-                # only, so a redundant re-archive PATCH can't reset the retention
-                # clock; unarchiving clears it. Same transaction as the flag.
-                if archived and not row.archived:
-                    _upsert_labels(
-                        ap_sess, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now
-                    )
-                elif not archived:
+                # Same transaction as the archive-time label, so the response carries it.
+                if archived:
+                    if not row.archived:
+                        ap_changed = True
+                    _archive_locked_row(ap_sess, row, now)
+                    self._clear_stuck_tool_call_labels(conversation_id, session=ap_sess)
+                else:
+                    # Unarchiving clears the retention clock.
                     ap_sess.execute(
                         delete(SqlConversationLabel).where(
                             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -5718,17 +5844,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                             ),
                         )
                     )
-                if archived:
-                    recovery = _read_session_recovery(ap_sess, conversation_id)
-                    if recovery is not None:
-                        _write_session_recovery(
-                            ap_sess, conversation_id, replace(recovery, phase="stopped")
-                        )
-                if archived:
-                    self._clear_stuck_tool_call_labels(conversation_id, session=ap_sess)
-                if row.archived != archived:
-                    row.archived = archived
-                    ap_changed = True
+                    if row.archived:
+                        row.archived = False
+                        ap_changed = True
             if label_updates:
                 if label_updates.get("omnigent.closed") == "true":
                     recovery = _read_session_recovery(ap_sess, conversation_id)

@@ -1,9 +1,10 @@
 """Guard runner dispatch, project messaging and private orchestration through real stores."""
 
+import asyncio
 import json
 from contextvars import ContextVar
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -21,6 +22,8 @@ from omnigent.server.feature_flags import (
 from omnigent.server.pull_request_viewers import OWNER_ONLY_CHANGES_MESSAGE
 from omnigent.server.sharing_settings import write_peer_session_messaging_override
 from omnigent.stores.conversation_store import (
+    BEST_OF_N_GROUP_LABEL_KEY,
+    BEST_OF_N_KEPT_LABEL_KEY,
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
@@ -4506,6 +4509,294 @@ async def test_scripted_host_worktree_respects_ownership_and_policy(
     assert worktree.branch_name == "review" and worktree.base_branch == "main"
     launch = next(f for f in frames if isinstance(f, HostLaunchRunnerFrame))
     assert launch.workspace == "/repos/review"
+
+
+async def test_best_of_n_attempt_keeps_the_run_it_was_created_in(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    from omnigent.host.frames import (
+        HostCreateWorktreeFrame,
+        HostLaunchRunnerFrame,
+        HostStatFrame,
+        decode_host_frame,
+    )
+    from tests.server.integration.test_sessions_permissions import (
+        _register_online_host,
+        build_agent_bundle,
+    )
+
+    source, target, _ = peers
+    # The web app creates attempts as the signed-in user, not through a runner.
+    del auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER]
+    host = uuid4().hex
+    _register_online_host(auth_app, host, "alice")
+    store = SqlAlchemyConversationStore(db_uri)
+    worktrees = []
+
+    def answer_host(connection, payload):
+        frame = decode_host_frame(payload)
+        if isinstance(frame, HostStatFrame):
+            connection.pending_stats[frame.request_id].set_result(
+                {"status": "ok", "exists": True, "type": "directory", "canonical_path": frame.path}
+            )
+        elif isinstance(frame, HostCreateWorktreeFrame):
+            worktrees.append((frame.repo_path, frame.branch_name, frame.base_branch))
+            connection.pending_create_worktrees[frame.request_id].set_result(
+                {"status": "ok", "worktree_path": "/repos/attempt", "branch": frame.branch_name}
+            )
+        else:
+            assert isinstance(frame, HostLaunchRunnerFrame), frame
+            connection.pending_launches[frame.request_id].set_result({"status": "launched"})
+
+    monkeypatch.setattr(auth_app.state.host_registry, "send_text", answer_host)
+    branch = "best-of-n-1a2b3c4d-1-codex"
+    attempt_request = {
+        "agent_id": source["agent_id"],
+        "sibling_source_id": source["id"],
+        "host_id": host,
+        "workspace": "/repos/example",
+        "git": {"branch_name": branch, "base_branch": "main"},
+        "title": "Attempt 1 · Codex",
+        "labels": {BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d", "omnigent.ui": "terminal"},
+    }
+    created = await auth_client.post("/v1/sessions", json=attempt_request)
+    assert created.status_code == 201, created.text
+    attempt_id = created.json()["id"]
+    attempt = store.get_conversation(attempt_id)
+    assert attempt.family_id == source["id"]
+    assert (attempt.host_id, attempt.workspace, attempt.git_branch) == (
+        host,
+        "/repos/attempt",
+        branch,
+    )
+    assert worktrees == [("/repos/example", branch, "main")]
+    snapshot = (await auth_client.get(f"/v1/sessions/{attempt_id}")).json()
+    assert snapshot["labels"][BEST_OF_N_GROUP_LABEL_KEY] == "1a2b3c4d"
+    assert snapshot["labels"]["omnigent.ui"] == "terminal"
+    assert snapshot["title"] == "Attempt 1 · Codex"
+
+    # An uploaded agent's attempt joins a run the same way.
+    bundled = await auth_client.post(
+        "/v1/sessions",
+        data={
+            "metadata": json.dumps(
+                {"sibling_source_id": source["id"], "labels": attempt_request["labels"]}
+            )
+        },
+        files={"bundle": ("agent.tar.gz", build_agent_bundle(name="attempt"), "application/gzip")},
+    )
+    assert bundled.status_code == 201, bundled.text
+    bundled_labels = store.get_conversation(bundled.json()["session_id"]).labels
+    assert bundled_labels[BEST_OF_N_GROUP_LABEL_KEY] == "1a2b3c4d"
+
+    # A nested session names a run only with a run id, and only from its owner.
+    sessions_before = {row.id for row in store.list_conversations().data}
+    malformed = {**attempt_request, "labels": {BEST_OF_N_GROUP_LABEL_KEY: "feature"}}
+    response = await auth_client.post("/v1/sessions", json=malformed)
+    assert response.status_code == 400, response.text
+    assert BEST_OF_N_GROUP_LABEL_KEY in response.text
+    bob = {"X-Forwarded-Email": "bob"}
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.grant("bob", source["id"], LEVEL_EDIT)
+    permissions.grant("bob", attempt_id, LEVEL_EDIT)
+    joined = await auth_client.post("/v1/sessions", json=attempt_request, headers=bob)
+    assert joined.status_code == 403, joined.text
+    assert {row.id for row in store.list_conversations().data} == sessions_before
+    assert len(worktrees) == 1
+
+    # Other creations drop copied membership, as an older host's native /clear
+    # replacement copies its source's labels without naming a source.
+    not_nested = {
+        k: v for k, v in attempt_request.items() if k not in ("sibling_source_id", "git")
+    }
+    not_nested["labels"] = {**attempt_request["labels"], BEST_OF_N_KEPT_LABEL_KEY: attempt_id}
+    replacement = await auth_client.post("/v1/sessions", json=not_nested)
+    own = await auth_client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"labels": attempt_request["labels"]})},
+        files={
+            "bundle": ("agent.tar.gz", build_agent_bundle(name="bob-agent"), "application/gzip")
+        },
+        headers=bob,
+    )
+    for created_elsewhere, session_key in ((replacement, "id"), (own, "session_id")):
+        assert created_elsewhere.status_code == 201, created_elsewhere.text
+        labels = store.get_conversation(created_elsewhere.json()[session_key]).labels
+        assert BEST_OF_N_GROUP_LABEL_KEY not in labels
+        assert BEST_OF_N_KEPT_LABEL_KEY not in labels
+        assert labels["omnigent.ui"] == "terminal"
+
+    # Afterwards nobody adds, changes or clears it, whatever their access.
+    for headers in ({}, bob):
+        for session_id, value in (
+            (source["id"], "1a2b3c4d"),
+            (attempt_id, "0f0f0f0f"),
+            (attempt_id, ""),
+        ):
+            response = await auth_client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"labels": {BEST_OF_N_GROUP_LABEL_KEY: value}},
+                headers=headers,
+            )
+            assert response.status_code == 400, response.text
+            assert BEST_OF_N_GROUP_LABEL_KEY in response.text
+    assert BEST_OF_N_GROUP_LABEL_KEY not in store.get_conversation(source["id"]).labels
+    assert store.get_conversation(attempt_id).labels[BEST_OF_N_GROUP_LABEL_KEY] == "1a2b3c4d"
+    # The list of attempts to look up stays an ordinary, editable label.
+    linked = await auth_client.patch(
+        f"/v1/sessions/{attempt_id}",
+        json={"labels": {"omnigent.best_of_n.attempts": f"{attempt_id},{target['id']}"}},
+    )
+    assert linked.status_code == 200, linked.text
+
+
+async def test_opposite_best_of_n_keeps_never_archive_the_kept_attempt(
+    auth_client, auth_app, db_uri, monkeypatch
+):
+    import threading
+
+    from omnigent.server.routes.sessions import routes_core
+
+    alice = {"X-Forwarded-Email": "alice"}
+    source, first, second, third, foreign, outsider = [
+        (await _create_session_as(auth_client, "", "alice"))["id"] for _ in range(6)
+    ]
+    store = SqlAlchemyConversationStore(db_uri)
+    # Attempts are nested sessions of one source, like the ones the web app creates.
+    for attempt_id in (first, second, third, foreign):
+        store.add_new_sibling(source, attempt_id, user_id="alice")
+    for attempt_id in (first, second, third):
+        store.set_labels(
+            attempt_id,
+            {
+                BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d",
+                "omnigent.best_of_n.attempts": f"{first},{second},{third}",
+            },
+        )
+    store.set_labels(foreign, {BEST_OF_N_GROUP_LABEL_KEY: "0f0f0f0f"})
+    # An older replica let an editor copy the run label onto an unrelated
+    # session of the same owner, and list it among the attempts.
+    store.set_labels(outsider, {BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d"})
+    store.set_labels(
+        first, {"omnigent.best_of_n.attempts": f"{first},{second},{third},{outsider}"}
+    )
+    teardowns = []
+    monkeypatch.setattr(
+        routes_core,
+        "_spawn_archive_stop",
+        lambda session_id, *args, delete_worktree=False, **kwargs: teardowns.append(
+            (session_id, delete_worktree)
+        ),
+    )
+
+    async def keep(kept, others, headers=alice):
+        return await auth_client.post(
+            f"/v1/sessions/{kept}/best-of-n/keep",
+            json={"archive_session_ids": others, "delete_worktrees": True},
+            headers=headers,
+        )
+
+    # The flag gates the operation.
+    assert (await keep(first, [second])).status_code == 404
+    auth_app.state.feature_flags = FeatureFlags(
+        auth_app.state.feature_flags.enabled_features | {Feature.BEST_OF_N}
+    )
+    # Neither another user nor an attempt of another run can be part of a Keep.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    for session_id in (first, second, third):
+        permissions.grant("bob", session_id, LEVEL_EDIT)
+    assert (await keep(first, [second], {"X-Forwarded-Email": "bob"})).status_code == 403
+    for stray in (foreign, outsider):
+        refused = await keep(first, [second, stray])
+        assert refused.status_code == 400 and stray in refused.text, refused.text
+    assert not store.get_conversation(outsider).archived
+    forged = await auth_client.patch(
+        f"/v1/sessions/{first}",
+        json={"labels": {"omnigent.best_of_n.kept": first}},
+        headers=alice,
+    )
+    assert forged.status_code == 400, forged.text
+    assert teardowns == []
+
+    # Both Keeps pass their checks before either decides the run.
+    keep_attempt = SqlAlchemyConversationStore.keep_best_of_n_attempt
+    both_checked = threading.Barrier(2, timeout=30)
+    # Each lookup loads only the labels the Keep reads, never every label.
+    read_conversation = SqlAlchemyConversationStore.get_conversation
+    label_reads = []
+
+    def projected(self, conversation_id, *, label_keys=None):
+        label_reads.append(label_keys)
+        return read_conversation(self, conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", projected)
+
+    def interleaved(self, kept_id, archive_ids, **kwargs):
+        both_checked.wait()
+        return keep_attempt(self, kept_id, archive_ids, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "keep_best_of_n_attempt", interleaved)
+    keep_first, keep_second = await asyncio.gather(
+        keep(first, [second, third]), keep(second, [first, third])
+    )
+    monkeypatch.setattr(SqlAlchemyConversationStore, "keep_best_of_n_attempt", keep_attempt)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", read_conversation)
+    assert label_reads and None not in label_reads, label_reads
+
+    statuses = sorted([keep_first.status_code, keep_second.status_code])
+    assert statuses == [200, 409], (keep_first.text, keep_second.text)
+    winner, loser = (first, second) if keep_first.status_code == 200 else (second, first)
+    rejected = keep_second if winner == first else keep_first
+    assert f"Another Keep already chose attempt {winner!r}" in rejected.text
+    archived = {
+        attempt_id: getattr(store.get_conversation(attempt_id), "archived", None)
+        for attempt_id in (winner, loser, third)
+    }
+    assert archived == {winner: False, loser: True, third: True}
+    # Only the accepted Keep's attempts are torn down and lose their worktrees.
+    assert sorted(teardowns) == sorted([(loser, True), (third, True)])
+
+    # Repeating the accepted Keep archives nothing more, in any id spelling.
+    repeat = await keep(str(UUID(winner)), [loser, str(UUID(third))])
+    assert repeat.status_code == 200, repeat.text
+    assert repeat.json()["kept_session_id"] == winner
+    assert repeat.json()["archived_session_ids"] == []
+    assert len(teardowns) == 2
+
+    # Keeping another attempt instead needs the decision it replaces, and an
+    # attempt someone else owns can't be part of it.
+    for attempt_id in (loser, third):
+        store.update_conversation(attempt_id, archived=False)
+    bobs = await _create_session_as(auth_client, "", "bob")
+    store.set_labels(bobs["id"], {BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d"})
+    assert (await keep(loser, [winner, third])).status_code == 409
+    assert (await keep(loser, [winner, bobs["id"]])).status_code == 404
+
+    def unpin_fails(*args):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_label", unpin_fails)
+    switched = await auth_client.post(
+        f"/v1/sessions/{loser}/best-of-n/keep",
+        json={"archive_session_ids": [winner, third], "expected_kept_session_id": winner},
+        headers=alice,
+    )
+    assert switched.status_code == 200, switched.text
+    # A failed unpin still leaves every archived attempt's teardown started.
+    assert teardowns[2:] == [(winner, False), (third, False)]
+    assert getattr(store.get_conversation(winner), "archived", None) is True
+    kept_labels = {
+        getattr(store.get_conversation(attempt_id), "labels", {}).get("omnigent.best_of_n.kept")
+        for attempt_id in (first, second, third)
+    }
+    assert kept_labels == {loser}
+    # The listed outsider took no part in any Keep.
+    outsider_row = store.get_conversation(outsider)
+    assert not outsider_row.archived
+    assert "omnigent.best_of_n.kept" not in outsider_row.labels
+    assert outsider not in [session_id for session_id, _ in teardowns]
 
 
 @pytest.mark.parametrize(

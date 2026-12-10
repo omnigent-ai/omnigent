@@ -32,6 +32,17 @@ the header menu), and each place is a separate entry point.
   conversation to split left/right or top/bottom with a hover preview. Up to four
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`
   and are saved only in this browser, scoped to server and user.
+- `best-of-n`: behind `best_of_n` (with nested agents on), run one task on two
+  to four agents from an owned session on a host workspace. Each attempt is a
+  nested agent of that session in its own new worktree and branch, all from the
+  same base ref, and receives the same task. On desktop with grids enabled the
+  attempts open together in a new grid; otherwise the first attempt opens.
+  **Keep this attempt** lists and archives the other attempts (optionally deleting
+  their worktrees; branches are kept), then drops the run's saved grid. It archives
+  only sessions you own that the server recorded as attempts of the same run. The
+  server decides each Keep atomically (`POST /v1/sessions/{id}/best-of-n/keep`):
+  a Keep confirmed before another tab's Keep says which attempt was kept and
+  archives nothing.
 - `pin`: standalone sessions and family representatives move to Pinned and back;
   pinning a representative moves its whole family.
 - `pin-undo`: unpinning shows an Undo toast that re-pins the session into its
@@ -995,6 +1006,15 @@ Grids wait for account identity; if it is unavailable, use Reload to retry.
 Failed sends restore text and supported attachments unless the cell has a newer draft.
 Quoted replies recover as serialized text.
 
+**Best of N:** enable `OMNIGENT_FEATURES=best_of_n` (add `grid_sessions_display_ui` to
+compare in a grid). In an owned session on a git workspace, open the sidebar row
+menu, right-click menu or header menu and choose **Best of N…**. The task is
+prefilled from the session's first prompt, and the base branch from a worktree
+session's branch. Pick two to four agents (the same agent may repeat), then
+**Start N attempts**. Keep an
+attempt from its grid cell's **Keep** button, or **Keep this attempt** in its row,
+right-click or header menu.
+
 **Import:** open Settings → Import sessions, or choose **Import your recent
 sessions** on the empty landing. The X beside the landing button dismisses the
 suggestion and keeps it hidden after reload in this browser; Settings → Import
@@ -1548,6 +1568,24 @@ feature overrides cannot enable unavailable ticket routes.
   exception into one chat or terminal, confirm the other views stay usable,
   clear the fault, and choose **Try again** in the failed view.
 
+- **`best-of-n` (browser contract):**
+  `tests/browser_ui/chat/test_best_of_n.py` starts three attempts from the
+  sidebar row menu, sees them open in a grid, keeps one from its cell and sees
+  the others leave the sidebar. Each create, link and first message, partial
+  failures, defaults, the flag and ownership gates, and both menus have
+  component coverage in `web/src/lib/bestOfN.test.ts`,
+  `web/src/shell/BestOfNDialog.test.tsx`,
+  `web/src/shell/HeaderConversationMenu.test.tsx` and
+  `web/src/grid/GridSessionPane.test.tsx`. The server's side (a nested create
+  with a worktree and the run label, and that label being refused anywhere
+  else) is in
+  `tests/server/integration/test_session_orchestration.py::test_best_of_n_attempt_keeps_the_run_it_was_created_in`,
+  and two racing Keeps of different attempts in
+  `test_opposite_best_of_n_keeps_never_archive_the_kept_attempt` there and in
+  `tests/stores/test_conversation_store.py::test_opposite_best_of_n_keeps_accept_only_one`.
+  For a real-server drive, enable
+  `best_of_n,grid_sessions_display_ui` on the isolated server and start from a
+  session in a git repository; expect one `best-of-n-<group>-<n>-<agent>` worktree per attempt.
 - **`pin`:**
   `tests/e2e_ui/sessions/test_sidebar_pin_unpin.py::test_unpin_moves_session_back_to_recent`
 - **`pin-undo`, sidebar row:**
@@ -2281,6 +2319,29 @@ its discoverability.
   QuickPick off suspends the other overrides and hides the header flag. The flag
   is also absent where the app header is hidden, including the desktop terminal
   push panel.
+- **Best of N** needs a git workspace on a connected host: a non-git directory or
+  a managed sandbox source fails every create with the server's worktree error.
+  Attempts are created one after another. A blank base branch uses the
+  repository's current HEAD, and uncommitted changes in the source stay there.
+  Archived attempts keep their branches even when their worktrees are deleted.
+- A best-of-N run's members are the owner's sessions carrying its
+  `omnigent.best_of_n.group` label. The sessions API accepts that label only when
+  a nested session is created and refuses every later change, and forks and
+  native `/clear` replacements drop it, so a collaborator with edit access can't
+  add a session to a run. (An agent's own policies can still write labels.) The
+  `omnigent.best_of_n.attempts` label stays editable: it only names the ids
+  **Keep** looks up, so an attempt removed from it is left running, never archived.
+  **Keep** re-reads every listed attempt, refuses while one can't be read, and
+  refuses to keep an attempt that is already archived.
+- The server records an accepted Keep as the server-only
+  `omnigent.best_of_n.kept` label on the kept attempt and every attempt it
+  archives, in the same transaction, as a compare-and-set: each Keep sends the
+  decision it was confirmed against, so of two tabs keeping different attempts
+  only the first is accepted and the winner is never archived or loses its
+  worktree. To keep another attempt later, unarchive it and confirm Keep again;
+  the dialog names the earlier choice. A Keep whose response was lost finishes
+  on the next confirm.
+
 - Family membership is owner-only navigation context, not a sharing grant.
   Siblings start private even if the source has readers. Edit-shared sources
   cannot create siblings. Shared viewers see flat rows.
