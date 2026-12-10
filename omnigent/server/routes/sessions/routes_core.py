@@ -459,19 +459,12 @@ async def _validate_factory_role_edit(
 
 
 async def _require_role_sessions_stay(
-    request: Request, members: list[Conversation], target_project_id: str | None
+    factory: Any, members: list[Conversation], target_project_id: str | None
 ) -> None:
-    """Refuse moving a family out of its project when it includes a Factory role session.
+    """Refuse taking a Factory role session out of its project while its owner has Factory on.
 
-    A role's session belongs to its Factory project, so it can't be moved to another
-    project or unfiled while the role's owner has ``factory`` on. Runs no query unless
-    the deployment may enable Factory and a role session would leave its project.
-
-    :raises OmnigentError: ``CONFLICT`` when the move would take a role session out.
+    :raises OmnigentError: ``CONFLICT`` when a role member would leave its project.
     """
-    factory = getattr(request.app.state, "factory", None)
-    if factory is None or not factory.may_be_enabled():
-        return
     for member in members:
         if (
             PROJECT_IDENTITY_LABEL_KEY not in (member.labels or {})
@@ -486,6 +479,58 @@ async def _require_role_sessions_stay(
                 "Its session family can't be moved to another project or unfiled.",
                 code=ErrorCode.CONFLICT,
             )
+
+
+async def _refuse_role_project_move(
+    request: Request,
+    session_id: str,
+    body: UpdateSessionRequest,
+    *,
+    user_id: str | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+) -> list[Conversation] | None:
+    """Refuse a move or nest that would take a role session out of its project, before writes.
+
+    A role's session belongs to its Factory project. Filing a family moves every member,
+    and joining a nest copies the source's project. Runs no query unless the deployment
+    may enable Factory, and checks the caller owns each member before saying why.
+
+    :returns: The family it read for a project move, so the move doesn't read it again.
+    :raises OmnigentError: ``CONFLICT`` when a role session would leave its project.
+    """
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.may_be_enabled():
+        return None
+    if "nest_source_id" in body.model_fields_set:
+        source_id = body.nest_source_id
+        # The nest path itself refuses a move without an owner or permissions.
+        if (
+            source_id is None
+            or source_id == session_id
+            or user_id is None
+            or permission_store is None
+        ):
+            return None
+        from omnigent.server.session_orchestration import require_owned_session
+
+        await asyncio.to_thread(
+            require_owned_session, source_id, user_id, conversation_store, permission_store
+        )
+        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+        moving = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if source is not None and moving is not None:
+            await _require_role_sessions_stay(factory, [moving], source.project_id)
+        return None
+    if body.project_id is None:
+        return None
+    members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
+    for member in members:
+        await _require_access(
+            user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
+        )
+    await _require_role_sessions_stay(factory, members, body.project_id or None)
+    return members
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -4610,6 +4655,18 @@ def register_core_routes(
             conversation_store,
             permission_store,
         )
+        role_checked_family = (
+            await _refuse_role_project_move(
+                request,
+                session_id,
+                body,
+                user_id=user_id,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+            if set_project or set_nest
+            else None
+        )
         if body.archived is True:
             await asyncio.to_thread(
                 require_archive_outside_source_lineage, request, session_id, conversation_store
@@ -5295,7 +5352,11 @@ def register_core_routes(
             )
 
         if set_project or family_pin_value is not None:
-            members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
+            members = (
+                role_checked_family
+                if role_checked_family is not None
+                else await asyncio.to_thread(conversation_store.get_session_family, session_id)
+            )
             if family_pin_value is not None and (conv is None or conv.family_id is None):
                 raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
             active = [member for member in members if not member.archived]
@@ -5304,7 +5365,7 @@ def register_core_routes(
                     "Only the family representative can move or pin the family",
                     code=ErrorCode.CONFLICT,
                 )
-            if set_project:
+            if set_project and role_checked_family is None:
                 for member in members:
                     await _require_access(
                         user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
@@ -5315,7 +5376,6 @@ def register_core_routes(
                         "omit the field to leave membership unchanged",
                         code=ErrorCode.INVALID_INPUT,
                     )
-                await _require_role_sessions_stay(request, members, body.project_id or None)
                 if body.project_id:
                     if project_store is None:
                         raise OmnigentError(

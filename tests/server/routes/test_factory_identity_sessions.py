@@ -4487,6 +4487,26 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
             assert "Factory role's session stays in its project" in refused.text
     kept = await move(on, solo_role, project_id)
     assert kept.status_code == 200, kept.text
+    # Joining a nest copies the source's project, so it can't pull a role session out.
+    outside = await _filed_session(on, other_id, agent_id=PROJECT_AGENT_ID)
+    nested = await on.patch(
+        f"/v1/sessions/{solo_role}", json={"nest_source_id": outside}, headers=HEADERS
+    )
+    assert nested.status_code == 409, nested.text
+    # A refused move writes nothing, not even the runner detach it carries.
+    assert conversations.set_runner_id(solo_role, "f" * 32)
+    before = conversations.get_conversation(solo_role)
+    items_before = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()["items"]
+    combined = await on.patch(
+        f"/v1/sessions/{solo_role}",
+        json={"project_id": other_id, "runner_id": ""},
+        headers=HEADERS,
+    )
+    assert combined.status_code == 409, combined.text
+    after = conversations.get_conversation(solo_role)
+    assert after == before and after is not None and after.runner_id == "f" * 32
+    shown = (await on.get(f"/v1/sessions/{solo_role}", headers=HEADERS)).json()
+    assert shown["items"] == items_before
     # A bulk move sends one request per session: only the plain session leaves.
     bulk = await asyncio.gather(*(move(on, s, other_id) for s in (solo_plain, solo_role, plain)))
     assert [r.status_code for r in bulk] == [200, 409, 409]
