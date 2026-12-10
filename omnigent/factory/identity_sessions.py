@@ -345,9 +345,13 @@ async def replace_identity_session(
     actor = TurnActor(caller.user_id, caller.level_cap)
 
     def current_target() -> tuple[Any, ProjectIdentity, Conversation]:
+        if not factory.may_be_enabled() or not factory.enabled_for(caller.project.user_id):
+            raise OmnigentError("Factory is no longer enabled", code=ErrorCode.FORBIDDEN)
         project = factory.project(caller.project.id, refresh_gate=False)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if not factory.project_active(project):
+            raise OmnigentError("Factory is no longer enabled", code=ErrorCode.FORBIDDEN)
         level = turn_level(factory, project, actor)
         if level is None or level < caller.level:
             raise OmnigentError(
@@ -448,6 +452,15 @@ async def replace_identity_session(
                 or next_session.workspace != current_session.workspace
             ):
                 raise OmnigentError("The role session changed; retry", code=ErrorCode.CONFLICT)
+            if current_account_user() is not None:
+                permissions = request.app.state.permission_store
+                if permissions is None:
+                    raise OmnigentError(
+                        "Account authority is unavailable", code=ErrorCode.UNAUTHORIZED
+                    )
+                await asyncio.to_thread(
+                    permissions.validate_account_authority, current_project.user_id
+                )
             return next_session
 
         async def release() -> None:

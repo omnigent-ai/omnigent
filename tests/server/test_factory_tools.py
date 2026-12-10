@@ -823,6 +823,14 @@ async def test_starts_share_a_flight_while_replacement_waits_for_exclusive_use(
         "manager",
         "manager-revoked-waiting",
         "manager-revoked-after-stop",
+        "factory-off-waiting",
+        "owner-flag-off-waiting",
+        "project-off-waiting",
+        "factory-off-after-stop",
+        "role-lost-in-fork",
+        "role-binding-lost",
+        "account-rotated-waiting",
+        "manager-account-rotated-waiting",
         "archive",
         "cancelled",
     ],
@@ -839,6 +847,14 @@ async def test_starts_share_a_flight_while_replacement_waits_for_exclusive_use(
         "manager-request-principal",
         "manager-revoked-waiting",
         "manager-revoked-after-stop",
+        "factory-off-waiting",
+        "owner-flag-off-waiting",
+        "project-off-waiting",
+        "factory-off-after-stop",
+        "role-lost-in-fork",
+        "role-binding-lost",
+        "account-rotated-waiting",
+        "manager-account-rotated-waiting",
         "archive-failure",
         "cancelled-waiting-for-claim",
     ],
@@ -966,8 +982,54 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
             monkeypatch.setattr(
                 SqlAlchemyConversationStore, "update_conversation", fail_source_archive
             )
+        elif failure == "role-lost-in-fork":
+            fork_conversation = SqlAlchemyConversationStore.fork_conversation
 
-        if failure == "manager-revoked-waiting":
+            def lose_role(self: Any, *args: Any, **kwargs: Any) -> Any:
+                fork = fork_conversation(self, *args, **kwargs)
+                self.delete_label(fork.id, PROJECT_IDENTITY_LABEL_KEY)
+                return self.get_conversation(fork.id)
+
+            monkeypatch.setattr(SqlAlchemyConversationStore, "fork_conversation", lose_role)
+        elif failure == "role-binding-lost":
+            finish_start = app.state.factory.finish_identity_session_start
+
+            def lose_binding(session_id: str) -> None:
+                finish_start(session_id)
+                assert identities.set_active_session(
+                    project_id, identity_id, source_id, expected=session_id
+                )
+
+            monkeypatch.setattr(app.state.factory, "finish_identity_session_start", lose_binding)
+
+        if failure and failure.endswith("-waiting"):
+            if "account-rotated" in failure:
+                import sqlalchemy as sa
+
+                from omnigent.db.account_authority import bind_account_authority
+                from omnigent.db.db_models import SqlUser
+                from omnigent.db.utils import get_or_create_engine
+                from omnigent.server.auth import UnifiedAuthProvider
+
+                actor_id = BOB if failure.startswith("manager") else ALICE
+                permissions = app.state.permission_store
+                permissions.ensure_user(actor_id)
+                engine = get_or_create_engine(db_uri)
+                with engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlUser)
+                        .where(SqlUser.id == actor_id)
+                        .values(account_generation="before-restart")
+                    )
+                get_user_id = UnifiedAuthProvider.get_user_id
+
+                def captured_account(self: Any, request: Any) -> str | None:
+                    user_id = get_user_id(self, request)
+                    if user_id == actor_id:
+                        bind_account_authority(actor_id, "before-restart")
+                    return user_id
+
+                monkeypatch.setattr(UnifiedAuthProvider, "get_user_id", captured_account)
             lifecycle = _identity_lifecycle_lock(project_id, identity_id)
             await lifecycle.acquire()
             acquire = lifecycle.acquire
@@ -990,9 +1052,25 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
             )
             try:
                 await asyncio.wait_for(waiting.wait(), timeout=5)
-                app.state.factory.revoke_project(
-                    app.state.factory.project(project_id), BOB, actor=ALICE
-                )
+                if failure == "manager-revoked-waiting":
+                    app.state.factory.revoke_project(
+                        app.state.factory.project(project_id), BOB, actor=ALICE
+                    )
+                elif failure == "factory-off-waiting":
+                    monkeypatch.setattr(app.state.factory, "_may_be_enabled", lambda: False)
+                elif failure == "owner-flag-off-waiting":
+                    monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _owner: False)
+                elif failure == "project-off-waiting":
+                    SqlAlchemyFactorySettingsStore(db_uri).update(
+                        project_id, actor_user_id=ALICE, changes={"enabled": False}
+                    )
+                else:
+                    with engine.begin() as connection:
+                        connection.execute(
+                            sa.update(SqlUser)
+                            .where(SqlUser.id == actor_id)
+                            .values(account_generation="after-restart")
+                        )
             finally:
                 lifecycle.release()
             failed, result = await restart_task
@@ -1066,14 +1144,17 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
                 "created": False,
             }
         else:
-            if failure == "manager-revoked-after-stop":
+            if failure in {"manager-revoked-after-stop", "factory-off-after-stop"}:
                 stop = app.state.role_session_stop
 
                 async def revoke_after_stop(request: Any, session_id: str, user_id: str) -> None:
                     await stop(request, session_id, user_id)
-                    app.state.factory.revoke_project(
-                        app.state.factory.project(project_id), BOB, actor=ALICE
-                    )
+                    if failure == "manager-revoked-after-stop":
+                        app.state.factory.revoke_project(
+                            app.state.factory.project(project_id), BOB, actor=ALICE
+                        )
+                    else:
+                        monkeypatch.setattr(app.state.factory, "_may_be_enabled", lambda: False)
 
                 monkeypatch.setattr(app.state, "role_session_stop", revoke_after_stop)
             if failure in {
@@ -1138,6 +1219,14 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
         "live-index-prompt",
         "manager-revoked-waiting",
         "manager-revoked-after-stop",
+        "factory-off-waiting",
+        "owner-flag-off-waiting",
+        "project-off-waiting",
+        "factory-off-after-stop",
+        "role-lost-in-fork",
+        "role-binding-lost",
+        "account-rotated-waiting",
+        "manager-account-rotated-waiting",
     }:
         assert failed, result
         if failure == "starting":
@@ -1146,6 +1235,14 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
             assert "waiting for a person's response" in result.lower(), result
         elif failure and failure.startswith("manager-revoked"):
             assert "initiating actor's project access changed" in result, result
+        elif failure and "account-rotated" in failure:
+            assert "account authority has been revoked" in result, result
+        elif failure == "role-lost-in-fork":
+            assert "lost its identity" in result, result
+        elif failure == "role-binding-lost":
+            assert "Role continuation is no longer active" in result, result
+        elif failure and "-off-" in failure:
+            assert "Factory is no longer enabled" in result, result
         else:
             assert "no replacement was created" in result.lower(), result
         assert active.active_session_id == source_id
@@ -1159,8 +1256,17 @@ async def test_the_lead_restart_tool_stops_forks_and_archives_last(
             for path, body in runner.posts
             if path == f"/v1/sessions/{source_id}/events" and body["type"] == "stop_session"
         ]
-        assert len(stopped) == int(failure == "manager-revoked-after-stop")
-        assert not [body for path, body in runner.posts if path == "/v1/sessions"]
+        assert len(stopped) == int(
+            failure
+            in {
+                "manager-revoked-after-stop",
+                "factory-off-after-stop",
+                "role-lost-in-fork",
+                "role-binding-lost",
+            }
+        )
+        if failure != "role-binding-lost":
+            assert not [body for path, body in runner.posts if path == "/v1/sessions"]
         assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in source.labels
         return
 

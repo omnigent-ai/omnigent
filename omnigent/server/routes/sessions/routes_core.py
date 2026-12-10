@@ -7016,6 +7016,10 @@ def register_core_routes(
                 )
             if identity is None:
                 identity_id = None
+        if reason == "role_restart" and identity_id is None:
+            raise OmnigentError(
+                "Role continuation source is no longer active", code=ErrorCode.CONFLICT
+            )
         if source.kind == "sub_agent":
             raise OmnigentError(
                 f"{command} is only available in a top-level session.",
@@ -7128,6 +7132,13 @@ def register_core_routes(
                         **fork_options,
                     )
                     assert fork is not None
+                    if reason == "role_restart" and (
+                        fork.project_id != source.project_id
+                        or fork.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
+                    ):
+                        raise OmnigentError(
+                            "Role continuation lost its identity", code=ErrorCode.CONFLICT
+                        )
                     if identity_id is not None:
                         assert factory is not None
                         bound = await asyncio.to_thread(
@@ -7230,6 +7241,18 @@ def register_core_routes(
                     if identity_id is not None:
                         assert factory is not None
                         await asyncio.to_thread(factory.finish_identity_session_start, fork.id)
+                        if reason == "role_restart":
+                            current_identity = await asyncio.to_thread(
+                                factory.identities.get_identity, source.project_id, identity_id
+                            )
+                            if (
+                                current_identity is None
+                                or current_identity.active_session_id != fork.id
+                            ):
+                                raise OmnigentError(
+                                    "Role continuation is no longer active",
+                                    code=ErrorCode.CONFLICT,
+                                )
                 except Exception:
                     if identity_id is not None:
                         assert factory is not None
