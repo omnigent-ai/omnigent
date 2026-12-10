@@ -2653,6 +2653,8 @@ function ComposerImpl(
   // A settled /btw side-chat overlay is open, so Escape dismisses it here
   // (before the "Esc cancels turn" branch) rather than interrupting a turn.
   const btwSidechat = useChatStore((s) => s.btwSidechat);
+  // An Interrupt already on its way: pressing it again would send nothing new.
+  const stopRequested = useChatStore((s) => s.stopRequested);
   const dismissBtwSidechat = useChatStore((s) => s.dismissBtwSidechat);
   // While the /btw "Claude Quick Answer" overlay is open, lock the composer:
   // the side chat is modal (like the terminal overlay), so the next input is
@@ -5514,7 +5516,7 @@ function ComposerImpl(
                       interrupt={showInterruptButton}
                       disabled={
                         showInterruptButton
-                          ? isReadOnly
+                          ? isReadOnly || stopRequested
                           : !hasDraft ||
                             disabled ||
                             isReadOnly ||

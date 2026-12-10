@@ -5028,17 +5028,20 @@ describe("chatStore — sending during a model switch", () => {
     useChatStore.getState().stop();
     await sending;
 
-    expect(useChatStore.getState()).toMatchObject({
-      status: "idle",
-      sessionStatus: "idle",
-      pendingUserMessages: [],
-      activeResponse: { responseId: "response_active", state: "cancelled" },
-      failedSendDraft: {
-        conversationId: sessionId,
-        text: "unfinished steering instructions",
-        files: [],
-      },
-    });
+    // The turn settles once the server takes the interrupt.
+    await vi.waitFor(() =>
+      expect(useChatStore.getState()).toMatchObject({
+        status: "idle",
+        sessionStatus: "idle",
+        pendingUserMessages: [],
+        activeResponse: { responseId: "response_active", state: "cancelled" },
+        failedSendDraft: {
+          conversationId: sessionId,
+          text: "unfinished steering instructions",
+          files: [],
+        },
+      }),
+    );
     await confirmModel();
     await tick();
     expect(eventBodies()).toEqual([expect.objectContaining({ type: "interrupt" })]);
