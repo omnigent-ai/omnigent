@@ -318,6 +318,12 @@ async def execute_ticket_tool(
                 "POST", f"/v1/projects/{project_id}/slack/outbox/{item_id}/cancel"
             )
             return json.dumps(cancelled, ensure_ascii=False)
+        if name == "sys_slack_delete":
+            item_id = quote(str(body["id"]), safe="")
+            deleting = await request(
+                "POST", f"/v1/projects/{project_id}/slack/outbox/{item_id}/delete"
+            )
+            return json.dumps(deleting, ensure_ascii=False)
         if name == "sys_project_board_read":
             return await _read_other_board(body, ticket_id, project_id, request)
         path = f"/v1/projects/{project_id}/tickets"

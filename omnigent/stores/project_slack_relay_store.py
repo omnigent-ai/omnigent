@@ -46,6 +46,17 @@ CANCELLED = "cancelled"
 TOP_LEVEL_POST = "top-level"
 # A tracked thread's root author when that root is the Lead's own post, posted as the bot.
 LEAD_POST_AUTHOR = "lead-post"
+# A posted Lead post the Lead asked to delete: queued, leased by the watcher, gone, or kept
+# after the delete failed. Older servers lease only pending, claimed and uncertain items, so
+# none of these is ever posted again after a rollback.
+DELETE_PENDING = "delete_pending"
+DELETE_CLAIMED = "delete_claimed"
+DELETED = "deleted"
+DELETE_FAILED = "delete_failed"
+DELETE_STATES = frozenset({DELETE_PENDING, DELETE_CLAIMED, DELETED, DELETE_FAILED})
+# Refusals that a retry can't fix: someone replied in the post's thread, or Slack says the
+# message isn't one the bot may delete.
+FINAL_DELETE_REFUSALS = frozenset({"has_replies", "cant_delete_message"})
 
 
 def _ts_key(ts: str) -> tuple[int, int]:
@@ -86,6 +97,15 @@ class RelayReply:
 
 
 @dataclass(frozen=True)
+class LeasedDelete:
+    """A posted Lead post the watcher is to delete, by its Slack ts."""
+
+    id: str
+    slack_ts: str
+    check_first: bool
+
+
+@dataclass(frozen=True)
 class OutboxItem:
     """Where one queued Slack post or reply stands."""
 
@@ -103,6 +123,11 @@ class OutboxItem:
     @property
     def is_post(self) -> bool:
         return self.thread_ts == TOP_LEVEL_POST
+
+    @property
+    def went_out(self) -> bool:
+        """Whether it was posted in Slack, whether or not it was later deleted."""
+        return self.state == "posted" or self.state in DELETE_STATES
 
 
 def _outbox_item(row: SqlProjectSlackOutbox) -> OutboxItem:
@@ -458,13 +483,14 @@ class SlackRelayStore:
     ) -> list[OutboxItem]:
         """This link's posts and replies not yet posted, oldest first; failed ones included.
 
-        Cancelled ones are left out: they will never go out, and nobody waits on them.
+        Cancelled ones are left out: they will never go out, and nobody waits on them. So are
+        posts the Lead asked to delete, which went out; :meth:`pending_deletes` lists those.
         """
         with self._session("list_unsent_slack_outbox") as session:
             query = select(SqlProjectSlackOutbox).where(
                 SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
                 SqlProjectSlackOutbox.binding_id == binding_id,
-                SqlProjectSlackOutbox.state.notin_(("posted", CANCELLED)),
+                SqlProjectSlackOutbox.state.notin_(("posted", CANCELLED, *DELETE_STATES)),
             )
             if thread_ts is not None:
                 query = query.where(SqlProjectSlackOutbox.thread_ts == thread_ts)
@@ -536,7 +562,7 @@ class SlackRelayStore:
             row = session.get(SqlProjectSlackOutbox, (workspace, reply_id))
             if row is None or row.binding_id != binding_id:
                 raise OmnigentError("No such reply", code=ErrorCode.NOT_FOUND)
-            if row.state == "posted":
+            if row.state == "posted" or row.state in DELETE_STATES:
                 return row.state
             if row.state == CANCELLED and not slack_ts:
                 # Withdrawn while the watcher held it; only a post that went out changes that.
@@ -584,7 +610,7 @@ class SlackRelayStore:
             row = session.get(SqlProjectSlackOutbox, (current_workspace_id(), item_id))
             if row is None or row.binding_id != binding_id:
                 raise OmnigentError("No such Slack post or reply", code=ErrorCode.NOT_FOUND)
-            if row.state == "posted":
+            if row.state == "posted" or row.state in DELETE_STATES:
                 raise OmnigentError(
                     "It's already posted in Slack, so it can't be cancelled",
                     code=ErrorCode.CONFLICT,
@@ -603,3 +629,163 @@ class SlackRelayStore:
             return _outbox_item(row), changed
 
         return run_write_transaction(self._session_immediate, "cancel_slack_outbox_item", write)
+
+    def check_deletable(self, binding_id: str, item_id: str) -> OutboxItem:
+        """The Lead's posted top-level post *item_id* of this link, if it may be deleted.
+
+        One already queued for deletion, or deleted, is returned as it stands.
+
+        :raises OmnigentError: ``NOT_FOUND`` for another link's item; ``FORBIDDEN`` for a
+            thread reply; ``CONFLICT`` when it hasn't gone out or someone replied in its thread.
+        """
+        with self._session("check_slack_post_deletable") as session:
+            return _outbox_item(_deletable_row(session, binding_id, item_id))
+
+    def request_delete(self, binding_id: str, item_id: str) -> tuple[OutboxItem, bool]:
+        """Queue the deletion of the Lead's posted top-level post, for the watcher.
+
+        :returns: The item, and whether this call queued it (``False`` if it already was,
+            or it's gone).
+        :raises OmnigentError: as :meth:`check_deletable`.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> tuple[OutboxItem, bool]:
+            row = _deletable_row(session, binding_id, item_id)
+            if row.state not in ("posted", DELETE_FAILED):
+                return _outbox_item(row), False
+            row.state = DELETE_PENDING
+            row.attempts = 0
+            row.last_error = None
+            row.lease_until = None
+            row.updated_at = now
+            return _outbox_item(row), True
+
+        return run_write_transaction(self._session_immediate, "request_slack_post_delete", write)
+
+    def claim_deletes(self, binding_id: str, *, limit: int = 10) -> list[LeasedDelete]:
+        """Lease up to *limit* queued deletions, oldest request first.
+
+        One whose earlier lease ran out comes back with ``check_first``: it may be gone already.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> list[LeasedDelete]:
+            rows = session.scalars(
+                select(SqlProjectSlackOutbox)
+                .where(
+                    SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
+                    SqlProjectSlackOutbox.binding_id == binding_id,
+                    SqlProjectSlackOutbox.thread_ts == TOP_LEVEL_POST,
+                    SqlProjectSlackOutbox.state.in_((DELETE_PENDING, DELETE_CLAIMED)),
+                )
+                .order_by(SqlProjectSlackOutbox.updated_at)
+                .limit(max(limit * 3, limit))
+            ).all()
+            leased: list[LeasedDelete] = []
+            for row in rows:
+                if len(leased) >= limit:
+                    break
+                if not row.slack_ts or (
+                    row.state == DELETE_CLAIMED and (row.lease_until or 0) > now
+                ):
+                    continue
+                check_first = row.state == DELETE_CLAIMED
+                row.state = DELETE_CLAIMED
+                row.attempts += 1
+                row.lease_until = now + REPLY_LEASE_SECONDS
+                row.updated_at = now
+                leased.append(LeasedDelete(row.id, row.slack_ts, check_first))
+            return leased
+
+        return run_write_transaction(self._session_immediate, "claim_slack_post_deletes", write)
+
+    def ack_delete(
+        self,
+        binding_id: str,
+        item_id: str,
+        *,
+        deleted: bool = False,
+        failed: str | None = None,
+        final: bool = False,
+    ) -> OutboxItem:
+        """Settle a leased deletion: gone, or failed (retried a few times unless *final*).
+
+        A deleted post's tracked thread is dropped, so the watcher stops reading it.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> OutboxItem:
+            workspace = current_workspace_id()
+            row = session.get(SqlProjectSlackOutbox, (workspace, item_id))
+            if row is None or row.binding_id != binding_id or row.state not in DELETE_STATES:
+                raise OmnigentError("No such Slack post delete", code=ErrorCode.NOT_FOUND)
+            if row.state in (DELETED, DELETE_FAILED):
+                return _outbox_item(row)
+            if deleted:
+                row.state, row.last_error = DELETED, None
+                thread = (
+                    session.get(SqlProjectSlackThread, (workspace, binding_id, row.slack_ts))
+                    if row.slack_ts
+                    else None
+                )
+                if thread is not None and thread.root_user == LEAD_POST_AUTHOR:
+                    session.delete(thread)
+            else:
+                row.last_error = (failed or "failed")[:500]
+                row.state = (
+                    DELETE_FAILED
+                    if final or row.attempts >= REPLY_ATTEMPTS_MAX
+                    else DELETE_PENDING
+                )
+            row.lease_until = None
+            row.updated_at = now
+            return _outbox_item(row)
+
+        return run_write_transaction(self._session_immediate, "ack_slack_post_delete", write)
+
+    def pending_deletes(self, binding_id: str, *, limit: int = 20) -> list[OutboxItem]:
+        """This link's queued or failed deletions, oldest request first."""
+        with self._session("list_pending_slack_post_deletes") as session:
+            rows = session.scalars(
+                select(SqlProjectSlackOutbox)
+                .where(
+                    SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
+                    SqlProjectSlackOutbox.binding_id == binding_id,
+                    SqlProjectSlackOutbox.state.in_(
+                        (DELETE_PENDING, DELETE_CLAIMED, DELETE_FAILED)
+                    ),
+                )
+                .order_by(SqlProjectSlackOutbox.updated_at)
+                .limit(limit)
+            ).all()
+            return [_outbox_item(row) for row in rows]
+
+
+def _deletable_row(session: Session, binding_id: str, item_id: str) -> SqlProjectSlackOutbox:
+    """Check that the Lead may delete outbox item *item_id*; see ``check_deletable``."""
+    workspace = current_workspace_id()
+    row = session.get(SqlProjectSlackOutbox, (workspace, item_id))
+    if row is None or row.binding_id != binding_id:
+        raise OmnigentError("No such Slack post", code=ErrorCode.NOT_FOUND)
+    if row.thread_ts != TOP_LEVEL_POST:
+        raise OmnigentError(
+            "Only the Lead's own top-level posts can be deleted, not replies in a thread",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if row.state in DELETE_STATES and row.state != DELETE_FAILED:
+        return row
+    if row.state not in ("posted", DELETE_FAILED) or not row.slack_ts:
+        raise OmnigentError(
+            "It hasn't gone out, so there's nothing to delete; cancel it with "
+            "sys_slack_cancel instead",
+            code=ErrorCode.CONFLICT,
+        )
+    thread = session.get(SqlProjectSlackThread, (workspace, binding_id, row.slack_ts))
+    if thread is not None and thread.last_seen_ts != thread.thread_ts:
+        raise OmnigentError(
+            "Someone replied in its thread, so it's kept; only posts nobody answered can be "
+            "deleted",
+            code=ErrorCode.CONFLICT,
+        )
+    return row

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextvars
+import dataclasses
 import hashlib
 import json
 import logging
@@ -5311,7 +5312,10 @@ def create_app(
                 )
 
                 app.state.slack_provisioner = SlackProvisioner(
-                    SlackAutomationConfig.from_env(),
+                    dataclasses.replace(
+                        SlackAutomationConfig.from_env(),
+                        post_deletes=resolved_feature_flags.enabled(Feature.SLACK_POST_DELETES),
+                    ),
                     app.state.project_slack_store,
                     connection_store=getattr(app.state, "databricks_store", None),
                     connection_client=getattr(app.state, "databricks_client", None),

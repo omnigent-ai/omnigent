@@ -1355,3 +1355,135 @@ async def test_an_open_channels_responder_reads_only_its_threads_ticket(
     await client.put(audience, json={"members_only": True}, headers=_as_user(BOB))
     assert await status(tickets) == 200
     assert await status(f"{tickets}/{other['id']}") == 200
+
+
+async def test_only_the_lead_deletes_its_own_unanswered_posts_and_the_watcher_deletes_them(
+    multi_user_app, multi_user_client, db_uri, monkeypatch
+):
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-delete (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(project["id"], "active", actor_user_id=ALICE)
+    slack.pin_bot_identity(
+        binding.id, channel_id="C0ZZTEST1", slack_team_id="T0ZZTEST1", bot_user_id="U0BOT"
+    )
+    monkeypatch.setattr(
+        multi_user_app.state, "project_ticket_notifications", _Inbox(), raising=False
+    )
+    responders = _responder_sessions(multi_user_app, db_uri, monkeypatch)
+    starts = _WatcherStarts()
+    monkeypatch.setattr(multi_user_app.state, "slack_provisioner", starts, raising=False)
+    relay = f"/v1/slack-relay/{binding.id}"
+    watcher = _as_user(ALICE)
+    lead = _lead_headers(db_uri, project, ALICE)
+
+    async def posted(message: str, slack_ts: str) -> str:
+        post = {"channel": "C0ZZTEST1", "message": message}
+        post_id = (await client.post(f"{base}/posts", json=post, headers=lead)).json()["id"]
+        await client.get(f"{relay}/posts", headers=watcher)
+        ack = {"slack_ts": slack_ts}
+        await client.post(f"{relay}/replies/{post_id}/ack", json=ack, headers=watcher)
+        return post_id
+
+    ping, answered = "1790000400.000100", "1790000500.000100"
+    ping_id = await posted("PR 7 is ready to merge.", ping)
+    answered_id = await posted("PR 8 is ready to merge.", answered)
+    reply = {"ts": "1790000501.000100", "thread_ts": answered, "user": "UZZBEN", "text": "Why?"}
+    sent = await client.post(f"{relay}/events", headers=watcher, json={"events": [reply]})
+    assert sent.json()["delivered"] == 1, sent.text
+    delete = f"{base}/outbox/{ping_id}/delete"
+
+    # While the switch is off, nothing is deleted and the watcher is handed nothing.
+    off = await client.post(delete, headers=lead)
+    assert off.status_code == 403 and "isn't turned on" in off.text, off.text
+    assert (await client.get(f"{relay}/deletes", headers=watcher)).json()["deletes"] == []
+    flags = multi_user_app.state.feature_flags
+    monkeypatch.setattr(
+        multi_user_app.state,
+        "feature_flags",
+        FeatureFlags(flags.enabled_features | {Feature.SLACK_POST_DELETES}),
+    )
+
+    # People, forged Lead headers, a thread's responder and another project's Lead can't.
+    responder = _session_headers(db_uri, responders.started[0], ALICE)
+    other = await _project(client, BOB, "zz-slack-delete-other (throwaway)")
+    forged = {ORCHESTRATION_SOURCE_HEADER: project["main_session_id"]}
+    for headers in (
+        _as_user(ALICE),
+        {**_as_user(ALICE), **forged},
+        {**_as_user(BOB), **forged},
+        responder,
+        _lead_headers(db_uri, other, BOB),
+    ):
+        refused = await client.post(delete, headers=headers)
+        assert refused.status_code == 403, refused.text
+    # A post someone answered stays.
+    kept = await client.post(f"{base}/outbox/{answered_id}/delete", headers=lead)
+    assert kept.status_code == 409 and "replied in its thread" in kept.text, kept.text
+
+    queued = await client.post(delete, headers=lead)
+    assert queued.status_code == 200, queued.text
+    assert (queued.json()["state"], queued.json()["watcher_started"]) == ("delete_pending", "now")
+    assert "started to delete it now" in queued.json()["note"]
+    assert (await client.post(delete, headers=lead)).json()["state"] == "delete_pending"
+    status = (await client.get(f"{base}/outbox", headers=lead)).json()
+    assert status["data"] == [] and [item["id"] for item in status["deletes"]] == [ping_id]
+    assert status["deletes"][0]["posted"] and not status["deletes"][0]["deleted"]
+    cancel = await client.post(f"{base}/outbox/{ping_id}/cancel", headers=lead)
+    assert cancel.status_code == 409, cancel.text
+
+    # The watcher is handed exactly the linked channel and the post's ts, once per lease.
+    leased = (await client.get(f"{relay}/deletes", headers=watcher)).json()
+    assert leased == {
+        "channel_id": "C0ZZTEST1",
+        "deletes": [{"id": ping_id, "ts": ping, "check_first": False}],
+    }
+    assert (await client.get(f"{relay}/deletes", headers=watcher)).json()["deletes"] == []
+    ack = f"{relay}/deletes/{ping_id}/ack"
+    refusal = {"failed": "bot delete unavailable or refused", "reason": "tool_unavailable"}
+    assert (await client.post(ack, json=refusal, headers=watcher)).json()["state"] == (
+        "delete_pending"
+    )
+    waiting = (await client.get(f"{base}/outbox", params={"id": ping_id}, headers=lead)).json()
+    assert "bot delete tool" in waiting["note"] and waiting["reason"] == "tool_unavailable"
+    await client.get(f"{relay}/deletes", headers=watcher)
+    gone = await client.post(ack, json={"deleted": True}, headers=watcher)
+    assert gone.json()["state"] == "deleted", gone.text
+    item = (await client.get(f"{base}/outbox", params={"id": ping_id}, headers=lead)).json()
+    assert (item["deleted"], item["note"]) == (True, "Deleted from Slack.")
+    threads = (await client.get(f"{relay}/state", headers=watcher)).json()["threads"]
+    assert ping not in [thread["thread_ts"] for thread in threads]
+
+    # A refusal no retry can fix ends the delete at once; every step is audited.
+    other_ping = "1790000600.000100"
+    other_id = await posted("PR 9 is ready to merge.", other_ping)
+    await client.post(f"{base}/outbox/{other_id}/delete", headers=lead)
+    await client.get(f"{relay}/deletes", headers=watcher)
+    replied = {"failed": "has replies", "reason": "has_replies"}
+    settled = await client.post(f"{relay}/deletes/{other_id}/ack", json=replied, headers=watcher)
+    assert settled.json()["state"] == "delete_failed"
+    note = (await client.get(f"{base}/outbox", params={"id": other_id}, headers=lead)).json()
+    assert note["note"] == "Still in Slack: someone replied in its thread, so it was kept."
+    audit = (await client.get(f"{base}/audit", headers=_as_user(ALICE))).json()["data"]
+    deletes = [
+        (entry["action"], entry["detail"]["post_id"], entry["detail"]["slack_ts"])
+        for entry in audit
+        if entry["action"].startswith("lead_post_delete")
+    ]
+    assert sorted(deletes) == sorted(
+        [
+            ("lead_post_delete_queued", ping_id, ping),
+            ("lead_post_deleted", ping_id, ping),
+            ("lead_post_delete_queued", other_id, other_ping),
+            ("lead_post_delete_failed", other_id, other_ping),
+        ]
+    )
+    for entry in audit:
+        if entry["action"] == "lead_post_delete_queued":
+            assert entry["actor_user_id"] == ALICE
+            assert entry["detail"]["channel_id"] == "C0ZZTEST1"
+            assert entry["detail"]["session_id"] == project["main_session_id"]

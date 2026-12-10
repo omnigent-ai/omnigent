@@ -45,6 +45,10 @@ from omnigent.server.system_turns import system_turn
 from omnigent.stores.project_slack_relay_store import (
     ANONYMOUS_AUTHOR,
     CANCELLED,
+    DELETE_FAILED,
+    DELETE_STATES,
+    DELETED,
+    FINAL_DELETE_REFUSALS,
     LEAD_POST_AUTHOR,
     TOP_LEVEL_POST,
     OutboxItem,
@@ -63,6 +67,8 @@ if TYPE_CHECKING:
 SLACK_MESSAGES_PER_PERSON_HOUR = 10
 # New top-level posts the Lead may queue for one link per rolling hour.
 SLACK_LEAD_POSTS_PER_LINK_HOUR = 10
+# Posted Lead posts the Lead may ask to delete for one link per rolling hour.
+SLACK_LEAD_DELETES_PER_LINK_HOUR = 20
 # Leave room for the footer under the managed service's 3,000-character bot reply cap.
 SLACK_REPLY_MAX_CHARS = 2400
 # How long queueing waits to hear whether the channel watcher was started.
@@ -113,7 +119,20 @@ REFUSAL_NOTES: dict[str, str] = {
 }
 
 
-def refusal_reason(last_error: str | None) -> str | None:
+# Why the managed service refused to delete a Lead post, by its refusal code.
+DELETE_REFUSAL_NOTES: dict[str, str] = {
+    **REFUSAL_NOTES,
+    "tool_unavailable": (
+        "Slack's managed service didn't give the channel watcher its bot delete tool; "
+        "deleting needs that tool turned on for the watcher's workspace"
+    ),
+    "invalid_request": "Slack's managed service didn't accept the delete request",
+    "has_replies": "someone replied in its thread, so it was kept",
+    "cant_delete_message": "Slack says it isn't a message the bot may delete",
+}
+
+
+def refusal_reason(last_error: str | None, notes: dict[str, str] = REFUSAL_NOTES) -> str | None:
     """The refusal code the watcher reported for the last try, if it gave one.
 
     Only known codes are passed on; any other is ``"unknown"``, since the watcher reads
@@ -121,18 +140,18 @@ def refusal_reason(last_error: str | None) -> str | None:
     """
     if last_error and last_error.startswith(_REASON_PREFIX):
         code = last_error.removeprefix(_REASON_PREFIX)
-        return code if code in REFUSAL_NOTES else "unknown"
+        return code if code in notes else "unknown"
     return None
 
 
-def refusal_note(last_error: str | None) -> str | None:
+def refusal_note(last_error: str | None, notes: dict[str, str] = REFUSAL_NOTES) -> str | None:
     """Why the last try failed, in plain words, or ``None`` when no try has failed."""
     if not last_error:
         return None
-    code = refusal_reason(last_error)
+    code = refusal_reason(last_error, notes)
     if code is None:
         return "the channel watcher reported a failure"
-    return REFUSAL_NOTES.get(code, "Slack's managed service refused it with an unknown code")
+    return notes.get(code, "Slack's managed service refused it with an unknown code")
 
 
 def outbox_preview(text: str, limit: int = 140) -> str:
@@ -144,6 +163,18 @@ def outbox_preview(text: str, limit: int = 140) -> str:
 
 
 _CHECK_HINT = " Check whether it went out with sys_slack_status."
+_DELETE_CHECK_HINT = " Check whether it's gone with sys_slack_status."
+_DELETE_NOTES = {
+    "scheduled": "Delete queued; the channel watcher deletes it on its next run.",
+    "pending": "Delete queued; the channel watcher is being started to delete it."
+    + _DELETE_CHECK_HINT,
+    "now": "Delete queued, and the channel watcher was started to delete it now; that usually "
+    "takes a few minutes." + _DELETE_CHECK_HINT,
+    "soon": "Delete queued; the channel watcher was started moments ago and runs again within "
+    "a minute to delete it." + _DELETE_CHECK_HINT,
+    "not_started": "Delete queued, but the channel watcher couldn't be started now ({reason}). "
+    "It deletes it on its next scheduled run, within 10 minutes.",
+}
 _DELIVERY_NOTES = {
     "scheduled": "Queued; the channel watcher posts it on its next run.",
     "pending": "Queued; the channel watcher is being started to post it." + _CHECK_HINT,
@@ -202,6 +233,17 @@ class RelayAck(BaseModel):
     uncertain: bool = False
 
 
+class RelayDeleteAck(BaseModel):
+    """How the watcher's delete of one Lead post ended: deleted, or refused with a code."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Also true when Slack no longer has the message, so a repeated delete settles.
+    deleted: bool = False
+    failed: str | None = Field(default=None, max_length=500)
+    reason: str | None = Field(default=None, max_length=64)
+
+
 class RelayWorker(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -256,10 +298,24 @@ def outbox_json(item: OutboxItem, now: float, binding: SlackBinding) -> dict[str
     age = max(0, int(now - item.created_at))
     minutes = max(1, round(age / 60))
     waited = f"{minutes} minute{'' if minutes == 1 else 's'}"
-    stuck = item.state not in ("posted", CANCELLED) and age >= SLACK_STUCK_AFTER_S
-    refused = refusal_note(item.last_error)
+    stuck = not item.went_out and item.state != CANCELLED and age >= SLACK_STUCK_AFTER_S
+    deleting = item.state in DELETE_STATES
+    notes = DELETE_REFUSAL_NOTES if deleting else REFUSAL_NOTES
+    refused = refusal_note(item.last_error, notes)
     if item.state == "posted":
         note = "Posted in Slack."
+    elif item.state == DELETED:
+        note = "Deleted from Slack."
+    elif item.state == DELETE_FAILED:
+        note = f"Still in Slack: {refused or 'the channel watcher reported a failure'}."
+        if refusal_reason(item.last_error, notes) not in FINAL_DELETE_REFUSALS:
+            note += " It won't be tried again; ask to delete it again once that's fixed."
+    elif deleting and binding.state != "active":
+        note = "Posted; its delete waits until the project's Slack link is on again."
+    elif deleting:
+        note = "Posted; its delete is queued, and the channel watcher deletes it on its next run."
+        if refused:
+            note += f" The last try failed: {refused}. It's tried again on the next run."
     elif item.state == CANCELLED:
         note = "Cancelled: it won't be posted."
     elif item.state == "failed":
@@ -288,13 +344,14 @@ def outbox_json(item: OutboxItem, now: float, binding: SlackBinding) -> dict[str
         "kind": "post" if item.is_post else "reply",
         "thread": None if item.is_post else item.thread_ts,
         "state": item.state,
-        "posted": item.state == "posted",
+        "posted": item.went_out,
+        "deleted": item.state == DELETED,
         "slack_ts": item.slack_ts,
         "queued_at": item.created_at,
         "waited_s": age,
         "attempts": item.attempts,
         "stuck": stuck,
-        "reason": refusal_reason(item.last_error),
+        "reason": refusal_reason(item.last_error, notes),
         "preview": outbox_preview(item.text),
         "note": note,
     }
@@ -310,6 +367,14 @@ def rate_limit_key(event: SlackEvent) -> str:
 def delivery_id(binding_id: str, message_ts: str) -> str:
     """The Lead turn's stable id for one Slack message, so a retry dedupes."""
     return hashlib.sha256(f"slack:{binding_id}:{message_ts}".encode()).hexdigest()[:32]
+
+
+def post_deletes_on(request: Request) -> bool:
+    """Whether this server lets a Lead delete its own Slack posts."""
+    from omnigent.server.feature_flags import Feature
+
+    flags = getattr(request.app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.SLACK_POST_DELETES)
 
 
 def mentions_bot(text: str, bot_user_id: str) -> bool:
@@ -499,6 +564,7 @@ def create_slack_relay_router(
     router = APIRouter()
     limiter = MentionRateLimiter(limit=SLACK_MESSAGES_PER_PERSON_HOUR, window_seconds=3600)
     lead_posts = MentionRateLimiter(limit=SLACK_LEAD_POSTS_PER_LINK_HOUR, window_seconds=3600)
+    lead_deletes = MentionRateLimiter(limit=SLACK_LEAD_DELETES_PER_LINK_HOUR, window_seconds=3600)
     new_responders = MentionRateLimiter(limit=NEW_RESPONDERS_PER_LINK_HOUR, window_seconds=3600)
 
     async def responder_project(request: Request, responder_id: str) -> Project:
@@ -589,10 +655,10 @@ def create_slack_relay_router(
         if provisioner is not None:
             provisioner.refresh_soon(project, binding)
 
-    async def start_delivery(
-        request: Request, project: Project, binding: SlackBinding, item_id: str, thread_ts: str
-    ) -> dict[str, Any]:
-        """Start the channel watcher for a just-queued item; say what happened in plain words."""
+    async def start_watcher(
+        request: Request, project: Project, binding: SlackBinding, notes: dict[str, str]
+    ) -> tuple[str, str]:
+        """Start the channel watcher for just-queued work; say what happened in plain words."""
         provisioner = getattr(request.app.state, "slack_provisioner", None)
         outcome = None
         if provisioner is not None:
@@ -600,14 +666,18 @@ def create_slack_relay_router(
             done, _ = await asyncio.wait({task}, timeout=DELIVERY_START_WAIT_S)
             outcome = task.result() if task in done else None
         if provisioner is None:
-            started, note = "", _DELIVERY_NOTES["scheduled"]
-        elif outcome is None:
-            started, note = "pending", _DELIVERY_NOTES["pending"]
-        elif outcome.started:
-            started, note = outcome.started, _DELIVERY_NOTES[outcome.started]
-        else:
-            started = ""
-            note = _DELIVERY_NOTES["not_started"].format(reason=outcome.reason)
+            return "", notes["scheduled"]
+        if outcome is None:
+            return "pending", notes["pending"]
+        if outcome.started:
+            return outcome.started, notes[outcome.started]
+        return "", notes["not_started"].format(reason=outcome.reason)
+
+    async def start_delivery(
+        request: Request, project: Project, binding: SlackBinding, item_id: str, thread_ts: str
+    ) -> dict[str, Any]:
+        """Start the channel watcher for a just-queued item; say what happened in plain words."""
+        started, note = await start_watcher(request, project, binding, _DELIVERY_NOTES)
         waiting = await asyncio.to_thread(
             relay_store.unsent,
             binding.id,
@@ -859,6 +929,63 @@ def create_slack_relay_router(
                 for post in posts
             ],
         }
+
+    @router.get("/slack-relay/{binding_id}/deletes")
+    async def slack_relay_deletes(request: Request, binding_id: str) -> dict[str, Any]:
+        """Lease the Lead's posted top-level posts it asked to delete, by channel and ts.
+
+        Empty while deleting posts is off on this server, so the watcher deletes nothing.
+        """
+        binding, _ = await relay_link(request, binding_id)
+        deletes = (
+            await asyncio.to_thread(relay_store.claim_deletes, binding.id)
+            if post_deletes_on(request)
+            else []
+        )
+        return {
+            "channel_id": binding.channel_id,
+            "deletes": [
+                {"id": item.id, "ts": item.slack_ts, "check_first": item.check_first}
+                for item in deletes
+            ],
+        }
+
+    @router.post("/slack-relay/{binding_id}/deletes/{item_id}/ack")
+    async def slack_relay_delete_ack(
+        request: Request, binding_id: str, item_id: str, body: RelayDeleteAck
+    ) -> dict[str, Any]:
+        """Settle a leased delete: gone, or refused (retried a few times unless it can't work)."""
+        binding, project = await relay_link(request, binding_id)
+        try:
+            item_hex = uuid_to_bytes(item_id).hex()
+        except InvalidUuidError:
+            raise OmnigentError("No such Slack post delete", code=ErrorCode.NOT_FOUND) from None
+        reason = body.reason if body.reason and _REFUSAL_REASON.fullmatch(body.reason) else None
+        before = await asyncio.to_thread(relay_store.outbox_item, binding.id, item_hex)
+        item = await asyncio.to_thread(
+            relay_store.ack_delete,
+            binding.id,
+            item_hex,
+            deleted=body.deleted,
+            failed=f"{_REASON_PREFIX}{reason}" if reason else body.failed,
+            final=reason in FINAL_DELETE_REFUSALS,
+        )
+        settled = item.state in (DELETED, DELETE_FAILED)
+        if settled and before is not None and before.state != item.state:
+            error = None if item.state == DELETED else reason or body.failed
+            await asyncio.to_thread(
+                slack_store.record,
+                project.id,
+                "lead_post_deleted" if item.state == DELETED else "lead_post_delete_failed",
+                binding_id=binding.id,
+                detail={
+                    "post_id": item.id,
+                    "slack_ts": item.slack_ts,
+                    "channel_id": binding.channel_id,
+                    **({"error": error} if error else {}),
+                },
+            )
+        return {"id": item.id, "state": item.state}
 
     @router.post("/slack-relay/{binding_id}/replies/{reply_id}/ack")
     async def slack_relay_ack(
@@ -1136,10 +1263,89 @@ def create_slack_relay_router(
             "data": [outbox_json(item, now, binding) for item in items],
         }
         if thread_ts is None:
+            deletes = await asyncio.to_thread(relay_store.pending_deletes, binding.id)
+            if deletes:
+                # Posts the Lead asked to delete that are still in Slack.
+                body["deletes"] = [outbox_json(item, now, binding) for item in deletes]
             from omnigent.server.slack_watcher_health import watcher_health
 
             # Whether the channel watcher is calling in for what waits on it.
             body["watcher"] = watcher_health(binding, items, now=now).as_json()
+        return body
+
+    @router.post("/projects/{project_id}/slack/outbox/{item_id}/delete")
+    async def delete_slack_post(request: Request, project_id: str, item_id: str) -> dict[str, Any]:
+        """As the project's Lead, delete one of its own posted top-level Slack posts.
+
+        Only a post the Lead queued through this link, that went out in the linked channel and
+        that nobody replied to. The watcher deletes it with the managed bot delete tool; each
+        request and outcome is audited. A thread's responder can't, nor can people.
+        """
+        from omnigent.server.routes.project_lead_messages import calling_lead
+
+        refusal = "Only the project's Lead can delete its Slack posts"
+        if await asyncio.to_thread(calling_responder_lineage, request, conversations):
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+        user_id, source, project = await calling_lead(
+            request,
+            "Deleting a Slack post",
+            refusal=refusal,
+            people_hint="Slack posts are deleted by the project's Lead",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            projects=project_store,
+            permissions=permissions,
+        )
+        try:
+            path_project = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN) from None
+        if path_project != project.id:
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+        if not post_deletes_on(request):
+            raise OmnigentError(
+                "Deleting Slack posts isn't turned on for this server", code=ErrorCode.FORBIDDEN
+            )
+        binding = await asyncio.to_thread(slack_store.get, project.id)
+        if binding is None or binding.state != "active":
+            raise OmnigentError(
+                "This project's Slack link is off; nothing was deleted", code=ErrorCode.CONFLICT
+            )
+        try:
+            item_hex = uuid_to_bytes(item_id).hex()
+        except InvalidUuidError:
+            raise OmnigentError("No such Slack post", code=ErrorCode.NOT_FOUND) from None
+        item = await asyncio.to_thread(relay_store.check_deletable, binding.id, item_hex)
+        now = time.time()
+        if item.state in DELETE_STATES and item.state != DELETE_FAILED:
+            return {"object": "project.slack_outbox_item", **outbox_json(item, now, binding)}
+        if not lead_deletes.allow(binding.id, "lead"):
+            raise OmnigentError(
+                f"The Lead may delete {SLACK_LEAD_DELETES_PER_LINK_HOUR} Slack posts an hour; "
+                "try again later",
+                code=ErrorCode.QUEUE_FULL,
+            )
+        item, queued = await asyncio.to_thread(relay_store.request_delete, binding.id, item_hex)
+        body: dict[str, Any] = {
+            "object": "project.slack_outbox_item",
+            **outbox_json(item, now, binding),
+        }
+        if queued:
+            await asyncio.to_thread(
+                slack_store.record,
+                project.id,
+                "lead_post_delete_queued",
+                binding_id=binding.id,
+                actor_user_id=user_id,
+                detail={
+                    "post_id": item.id,
+                    "slack_ts": item.slack_ts,
+                    "channel_id": binding.channel_id,
+                    "session_id": source.id,
+                },
+            )
+            started, note = await start_watcher(request, project, binding, _DELETE_NOTES)
+            body.update(watcher_started=started, note=note)
         return body
 
     @router.post("/projects/{project_id}/slack/outbox/{item_id}/cancel")

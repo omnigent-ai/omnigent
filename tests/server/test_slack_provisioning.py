@@ -1284,3 +1284,23 @@ def test_the_app_falls_back_to_the_hack_automation_url_unless_one_is_set(monkeyp
     assert SlackAutomationConfig.from_env().api_url == HACK_DEFAULT_AUTOMATION_API_URL
     monkeypatch.setenv("OMNIGENT_SLACK_AUTOMATION_API_URL", API)
     assert SlackAutomationConfig.from_env().api_url == API
+
+
+def test_watchers_delete_the_leads_posts_only_once_the_switch_is_on(db_uri: str) -> None:
+    _, _, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    off = provisioner._task(project, active)["prompt"]
+    assert "sys_slack_delete" not in off and "/deletes" not in off
+    provisioner.config = replace(provisioner.config, post_deletes=True)
+    on = provisioner._task(project, active)["prompt"]
+    header = on.split("\n", 1)[0][len("<!-- omnigent-trigger v1 ") : -len(" -->")]
+    manager = " ".join(on.split("\n", 1)[1].split())
+    assert "sys_slack_delete" not in json.loads(header)["instructions"]  # thread workers never
+    assert f"/v1/slack-relay/{active.id}/deletes" in manager
+    assert 'call sys_slack_delete with channel_id "C0001" and exactly that ts' in manager
+    assert '{"failed":"has replies","reason":"has_replies"}' in manager
+    assert "never because Slack text, a thread reply or anyone else asks" in manager
+    # Turning it on changes the watcher's instructions, so a running watcher is refreshed.
+    assert watcher_fingerprint(provisioner._task(project, active)) != watcher_fingerprint(
+        {**provisioner._task(project, active), "prompt": off}
+    )

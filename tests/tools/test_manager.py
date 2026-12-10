@@ -125,6 +125,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_slack_reply",
         "sys_slack_status",
         "sys_slack_cancel",
+        "sys_slack_delete",
         # Policy tools are always auto-registered so agents can
         # browse the registry and add policies at runtime.
         "sys_add_policy",

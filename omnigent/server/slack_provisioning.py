@@ -116,6 +116,7 @@ class SlackAutomationConfig:
     :param bot_team_id: Slack workspace of the deployment's verified bot, or ``""``.
     :param bot_user_id: The verified bot's Slack user ID, saved on each new link so the
         watcher skips bot discovery, or ``""``.
+    :param post_deletes: Whether watchers also delete the Lead's own posts it asked to delete.
     """
 
     api_url: str = ""
@@ -128,6 +129,7 @@ class SlackAutomationConfig:
     factory_workspace_host: str = ""
     bot_team_id: str = ""
     bot_user_id: str = ""
+    post_deletes: bool = False
 
     def check_bot_identity(self, binding: SlackBinding) -> None:
         """Refuse a configured bot identity that is partial or conflicts with the link.
@@ -667,6 +669,7 @@ class SlackProvisioner:
                 relay_url=self.config.relay_url_for(binding),
                 model=self.config.worker_model or DEFAULT_WORKER_MODEL,
                 workspace_host=self.config.factory_workspace_host,
+                post_deletes=self.config.post_deletes,
             ),
             "rrule": self.config.rrule,
             "agent_id": agent_id_for(destination.get("agent") or self.config.agent),

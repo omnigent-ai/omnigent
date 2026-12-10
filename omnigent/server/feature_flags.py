@@ -58,6 +58,7 @@ class Feature(StrEnum):
     USER_INBOX = "user_inbox"
     MEMORY = "memory"
     QUICK_PICK_PALETTE = "quick_pick_palette"
+    SLACK_POST_DELETES = "slack_post_deletes"
 
 
 @dataclass(frozen=True)
@@ -324,6 +325,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
         review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SLACK_POST_DELETES,
+        description=(
+            "A project's Lead deletes its own posted top-level Slack posts in the linked "
+            "channel; the channel watcher deletes them with the managed bot delete tool"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
 )
 

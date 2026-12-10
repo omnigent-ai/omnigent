@@ -10480,6 +10480,43 @@
         "title": "RelayBotIdentity",
         "type": "object"
       },
+      "RelayDeleteAck": {
+        "additionalProperties": false,
+        "description": "How the watcher's delete of one Lead post ended: deleted, or refused with a code.",
+        "properties": {
+          "deleted": {
+            "default": false,
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "title": "RelayDeleteAck",
+        "type": "object"
+      },
       "RelayEvent": {
         "properties": {
           "bot_id": {
@@ -29916,6 +29953,60 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/slack/outbox/{item_id}/delete": {
+      "post": {
+        "description": "As the project's Lead, delete one of its own posted top-level Slack posts.\n\nOnly a post the Lead queued through this link, that went out in the linked channel and\nthat nobody replied to. The watcher deletes it with the managed bot delete tool; each\nrequest and outcome is audited. A thread's responder can't, nor can people.",
+        "operationId": "delete_slack_post_v1_projects__project_id__slack_outbox__item_id__delete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Delete Slack Post V1 Projects  Project Id  Slack Outbox  Item Id  Delete Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Slack Post",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/slack/posts": {
       "post": {
         "description": "As the project's Lead, post a new top-level message in its linked Slack channel.\n\nOnly the Lead may, never a thread's responder or a person, and only in the channel\nlinked now. The watcher posts it as `@omni` with the project footer; replies to it\nthen reach a responder like any other thread.",
@@ -40945,6 +41036,115 @@
         "summary": "Get Skills",
         "tags": [
           "skills"
+        ]
+      }
+    },
+    "/v1/slack-relay/{binding_id}/deletes": {
+      "get": {
+        "description": "Lease the Lead's posted top-level posts it asked to delete, by channel and ts.\n\nEmpty while deleting posts is off on this server, so the watcher deletes nothing.",
+        "operationId": "slack_relay_deletes_v1_slack_relay__binding_id__deletes_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "title": "Binding Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Slack Relay Deletes V1 Slack Relay  Binding Id  Deletes Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Slack Relay Deletes",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/v1/slack-relay/{binding_id}/deletes/{item_id}/ack": {
+      "post": {
+        "description": "Settle a leased delete: gone, or refused (retried a few times unless it can't work).",
+        "operationId": "slack_relay_delete_ack_v1_slack_relay__binding_id__deletes__item_id__ack_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "binding_id",
+            "required": true,
+            "schema": {
+              "title": "Binding Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RelayDeleteAck"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Slack Relay Delete Ack V1 Slack Relay  Binding Id  Deletes  Item Id  Ack Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Slack Relay Delete Ack",
+        "tags": [
+          "projects"
         ]
       }
     },

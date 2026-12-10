@@ -522,3 +522,85 @@ def test_long_runs_of_marker_brackets_are_spaced_out_and_open_channels_are_named
     assert "<<<ROLE" not in turn and "ROLE>>>" not in turn
     assert "includes people who aren't on the project" in turn
     assert "'Demo'" in turn and "Ships widgets." in turn
+
+
+def test_only_a_posted_lead_post_nobody_answered_is_deleted_and_its_thread_is_dropped(
+    db_uri: str, monkeypatch
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores import project_slack_relay_store
+
+    relay = SlackRelayStore(db_uri)
+    binding = _binding(db_uri)
+
+    def posted(ts: str) -> str:
+        post_id = relay.enqueue_post(binding, lambda post_id: f"Ping.\n_footer {post_id}_")
+        relay.claim_posts(binding)
+        assert relay.ack_reply(binding, post_id, slack_ts=ts) == "posted"
+        return post_id
+
+    def refused(item_id: str) -> ErrorCode:
+        with pytest.raises(OmnigentError) as error:
+            relay.request_delete(binding, item_id)
+        return error.value.code
+
+    quiet, answered = posted("1700000100.000100"), posted("1700000200.000100")
+    relay.commit(
+        binding,
+        delivered=[_event("1700000201.000100", thread="1700000200.000100")],
+        skipped=[],
+        cursor=None,
+    )
+    unsent = relay.enqueue_post(binding, lambda post_id: "Not yet.")
+    root = _event("1700000300.000100", mentioned=True)
+    relay.commit(binding, delivered=[root], skipped=[], cursor=None)
+    reply = relay.enqueue_reply(binding, root.ts, lambda reply_id, _: "A reply.")
+    # A post someone answered, one that hasn't gone out, a thread reply and an unknown id stay.
+    assert refused(answered) == ErrorCode.CONFLICT
+    assert refused(unsent) == ErrorCode.CONFLICT
+    assert refused(reply) == ErrorCode.FORBIDDEN
+    assert refused(uuid.uuid4().hex) == ErrorCode.NOT_FOUND
+
+    item, queued = relay.request_delete(binding, quiet)
+    assert (item.state, item.went_out, queued) == ("delete_pending", True, True)
+    assert relay.request_delete(binding, quiet)[1] is False
+    assert quiet not in [waiting.id for waiting in relay.unsent(binding)]
+    assert [waiting.id for waiting in relay.pending_deletes(binding)] == [quiet]
+    # Neither a cancel nor a late post ack touches a post being deleted, and posts never lease it.
+    with pytest.raises(OmnigentError) as error:
+        relay.cancel(binding, quiet)
+    assert error.value.code == ErrorCode.CONFLICT
+    assert relay.ack_reply(binding, quiet, slack_ts="1700000100.000100") == "delete_pending"
+    assert quiet not in [post.id for post in relay.claim_posts(binding)]
+
+    [lease] = relay.claim_deletes(binding)
+    assert (lease.id, lease.slack_ts, lease.check_first) == (quiet, "1700000100.000100", False)
+    assert relay.claim_deletes(binding) == []  # still leased
+    later = project_slack_relay_store.now_epoch() + project_slack_relay_store.REPLY_LEASE_SECONDS
+    monkeypatch.setattr(project_slack_relay_store, "now_epoch", lambda: later + 1)
+    assert relay.claim_deletes(binding)[0].check_first  # the earlier try may have deleted it
+    assert relay.ack_delete(binding, quiet, failed="reason:tool_unavailable").state == (
+        "delete_pending"
+    )
+    relay.claim_deletes(binding)
+    assert relay.ack_delete(binding, quiet, deleted=True).state == "deleted"
+    assert relay.ack_delete(binding, quiet, failed="late").state == "deleted"
+    assert relay.request_delete(binding, quiet)[0].state == "deleted"
+    assert "1700000100.000100" not in [
+        thread["thread_ts"] for thread in relay.state(binding)["threads"]
+    ]
+    assert relay.pending_deletes(binding) == []
+
+    # Retries stop after three tries, at once for a refusal no retry can fix, and either can
+    # be asked again.
+    tried = posted("1700000400.000100")
+    relay.request_delete(binding, tried)
+    states = []
+    for _ in range(3):
+        relay.claim_deletes(binding)
+        states.append(relay.ack_delete(binding, tried, failed="reason:slack_error").state)
+    assert states == ["delete_pending", "delete_pending", "delete_failed"]
+    assert relay.request_delete(binding, tried)[0].state == "delete_pending"
+    relay.claim_deletes(binding)
+    final = relay.ack_delete(binding, tried, failed="reason:has_replies", final=True)
+    assert final.state == "delete_failed"

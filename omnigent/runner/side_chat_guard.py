@@ -35,6 +35,7 @@ ROLE_SIDE_CHAT_BLOCKED_TOOLS = frozenset(
         "sys_session_interrupt",
         "sys_slack_reply",
         "sys_slack_cancel",
+        "sys_slack_delete",
         "sys_ticket_import_pr",
         "sys_ticket_land",
         "sys_ticket_revert_draft",
