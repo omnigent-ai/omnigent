@@ -155,8 +155,6 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
     )
-    if extension.configure is not None:
-        config = extension.configure(config)
     return AcpExecutor(config=config, cwd=cwd, os_env=_resolve_os_env(), extension=extension)
 
 

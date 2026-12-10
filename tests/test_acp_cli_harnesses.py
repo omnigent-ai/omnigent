@@ -21,7 +21,6 @@ import pytest
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, AcpCliHarness
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.harness_install_spec import HarnessInstallSpec
 from omnigent.harness_plugins import (
     harness_capabilities,
@@ -54,7 +53,6 @@ def _spec(
     os_env: OSEnvSpec | None = None,
     *,
     permission_mode: str | None = None,
-    model: str | None = None,
 ) -> AgentSpec:
     config: dict[str, object] = {"harness": harness}
     if permission_mode is not None:
@@ -63,7 +61,7 @@ def _spec(
         spec_version=1,
         name=f"test-{harness}",
         instructions="Test agent.",
-        executor=ExecutorSpec(type="omnigent", config=config, model=model),
+        executor=ExecutorSpec(type="omnigent", config=config),
         os_env=os_env,
     )
 
@@ -283,17 +281,12 @@ def test_grok_row_passes_through_its_api_key(monkeypatch: pytest.MonkeyPatch) ->
 # ---------------------------------------------------------------------------
 
 
-# Vendor wraps: module plus every capability that differs from the generic "acp"
-# profile, so a row cannot quietly diverge on any other axis.
-_VENDOR_WRAPS: dict[str, tuple[str, dict[str, object]]] = {
-    "antigravity-acp": (
-        "omnigent.inner.antigravity_acp.harness",
-        {
-            "instruction_delivery": InstructionDelivery.COMPOSED_SESSION_SNAPSHOT,
-            "shell_tool_name": "run_command",
-        },
-    ),
-}
+# Rows whose vendor behavior earns their own thin wrap, which injects an
+# AcpExtension into the same shared ACP executor. Listing one here is deliberate:
+# it declares that the row no longer runs the shared wrap and may declare
+# capabilities the generic profile does not. Empty since Devin's ACP row was
+# replaced by the native wrap; the check stays for the next vendor row.
+_VENDOR_WRAPS: dict[str, str] = {}
 
 
 @pytest.mark.parametrize("name", sorted(ACP_CLI_HARNESSES))
@@ -303,11 +296,19 @@ def test_catalog_row_is_fully_registered(name: str) -> None:
 
     assert name in valid_harnesses()
     assert harness_labels()[name] == row.label
-    module, declared = _VENDOR_WRAPS.get(name, ("omnigent.inner.acp_harness", {}))
-    assert harness_modules()[name] == module
+    assert harness_modules()[name] == _VENDOR_WRAPS.get(name, "omnigent.inner.acp_harness")
 
     caps = harness_capabilities()
-    assert caps[name] == dataclasses.replace(caps["acp"], **declared)
+    if name in _VENDOR_WRAPS:
+        # A vendor wrap injects an AcpExtension, so the row may declare more than
+        # the generic profile — but only on the axes that extension implements.
+        # Normalizing those back must reproduce "acp" exactly, so a vendor cannot
+        # quietly diverge on resume, auth, effort, or anything else.
+        assert caps[name].subagents is True, name
+        assert dataclasses.replace(caps[name], subagents=caps["acp"].subagents) == caps["acp"]
+    else:
+        # Same declared profile as the generic "acp" harness they run through.
+        assert caps[name] == caps["acp"]
     assert install_specs()[name] == row.install
     for spelling in (name, *row.aliases):
         assert harness_install_keys()[spelling] == name
@@ -404,24 +405,6 @@ def test_spawn_env_forwards_permission_mode(monkeypatch: pytest.MonkeyPatch) -> 
     assert "HARNESS_ACP_PERMISSION_MODE" not in _build_acp_cli_spawn_env(
         _spec("fakecli"), harness="fakecli"
     )
-
-
-def test_spawn_env_forwards_model_only_for_rows_that_select_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A row whose CLI switches models over ACP gets the spec's model; others don't."""
-    monkeypatch.setitem(ACP_CLI_HARNESSES, "fakecli", _FAKE_ROW)
-    monkeypatch.setitem(
-        ACP_CLI_HARNESSES, "modelcli", dataclasses.replace(_FAKE_ROW, forwards_model=True)
-    )
-    monkeypatch.setattr(
-        "omnigent._platform.resolve_cli_binary", lambda _b, **k: "/usr/bin/fakecli"
-    )
-
-    selecting = _build_acp_cli_spawn_env(_spec("modelcli", model="m-1"), harness="modelcli")
-    assert selecting["HARNESS_ACP_MODEL"] == "m-1"
-    fixed = _build_acp_cli_spawn_env(_spec("fakecli", model="m-1"), harness="fakecli")
-    assert "HARNESS_ACP_MODEL" not in fixed
 
 
 # ---------------------------------------------------------------------------

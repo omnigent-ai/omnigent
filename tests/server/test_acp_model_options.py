@@ -134,7 +134,7 @@ def _models_push(models: list[dict[str, object]]) -> SessionEventInput:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["acp", "antigravity-acp"])
+@pytest.mark.parametrize("harness", ["acp", "grok"])
 async def test_acp_picker_lists_the_agents_own_models_without_a_curated_list(
     harness: str,
 ) -> None:

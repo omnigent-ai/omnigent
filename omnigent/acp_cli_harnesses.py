@@ -61,9 +61,6 @@ class AcpCliHarness:
         for its own auth, e.g. ``("XAI_API_KEY",)``. The ACP spawn env is
         deny-by-default, so a key the row's ``auth_hint`` advertises is
         dropped before the CLI starts unless it is named here.
-    :param forwards_model: Whether the spec's model reaches the CLI. Set it for a
-        CLI that selects models over ACP (``session/set_model``); rows without it
-        run the vendor's own default model.
     """
 
     install: HarnessInstallSpec
@@ -71,7 +68,6 @@ class AcpCliHarness:
     aliases: tuple[str, ...] = ()
     omnigent_mcp: bool = True
     env_passthrough: tuple[str, ...] = ()
-    forwards_model: bool = False
 
     @property
     def label(self) -> str:
@@ -94,24 +90,6 @@ class AcpCliHarness:
 # Keyed by canonical harness id. Keep keys sorted; each row's registrations
 # derive from here (see the module docstring for the full list).
 ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
-    # Google's agy CLI via ``agy acp``; its wrap reuses the native Gemini setup.
-    "antigravity-acp": AcpCliHarness(
-        install=HarnessInstallSpec(
-            "Antigravity ACP",
-            "agy",
-            None,
-            login_args=("acp", "--login"),
-            install_hint="curl -fsSL https://antigravity.google/cli/install.sh | bash",
-            auth_hint=(
-                "run `agy acp --login` (Google account), or add a Gemini API key or "
-                "Databricks profile under omni setup → Antigravity"
-            ),
-            min_version="1.5.2",
-        ),
-        args=("acp",),
-        aliases=("agy-acp",),
-        forwards_model=True,
-    ),
     # Grok Build (xAI's ``grok`` CLI) drives ``grok agent stdio``. Ships via a
     # curl installer (not npm) and authenticates through its own ``grok login``
     # (xAI OAuth, device-code capable) or ``XAI_API_KEY``; Omnigent stores no

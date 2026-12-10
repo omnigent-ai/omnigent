@@ -41,7 +41,7 @@ from omnigent._platform import IS_WINDOWS
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.debug_logging import debug_event
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.harness_plugins import missing_install_packages, model_env_keys
+from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
@@ -529,10 +529,9 @@ def _model_env_key(harness: str) -> str:
     :param harness: Canonical harness name, e.g. ``"claude-sdk"`` or
         ``"codex"``.
     :returns: The env-var key, e.g. ``"HARNESS_CLAUDE_SDK_MODEL"`` for
-        ``"claude-sdk"`` or ``"HARNESS_CODEX_MODEL"`` for ``"codex"``. A
-        registered key wins, since builtin ACP rows share ``HARNESS_ACP_MODEL``.
+        ``"claude-sdk"`` or ``"HARNESS_CODEX_MODEL"`` for ``"codex"``.
     """
-    return model_env_keys().get(harness) or f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
+    return f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
 
 
 _LIVE_MODEL_CONFIG_HARNESSES = frozenset({"qwen"})

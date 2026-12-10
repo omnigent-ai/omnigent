@@ -2046,9 +2046,6 @@ def _build_acp_cli_spawn_env(
     permission_mode = spec.executor.config.get("permission_mode")
     if permission_mode is not None:
         env["HARNESS_ACP_PERMISSION_MODE"] = str(permission_mode)
-    model = _resolve_spec_model(spec)
-    if row.forwards_model and model:
-        env["HARNESS_ACP_MODEL"] = model
 
     # Managed-connect support for jcode: point it at a session-private JCODE_HOME
     # (with a config.toml pinning the gateway provider) + a fresh broker bearer. A
