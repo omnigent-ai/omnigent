@@ -166,6 +166,7 @@ from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runner.project_orchestrator import (
     append_project_instructions,
     project_instructions_update,
+    session_start_instructions,
 )
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import (
@@ -226,6 +227,7 @@ from omnigent.runner.subagent_work import (
 )
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
 from omnigent.runtime.project_instructions_notice import (
+    instructions_update_block,
     neutralize_person_text,
     session_nonce,
     with_instructions_update,
@@ -8196,12 +8198,22 @@ def create_runner_app(
                     ):
                         from omnigent.harnesses.claude_native.bridge import (
                             write_instructions_update,
+                            write_startup_instructions_update,
                         )
 
+                        _bridge_dir = await _claude_prompt_bridge_dir(conversation_id)
                         await asyncio.to_thread(
-                            write_instructions_update,
-                            await _claude_prompt_bridge_dir(conversation_id),
-                            _instructions_update,
+                            write_instructions_update, _bridge_dir, _instructions_update
+                        )
+                        # The one-shot notice is gone after a compaction; SessionStart
+                        # brings this copy back.
+                        await asyncio.to_thread(
+                            write_startup_instructions_update,
+                            _bridge_dir,
+                            instructions_update_block(
+                                session_start_instructions(_instructions_update),
+                                session_nonce(conversation_id),
+                            ),
                         )
                     elif _instructions_update:
                         message_body["content"] = with_instructions_update(

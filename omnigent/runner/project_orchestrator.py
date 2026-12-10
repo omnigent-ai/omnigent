@@ -186,6 +186,22 @@ PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
     "and related guidance); follow them from now on.\n\n"
 )
 
+# The same change, worded for the context a compacted, resumed or cleared session restarts on.
+PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
+    "Omnigent: this session's project instructions changed after it launched. The current "
+    "versions below replace the copy in your system prompt and the launch instructions after "
+    "this block (mandate, role charter or persona, and related guidance); follow them from "
+    "now on. If this context shows only as a saved-output preview, read the whole saved file "
+    "now.\n\n"
+)
+
+
+def session_start_instructions(update: str) -> str:
+    """*update*, from :func:`project_instructions_update`, worded for SessionStart context."""
+    return PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + update.removeprefix(
+        PROJECT_INSTRUCTIONS_UPDATED_NOTICE
+    )
+
 
 # The context size, in tokens, at which each launched role session compacts, from the
 # snapshot its project text came from. A session without one keeps its harness's default.

@@ -4369,6 +4369,38 @@ def test_resumed_launch_also_delivers_its_prompt_through_session_start(
     assert not startup_context.exists()
 
 
+def test_an_instructions_edit_leads_every_later_session_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Compaction drops the one-shot notice, so SessionStart must bring the current text back."""
+    from omnigent.runtime.project_instructions_notice import instructions_update_block
+
+    def block(text: str) -> str:
+        return instructions_update_block(text, "0" * 32)
+
+    def session_start(source: str) -> str:
+        payload = {"hook_event_name": "SessionStart", "source": source}
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        assert claude_native_hook.main(["startup-context", "--bridge-dir", str(tmp_path)]) == 0
+        return json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+
+    # A fresh launch's text is only in its system prompt.
+    augment_claude_args((), bridge_dir=tmp_path, append_system_prompt="Launch rules.")
+    claude_native_bridge.write_startup_instructions_update(tmp_path, block("New rules."))
+    assert session_start("compact") == block("New rules.")
+    # A resumed launch also replays its own text; the newest edit leads it, replacing the last.
+    augment_claude_args(
+        ("--resume", "s"), bridge_dir=tmp_path, append_system_prompt="Launch rules."
+    )
+    claude_native_bridge.write_startup_instructions_update(tmp_path, block("New rules."))
+    claude_native_bridge.write_startup_instructions_update(tmp_path, block("Newer rules."))
+    for source in ("compact", "resume", "clear", "startup"):
+        assert session_start(source) == f"{block('Newer rules.')}\n\nLaunch rules."
+    # A relaunch reads the current text again, so earlier edits go.
+    augment_claude_args((), bridge_dir=tmp_path, append_system_prompt="Relaunch rules.")
+    assert not (tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE).exists()
+
+
 @pytest.mark.parametrize(
     "api_key_helper",
     (

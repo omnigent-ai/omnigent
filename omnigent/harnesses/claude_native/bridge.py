@@ -97,6 +97,7 @@ from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
+from omnigent.runtime.project_instructions_notice import strip_instructions_update
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -3510,6 +3511,22 @@ def read_instructions_update(bridge_dir: Path) -> str | None:
 def clear_instructions_update(bridge_dir: Path) -> None:
     """Drop delivered project instructions so they ride only one prompt."""
     (bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE).unlink(missing_ok=True)
+
+
+def write_startup_instructions_update(bridge_dir: Path, block: str) -> None:
+    """Lead every later SessionStart context with the session's current project text.
+
+    Claude keeps its launch system prompt for the process's life, and a compacted,
+    resumed or cleared session gets only this file's context back. *block* is a
+    nonce-carrying instructions block; it replaces the one a previous edit left.
+    Claude shows long hook context only as a preview of its start, so it goes first.
+    """
+    path = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
+    try:
+        launch = strip_instructions_update(path.read_text(encoding="utf-8")).strip()
+    except FileNotFoundError:
+        launch = ""
+    _write_private_file(path, f"{block}\n\n{launch}" if launch else block)
 
 
 def _resumes_transcript(args: list[str]) -> bool:

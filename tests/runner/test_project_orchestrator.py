@@ -479,8 +479,10 @@ def test_sign_off_turns_name_the_label_and_the_approved_commit():
 
 async def test_a_running_session_gets_changed_project_text_once_on_its_next_turn():
     from omnigent.runner.project_orchestrator import (
+        PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
         PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
         project_instructions_update,
+        session_start_instructions,
     )
 
     spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(projects=True))
@@ -497,6 +499,12 @@ async def test_a_running_session_gets_changed_project_text_once_on_its_next_turn
         assert update is not None and update.startswith(PROJECT_INSTRUCTIONS_UPDATED_NOTICE)
         assert "New rules." in update and "Old rules." not in update
         assert await project_instructions_update(client, "running") is None  # delivered once
+    # What a compacted or resumed session restarts on says it replaces the system prompt's copy.
+    session_start = session_start_instructions(update)
+    assert session_start.startswith(PROJECT_INSTRUCTIONS_SESSION_START_NOTICE)
+    assert (
+        "New rules." in session_start and PROJECT_INSTRUCTIONS_UPDATED_NOTICE not in session_start
+    )
 
 
 async def test_a_session_this_runner_never_launched_gets_its_text_once_after_a_restart():

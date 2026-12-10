@@ -116,6 +116,11 @@ def neutralize_person_text(content: Any) -> Any:
     return neutral
 
 
+def instructions_update_block(update: str, nonce: str) -> str:
+    """*update* inside the nonce-carrying block the session's launch note authorizes."""
+    return f'<{_TAG} nonce="{nonce}">\n{update.strip()}\n{_CLOSE}'
+
+
 def with_instructions_update(content: Any, update: str, nonce: str) -> Any:
     """Prefix *update* to a user message's first text block (or add one in front).
 
@@ -127,7 +132,7 @@ def with_instructions_update(content: Any, update: str, nonce: str) -> Any:
     """
     if not isinstance(content, list):
         return content
-    notice = f'<{_TAG} nonce="{nonce}">\n{update.strip()}\n{_CLOSE}\n\n'
+    notice = f"{instructions_update_block(update, nonce)}\n\n"
     blocks = [dict(block) if isinstance(block, dict) else block for block in content]
     for block in blocks:
         if isinstance(block, dict) and block.get("type") == "input_text":
