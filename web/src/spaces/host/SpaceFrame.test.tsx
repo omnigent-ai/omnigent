@@ -19,6 +19,7 @@ import {
   selectionPopupPosition,
   watchSpaceTheme,
 } from "./SpaceFrame";
+import { forgetSpaceConsentEverywhere } from "./spaceConsentStore";
 import type { Space, SpaceContent } from "../api/spaceApi";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
@@ -2444,6 +2445,21 @@ describe("ticket read consent", () => {
     otherViewer.list("t3");
     expect(await screen.findByText(PROMPT)).toBeVisible();
     // Only the first mount's read, under its own Allow, reached the reader.
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again on the next page load after Ask again forgets the Allow", async () => {
+    const first = connectTickets();
+    first.list("t1");
+    fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(first.responseFor("t1")).toMatchObject({ ok: true }));
+    first.view.unmount();
+
+    forgetSpaceConsentEverywhere("tickets", MANAGER_APP.viewer_principal_id!, MANAGER_APP.id);
+    const second = connectTickets();
+    second.list("t2");
+    expect(await screen.findByText(PROMPT)).toBeVisible();
+    // Nothing is read before the viewer answers again.
     expect(ticketRead).toHaveBeenCalledTimes(1);
   });
 

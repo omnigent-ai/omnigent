@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   type SpaceConsentScope,
-  forgetSpaceConsent,
   forgetSpaceConsentEverywhere,
   hasRememberedSpaceConsent,
   isSpaceConsentRemembered,
@@ -73,21 +72,13 @@ describe("space consent store", () => {
     expect(isSpaceConsentRemembered(scope({ spaceId: "a", viewerId: "b|c" }))).toBe(false);
   });
 
-  it("forgets one scope, or a space's every project", () => {
-    rememberSpaceConsent(scope({ kind: "tickets", projectId: "project-1" }));
+  it("forgets a space's Allow in every project", () => {
     rememberSpaceConsent(scope({ kind: "tickets", projectId: "project-2" }));
     rememberSpaceConsent(SCOPE);
-
-    forgetSpaceConsent(scope({ kind: "tickets", projectId: "project-1" }));
-    expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: "project-1" }))).toBe(
-      false,
-    );
-    expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: "project-2" }))).toBe(true);
-
     rememberSpaceConsent(scope({ kind: "tickets", projectId: "project-3" }));
     expect(hasRememberedSpaceConsent("tickets", SCOPE.viewerId, SCOPE.spaceId)).toBe(true);
-    forgetSpaceConsentEverywhere("tickets", SCOPE.viewerId, SCOPE.spaceId);
-    // Both remaining projects go; the sessions Allow stays.
+    expect(forgetSpaceConsentEverywhere("tickets", SCOPE.viewerId, SCOPE.spaceId)).toBe(true);
+    // Both projects go; the sessions Allow stays.
     expect(isSpaceConsentRemembered(scope({ kind: "tickets", projectId: "project-2" }))).toBe(
       false,
     );
@@ -118,6 +109,38 @@ describe("space consent store", () => {
     expect(isSpaceConsentRemembered(SCOPE)).toBe(false);
   });
 
+  it("drops every remembered Allow when storage refuses to write the smaller map", () => {
+    rememberSpaceConsent(SCOPE);
+    rememberSpaceConsent(scope({ spaceId: "another-space" }));
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+
+    expect(forgetSpaceConsentEverywhere("sessions", SCOPE.viewerId, SCOPE.spaceId)).toBe(true);
+    vi.restoreAllMocks();
+    expect(isSpaceConsentRemembered(SCOPE)).toBe(false);
+    expect(isSpaceConsentRemembered(scope({ spaceId: "another-space" }))).toBe(false);
+  });
+
+  it("stops using an Allow in this tab when storage refuses any change, until allowed again", () => {
+    rememberSpaceConsent(SCOPE);
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new Error("blocked");
+    });
+
+    expect(forgetSpaceConsentEverywhere("sessions", SCOPE.viewerId, SCOPE.spaceId)).toBe(false);
+    expect(isSpaceConsentRemembered(SCOPE)).toBe(false);
+    expect(hasRememberedSpaceConsent("sessions", SCOPE.viewerId, SCOPE.spaceId)).toBe(false);
+
+    setItem.mockRestore();
+    removeItem.mockRestore();
+    rememberSpaceConsent(SCOPE);
+    expect(isSpaceConsentRemembered(SCOPE)).toBe(true);
+  });
+
   it("treats a throwing localStorage as not remembered and never throws", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("blocked");
@@ -127,7 +150,6 @@ describe("space consent store", () => {
     });
     expect(isSpaceConsentRemembered(SCOPE)).toBe(false);
     expect(() => rememberSpaceConsent(SCOPE)).not.toThrow();
-    expect(() => forgetSpaceConsent(SCOPE)).not.toThrow();
     expect(() =>
       forgetSpaceConsentEverywhere("sessions", SCOPE.viewerId, SCOPE.spaceId),
     ).not.toThrow();

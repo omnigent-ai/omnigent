@@ -5,7 +5,11 @@ import { toast } from "sonner";
 
 import { copySpace, getSpaceShelf, pinSpace, renameSpace } from "@/spaces/api/spaceApi";
 import { copyText } from "@/lib/clipboard";
-import { hasRememberedSpaceConsent, rememberSpaceConsent } from "@/spaces/host/spaceConsentStore";
+import {
+  hasRememberedSpaceConsent,
+  isSpaceConsentRemembered,
+  rememberSpaceConsent,
+} from "@/spaces/host/spaceConsentStore";
 import { SpaceActions, SpaceName, SpacePinButton } from "./SpaceToolbar";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
@@ -271,7 +275,7 @@ describe("Ask again in Space details", () => {
     expect(hasRememberedSpaceConsent("tickets", VIEWER, BOARD.id)).toBe(false);
   });
 
-  it("keeps Ask again when the browser refuses to forget the Allow", async () => {
+  it("says so when the browser refuses to forget the Allow, which this tab then stops using", async () => {
     rememberSpaceConsent({
       kind: "sessions",
       viewerId: VIEWER,
@@ -280,18 +284,32 @@ describe("Ask again in Space details", () => {
       publishedByViewer: false,
     });
     const capabilities = await openDetails();
-    const blocked = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("blocked");
-    });
+    const blocked = [
+      vi.spyOn(Storage.prototype, "setItem"),
+      vi.spyOn(Storage.prototype, "removeItem"),
+    ].map((method) =>
+      method.mockImplementation(() => {
+        throw new Error("blocked");
+      }),
+    );
 
     const sessions = within(capabilities).getByText("Read your sessions").closest("li");
     fireEvent.click(within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }));
-    blocked.mockRestore();
+    for (const method of blocked) method.mockRestore();
 
+    expect(within(sessions as HTMLElement).getByRole("alert")).toHaveTextContent(
+      "will ask again in this tab only",
+    );
+    // A space opened again in this tab does not use the Allow the browser kept.
     expect(
-      within(sessions as HTMLElement).getByRole("button", { name: "Ask again" }),
-    ).toBeVisible();
-    expect(hasRememberedSpaceConsent("sessions", VIEWER, BOARD.id)).toBe(true);
+      isSpaceConsentRemembered({
+        kind: "sessions",
+        viewerId: VIEWER,
+        spaceId: BOARD.id,
+        revisionId: "rev-1",
+        publishedByViewer: false,
+      }),
+    ).toBe(false);
   });
 
   it("forgets a remembered sessions Allow", async () => {
