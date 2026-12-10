@@ -941,6 +941,8 @@ export interface ConversationState {
   blockedOn: string | null;
   /** Whether this session's own stream last reported a running turn (a snapshot never sets it). */
   streamShowsRunning: boolean;
+  /** Set while an Interrupt waits for the server to take it: the turn shows as stopping. */
+  stopRequested: boolean;
   /**
    * Whether the active session is a native-terminal wrapper
    * (claude-native / codex-native), derived from the `omnigent.wrapper`
@@ -2667,6 +2669,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   backgroundAgents: [],
   blockedOn: null,
   streamShowsRunning: false,
+  stopRequested: false,
   isNativeTerminalSession: false,
   nativeVendorOwnsModel: false,
   boundAgentId: null,
@@ -4203,52 +4206,60 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       )
         return;
     }
-    if (isTempConvId(sessionId)) return;
-    // Fire-and-forget interrupt; the server emits session.interrupted
-    // + response.incomplete on the open stream, which the pump
-    // translates into the cancelled bubble decoration. We deliberately
-    // do NOT abort the local SSE stream — it remains open across
-    // turns; switchTo or tab unload is the only thing that tears it
-    // down.
-    void interruptSession(sessionId).catch(() => {
-      // Interrupt is best-effort. A network failure here means the
-      // user's cancel won't reach the server, but the local UI already
-      // reflects the user's stop request below.
-    });
-    setActive((s) => {
-      if (s.conversationId !== sessionId) return {};
-      const patch: Partial<ChatState> = {
-        pendingUserMessages: [],
-        status: "idle",
-        sessionStatus: "idle",
-        backgroundTaskCount: 0,
-        backgroundTasks: [],
-        backgroundAgents: [],
-        blockedOn: null,
-      };
-      if (s.activeResponse?.state === "streaming") {
-        patch.activeResponse = {
-          ...s.activeResponse,
-          state: "cancelled",
-          error: null,
-        };
-      }
-      return patch;
-    });
-    // Optimistic, unbacked write: unlike the session.status SSE caller, no
-    // server event backs this, so a poll that interleaves while the turn is
-    // genuinely still running may briefly revert the sidebar dot — the helper's
-    // "never fights the poller" contract doesn't hold here. Self-corrects on the
-    // real idle event.
-    patchConversationStatusInCache(sessionId, "idle");
-    // Mirror the session.status handler: a sub-agent's row lives in its parent's
-    // child-sessions list, not the sidebar, so refresh the rail in lockstep.
-    const snapshot = queryClient?.getQueryData<Session>(["session", sessionId]);
-    if (snapshot?.parentSessionId) {
-      queryClient?.invalidateQueries({
-        queryKey: childSessionsQueryKey(snapshot.parentSessionId),
-      });
-    }
+    if (isTempConvId(sessionId) || state.stopRequested) return;
+    // The agent works on until the server takes the interrupt, so the turn shows as stopping;
+    // once taken, the server ends it on the stream, which stays open. The answer lands on
+    // this session whether or not it's still on screen.
+    const settle: Setter = (patch) =>
+      get().conversationId === sessionId ? setActive(patch) : setterFor(sessionId)(patch);
+    settle({ stopRequested: true });
+    interruptSession(sessionId).then(
+      () => {
+        let stopped = false;
+        settle((s) => {
+          // The turn ended on its own while the interrupt waited.
+          if (!s.stopRequested) return {};
+          stopped = true;
+          const patch: Partial<ChatState> = {
+            pendingUserMessages: [],
+            status: "idle",
+            sessionStatus: "idle",
+            backgroundTaskCount: 0,
+            backgroundTasks: [],
+            backgroundAgents: [],
+            blockedOn: null,
+            stopRequested: false,
+          };
+          if (s.activeResponse?.state === "streaming") {
+            patch.activeResponse = { ...s.activeResponse, state: "cancelled", error: null };
+          }
+          return patch;
+        });
+        if (!stopped) return;
+        // Optimistic: a poll that interleaves before the server's idle edge may
+        // briefly revert the sidebar dot. Self-corrects on the real idle event.
+        patchConversationStatusInCache(sessionId, "idle");
+        // Mirror the session.status handler: a sub-agent's row lives in its parent's
+        // child-sessions list, not the sidebar, so refresh the rail in lockstep.
+        const snapshot = queryClient?.getQueryData<Session>(["session", sessionId]);
+        if (snapshot?.parentSessionId) {
+          queryClient?.invalidateQueries({
+            queryKey: childSessionsQueryKey(snapshot.parentSessionId),
+          });
+        }
+      },
+      (err: unknown) => {
+        // The agent is still working: give the turn back, with Interrupt.
+        settle({ stopRequested: false });
+        if (err instanceof ApiError && err.status === 429) {
+          toast.warning(
+            "Rate limited: the stop didn't reach the agent, so it's still working. Try again shortly.",
+          );
+        } else {
+          toast.error("The stop didn't reach the agent, so it's still working. Try again.");
+        }
+      },
+    );
   },
 
   switchTo: async (conversationId) => {
@@ -10518,6 +10529,8 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           streamShowsRunning: event.status === "running",
         };
         if (event.status === "running") patch.sendLatchSeenRunning = s.sendLatchedAt;
+        // A turn that ended on its own leaves no stop to wait for.
+        else patch.stopRequested = false;
         // The background-shell tally is STICKY. Only the Stop-hook-derived
         // status carries an authoritative count (the forwarder relabels its
         // `idle` to `waiting` and attaches `background_task_count`); the

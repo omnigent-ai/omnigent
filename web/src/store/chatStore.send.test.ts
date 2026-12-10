@@ -5,6 +5,7 @@ import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { latestActivityErrorState } from "@/lib/sessionError";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
+import { toast } from "sonner";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   committedItemProvesDelivery,
@@ -2358,7 +2359,7 @@ describe("chatStore — stop", () => {
     expect(controller.signal.aborted).toBe(false);
   });
 
-  it("clears local working state immediately while the interrupt ack is pending", () => {
+  it("keeps the turn stopping until the server takes the interrupt, then clears it", async () => {
     useChatStore.setState({
       conversationId: "conv_abc",
       pendingUserMessages: [
@@ -2375,6 +2376,14 @@ describe("chatStore — stop", () => {
 
     useChatStore.getState().stop();
 
+    // Until the server takes it, the agent is still working.
+    expect(useChatStore.getState()).toMatchObject({
+      stopRequested: true,
+      status: "streaming",
+      sessionStatus: "running",
+      activeResponse: { state: "streaming" },
+    });
+    await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
     const state = useChatStore.getState();
     expect(state.pendingUserMessages).toEqual([]);
     expect(state.status).toBe("idle");
@@ -2387,7 +2396,7 @@ describe("chatStore — stop", () => {
     expect(readConversationRows()[0]?.status).toBe("idle");
   });
 
-  it("leaves a non-streaming activeResponse untouched on stop", () => {
+  it("leaves a non-streaming activeResponse untouched on stop", async () => {
     // Pins the `state === "streaming"` guard: stop() still clears the working
     // state, but must NOT overwrite a non-streaming activeResponse (dropping the
     // guard would clobber a completed response with a cancelled decoration).
@@ -2404,6 +2413,7 @@ describe("chatStore — stop", () => {
 
     useChatStore.getState().stop();
 
+    await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
     const state = useChatStore.getState();
     expect(state.pendingUserMessages).toEqual([]);
     expect(state.status).toBe("idle");
@@ -2420,5 +2430,119 @@ describe("chatStore — stop", () => {
   it("no-op when no session is bound", () => {
     useChatStore.getState().stop();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe("when the interrupt doesn't land", () => {
+    function runningTurn() {
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+        status: "streaming",
+        sessionStatus: "running",
+      });
+    }
+
+    /** Answer the session's interrupt POSTs with *answer*, counting them. */
+    function answerInterrupts(answer: () => Response | Promise<Response>): { posts: number } {
+      const seen = { posts: 0 };
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events")) {
+          seen.posts += 1;
+          return Promise.resolve(answer());
+        }
+        return defaultFetchHandler(input, init);
+      });
+      return seen;
+    }
+
+    it("gives the turn back with a notice when the interrupt fails", async () => {
+      const shown = vi.spyOn(toast, "error");
+      onTestFinished(() => shown.mockRestore());
+      runningTurn();
+      answerInterrupts(() => mockResponse({}, { ok: false, status: 500 }));
+
+      useChatStore.getState().stop();
+
+      await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
+      expect(useChatStore.getState()).toMatchObject({
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { state: "streaming" },
+      });
+      expect(shown).toHaveBeenCalledWith(
+        "The stop didn't reach the agent, so it's still working. Try again.",
+      );
+    });
+
+    it("says calmly that a rate-limited interrupt didn't reach the agent", async () => {
+      const shown = vi.spyOn(toast, "warning");
+      onTestFinished(() => shown.mockRestore());
+      runningTurn();
+      // A wait past the retry budget: the request layer gives up at once.
+      answerInterrupts(
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "120" },
+          }),
+      );
+
+      useChatStore.getState().stop();
+
+      await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+      expect(shown).toHaveBeenCalledWith(
+        "Rate limited: the stop didn't reach the agent, so it's still working. Try again shortly.",
+      );
+    });
+
+    it("sends one interrupt however often Stop is pressed while it waits", async () => {
+      runningTurn();
+      let accept = () => {};
+      const seen = answerInterrupts(
+        () =>
+          new Promise<Response>((resolve) => {
+            accept = () => resolve(mockResponse({ queued: false }));
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      useChatStore.getState().stop();
+      await tick();
+
+      expect(seen.posts).toBe(1);
+      accept();
+      await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+    });
+
+    it("leaves a turn that ended on its own, and its next one, alone", async () => {
+      runningTurn();
+      let accept = () => {};
+      answerInterrupts(
+        () =>
+          new Promise<Response>((resolve) => {
+            accept = () => resolve(mockResponse({ queued: false }));
+          }),
+      );
+
+      useChatStore.getState().stop();
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      // A new turn starts before the old interrupt's answer arrives.
+      useChatStore.setState({
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { responseId: "resp_2", state: "streaming", error: null },
+      });
+      accept();
+      await tick();
+      await tick();
+
+      expect(useChatStore.getState()).toMatchObject({
+        sessionStatus: "running",
+        activeResponse: { responseId: "resp_2", state: "streaming" },
+      });
+    });
   });
 });

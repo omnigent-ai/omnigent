@@ -32,6 +32,7 @@ afterEach(() => {
     backgroundTaskCount: 0,
     backgroundAgents: [],
     blockedOn: null,
+    stopRequested: false,
     blocks: [],
     sessionStatus: "idle",
     status: "idle",
@@ -222,6 +223,14 @@ describe("WorkingIndicatorRow", () => {
 });
 
 describe("WorkingIndicator", () => {
+  it("says the turn is stopping while an Interrupt waits for the server", () => {
+    useChatStore.setState({ sessionStatus: "running", blockedOn: null, stopRequested: true });
+    render(<WorkingIndicator />);
+
+    expect(screen.getByTestId("working-indicator")).toHaveTextContent("Stopping…");
+    expect(screen.getByRole("status")).toHaveTextContent("Stopping…");
+  });
+
   it("shows a static background-task icon after the turn and the shimmer during it", () => {
     useChatStore.setState({
       backgroundTaskCount: 2,
