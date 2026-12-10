@@ -18,6 +18,7 @@ from omnigent.harnesses.codex_native import bridge as codex_native_bridge
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_APP_SERVER_STOPPED,
     CodexNativeBridgeState,
+    CodexSteeredInput,
     cancel_pending_mcp_startup,
     clear_active_turn_id_if_matches,
     clear_bridge_state,
@@ -44,7 +45,9 @@ from omnigent.harnesses.codex_native.bridge import (
     record_app_server_stopped,
     record_certificate_failure,
     record_child_usage_baseline,
+    record_steered_input,
     settle_pending_mcp_startup,
+    take_steered_inputs,
     update_active_turn_id,
     update_mcp_server_startup,
     write_bridge_startup_error,
@@ -1770,3 +1773,48 @@ def test_clear_bridge_state_removes_egress_certificate_failure(tmp_path: Path) -
     clear_bridge_state(bridge_dir)
 
     assert read_certificate_failure(bridge_dir) is None
+
+
+def _steer(turn_id: str, client_message_id: str) -> CodexSteeredInput:
+    return CodexSteeredInput(
+        turn_id=turn_id,
+        client_message_id=client_message_id,
+        turn_start_params={
+            "threadId": "thread_123",
+            "input": [{"type": "text", "text": client_message_id}],
+        },
+    )
+
+
+def test_steered_inputs_are_taken_once_for_their_turn(bridge_dir: Path) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a"))
+    record_steered_input(bridge_dir, _steer("turn_2", "steer_b"))
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_c"))
+
+    assert take_steered_inputs(bridge_dir, "turn_1") == [
+        _steer("turn_1", "steer_a"),
+        _steer("turn_1", "steer_c"),
+    ]
+    assert take_steered_inputs(bridge_dir, "turn_1") == []
+    assert take_steered_inputs(bridge_dir, "turn_2") == [_steer("turn_2", "steer_b")]
+
+
+def test_recording_a_steer_again_moves_it_and_keeps_the_newest_records(
+    bridge_dir: Path,
+) -> None:
+    for index in range(40):
+        record_steered_input(bridge_dir, _steer("turn_1", f"steer_{index}"))
+    record_steered_input(bridge_dir, _steer("turn_2", "steer_39"))
+
+    assert [steer.client_message_id for steer in take_steered_inputs(bridge_dir, "turn_1")] == [
+        f"steer_{index}" for index in range(8, 39)
+    ]
+    assert take_steered_inputs(bridge_dir, "turn_2") == [_steer("turn_2", "steer_39")]
+
+
+def test_relaunch_drops_steers_recorded_for_the_previous_app_server(bridge_dir: Path) -> None:
+    record_steered_input(bridge_dir, _steer("turn_1", "steer_a"))
+
+    clear_bridge_state(bridge_dir)
+
+    assert take_steered_inputs(bridge_dir, "turn_1") == []

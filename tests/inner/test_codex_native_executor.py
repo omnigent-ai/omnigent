@@ -24,12 +24,14 @@ from omnigent.harnesses.codex_native.bridge import (
     CODEX_APP_SERVER_STOPPED,
     CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
+    CodexSteeredInput,
     clear_active_turn_id_if_matches,
     clear_bridge_startup_error,
     end_startup_pending,
     read_bridge_state,
     read_codex_config_effort,
     read_codex_config_model,
+    take_steered_inputs,
     update_active_turn_id,
     write_bridge_startup_error,
     write_bridge_startup_timeout,
@@ -1370,6 +1372,52 @@ def test_codex_delivery_records_input_and_accepted_native_turn(
         assert state.active_turn_id == active_turn_id
         assert events[0].native_acceptance is None
     assert "private prompt" not in json.dumps(attrs)
+
+
+@pytest.mark.parametrize("active_turn_id", [None, "turn_existing"])
+def test_accepted_codex_steer_is_kept_until_its_turn_ends(
+    active_turn_id: str | None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An interrupt drops unread steers, so each accepted steer keeps a ``turn/start`` copy."""
+    _FakeCodexNativeClient.requests = []
+    _FakeCodexNativeClient.created = []
+    _FakeCodexNativeClient.next_turn = 1
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _FakeCodexNativeClient
+    )
+    _seed_bridge(tmp_path, active_turn_id=active_turn_id)
+    identity = {
+        "input_stable_id": "a" * 32,
+        "pending_id": "pending_" + "b" * 32,
+        "delivery_attempt_id": "c" * 32,
+        "input_enqueued_at_ms": 12345,
+    }
+    with input_delivery_scope(identity, response_id="resp_delivery"):
+        _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "change of plan")
+
+    [(method, params)] = [
+        request
+        for request in _FakeCodexNativeClient.requests
+        if request[0] in {"turn/start", "turn/steer"}
+    ]
+    assert params["clientUserMessageId"] == "c" * 32
+    if active_turn_id is None:
+        assert method == "turn/start"
+        assert take_steered_inputs(tmp_path, "turn_1") == []
+        return
+    assert method == "turn/steer"
+    assert take_steered_inputs(tmp_path, "turn_steered") == [
+        CodexSteeredInput(
+            turn_id="turn_steered",
+            client_message_id="c" * 32,
+            turn_start_params={
+                "threadId": "thread_123",
+                "input": params["input"],
+                "environments": [{"environmentId": "local", "cwd": str(Path.cwd())}],
+                "clientUserMessageId": "c" * 32,
+            },
+        )
+    ]
 
 
 def test_web_started_codex_turn_returns_without_waiting_for_terminal_event(

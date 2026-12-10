@@ -43,6 +43,7 @@ from omnigent.harnesses.codex_native.bridge import (
     CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
     CodexStartupFailure,
+    CodexSteeredInput,
     cancel_pending_mcp_startup,
     clear_active_turn_id_if_matches,
     clear_pending_shell_command,
@@ -60,6 +61,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_unmirrored_codex_settings,
     reconcile_shell_command_state,
     record_acknowledged_turn_id,
+    record_steered_input,
 )
 from omnigent.harnesses.codex_native.shell_input import (
     native_shell_command_is_authorized,
@@ -499,6 +501,12 @@ async def _read_native_delivery_receipt(
     return None
 
 
+def _turn_input_client_message_id() -> str | None:
+    """:returns: The id Codex echoes as ``userMessage.clientId`` for this input, if any."""
+    value = current_input_attributes().get("delivery_attempt_id")
+    return value if isinstance(value, str) and value else None
+
+
 async def _native_delivery_request_once(
     client: CodexAppServerClient,
     method: _NativeDeliveryMethod,
@@ -517,11 +525,9 @@ async def _native_delivery_request_once(
     # Only turn input carries an idempotency key; a shell command's receipt has
     # no userMessage item, so a lost shell ack stays ambiguous without a probe.
     client_message_id = (
-        current_input_attributes().get("delivery_attempt_id")
-        if method in ("turn/start", "turn/steer")
-        else None
+        _turn_input_client_message_id() if method in ("turn/start", "turn/steer") else None
     )
-    if isinstance(client_message_id, str) and client_message_id and thread_id == state.thread_id:
+    if client_message_id is not None and thread_id == state.thread_id:
         params = {**params, "clientUserMessageId": client_message_id}
     else:
         client_message_id = None
@@ -692,6 +698,22 @@ async def _start_codex_turn(
     )
 
 
+def _turn_start_params(
+    state: CodexNativeBridgeState, input_items: list[dict[str, object]]
+) -> dict[str, object]:
+    """Build ``turn/start`` params that run *input_items* in the session's local environment."""
+    return {
+        "threadId": state.thread_id,
+        "input": input_items,
+        "environments": [
+            {
+                "environmentId": "local",
+                "cwd": state.cwd or str(Path.cwd()),
+            }
+        ],
+    }
+
+
 async def _request_codex_turn_start(
     client: CodexAppServerClient,
     bridge_dir: Path,
@@ -710,16 +732,7 @@ async def _request_codex_turn_start(
     response = await _native_delivery_request(
         client,
         "turn/start",
-        {
-            "threadId": state.thread_id,
-            "input": input_items,
-            "environments": [
-                {
-                    "environmentId": "local",
-                    "cwd": state.cwd or str(Path.cwd()),
-                }
-            ],
-        },
+        _turn_start_params(state, input_items),
         state,
         bridge_dir=bridge_dir,
     )
@@ -768,7 +781,20 @@ async def _steer_codex_turn(
                 "Codex native steer acknowledged after the active turn changed: turn_id=%s",
                 turn_id,
             )
-
+        client_message_id = _turn_input_client_message_id()
+        if client_message_id is not None:
+            # Interrupting the turn drops a steer Codex has not read; the forwarder re-sends it.
+            record_steered_input(
+                bridge_dir,
+                CodexSteeredInput(
+                    turn_id=turn_id,
+                    client_message_id=client_message_id,
+                    turn_start_params={
+                        **_turn_start_params(state, input_items),
+                        "clientUserMessageId": client_message_id,
+                    },
+                ),
+            )
         return NativeTurnAcceptance(
             session_id=state.session_id,
             thread_id=state.thread_id,

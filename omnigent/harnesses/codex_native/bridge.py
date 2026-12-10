@@ -82,6 +82,11 @@ _MCP_STARTUP_FILE = "mcp_startup.json"
 # across forwarder restarts because resumed threads report their totals again.
 _CHILD_USAGE_BASELINES_FILE = "child_usage_baselines.json"
 _CHILD_USAGE_BASELINES_LOCK_FILE = "child_usage_baselines.lock"
+# Steers Codex accepted into a running turn. An interrupt drops any it has not
+# read yet, so the forwarder re-sends those once the turn ends.
+_STEERED_INPUTS_FILE = "steered_inputs.json"
+_STEERED_INPUTS_LOCK_FILE = "steered_inputs.lock"
+_STEERED_INPUTS_MAX = 32
 
 # Startup states mirrored from Codex's ``McpServerStartupState`` enum.
 MCP_STARTUP_STARTING = "starting"
@@ -1212,6 +1217,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
             _STARTUP_TIMEOUT_FILE,
             _MCP_STARTUP_FILE,
             _EGRESS_CERTIFICATE_FILE,
+            _STEERED_INPUTS_FILE,
         ):
             try:
                 (bridge_dir / name).unlink()
@@ -1350,6 +1356,109 @@ def record_child_usage_baseline(
         _logger.warning(
             "Could not record inherited Codex child usage in %s", bridge_dir, exc_info=True
         )
+
+
+@dataclass(frozen=True)
+class CodexSteeredInput:
+    """
+    Input Codex accepted into a running turn with ``turn/steer``.
+
+    :param turn_id: Turn that accepted the input, e.g. ``"turn_abc123"``.
+    :param client_message_id: Id Codex echoes as ``userMessage.clientId``.
+    :param turn_start_params: ``turn/start`` params that deliver the same input.
+    """
+
+    turn_id: str
+    client_message_id: str
+    turn_start_params: dict[str, object]
+
+
+def _load_steered_inputs(bridge_dir: Path) -> list[CodexSteeredInput]:
+    """Load recorded steers, treating a missing or malformed file as empty."""
+    try:
+        raw = json.loads((bridge_dir / _STEERED_INPUTS_FILE).read_bytes())
+    except (FileNotFoundError, ValueError):
+        return []
+    entries = raw.get("steers") if isinstance(raw, dict) else None
+    steers: list[CodexSteeredInput] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        turn_id = entry.get("turn_id")
+        client_message_id = entry.get("client_message_id")
+        params = entry.get("turn_start_params")
+        if (
+            isinstance(turn_id, str)
+            and turn_id
+            and isinstance(client_message_id, str)
+            and client_message_id
+            and isinstance(params, dict)
+        ):
+            steers.append(CodexSteeredInput(turn_id, client_message_id, params))
+    return steers
+
+
+def _write_steered_inputs(bridge_dir: Path, steers: list[CodexSteeredInput]) -> None:
+    """Replace the recorded steers while the caller holds their lock."""
+    _replace_bridge_record(
+        bridge_dir,
+        _STEERED_INPUTS_FILE,
+        {
+            "steers": [
+                {
+                    "turn_id": steer.turn_id,
+                    "client_message_id": steer.client_message_id,
+                    "turn_start_params": steer.turn_start_params,
+                }
+                for steer in steers[-_STEERED_INPUTS_MAX:]
+            ]
+        },
+    )
+
+
+def record_steered_input(bridge_dir: Path, steer: CodexSteeredInput) -> None:
+    """
+    Remember a steer until its turn ends (best-effort).
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param steer: The accepted steer.
+    :returns: None.
+    """
+    try:
+        with _bridge_state_lock(bridge_dir, _STEERED_INPUTS_LOCK_FILE):
+            steers = [
+                existing
+                for existing in _load_steered_inputs(bridge_dir)
+                if existing.client_message_id != steer.client_message_id
+            ]
+            steers.append(steer)
+            _write_steered_inputs(bridge_dir, steers)
+    except OSError:
+        _logger.warning("Could not record a Codex steer in %s", bridge_dir, exc_info=True)
+
+
+def take_steered_inputs(bridge_dir: Path, turn_id: str) -> list[CodexSteeredInput]:
+    """
+    Remove and return the steers recorded for one turn.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param turn_id: Turn that ended, e.g. ``"turn_abc123"``.
+    :returns: Its steers, oldest first; empty when none were recorded.
+    """
+    if not (bridge_dir / _STEERED_INPUTS_FILE).exists():
+        return []
+    try:
+        with _bridge_state_lock(bridge_dir, _STEERED_INPUTS_LOCK_FILE):
+            steers = _load_steered_inputs(bridge_dir)
+            taken = [steer for steer in steers if steer.turn_id == turn_id]
+            if taken:
+                _write_steered_inputs(
+                    bridge_dir, [steer for steer in steers if steer.turn_id != turn_id]
+                )
+            return taken
+    except OSError:
+        _logger.warning("Could not read Codex steers in %s", bridge_dir, exc_info=True)
+        return []
 
 
 def clear_bridge_startup_error(bridge_dir: Path) -> None:

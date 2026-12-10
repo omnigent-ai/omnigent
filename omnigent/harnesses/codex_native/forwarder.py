@@ -15,7 +15,7 @@ import urllib.request
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -58,8 +58,11 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_config_effort,
     read_codex_config_model,
     read_mcp_startup,
+    record_acknowledged_turn_id,
     record_child_usage_baseline,
+    record_steered_input,
     settle_pending_mcp_startup,
+    take_steered_inputs,
     update_active_turn_id,
     update_mcp_server_startup,
     update_thread_id,
@@ -363,6 +366,9 @@ _CODEX_ERROR_KIND_SAFETY = "safety"
 # Codex reports provider safety refusals only as message text.
 _CODEX_SAFETY_BLOCK_FRAGMENT = "blocked by our safety systems"
 _CODEX_SAFETY_DROP_TIMEOUT_SECONDS = 10.0
+# Recent turns listed to find an interrupted turn's items; newer turns may follow it.
+_INTERRUPTED_TURN_LOOKUP_LIMIT = 4
+_STEER_REDELIVERY_TIMEOUT_SECONDS = 10.0
 _CODEX_REAUTH_HINT = "If this looks like an auth issue, running `codex login` may help."
 _CODEX_OUTPUT_LIMIT_ERROR = "Incomplete response returned, reason: max_output_tokens"
 _CODEX_OUTPUT_LIMIT_HINT = (
@@ -5876,6 +5882,113 @@ async def _handle_terminal_turn_boundary_inner(
         )
     if handled:
         await usage_coalescer.flush()
+    if bridge_dir is not None and codex_client is not None:
+        await _redeliver_interrupted_steers(codex_client, bridge_dir=bridge_dir, params=params)
+
+
+async def _redeliver_interrupted_steers(
+    codex_client: CodexAppServerClient,
+    *,
+    bridge_dir: Path,
+    params: _JsonObject,
+) -> None:
+    """
+    Re-send steers an interrupted turn dropped before Codex read them.
+
+    Codex discards accepted ``turn/steer`` input it has not consumed when its turn
+    is interrupted. Each such steer starts (or joins) the next turn with its
+    original client id, so the sender's message is processed rather than lost.
+
+    :param codex_client: Connected Codex app-server client.
+    :param bridge_dir: Native Codex bridge directory.
+    :param params: Codex terminal turn params.
+    :returns: None.
+    """
+    turn_id = _terminal_turn_id_from_params(params)
+    if turn_id is None:
+        return
+    steers = take_steered_inputs(bridge_dir, turn_id)
+    if not steers or not _turn_status_is_interrupted(_turn_status_from_params(params)):
+        return
+    thread_id = _thread_id_from_params(params)
+    state = read_bridge_state(bridge_dir)
+    if thread_id is None or state is None or state.thread_id != thread_id:
+        return
+    try:
+        async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
+            listed = await codex_client.request(
+                "thread/turns/list",
+                {
+                    "threadId": thread_id,
+                    "limit": _INTERRUPTED_TURN_LOOKUP_LIMIT,
+                    "sortDirection": "desc",
+                    "itemsView": "full",
+                },
+            )
+            read_client_ids = _turn_user_message_client_ids(listed, turn_id)
+            if read_client_ids is None:
+                # Without the turn's items a re-send could duplicate a message Codex read.
+                _logger.warning(
+                    "Codex forwarder did not re-send steers: turn %s items unavailable",
+                    turn_id,
+                )
+                return
+            for steer in steers:
+                if (
+                    steer.client_message_id in read_client_ids
+                    or steer.turn_start_params.get("threadId") != thread_id
+                ):
+                    continue
+                sent_state = read_bridge_state(bridge_dir)
+                if sent_state is None or sent_state.thread_id != thread_id:
+                    return
+                response = await codex_client.request("turn/start", steer.turn_start_params)
+                result = response.get("result")
+                turn = result.get("turn") if isinstance(result, dict) else None
+                started_turn_id = turn.get("id") if isinstance(turn, dict) else None
+                if not isinstance(started_turn_id, str) or not started_turn_id:
+                    continue
+                record_acknowledged_turn_id(bridge_dir, sent_state, started_turn_id)
+                # A later turn may be interrupted before reading this input too.
+                record_steered_input(bridge_dir, replace(steer, turn_id=started_turn_id))
+                _logger.info(
+                    "Codex forwarder re-sent a steer dropped by interrupted turn %s: turn_id=%s",
+                    turn_id,
+                    started_turn_id,
+                )
+    except Exception:  # the interrupted turn's outcome is already published.
+        _logger.warning(
+            "Codex forwarder could not re-send interrupted steers: turn_id=%s",
+            turn_id,
+            exc_info=True,
+        )
+
+
+def _turn_user_message_client_ids(response: CodexMessage, turn_id: str) -> set[str] | None:
+    """
+    Return the client ids of the user messages one listed turn contains.
+
+    :param response: Codex ``thread/turns/list`` response.
+    :param turn_id: Turn to inspect, e.g. ``"turn_abc123"``.
+    :returns: Its ``userMessage.clientId`` values, or ``None`` when the turn or
+        its items are not in the response.
+    """
+    result = response.get("result")
+    turns = result.get("data") if isinstance(result, dict) else None
+    for turn in turns if isinstance(turns, list) else []:
+        if not isinstance(turn, dict) or turn.get("id") != turn_id:
+            continue
+        items = turn.get("items")
+        if not isinstance(items, list):
+            return None
+        return {
+            item["clientId"]
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") == "userMessage"
+            and isinstance(item.get("clientId"), str)
+        }
+    return None
 
 
 async def _maybe_drop_safety_blocked_turn(
