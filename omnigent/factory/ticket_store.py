@@ -372,6 +372,7 @@ class ScanEvent(PendingNotification):
     """Activity metadata with label provenance opened inside the scan's gates."""
 
     payload: dict[str, Any] | None = None
+    payload_unreadable: bool = False
 
 
 @dataclass(frozen=True)
@@ -1362,8 +1363,6 @@ class SqlAlchemyProjectTicketStore:
             )
             for row in rows:
                 payload = next(opened) if row.stored_payload is not None else None
-                if isinstance(payload, EnvelopeDecodeError):
-                    raise payload
                 result.setdefault(row.ticket_id, []).append(
                     ScanEvent(
                         row.workspace_id,
@@ -1380,6 +1379,7 @@ class SqlAlchemyProjectTicketStore:
                         row.created_at,
                         row.notification_state,
                         payload if isinstance(payload, dict) else None,
+                        isinstance(payload, EnvelopeDecodeError),
                     )
                 )
         return result
