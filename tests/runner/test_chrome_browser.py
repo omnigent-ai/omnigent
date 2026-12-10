@@ -779,6 +779,26 @@ async def test_an_action_that_took_effect_reports_no_failure_when_its_report_is_
     await _finish(viewer, task)
 
 
+async def test_a_new_tab_whose_page_fails_to_load_stays_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.2)
+    chrome = _FakeChrome(created_id="page-2")
+    viewer, task = await _start(chrome)
+    chrome.unanswered = {"Page.navigate"}
+
+    viewer.say(type="new_tab", url="https://example.org/slow")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=5)
+
+    # Opened and shown: only its page is slow, so the notice doesn't say the tab failed.
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "The browser is taking a while to respond."}
+    ]
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
+    assert chrome.sent("Target.closeTarget") == []
+    await _finish(viewer, task)
+
+
 async def test_a_new_tab_that_fails_to_set_up_is_closed_again() -> None:
     chrome = _FakeChrome(created_id="broken")
     viewer, task = await _start(chrome)
@@ -1321,10 +1341,12 @@ async def test_losing_every_new_tab_to_other_sessions_keeps_the_stream(tmp_path:
     await _finish(viewer, task)
 
 
+@pytest.mark.parametrize("first_report", ["answered", "timed_out"])
 async def test_a_tab_recorded_elsewhere_shows_up_while_frames_stream(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_report: str
 ) -> None:
     monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.1)
     state_file = tmp_path / "state.json"
     update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
     chrome = _FakeChrome(targets=[_PAGE])
@@ -1341,8 +1363,20 @@ async def test_a_tab_recorded_elsewhere_shows_up_while_frames_stream(
             await asyncio.sleep(0.005)
 
     streaming = asyncio.create_task(stream_frames())
+    if first_report == "timed_out":
+        # The report after the tab is picked up times out; a later one must still send it.
+        chrome.unanswered = {"Page.getNavigationHistory"}
+    asked_before = len(chrome.sent("Page.getNavigationHistory"))
     update_state(state_file, lambda state: state.tabs["session-a"].append("page-2"))
     try:
+        if first_report == "timed_out":
+            # A second report is only tried once the first has timed out.
+            await poll_until_async(
+                lambda: len(chrome.sent("Page.getNavigationHistory")) >= asked_before + 2,
+                timeout_s=5,
+            )
+            assert _picker(viewer) == ["page-1"]
+            chrome.unanswered = set()
         await poll_until_async(lambda: _picker(viewer) == ["page-1", "page-2"], timeout_s=5)
     finally:
         streaming.cancel()

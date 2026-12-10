@@ -850,13 +850,14 @@ class ChromeBrowserSession:
         async with self._send_lock:
             await self._viewer.send_text(json.dumps(payload, separators=(",", ":")))
 
-    async def _send_state(self) -> None:
+    async def _send_state(self) -> bool:
+        """Send the shown tab's state; False when it couldn't be read, for a later try."""
         try:
             history = await self._page("Page.getNavigationHistory")
         except (CdpCommandError, TimeoutError):
             # The page is between documents, or slow to say; its next event sends state. A
             # report failing after an action took effect mustn't read as the action failing.
-            return
+            return False
         entries = history.get("entries", [])
         index = history.get("currentIndex", 0)
         current = entries[index] if 0 <= index < len(entries) else {}
@@ -874,6 +875,7 @@ class ChromeBrowserSession:
             }
         )
         await self._report_profile()
+        return True
 
     async def _report_profile(self) -> None:
         """Send a ``profile`` message when the page or the host's setup state changed it."""
@@ -901,11 +903,15 @@ class ChromeBrowserSession:
         A page streaming frames keeps the event pump busy, so waiting for a quiet
         moment would never pick them up.
         """
+        # A tab picked up stays to publish until a state report goes out: no other event may
+        # come to send one.
+        unpublished = False
         while True:
             await asyncio.sleep(_OWNERSHIP_SYNC_S)
             try:
-                if await self._sync_owned():
-                    await self._send_state()
+                unpublished = await self._sync_owned() or unpublished
+                if unpublished:
+                    unpublished = not await self._send_state()
             except (CdpCommandError, TimeoutError) as exc:
                 _logger.debug("Chrome browser tab sync failed: %s", exc)
 
@@ -1111,8 +1117,15 @@ class ChromeBrowserSession:
             await self._send_refused_notice(_FailedTabAction("new_tab"))
             return
         # Only once the tab is this session's: another session may claim a new tab first.
-        if url is not None:
+        if url is None:
+            return
+        try:
             await self._page("Page.navigate", {"url": url})
+        except CdpCommandError:
+            # The tab is open and shown; only loading its page failed.
+            await self._send_notice("The browser didn't open that page. Try again.")
+        except TimeoutError:
+            await self._send_notice("The browser is taking a while to respond.")
 
     async def _show_new_tab(self) -> bool:
         """Open a blank tab of this session's and show it; False when Chrome won't show it.
