@@ -385,9 +385,8 @@ function ProjectFileDialog({
     hostAccessLost ||
     fileReadDenied(file.error) ||
     projectReadRefused ||
-    (file.data?.type === "link"
-      ? linkReadRefused || fileReadDenied(recovery.error)
-      : recovery.isError);
+    (file.data?.type === "link" && linkReadRefused) ||
+    fileReadDenied(recovery.error);
   const documentKey = JSON.stringify([owner, projectId, fileId]);
   const writePending =
     useIsMutating({

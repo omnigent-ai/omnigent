@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import {
   listProjectFileComments,
@@ -103,7 +103,8 @@ export async function fetchComments(
  *
  * Disabled when `sessionId` is falsy.
  */
-type FileCommentsQuery = UseQueryResult<Comment[]> & {
+type FileCommentsQuery = Omit<UseQueryResult<Comment[]>, "data"> & {
+  data: Comment[] | undefined;
   projectPaging?: {
     hasMore: boolean;
     loading: boolean;
@@ -135,29 +136,27 @@ export function useComments(sessionId: string | undefined, path?: string): FileC
       listProjectFileComments(project!.projectId, project!.file.id, pageParam),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
-    select: (data) => {
-      const values = new Map(
-        data.pages.flatMap((page) => page.data).map((comment) => [comment.id, comment] as const),
-      );
-      for (const [id, comment] of Object.entries(receipts.data ?? {})) {
-        if (
-          comment &&
-          (!values.has(id) ||
-            (values.get(id)!.updated_at <= comment.updated_at &&
-              (values.get(id)!.body !== comment.body || values.get(id)!.status !== comment.status)))
-        )
-          values.set(id, comment);
-        else if (comment === null) values.delete(id);
-      }
-      return [...values.values()]
-        .map((comment) => ({ ...comment, path: project!.renderPath ?? project!.file.filename }))
-        .sort(
-          (left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id),
-        );
-    },
+    select: (data) => data.pages.flatMap((page) => page.data),
     enabled: !!project,
     retry: false,
   });
+  const data = useMemo(() => {
+    if (!project) return [];
+    const values = new Map((pages.data ?? []).map((comment) => [comment.id, comment] as const));
+    for (const [id, comment] of Object.entries(receipts.data ?? {})) {
+      if (
+        comment &&
+        (!values.has(id) ||
+          (values.get(id)!.updated_at <= comment.updated_at &&
+            (values.get(id)!.body !== comment.body || values.get(id)!.status !== comment.status)))
+      )
+        values.set(id, comment);
+      else if (comment === null) values.delete(id);
+    }
+    return [...values.values()]
+      .map((comment) => ({ ...comment, path: project!.renderPath ?? project!.file.filename }))
+      .sort((left, right) => left.created_at - right.created_at || left.id.localeCompare(right.id));
+  }, [pages.data, receipts.data, project]);
   const queryClient = useQueryClient();
   useEffect(() => {
     if (!project || !pages.isSuccess || pages.isFetching || !receipts.data) return;
@@ -204,6 +203,7 @@ export function useComments(sessionId: string | undefined, path?: string): FileC
   if (!project) return regular;
   return {
     ...pages,
+    data,
     projectPaging: {
       hasMore: pages.hasNextPage,
       loading: pages.isFetching,

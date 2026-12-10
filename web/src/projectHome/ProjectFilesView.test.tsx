@@ -282,6 +282,24 @@ describe("Factory files", () => {
     });
   });
 
+  // Explicit Reply changes the intended target, unlike passive comment navigation.
+  it("keeps a typed body but adopts the chosen comment's anchor on Reply", async () => {
+    const state = await serve();
+    state.comments = [{ ...comment }];
+    mount();
+    await select(0, 7);
+    fill("File comment", "Reply to checklist");
+    click("Reply");
+    click("Post comment");
+    await waitFor(() => expect(state.posted).toHaveLength(1));
+    expect(state.posted[0]).toMatchObject({
+      body: "Reply to checklist",
+      start_index: 8,
+      end_index: 17,
+      anchor_content: "checklist",
+    });
+  });
+
   it.each([
     [OWNER, 2, true, true],
     [null, 2, true, true],
@@ -466,6 +484,7 @@ describe("Factory files", () => {
   // Read failures must remain distinct from an empty list, including after a loaded page.
   it("retries failed comment reads without losing loaded pages", async () => {
     const state = await serve();
+    state.comments = [{ ...comment }];
     let phase = "initial";
     state.onRequest = (r) => {
       if (r.method !== "GET" || !r.url.pathname.endsWith("/comments")) return undefined;
@@ -487,6 +506,12 @@ describe("Factory files", () => {
     mount();
     expect(await screen.findByRole("alert")).toHaveTextContent("Comments offline");
     expect(screen.queryByText("No open comments.")).toBeNull();
+    fill("File comment", "Posted without a loaded page");
+    click("Post comment");
+    await waitFor(() => expect(state.posted).toHaveLength(1));
+    await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue(""));
+    expect(screen.getByText("Posted without a loaded page", { selector: "p" })).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Comments offline");
     phase = "page";
     click("Retry comments");
     await screen.findByText("Review this");
@@ -507,6 +532,29 @@ describe("Factory files", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect(screen.queryByText("Second page")).toBeNull();
     expect(screen.getByText("Saved before reload failed")).toBeVisible();
+  });
+
+  // A failed recovery must not remount the composer and erase either kind of draft.
+  it("keeps file comment drafts through a transient metadata failure and retry", async () => {
+    const state = await serve();
+    state.comments = [{ ...comment }];
+    const client = mount();
+    await screen.findByText("Review this");
+    fill("File comment", "Keep new draft");
+    click("Edit comment");
+    fill("Edit file comment", "Keep edited draft");
+    state.metadataStatus = 500;
+    await client.invalidateQueries({ queryKey: key, exact: true });
+    await screen.findByRole("button", { name: "Retry file" });
+    click("Retry file");
+    await waitFor(() => expect(button("Retry file")).toBeEnabled());
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep new draft");
+    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep edited draft");
+    state.metadataStatus = 200;
+    click("Retry file");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry file" })).toBeNull());
+    expect(screen.getByLabelText("File comment")).toHaveValue("Keep new draft");
+    expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep edited draft");
   });
 
   // All comment writes share their failure presentation; a refusal must keep editable text.

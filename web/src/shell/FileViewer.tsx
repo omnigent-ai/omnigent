@@ -918,7 +918,7 @@ function FileViewerBody({
     return { ids: [...ids], fileCount: paths.size };
   }, [openComments, commentsQuery.data, sessionCommentsQuery.data, path]);
 
-  const handleSetActiveSelection = (selection: ActiveSelection | null) => {
+  const handleSetActiveSelection = (selection: ActiveSelection | null, explicitReply = false) => {
     // Comment navigation supersedes a citation, including clicks outside the editor.
     if (selection && filePosition) stopFilePosition(filePosition);
     let nextSelection = selection;
@@ -928,7 +928,7 @@ function FileViewerBody({
       );
       if (comment) nextSelection = { ...selection, comment_id: comment.id };
     }
-    if (project && pendingBodyRef.current && nextSelection?.comment_id)
+    if (project && !explicitReply && pendingBodyRef.current && nextSelection?.comment_id)
       nextSelection = activeSelection;
     setActiveSelection(nextSelection);
     if (selection !== null) {
@@ -2449,12 +2449,15 @@ function FileViewerBody({
                       paging: commentsQuery.projectPaging,
                       onClearSelection: () => handleSetActiveSelection(null),
                       onReply: (comment) =>
-                        handleSetActiveSelection({
-                          start_index: comment.start_index,
-                          end_index: comment.end_index,
-                          anchor_content: comment.anchor_content ?? "",
-                          comment_id: comment.id,
-                        }),
+                        handleSetActiveSelection(
+                          {
+                            start_index: comment.start_index,
+                            end_index: comment.end_index,
+                            anchor_content: comment.anchor_content ?? "",
+                            comment_id: comment.id,
+                          },
+                          true,
+                        ),
                       onStatus: (comment) => {
                         void writeProjectComment(() =>
                           updateComment.mutateAsync({
