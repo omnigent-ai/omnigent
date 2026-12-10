@@ -7252,7 +7252,7 @@ describe("Factory board retained state", () => {
     );
     await staysOffCard(
       within(mine).getByTestId("factory-card-needs-you"),
-      "Needs your input",
+      "Question for you",
       mine,
     );
   });
@@ -9286,8 +9286,7 @@ it("ticks status leaves without rerendering stable card configuration", async ()
   client.clear();
 });
 
-// Chips show their text on phones, so a question for someone else names them once, in the chip.
-// Without the ask, the chip can't name anyone, so the line keeps the responder's name.
+// Attention badges name responders once on every pointer type; absent asks keep the fallback.
 it.each([
   ["phone", true, true],
   ["desktop", false, true],
@@ -9323,14 +9322,10 @@ it.each([
   if (!asked) {
     expect(card.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
     expect(card.getByTestId("factory-card-status")).toHaveTextContent("Waiting on Pat");
-  } else if (phone) {
-    expect(card.getByTestId("factory-label-needs")).toHaveTextContent("Needs Pat");
-    expect(card.queryByTestId("factory-card-status")).toBeNull();
   } else {
-    // A desktop chip shows its text only on a coarse pointer, where the line gives way.
-    expect(card.getByRole("img", { name: "Needs Pat" })).toBeInTheDocument();
-    expect(card.getByTestId("factory-card-status")).toHaveTextContent("Waiting on Pat");
-    expect(card.getByTestId("factory-card-status")).toHaveClass("pointer-coarse:hidden");
+    expect(card.getByRole("img", { name: "Question · Waiting on Pat" })).toBeInTheDocument();
+    expect(card.queryByTestId("factory-label-needs")).toBeNull();
+    expect(card.queryByTestId("factory-card-status")).toBeNull();
   }
 });
 
@@ -9366,12 +9361,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const cases = [
     // The hand mark says it instead, so the status line stays empty.
     ["Question", { ...status, wait: wait("person", "question", [viewer]) }, null],
-    [
-      "Other person",
-      { ...status, wait: wait("person", "question", ["pat@example.test"]) },
-      "Waiting on Pat",
-    ],
-    ["Unrouted", { ...status, wait: wait("person", "question") }, "Waiting on a response"],
+    ["Other person", { ...status, wait: wait("person", "question", ["pat@example.test"]) }, null],
+    ["Unrouted", { ...status, wait: wait("person", "question") }, null],
     ...["product", "risk", "owner"].map(
       (kind) =>
         [
@@ -9498,13 +9489,16 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
         .toHaveTextContent(expected);
     else expect(card(title).queryByTestId("factory-card-status-text")).toBeNull();
   }
-  // A question for the viewer shows once, as the highlighted hand; one for someone else
-  // keeps the quieter label chip and status line.
-  expect(card("Question").getByRole("img", { name: "Needs your input" })).toBeInTheDocument();
+  // Only the routed viewer gets the accent treatment; other asks name their responder.
+  expect(card("Question").getByRole("img", { name: "Question for you" })).toBeInTheDocument();
   expect(card("Question").queryByRole("img", { name: "Needs you" })).toBeNull();
-  expect(card("Other person").getByRole("img", { name: "Needs Pat" })).toBeInTheDocument();
+  expect(
+    card("Other person").getByRole("img", { name: "Question · Waiting on Pat" }),
+  ).toBeInTheDocument();
   expect(card("Other person").queryByTestId("factory-card-needs-you")).toBeNull();
-  expect(card("Unrouted").getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
+  expect(
+    card("Unrouted").getByRole("img", { name: "Question · Waiting on a person" }),
+  ).toBeInTheDocument();
   expect(card("Unrouted").queryByTestId("factory-card-needs-you")).toBeNull();
   // Session activity is the corner mark, which says in its name what its tooltip says.
   const activity = (title: string) => card(title).queryByTestId("factory-card-activity");
@@ -9617,7 +9611,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   });
   expect(activity("Running")).toHaveAccessibleName("Session activity unknown");
   expect(activity("Old update")).toHaveAccessibleName("Session activity unknown");
-  expect(card("Question").getByRole("img", { name: "Needs your input" })).toBeInTheDocument();
+  expect(card("Question").getByRole("img", { name: "Question for you" })).toBeInTheDocument();
   for (const direction of ["ahead", "behind"]) {
     expect
       .soft(card(`Timed (${direction})`).getByTestId("factory-card-status-text"), direction)
@@ -9676,7 +9670,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     const gatedBoard = within(screen.getByTestId("factory-ticket-board"));
     expect(gatedBoard.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
     expect(gatedBoard.queryByRole("img", { name: "Needs you" })).toBeNull();
-    expect(gatedBoard.queryByRole("img", { name: "Needs your input" })).toBeNull();
+    expect(gatedBoard.queryByRole("img", { name: "Question for you" })).toBeNull();
     expect(screen.queryByTestId("factory-card-status")).toBeNull();
     const before = factoryRequests(gated).length;
     await act(async () => {
