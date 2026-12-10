@@ -10,7 +10,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
@@ -506,9 +506,11 @@ def test_brokered_gateway_rewrites_only_parent_secret(
         assert worker_env["HOME"] == str(codex_home)
         assert worker_env["TMPDIR"] == str(codex_home)
         if source_kind == "databricks_profile":
+            # The worker policy lets the adapter reject a sandbox-writable CLI.
             managed_secret.assert_called_once_with(
-                "security-profile", "https://workspace.example.com"
+                "security-profile", "https://workspace.example.com", sandbox=ANY
             )
+            assert managed_secret.call_args.kwargs["sandbox"].active
     finally:
         worker.close()
 

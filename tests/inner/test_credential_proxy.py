@@ -40,6 +40,7 @@ from omnigent.inner.datamodel import (
     DatabricksProfileBinding,
     DatabricksProxySpec,
 )
+from omnigent.inner.sandbox import SandboxPolicy
 
 
 def _bearer_entry(
@@ -414,10 +415,12 @@ def test_databricks_runtime_rejects_same_host_profiles() -> None:
 
 def _managed_gateway_spec(
     workspace_host: str = "https://workspace.example.com",
+    *,
+    profile: str = "security-profile",
 ) -> CredentialProxySpec:
     source = CredentialSourceSpec(
         kind="databricks_profile",
-        databricks_profile="security-profile",
+        databricks_profile=profile,
         workspace_host=workspace_host,
     )
     return CredentialProxySpec(
@@ -427,11 +430,27 @@ def _managed_gateway_spec(
     )
 
 
-def _write_profile(monkeypatch: pytest.MonkeyPatch, home: Path, body: str) -> Path:
+def _write_profile(
+    monkeypatch: pytest.MonkeyPatch, home: Path, body: str, *, profile: str = "security-profile"
+) -> Path:
     monkeypatch.setenv("HOME", str(home))
     config_file = home / ".databrickscfg"
-    config_file.write_text(f"[security-profile]\n{body}")
+    config_file.write_text(f"[{profile}]\n{body}")
     return config_file
+
+
+def _worker_policy(tmp_path: Path) -> SandboxPolicy:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    return SandboxPolicy("linux_bwrap", True, [], [workspace], [], False)
+
+
+def _fake_cli(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    cli = directory / "databricks"
+    cli.write_text("#!/bin/sh\n")
+    cli.chmod(0o755)
+    return cli
 
 
 def _use_managed_provider(
@@ -487,8 +506,10 @@ def test_gateway_databricks_source_refreshes_without_token_file(
         # Browser login caches credentials outside the protected profile files.
         "host = https://workspace.example.com\nauth_type = external-browser\n",
         "host = https://workspace.example.com\nauth_type = azure-cli\n",
+        # Like the SDK, a named profile does not inherit [DEFAULT] fields.
+        "\n[DEFAULT]\nhost = https://workspace.example.com\ntoken = default-token\n",
     ],
-    ids=["other-workspace", "port-zero", "external-browser", "azure-cli"],
+    ids=["other-workspace", "port-zero", "external-browser", "azure-cli", "no-default-inherit"],
 )
 def test_gateway_databricks_source_rejects_profile_before_sdk_authentication(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, profile_body: str
@@ -511,22 +532,44 @@ def test_gateway_databricks_source_rejects_profile_before_sdk_authentication(
         )
 
 
+@pytest.mark.parametrize("profile", ["security-profile", "DEFAULT"])
 def test_gateway_databricks_pat_profile_authenticates_through_sdk(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, profile: str
 ) -> None:
     sdk_config = pytest.importorskip("databricks.sdk.config")
     _clear_databricks_auth_env(monkeypatch)
     # Host metadata discovery is network I/O unrelated to strategy selection.
     monkeypatch.setattr(sdk_config.Config, "_resolve_host_metadata", lambda _self: None)
     _write_profile(
-        monkeypatch, tmp_path, "host = https://workspace.example.com\ntoken = profile-token\n"
+        monkeypatch,
+        tmp_path,
+        "host = https://workspace.example.com\ntoken = profile-token\n",
+        profile=profile,
     )
 
+    rule = prepare_credential_proxy_runtime(
+        _managed_gateway_spec(profile=profile), parent_env={}, allow_managed_codex_gateway=True
+    ).rewrites[0]
+
+    assert rule.resolve_secret() == "profile-token"
+
+
+def test_gateway_databricks_oauth_tokens_are_revalidated_on_every_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _clear_databricks_auth_env(monkeypatch)
+    # Each SDK call stands in for a token that expired inside the old cache window.
+    fake = _FakeConfig(
+        "https://workspace.example.com", ["token-1", "token-2"], auth_type="oauth-m2m"
+    )
+    _use_managed_provider(monkeypatch, tmp_path, fake)
     rule = prepare_credential_proxy_runtime(
         _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
     ).rewrites[0]
 
-    assert rule.resolve_secret() == "profile-token"
+    assert rule.resolve_secret() == "token-1"
+    assert rule.resolve_secret() == "token-2"
+    assert fake.authenticate_calls == 2
 
 
 @pytest.mark.parametrize(
@@ -566,7 +609,7 @@ def test_gateway_databricks_cli_auth_stays_pinned_to_profile(
         Mock(side_effect=AssertionError("SDK config must not be built")),
     )
     # The SDK caches version probes per CLI path; tmp_path is unique per case.
-    cli_path = str(tmp_path / "databricks")
+    cli_path = str(_fake_cli(tmp_path / "bin").resolve())
     _write_profile(
         monkeypatch,
         tmp_path,
@@ -574,7 +617,10 @@ def test_gateway_databricks_cli_auth_stays_pinned_to_profile(
         f"databricks_cli_path = {cli_path}\n",
     )
     rule = prepare_credential_proxy_runtime(
-        _managed_gateway_spec(), parent_env={}, allow_managed_codex_gateway=True
+        _managed_gateway_spec(),
+        parent_env={},
+        sandbox=_worker_policy(tmp_path),
+        allow_managed_codex_gateway=True,
     ).rewrites[0]
     assert commands == []
 
@@ -588,6 +634,33 @@ def test_gateway_databricks_cli_auth_stays_pinned_to_profile(
     token_commands = [argv for argv in commands if argv[1] == "auth"]
     expected = [[cli_path, "auth", "token", "--profile", "security-profile"]]
     assert token_commands == (expected if supported else [])
+
+
+def test_gateway_databricks_cli_in_sandbox_writable_path_is_rejected_before_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    credentials_provider = pytest.importorskip("databricks.sdk.credentials_provider")
+    _clear_databricks_auth_env(monkeypatch)
+    run_cli = Mock(side_effect=AssertionError("CLI must not run"))
+    monkeypatch.setattr(credentials_provider, "_run_subprocess", run_cli)
+    policy = _worker_policy(tmp_path)
+    # The agent could replace a workspace-installed CLI that the parent then runs.
+    cli = _fake_cli(policy.write_roots[0] / ".venv" / "bin")
+    _write_profile(
+        monkeypatch,
+        tmp_path,
+        "host = https://workspace.example.com\nauth_type = databricks-cli\n"
+        f"databricks_cli_path = {cli}\n",
+    )
+
+    with pytest.raises(OmnigentError, match="trusted executable outside sandbox-writable"):
+        prepare_credential_proxy_runtime(
+            _managed_gateway_spec(),
+            parent_env={},
+            sandbox=policy,
+            allow_managed_codex_gateway=True,
+        )
+    run_cli.assert_not_called()
 
 
 # Independent representatives of each selector family; the SDK drift tests
