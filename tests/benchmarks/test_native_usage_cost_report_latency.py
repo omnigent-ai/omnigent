@@ -73,11 +73,8 @@ ROUNDS = 30
 CONCURRENT_ROUNDS = 10
 MODEL = "claude-opus-4-8"
 
-# Median cost report / median context report on the same server. Frozen (Dec 10 2026, 21:29Z)
-# from this test's early legs on a durable MySQL 8.0 (default flush and binlog sync, ~7-8 ms per
-# COMMIT) on a shared 32-core host at load 53-114, before the confirming runs: main 1.659-1.785
-# (the cost report commits twice), the single-transaction write 1.246-1.331. 1.50 is the
-# midpoint of 1.331 and 1.659, rounded.
+# Maximum median cost/context report latency ratio on a durable database: two commits per cost
+# report measured above it, one below (calibration in the PR that added this test).
 COST_TO_CONTEXT_BUDGET = 1.50
 # Every cost report grows a session's cost by at least 0.01 USD, so a lost one moves the rollup by
 # that much. Within it, the rollup's float column rounds each addition.

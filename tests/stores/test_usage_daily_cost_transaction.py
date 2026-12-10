@@ -14,10 +14,13 @@ from threading import Barrier
 from typing import Any, Literal
 
 import pytest
+from sqlalchemy import event
 
 from omnigent.db import utils as db_utils
 from omnigent.db.account_authority import target_account_scope
 from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.utils import get_or_create_engine
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.stores.conversation_store import DailyCostDelta
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -25,15 +28,26 @@ USER = "alice@example.com"
 DAY = "2026-06-05"
 
 
-def test_usage_and_daily_cost_land_together(
-    conversation_store: SqlAlchemyConversationStore,
+def test_usage_and_daily_cost_land_together_in_one_commit(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
 ) -> None:
     session_id = conversation_store.create_conversation().id
+    commits: list[object] = []
+    engine = get_or_create_engine(db_uri)
 
-    with target_account_scope(USER, None):
-        conversation_store.set_session_usage(
-            session_id, {"total_cost_usd": 0.5}, daily_cost=DailyCostDelta(USER, DAY, 0.5)
-        )
+    def count(connection: object) -> None:
+        commits.append(connection)
+
+    event.listen(engine, "commit", count)
+    try:
+        with target_account_scope(USER, None):
+            conversation_store.set_session_usage(
+                session_id, {"total_cost_usd": 0.5}, daily_cost=DailyCostDelta(USER, DAY, 0.5)
+            )
+    finally:
+        event.remove(engine, "commit", count)
+
+    assert len(commits) == 1
 
     saved = conversation_store.get_conversation(session_id)
     assert saved is not None and saved.session_usage == {"total_cost_usd": 0.5}
@@ -61,7 +75,7 @@ def test_failed_daily_cost_write_keeps_the_previous_usage(
 
 
 def test_concurrent_writers_of_one_account_never_deadlock(
-    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+    conversation_store: SqlAlchemyConversationStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every writer of these rows runs at once for one account; none deadlocks or fails.
 
@@ -73,15 +87,19 @@ def test_concurrent_writers_of_one_account_never_deadlock(
     - ``set_session_usage`` without a daily cost (the policy engine's usage record);
     - ``increment_session_usage`` (relay usage).
 
-    On MySQL a deadlock victim is retried, and each retry is recorded. None may be recorded.
+    The account exists, so every daily-cost writer locks its row first, as in production with
+    accounts. On MySQL a deadlock victim is retried, and each retry is recorded. None may be
+    recorded, and every cost increment must land.
     The day row exists before the writers start. Concurrent first inserts of a day row can
     collide on MySQL's generic SELECT-then-INSERT path, a race that is separate from lock order.
     """
     store = conversation_store
     workspace_id = current_workspace_id()
+    account = SqlAlchemyAccountStore(db_uri).create_user_with_password("alice", "test-hash")
+    user, generation = account.id, account.account_generation
     sessions = [store.create_conversation().id for _ in range(4)]
-    with target_account_scope(USER, None):
-        store.add_daily_cost(USER, DAY, 0.01)
+    with target_account_scope(user, generation):
+        store.add_daily_cost(user, DAY, 0.01)
     retries: list[tuple[str, str]] = []
     record = db_utils.record_transaction_retry
 
@@ -94,21 +112,22 @@ def test_concurrent_writers_of_one_account_never_deadlock(
 
     def native_report(session_id: str) -> None:
         for step in range(1, rounds + 1):
-            with target_account_scope(USER, None):
+            with target_account_scope(user, generation):
                 store.set_session_usage(
                     session_id,
                     {"total_cost_usd": 0.01 * step},
-                    daily_cost=DailyCostDelta(USER, DAY, 0.01),
+                    daily_cost=DailyCostDelta(user, DAY, 0.01),
                 )
 
     def relay_daily_cost() -> None:
         for _ in range(rounds):
-            with target_account_scope(USER, None):
-                store.add_daily_cost(USER, DAY, 0.01)
+            with target_account_scope(user, generation):
+                store.add_daily_cost(user, DAY, 0.01)
 
     def ask_approvals() -> None:
         for step in range(1, rounds + 1):
-            store.set_daily_ask_approved(USER, DAY, 0.05 * step)
+            with target_account_scope(user, generation):
+                store.set_daily_ask_approved(user, DAY, 0.05 * step)
 
     def engine_usage(session_id: str) -> None:
         for step in range(rounds):
@@ -137,6 +156,7 @@ def test_concurrent_writers_of_one_account_never_deadlock(
         list(executor.map(run, jobs))
 
     assert retries == []
-    assert store.get_daily_cost_state(USER, DAY)["ask_approved_usd"] == pytest.approx(
-        0.05 * rounds
-    )
+    # The seed, 4 sessions' native reports and the relay writer, 0.01 USD each.
+    state = store.get_daily_cost_state(user, DAY)
+    assert state["cost_usd"] == pytest.approx(0.01 * (1 + 5 * rounds))
+    assert state["ask_approved_usd"] == pytest.approx(0.05 * rounds)

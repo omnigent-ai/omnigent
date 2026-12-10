@@ -2636,7 +2636,8 @@ def _set_usage_and_record_daily_cost(
     Same writes as ``set_session_usage`` followed by :func:`_record_daily_cost`,
     but in one transaction: each write transaction costs a commit, and on a
     durable MySQL or PostgreSQL that commit is the largest part of a usage
-    report. The owner is looked up first, outside the transaction.
+    report. The owner is looked up first, outside the transaction, and the
+    cost hooks are notified only once the write has committed.
 
     :param session_id: The session whose usage is written, e.g. ``"conv_abc"``.
     :param conv: The session's freshly read row (owner lookup), or ``None``
@@ -2648,24 +2649,26 @@ def _set_usage_and_record_daily_cost(
     """
     priced = conv is not None and delta_usd > 0
     owner = _daily_cost_owner(conv, conversation_store) if priced else None
+    if owner is None:
+        conversation_store.set_session_usage(session_id, usage)
+    else:
+        from omnigent.db.account_authority import target_account_scope
+        from omnigent.db.utils import now_epoch
+        from omnigent.stores.conversation_store import DailyCostDelta
+
+        with target_account_scope(owner.user_id, owner.generation):
+            conversation_store.set_session_usage(
+                session_id,
+                usage,
+                daily_cost=DailyCostDelta(owner.user_id, _utc_day(now_epoch()), delta_usd),
+            )
     if priced:
         from omnigent.server.session_hooks import notify_cost_delta
 
-        # Also for sessions without an owner grant, such as a single-user server's.
+        # Only after the write: a report that rolled back is sent again from the same baseline,
+        # so notifying it too would count its growth twice. Also for sessions without an owner
+        # grant, such as a single-user server's.
         notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
-    if owner is None:
-        conversation_store.set_session_usage(session_id, usage)
-        return
-    from omnigent.db.account_authority import target_account_scope
-    from omnigent.db.utils import now_epoch
-    from omnigent.stores.conversation_store import DailyCostDelta
-
-    with target_account_scope(owner.user_id, owner.generation):
-        conversation_store.set_session_usage(
-            session_id,
-            usage,
-            daily_cost=DailyCostDelta(owner.user_id, _utc_day(now_epoch()), delta_usd),
-        )
 
 
 HIDE_COST_ENV_VAR = "OMNIGENT_HIDE_COST"
