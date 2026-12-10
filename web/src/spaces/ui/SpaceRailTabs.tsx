@@ -9,6 +9,7 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { emitOmnigentAnalytics } from "@/lib/analyticsEmit";
 import { useLocation, useNavigate, useRebasePath, useReplaceSearchParams } from "@/lib/routing";
@@ -150,11 +151,13 @@ function SpaceRailPane({
   onOpenSession?: () => void;
 }) {
   const queryClient = useQueryClient();
+  const viewerId = useViewerId();
   const [content, setContent] = useState<SpaceContent | undefined>(undefined);
   return (
     <SpaceView
       space={space}
       sessionId={sessionId}
+      ticketsViewerId={viewerId}
       onReloadSpace={() => invalidateSpaces(queryClient)}
       onContentLoaded={setContent}
       toolbarTarget={view.toolbar}

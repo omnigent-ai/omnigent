@@ -49,7 +49,8 @@ import type {
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
-import { createSpaceTicketReader } from "./spaceTickets";
+import { ApiError } from "@/lib/sessionsApi";
+import { createSpaceTicketReader, lookupTicketProjectName } from "./spaceTickets";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -346,12 +347,12 @@ export interface SpaceFrameProps {
   commentsStacked?: boolean;
   /**
    * The Factory project whose Home tab shows this space. Its tickets are readable by the space's
-   * `tickets.v1.*` calls; without it (a space opened on its own) those calls are refused.
+   * `tickets.v1.*` calls without naming it; a space opened on its own can name any project.
    */
   ticketsProject?: { id: string; name: string };
   /** The signed-in viewer's Factory user id, so ticket reads can say which tickets are theirs. */
   ticketsViewerId?: string | null;
-  /** Whether the project's Home tab is on screen; ticket reads are refused while it is not. */
+  /** Whether the project's Home tab is on screen; in a Home frame, ticket reads wait for it. */
   ticketsActive?: boolean;
   /**
    * Kept running off screen by the frame cache, to show again later. Its polls wait, and
@@ -368,6 +369,33 @@ interface PendingConfirmation {
   resolve: (allowed: boolean) => void;
   /** What an Allow remembers, captured when the question opened; none in a preview. */
   scope: SpaceConsentScope | null;
+}
+
+/** A question about reading one project's tickets, with the project's name as the prompt shows it. */
+interface PendingTicketsAccess extends PendingConfirmation {
+  projectId: string;
+  projectName: string;
+}
+
+/** Named projects (not the Home project) a page load may ask about before it refuses the rest. */
+const MAX_NAMED_TICKET_PROJECTS = 5;
+
+/** Ticket reads are refused while the frame is parked, or away from its project's Home tab. */
+function ticketsHiddenError(inHome: boolean): BridgeError {
+  return new BridgeError(
+    "UNAVAILABLE",
+    inHome
+      ? "Open the project's Home tab to read its tickets."
+      : "Show this space to read tickets.",
+  );
+}
+
+/** A refusal for a declined prompt, and for a project the viewer cannot see, so the two look alike. */
+function ticketsDeclinedError(): BridgeError {
+  return new BridgeError(
+    "PERMISSION_DENIED",
+    "The viewer did not allow this space to read this project's tickets.",
+  );
 }
 
 /** A session's answer UI the frame asked to show, named by the token the frame got back. */
@@ -499,9 +527,12 @@ export function SpaceFrame({
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
   const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
-  // The viewer's answer to letting this mount read the project's tickets, asked once per page load.
-  const [ticketsAccess, setTicketsAccess] = useState<PendingConfirmation | null>(null);
-  const ticketsAccessRef = useRef<Promise<boolean> | null>(null);
+  // The viewer's answers to reading each project's tickets, asked once per project and page load.
+  // One question is open at a time; the others wait in arrival order.
+  const [ticketsAccess, setTicketsAccess] = useState<PendingTicketsAccess | null>(null);
+  const ticketsQueueRef = useRef<PendingTicketsAccess[]>([]);
+  const ticketsAccessByProjectRef = useRef(new Map<string, Promise<boolean>>());
+  const ticketsAskedProjectsRef = useRef(new Set<string>());
   const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
   // The consent decisions open now; the calls they hold wait while any is open.
   const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
@@ -755,12 +786,11 @@ export function SpaceFrame({
     bridgeRef.current?.setConsentPending(waits.size > 0);
   }, []);
 
-  // The scope a consent decision covers, from what is on screen now.
+  // The scope a consent decision covers, from what is on screen now. Tickets name their project.
   const consentScopeFor = useCallback(
-    (kind: SpaceConsentKind): SpaceConsentScope | null => {
+    (kind: SpaceConsentKind, projectId?: string): SpaceConsentScope | null => {
       if (preview) return null;
       const latest = latestRef.current;
-      const projectId = latest.ticketsProject?.id;
       if (kind === "tickets" && projectId === undefined) return null;
       return {
         kind,
@@ -790,21 +820,60 @@ export function SpaceFrame({
     return sessionsAccessRef.current;
   }, [consentScopeFor, setConsentWaiting]);
 
-  // Space code that reads the project's tickets could copy them where others who can reach the
-  // space see them, and only the server knows who can, so the viewer always decides first. The
-  // same answers as for sessions apply; a remembered Allow replaces only the question.
-  const askTicketsAccess = useCallback(() => {
-    ticketsAccessRef.current ??= new Promise<boolean>((resolve) => {
-      const scope = consentScopeFor("tickets");
-      if (scope !== null && isSpaceConsentRemembered(scope)) {
-        resolve(true);
-        return;
-      }
-      setTicketsAccess({ resolve, scope });
+  // Queues a question about a project's tickets; the first one in line is the one shown.
+  const enqueueTicketsAccess = useCallback(
+    (pending: PendingTicketsAccess) => {
+      const queue = ticketsQueueRef.current;
+      queue.push(pending);
+      if (queue.length === 1) setTicketsAccess(pending);
       setConsentWaiting("tickets", true);
-    });
-    return ticketsAccessRef.current;
-  }, [consentScopeFor, setConsentWaiting]);
+    },
+    [setConsentWaiting],
+  );
+
+  // Space code that reads a project's tickets could copy them where others who can reach the
+  // space see them, and only the server knows who can, so the viewer decides first, for each
+  // project. The same answers as for sessions apply; a remembered Allow replaces only the question.
+  // `homeName` is set for the Home project; any other project is looked up for its name.
+  const askTicketsAccess = useCallback(
+    (projectId: string, homeName: string | undefined) => {
+      const decisions = ticketsAccessByProjectRef.current;
+      const decided = decisions.get(projectId);
+      if (decided !== undefined) return decided;
+      const decide = async (): Promise<boolean> => {
+        const scope = consentScopeFor("tickets", projectId);
+        if (scope !== null && isSpaceConsentRemembered(scope)) return true;
+        let projectName = homeName;
+        if (projectName === undefined) {
+          // The limit comes before the lookup, so space code cannot make the host look up, or
+          // ask about, more than a few projects in one page load.
+          const asked = ticketsAskedProjectsRef.current;
+          if (!asked.has(projectId)) {
+            if (asked.size >= MAX_NAMED_TICKET_PROJECTS) return false;
+            asked.add(projectId);
+          }
+          try {
+            projectName = await lookupTicketProjectName(projectId);
+          } catch (error) {
+            // A project the viewer cannot see is refused as a declined prompt is, for the page load.
+            if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+              return false;
+            }
+            if (decisions.get(projectId) === decision) decisions.delete(projectId);
+            throw error;
+          }
+        }
+        const named = projectName;
+        return new Promise<boolean>((resolve) => {
+          enqueueTicketsAccess({ projectId, projectName: named, resolve, scope });
+        });
+      };
+      const decision = decide();
+      decisions.set(projectId, decision);
+      return decision;
+    },
+    [consentScopeFor, enqueueTicketsAccess],
+  );
 
   const listSessions = useCallback(
     async (request: SpaceSessionListRequest, signal: AbortSignal) => {
@@ -1053,19 +1122,21 @@ export function SpaceFrame({
     [reportFrameError, setConsentWaiting],
   );
 
-  // The same semantics as the sessions decision, for the project's tickets.
+  // The same semantics as the sessions decision, for each project's tickets. Settles the question
+  // on screen; the next one in line opens after it.
   const settleTicketsAccess = useCallback(
     (allowed: boolean, remembered = false) => {
+      const queue = ticketsQueueRef.current;
+      const pending = queue.shift();
+      if (pending === undefined) return;
       if (!allowed) {
         reportFrameError("consent_declined", "tickets_read");
-        if (!remembered) ticketsAccessRef.current = null;
+        if (!remembered) ticketsAccessByProjectRef.current.delete(pending.projectId);
       }
-      setConsentWaiting("tickets", false);
-      setTicketsAccess((pending) => {
-        if (allowed && pending?.scope) rememberSpaceConsent(pending.scope);
-        pending?.resolve(allowed);
-        return null;
-      });
+      if (allowed && pending.scope) rememberSpaceConsent(pending.scope);
+      pending.resolve(allowed);
+      setTicketsAccess(queue[0] ?? null);
+      if (queue.length === 0) setConsentWaiting("tickets", false);
     },
     [reportFrameError, setConsentWaiting],
   );
@@ -1110,10 +1181,14 @@ export function SpaceFrame({
       };
       // A preview has no project; its ticket calls are refused like any unbound space.
       const ticketsBoundTo = preview ? undefined : latest.ticketsProject;
-      // The frame learns only that tickets can be read here, and only with the capability: the
-      // project's id and name stay in the host, since any frame code can read this context.
-      if (ticketsBoundTo && context.capabilities.includes("tickets.read")) {
+      // The frame learns only that tickets can be read here, and only with the capability: project
+      // IDs and names stay in the host, since any frame code can read this context.
+      const ticketsCapable = !preview && context.capabilities.includes("tickets.read");
+      if (ticketsBoundTo && ticketsCapable) {
         context.ticketsAvailable = true;
+      }
+      if (ticketsCapable) {
+        context.ticketProjectsAvailable = true;
       }
       // A preview's data is in memory and a different one each time, so it is never kept.
       const watchCache = preview
@@ -1157,39 +1232,41 @@ export function SpaceFrame({
         actionProgress: preview ? async () => [] : actionProgress,
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
-        tickets: ticketsBoundTo
-          ? {
+        tickets: preview
+          ? undefined
+          : {
               read: async (request, signal) => {
-                // Home stays mounted while Board is shown; a hidden Home reads nothing.
-                if (!latestRef.current.ticketsActive || parkedRef.current) {
+                // A call names its project, or reads the Home project the space is shown in.
+                const home = latestRef.current.ticketsProject;
+                const projectId = request.projectId ?? home?.id;
+                if (projectId === undefined) {
                   throw new BridgeError(
-                    "UNAVAILABLE",
-                    "Open the project's Home tab to read its tickets.",
+                    "UNSUPPORTED",
+                    "Name a project with tickets.forProject(projectId), or open this space as a project's Home.",
                   );
                 }
-                if (!(await askTicketsAccess())) {
-                  throw new BridgeError(
-                    "PERMISSION_DENIED",
-                    "The viewer did not allow this space to read this project's tickets.",
-                  );
+                // A frame parked off screen reads nothing; a Home frame also waits for its Home tab.
+                const hidden = () =>
+                  parkedRef.current ||
+                  (latestRef.current.ticketsProject !== undefined &&
+                    !latestRef.current.ticketsActive);
+                if (hidden()) throw ticketsHiddenError(home !== undefined);
+                const homeName =
+                  home !== undefined && projectId === home.id ? home.name : undefined;
+                if (!(await askTicketsAccess(projectId, homeName))) {
+                  throw ticketsDeclinedError();
                 }
                 // The viewer may have left Home, or the call ended, while the prompt was open.
-                if (!latestRef.current.ticketsActive || parkedRef.current) {
-                  throw new BridgeError(
-                    "UNAVAILABLE",
-                    "Open the project's Home tab to read its tickets.",
-                  );
-                }
+                if (hidden()) throw ticketsHiddenError(home !== undefined);
                 signal.throwIfAborted();
                 return ticketReader.read(
                   // Read when asked: the viewer's identity can resolve after the frame connects.
-                  { projectId: ticketsBoundTo.id, viewerId: latestRef.current.ticketsViewerId },
+                  { projectId, viewerId: latestRef.current.ticketsViewerId },
                   request,
                   signal,
                 );
               },
-            }
-          : undefined,
+            },
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
         onRevisionChanged: () => {
           reportFrameError("revision_changed", "REVISION_CHANGED");
@@ -1241,7 +1318,9 @@ export function SpaceFrame({
     // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
-    ticketsAccessRef.current = null;
+    ticketsQueueRef.current = [];
+    ticketsAccessByProjectRef.current.clear();
+    ticketsAskedProjectsRef.current.clear();
     setTicketsAccess(null);
     consentWaitsRef.current.clear();
     closePendingInput();
@@ -1497,8 +1576,8 @@ export function SpaceFrame({
         />
       )}
       <Dialog
-        // Away from Home the question waits, as a parked frame's does.
-        open={ticketsAccess !== null && !parked && ticketsActive}
+        // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
+        open={ticketsAccess !== null && !parked && (ticketsProject === undefined || ticketsActive)}
         onOpenChange={(open) => !open && settleTicketsAccess(false)}
       >
         <DialogContent
@@ -1523,13 +1602,13 @@ export function SpaceFrame({
           <DialogHeader>
             <DialogTitle>Let this space read this project’s tickets?</DialogTitle>
             <DialogDescription>
-              {app.name} wants to read the tickets of {ticketsProject?.name ?? "this project"} while
-              this page is open, with your access to that project: each ticket’s title, stage, and
-              whether it needs your input or is yours. The people this space is shared with may be
-              able to see what it reads: its code could save ticket details where they can see them,
-              or send them out of Omnigent. Whether you allow this or not, space code can also send
-              out records and other data it reads. If you allow it, Omnigent won’t ask again in this
-              browser until someone else publishes a new version of this space.
+              {app.name} wants to read the tickets of {ticketsAccess?.projectName ?? "this project"}{" "}
+              while this page is open, with your access to that project: each ticket’s title, stage,
+              and whether it needs your input or is yours. The people this space is shared with may
+              be able to see what it reads: its code could save ticket details where they can see
+              them, or send them out of Omnigent. Whether you allow this or not, space code can also
+              send out records and other data it reads. If you allow it, Omnigent won’t ask again in
+              this browser until someone else publishes a new version of this space.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
