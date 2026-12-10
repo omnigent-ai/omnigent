@@ -24,6 +24,8 @@ export interface OpeningChromeTab {
   cancelled: boolean;
   /** A blank tab, which a further request for a blank tab joins. */
   blank: boolean;
+  /** Sent to the host, on a connection that may since have gone. */
+  sent: boolean;
 }
 
 /** How a requested new tab ended. */
@@ -136,6 +138,28 @@ export function useChromeBrowserTab(conversationId: string) {
       })),
     [update],
   );
+  /** Show a new tab still opening, as soon as the host opens it. */
+  const selectOpening = useCallback(
+    (key: string) =>
+      update((previous) => ({
+        ...previous,
+        pick: null,
+        opening: previous.opening.map((tab) => ({ ...tab, show: tab.key === key })),
+      })),
+    [update],
+  );
+  /** The pane sent the oldest new tab not sent yet. */
+  const markNewTabSent = useCallback(
+    () =>
+      update((previous) => {
+        const index = previous.opening.findIndex((tab) => !tab.sent);
+        if (index === -1) return previous;
+        const opening = [...previous.opening];
+        opening[index] = { ...opening[index], sent: true };
+        return { ...previous, opening };
+      }),
+    [update],
+  );
 
   /**
    * Ask the host for a tab, blank or at *url*, shown once it opens. A blank one joins a
@@ -168,6 +192,7 @@ export function useChromeBrowserTab(conversationId: string) {
                   show: true,
                   cancelled: false,
                   blank: options.url === undefined,
+                  sent: false,
                 },
               ],
         };
@@ -254,6 +279,24 @@ export function useChromeBrowserTab(conversationId: string) {
         }
         let { opening, closing, pick } = previous;
         const listed = new Set(report.tabs.map((tab) => tab.id));
+        // New tabs sent on an earlier connection got no answer on it. Each took the place of a
+        // tab the host now has that the rail didn't, in order; one with none never opened.
+        if (report.firstOfConnection && opening.some((tab) => tab.sent)) {
+          const known = new Set((previous.tabs ?? []).map((tab) => tab.id));
+          const appeared = report.tabs.filter((tab) => !known.has(tab.id)).map((tab) => tab.id);
+          for (const tab of opening.filter((each) => each.sent)) {
+            // A tab taken off the rail meanwhile is left alone: the rail can't tell which it is.
+            if (tab.cancelled) continue;
+            const id = appeared.shift();
+            if (id === undefined) {
+              results.push([tab.key, { ok: false, reason: "failed" }]);
+            } else {
+              if (tab.show) pick = id;
+              results.push([tab.key, { ok: true }]);
+            }
+          }
+          opening = opening.filter((tab) => !tab.sent);
+        }
         // After a Stop or a Chrome restart the host has none of the saved tabs, so reopen them
         // at their pages, as Browser pages restore, in place of the host's blank tab.
         const saved = (previous.tabs ?? []).filter((tab) => !closing.includes(tab.id));
@@ -272,6 +315,7 @@ export function useChromeBrowserTab(conversationId: string) {
                 show: tab.id === previous.shown,
                 cancelled: false,
                 blank: false,
+                sent: false,
               })),
             ];
             restore.push(...restorable.map((tab) => tab.url));
@@ -343,6 +387,8 @@ export function useChromeBrowserTab(conversationId: string) {
     /** The tab the user picked, for the pane to switch to; null keeps the host's. */
     pickedTabId: current.pick,
     select,
+    selectOpening,
+    markNewTabSent,
     openTab,
     close,
     cancelOpening,

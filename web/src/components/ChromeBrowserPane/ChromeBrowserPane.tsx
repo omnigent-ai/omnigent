@@ -245,6 +245,8 @@ export interface ChromeBrowserPaneProps {
   onTabsChange?: (report: ChromeBrowserTabsReport) => void;
   /** The rail's queued new tabs were dropped: the host can't open them. */
   onNewTabsDropped?: () => void;
+  /** One of the rail's new tabs went to the host, oldest first. */
+  onNewTabSent?: () => void;
 }
 
 /** What one connection has told the host, and heard back, of the rail's requests. */
@@ -292,6 +294,7 @@ export function ChromeBrowserPane({
   pickedTabId = null,
   onTabsChange,
   onNewTabsDropped,
+  onNewTabSent,
 }: ChromeBrowserPaneProps) {
   const info = useServerInfo();
   const [status, setStatus] = useState<Status>("connecting");
@@ -335,6 +338,8 @@ export function ChromeBrowserPane({
   onTabsChangeRef.current = onTabsChange;
   const onNewTabsDroppedRef = useRef(onNewTabsDropped);
   onNewTabsDroppedRef.current = onNewTabsDropped;
+  const onNewTabSentRef = useRef(onNewTabSent);
+  onNewTabSentRef.current = onNewTabSent;
   const activeRef = useRef(active);
   activeRef.current = active;
   const railRef = useRef(newRailConnection());
@@ -429,6 +434,7 @@ export function ChromeBrowserPane({
       rail.newTabsAwaited.push(new Set(state.tabs.map((tab) => tab.id)));
       userActionsRef.current += 1;
       send(url === undefined ? { type: "new_tab" } : { type: "new_tab", url });
+      onNewTabSentRef.current?.();
       // As in a new browser tab, the address bar takes the first keystrokes.
       if (url === undefined && activeRef.current) {
         setAddress("");
@@ -714,6 +720,8 @@ export function ChromeBrowserPane({
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
         liveRef.current = false;
+        // Not ready until the next connection says so: rail requests wait for it meanwhile.
+        railRef.current.ready = false;
         if (event.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace()) {
           // Keyless also reached the wrong replica: the host is unreachable from here, so stop.
           if (keyless) {
@@ -772,6 +780,7 @@ export function ChromeBrowserPane({
     return () => {
       disposed = true;
       liveRef.current = false;
+      railRef.current.ready = false;
       if (retryTimer !== null) clearTimeout(retryTimer);
       socketRef.current?.close(1000);
       socketRef.current = null;

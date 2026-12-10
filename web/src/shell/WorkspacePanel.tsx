@@ -1396,10 +1396,12 @@ function WorkspacePanelImpl({
   };
   const showChromeTab = (tab: ChromeRailTab) => {
     if (tab.kind === "tab") chromeBrowser.select(tab.id);
+    else if (tab.kind === "opening") chromeBrowser.selectOpening(tab.openingKey);
     openChromeBrowser();
   };
   // A new Chrome tab, as Open new and ⌘T make one, shown in the rail until the host opens it.
-  // A first open shows what the session already has, or the host's own blank tab.
+  // Opening the Chrome browser while it isn't in the rail shows what the session already
+  // has, or the host's own blank tab.
   const openNewChromeTab = (url?: string, onResult?: (result: ChromeNewTabResult) => void) => {
     const hasTabs = chromeBrowser.open && (chromeBrowser.tabs?.length ?? 0) > 0;
     if (hasTabs || url !== undefined || onResult !== undefined) {
@@ -2842,6 +2844,7 @@ function WorkspacePanelImpl({
                   pickedTabId={chromeBrowser.pickedTabId}
                   onTabsChange={chromeBrowser.applyReport}
                   onNewTabsDropped={chromeBrowser.dropOpening}
+                  onNewTabSent={chromeBrowser.markNewTabSent}
                 />
               </RenderErrorBoundary>
             ) : scopeView === "github" ? (

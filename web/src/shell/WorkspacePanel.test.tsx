@@ -1672,17 +1672,28 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       expect(tabs[1]).toHaveAttribute("aria-selected", "true");
       expect(railTab("Docs")).toHaveAttribute("aria-selected", "false");
 
-      const opened = { id: "t4", title: "", url: "about:blank" };
-      report([...TABS, opened], "t4", { openedTabId: "t4" });
-      expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(2);
+      // Picked away and back while it opens, it is still the tab shown once it does.
+      fireEvent.click(railTab("Docs"));
+      expect(railTab("Docs")).toHaveAttribute("aria-selected", "true");
+      fireEvent.click(screen.getAllByRole("tab", { name: "New tab" })[1]);
       expect(screen.getAllByRole("tab", { name: "New tab" })[1]).toHaveAttribute(
         "aria-selected",
         "true",
       );
       expect(chromePane.props?.pickedTabId).toBeNull();
+
+      const opened = { id: "t4", title: "", url: "about:blank" };
+      report([...TABS, opened], "t1", { openedTabId: "t4" });
+      expect(screen.getAllByRole("tab", { name: "New tab" })).toHaveLength(2);
+      expect(screen.getAllByRole("tab", { name: "New tab" })[1]).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      // Opened behind the tab the host shows: the pane is asked to switch to it.
+      expect(chromePane.props?.pickedTabId).toBe("t4");
     });
 
-    it("tells the user when the host can't open a new tab, and takes it off the rail", async () => {
+    it("takes a new tab the host can't open off the rail", async () => {
       renderChromeTabs();
       fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
       fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));

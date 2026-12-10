@@ -2253,6 +2253,30 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     expect(onNewTabsDropped).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the rail's new tabs through a dropped stream and while off screen", async () => {
+    vi.useFakeTimers();
+    const { onNewTabsDropped, rerender } = renderWithRail();
+    await connect();
+    act(() => socket(0).drop(4502));
+    act(() => queueChromeBrowserNewTab("conv_1"));
+    expect(socket(0).sentOfType("new_tab")).toEqual([]);
+
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    await connect(1);
+    expect(socket(1).sentOfType("new_tab")).toEqual([{ type: "new_tab" }]);
+
+    rerender({ active: false });
+    act(() => queueChromeBrowserNewTab("conv_1", "https://example.org/"));
+    rerender({ active: true });
+    await connect(2);
+    expect(socket(2).sentOfType("new_tab")).toEqual([
+      { type: "new_tab", url: "https://example.org/" },
+    ]);
+    expect(onNewTabsDropped).not.toHaveBeenCalled();
+  });
+
   it("drops the rail's new tabs once it stops dialing", async () => {
     const { onNewTabsDropped } = renderWithRail();
     act(() => queueChromeBrowserNewTab("conv_1"));
@@ -2273,6 +2297,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
           pickedTabId={rail.pickedTabId}
           onTabsChange={rail.applyReport}
           onNewTabsDropped={rail.dropOpening}
+          onNewTabSent={rail.markNewTabSent}
         />
       ) : null;
     }
@@ -2344,6 +2369,77 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       // The page shown before the Stop is shown again.
       expect(rail?.selectedTabId).toBe("n2");
       expect(rail?.opening).toEqual([]);
+    });
+
+    it("settles a new tab sent before the stream dropped by the tab the host has now", async () => {
+      vi.useFakeTimers();
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      const results: unknown[] = [];
+      act(() => rail?.openTab({}, (result) => results.push(result)));
+      expect(socket(0).sentOfType("new_tab")).toEqual([{ type: "new_tab" }]);
+
+      act(() => socket(0).drop(4502));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      await act(async () => {
+        socket(1).receiveJson(stateOn("t1", [...TABS, NEW_TAB]));
+        socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+      });
+
+      // Not sent again: the host opened it before the drop.
+      expect(socket(1).sentOfType("new_tab")).toEqual([]);
+      expect(results).toEqual([{ ok: true }]);
+      expect(rail?.opening).toEqual([]);
+      expect(rail?.pickedTabId).toBe("t3");
+      expect(socket(1).sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t3" }]);
+    });
+
+    it("drops a new tab sent before the stream dropped that the host never opened", async () => {
+      vi.useFakeTimers();
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      const results: unknown[] = [];
+      act(() => rail?.openTab({ url: "https://example.net/" }, (result) => results.push(result)));
+
+      act(() => socket(0).drop(4502));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      await connect(1);
+
+      expect(results).toEqual([{ ok: false, reason: "failed" }]);
+      expect(rail?.opening).toEqual([]);
+    });
+
+    it("closes nothing it can't tell apart for a new tab taken off the rail before a drop", async () => {
+      vi.useFakeTimers();
+      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+      render(<Rail />);
+      await connect();
+      act(() => rail?.openTab());
+      act(() => rail?.cancelOpening(rail.opening[0].key));
+      act(() => socket(0).drop(4502));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      await act(async () => {
+        socket(1).receiveJson(stateOn("t1", [...TABS, NEW_TAB]));
+        socket(1).receiveJson({ type: "ready", read_only: false, tab_controls: true });
+      });
+
+      // A later new tab is asked for and shown, not mistaken for the one taken off.
+      act(() => rail?.openTab());
+      expect(socket(1).sentOfType("new_tab")).toEqual([{ type: "new_tab" }]);
+      const later = { id: "t4", title: "about:blank", url: "about:blank" };
+      await receive(stateOn("t4", [...TABS, NEW_TAB, later]), 1);
+
+      expect(socket(1).sentOfType("close_tab")).toEqual([]);
+      expect(rail?.selectedTabId).toBe("t4");
+      expect(railTabs()).toEqual(["t1", "t2", "t3", "t4"]);
     });
 
     it("puts a tab back that the host couldn't close", async () => {
