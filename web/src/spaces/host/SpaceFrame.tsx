@@ -72,7 +72,10 @@ import {
   type PendingInputTarget,
   pendingInputSessionTitle,
 } from "./spacePendingInput";
-import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
+import {
+  SPACE_PENDING_INPUT_ARM_DELAY_MS,
+  SpacePendingInputPopover,
+} from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
 import {
   CreateSpaceAutomationDialog,
@@ -540,6 +543,11 @@ export function SpaceFrame({
   const ticketsQueueRef = useRef<PendingTicketsAccess[]>([]);
   const ticketsAccessByProjectRef = useRef(new Map<string, Promise<boolean>>());
   const ticketsAskedProjectsRef = useRef(new Set<string>());
+  // The question on screen and when it appeared, so a press meant for the last one can't answer it.
+  const ticketsShownRef = useRef<{ question: PendingTicketsAccess | null; at: number }>({
+    question: null,
+    at: 0,
+  });
   const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
   // The consent decisions open now; the calls they hold wait while any is open.
   const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
@@ -836,6 +844,9 @@ export function SpaceFrame({
   const showNextTicketsAccess = useCallback(() => {
     const head = ticketsQueueRef.current[0];
     const ready = head !== undefined && head.projectName !== null;
+    if (ready && ticketsShownRef.current.question !== head) {
+      ticketsShownRef.current = { question: head, at: Date.now() };
+    }
     setTicketsAccess(ready ? head : null);
     setConsentWaiting("tickets", ready);
   }, [setConsentWaiting]);
@@ -848,13 +859,14 @@ export function SpaceFrame({
     (projectId: string, homeName: string | undefined, signal: AbortSignal) => {
       const decisions = ticketsAccessByProjectRef.current;
       const queue = ticketsQueueRef.current;
-      // A question still waiting for its name leaves the line once no call waits on it.
+      // A question not yet on screen leaves the line once no call waits on it.
       const waitOn = (pending: PendingTicketsAccess) => {
         pending.waiters += 1;
         const leave = () => {
           pending.waiters -= 1;
           const index = queue.indexOf(pending);
-          if (pending.waiters > 0 || pending.projectName !== null || index < 0) return;
+          const shown = index === 0 && pending.projectName !== null;
+          if (pending.waiters > 0 || shown || index < 0) return;
           queue.splice(index, 1);
           decisions.delete(projectId);
           pending.reject(
@@ -867,9 +879,7 @@ export function SpaceFrame({
       };
       const decided = decisions.get(projectId);
       if (decided !== undefined) {
-        const waiting = queue.find(
-          (pending) => pending.projectId === projectId && pending.projectName === null,
-        );
+        const waiting = queue.find((pending) => pending.projectId === projectId);
         if (waiting !== undefined) waitOn(waiting);
         return decided;
       }
@@ -902,8 +912,8 @@ export function SpaceFrame({
         });
         const question = pending as PendingTicketsAccess;
         showNextTicketsAccess();
+        waitOn(question);
         if (homeName === undefined) {
-          waitOn(question);
           lookupTicketProjectName(
             projectId,
             AbortSignal.timeout(TICKET_PROJECT_LOOKUP_TIMEOUT_MS),
@@ -1205,6 +1215,13 @@ export function SpaceFrame({
     },
     [reportFrameError, showNextTicketsAccess],
   );
+  // A pointer press within moments of a question appearing was meant for the one before it, as
+  // the second click of a double-click is; keyboard answers (no pointer detail) always count.
+  const answerTicketsAccess = (event: { detail: number }, allowed: boolean) => {
+    const soon = Date.now() - ticketsShownRef.current.at < SPACE_PENDING_INPUT_ARM_DELAY_MS;
+    if (event.detail !== 0 && soon) return;
+    settleTicketsAccess(allowed, !allowed);
+  };
 
   const connect = useCallback(
     (frameWindow: Window) => {
@@ -1324,12 +1341,28 @@ export function SpaceFrame({
                 // The viewer may have left Home, or the call ended, while the prompt was open.
                 if (hidden()) throw ticketsHiddenError(home !== undefined);
                 signal.throwIfAborted();
-                return ticketReader.read(
-                  // Read when asked: the viewer's identity can resolve after the frame connects.
-                  { projectId, viewerId: latestRef.current.ticketsViewerId },
-                  request,
-                  signal,
-                );
+                // The project is in the scope; leaving it out of the request keeps one shared read
+                // for the Home project however it was named.
+                const { projectId: _named, ...read } = request;
+                try {
+                  return await ticketReader.read(
+                    // Read when asked: the viewer's identity can resolve after the frame connects.
+                    { projectId, viewerId: latestRef.current.ticketsViewerId },
+                    read,
+                    signal,
+                  );
+                } catch (error) {
+                  // Access to a named project can end after it was allowed; that refusal reads as
+                  // the declined prompt does, as before the Allow.
+                  if (
+                    homeName === undefined &&
+                    error instanceof ApiError &&
+                    (error.status === 403 || error.status === 404)
+                  ) {
+                    throw ticketsDeclinedError();
+                  }
+                  throw error;
+                }
               },
             },
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
@@ -1683,14 +1716,14 @@ export function SpaceFrame({
               variant="outline"
               className="mobile-touch-target"
               componentId="spaces.tickets_access.decline"
-              onClick={() => settleTicketsAccess(false, true)}
+              onClick={(event) => answerTicketsAccess(event, false)}
             >
               Don’t allow
             </Button>
             <Button
               className="mobile-touch-target"
               componentId="spaces.tickets_access.allow"
-              onClick={() => settleTicketsAccess(true)}
+              onClick={(event) => answerTicketsAccess(event, true)}
             >
               Allow
             </Button>

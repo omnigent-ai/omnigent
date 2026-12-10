@@ -169,9 +169,9 @@ export interface OmnigentSessionListPage {
 }
 
 /**
- * One of the bound Factory project's tickets, with the overview's fields only. `ownerKey` equals
- * another ticket's only when both have the same owner; it lasts until the space reloads, so do not
- * store it in records.
+ * One of a Factory project's tickets, with the overview's fields only. `ownerKey` equals another
+ * ticket's of the same project only when both have the same owner; keys from two projects say
+ * nothing about each other. It lasts until the space reloads, so do not store it in records.
  */
 export type OmnigentTicketItem = Readonly<SpaceTicket>;
 

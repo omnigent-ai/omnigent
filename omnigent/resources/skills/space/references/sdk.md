@@ -435,7 +435,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   tickets, newest first, each with `id`, `number` (or null), `title`, `stageId`, `needsInput` and `updatedAt` (Unix
   seconds), `assignee` (the Factory role the ticket is assigned to, or null; a retired role still counts, and a
   free-text assignee is never shared), `ownedByViewer` (true when the viewer owns the ticket) and `ownerKey`. An
-  `ownerKey` groups tickets by owner without naming the owner: equal keys mean the same owner, and the key is stable
+  `ownerKey` groups tickets by owner without naming the owner: within one project, equal keys mean the same owner
+  (keys from two projects say nothing about each other), and the key is stable
   only until the space reloads, so do not store it in records. Tickets carry no description, comments, labels or
   owner identity. Pass `nextCursor` as `cursor` to continue. Identical reads share a result for about 5 seconds, so
   poll at a few seconds or more.

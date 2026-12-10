@@ -2688,7 +2688,8 @@ describe("ticket read consent", () => {
     expect(projectsApi.getProject).toHaveBeenCalledWith("project-2", expect.any(AbortSignal));
     expect(ticketRead).toHaveBeenCalledWith(
       { projectId: "project-2", viewerId: "viewer@example.com" },
-      { kind: "list", limit: 20, projectId: "project-2" },
+      // The project is the read's scope; the request itself names none.
+      { kind: "list", limit: 20 },
       expect.any(AbortSignal),
     );
   });
@@ -2888,6 +2889,67 @@ describe("ticket read consent", () => {
     expect(await screen.findByRole("dialog")).toHaveTextContent("Billing");
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
     await waitFor(() => expect(responseFor("t2")).toMatchObject({ ok: true }));
+  });
+
+  it("does not let the second click of a double-click answer the next question", async () => {
+    stubProjects({ "project-2": "Platform", "project-3": "Billing" });
+    const { list, responseFor } = connectTickets({ project: null });
+    list("t1", { projectId: "project-2" });
+    list("t2", { projectId: "project-3" });
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Platform");
+    // Long enough after the question appeared for a pointer press to count.
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 300);
+        }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }), { detail: 1 });
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Billing");
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }), { detail: 2 });
+
+    // The press landed on the new question too soon after it appeared: it stays unanswered.
+    expect(screen.getByRole("dialog")).toHaveTextContent("Billing");
+    expect(responseFor("t2")).toBeUndefined();
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a question whose call ended before it showed, even once its name is known", async () => {
+    stubProjects({ "project-2": "Platform", "project-3": "Billing" });
+    const { list, cancel, responseFor } = connectTickets({ project: null });
+    list("t1", { projectId: "project-2" });
+    list("t2", { projectId: "project-3" });
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Platform");
+
+    cancel("t2");
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(responseFor("t1")).toMatchObject({ ok: true }));
+    await waitFor(() => expect(screen.queryByText(PROMPT)).toBeNull());
+    expect(ticketRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a named project whose access ended after it was allowed, as a declined prompt", async () => {
+    rememberSpaceConsent({
+      kind: "tickets",
+      viewerId: MANAGER_APP.viewer_principal_id!,
+      spaceId: MANAGER_APP.id,
+      projectId: "project-2",
+      revisionId: CONTENT.revision_id,
+      ownsSpace: false,
+    });
+    ticketRead.mockRejectedValueOnce(new ApiError("Project not found", 404, null));
+    const { list, responseFor } = connectTickets({ project: null });
+
+    list("t1", { projectId: "project-2" });
+    await waitFor(() =>
+      expect(responseFor("t1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      }),
+    );
+    expect(screen.queryByText(PROMPT)).toBeNull();
   });
 
   it("lets the next question show when the call ahead of it gives up while its lookup stalls", async () => {
