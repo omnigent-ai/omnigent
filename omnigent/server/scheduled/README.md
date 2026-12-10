@@ -443,16 +443,36 @@ one is discarded when the trigger is edited. Two labels on the manager session h
   At most 20 hashes fit the 256-character cap, so a scope with more than 20 items in one window is
   polled every time.
 
-The search window starts at the later of the since time and a valid seen time, less a 2-minute
-overlap. A seen time is valid only when a poll was recorded after it, so a deferred or busy-skipped
+The search window starts at the later of the since time and a valid seen time, less a 5-minute
+overlap, the same overlap the manager's own search uses, so an item indexed a few minutes late is
+still inside the next window. A seen time is valid only when a poll was recorded after it, so a deferred or busy-skipped
 poll never hides an item. `last_run_at` is not a window anchor, since a run stamps it when it ends.
 Without a valid time the window starts an hour back. A poll is sent once the safety-net window
 (one hour by default) has passed since `last_run_at`, whatever the check says. A failed send still stamps `last_run_at`, so the items it
 reported count as handled until that hourly safety net sends a poll. This gap is accepted.
+The manager handles at most 10 sessions per run, so a check with more than 10 unseen items sends
+its poll and records nothing; the next check still answers "new", and the manager's own cursor
+carries the rest. A poll that handles fewer items than it was sent (for example, after a refused
+call) is retried at the hourly safety net.
+
+The check acts with the owner's identity, under the same rules a continued fire applies. Before
+any runner or source access, it refuses an owner whose registration is gone, a fire identity that
+has been revoked, a factory-managed trigger (whose gate prepares the manager and so only a fire
+runs), and a manager session the owner may no longer continue. A refusal is inconclusive with
+reason `not_authorized`: the poll is sent normally, which records the failure a fire would record.
+The owner's authority is entered from the same helper the claimed fire uses.
+
+Provider compatibility: the GitHub adapter was verified against the official GitHub MCP server
+v2.3.0. Its `search_issues` and `search_pull_requests` tools take `query` and `perPage`; their
+results carry `total_count`, `incomplete_results`, and `items[].html_url`, `node_id`, and
+`updated_at`; and `search_issues` with `is:pr` returns pull requests. The Jira adapter uses the
+vendor MCP server's published tool name, `searchJiraIssuesUsingJql`. It has not been verified
+against a live server. It declines whenever the listed schema has a required argument it cannot
+fill, or the result is not the expected shape.
 
 Each check that ends without a definite answer logs `scheduled_trigger_check_inconclusive` with a
 `reason`: `disabled`, `no_runner`, `tools_unavailable`, `adapter_declined`, `call_failed`,
-`result_unknown`, `timeout`, `error` or `concurrency_limit`. The poll is sent in each case. A
+`result_unknown`, `timeout`, `error`, `not_authorized` or `concurrency_limit`. The poll is sent in each case. A
 skipped check logs `scheduled_run_skipped_trigger_check` and records no run. With the feature off,
 or with no adapter, polls are unchanged.
 If the replica stops before recording, recovery finds no session on the run and

@@ -87,7 +87,7 @@ from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import manager_fire_problem, skip_disabled_manager_fire
-from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -181,6 +181,7 @@ from omnigent.server.scheduled.telemetry import (
     startup_failure_stage,
 )
 from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_SEEN_LABEL,
     TRIGGER_CHECK_SINCE_LABEL,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
@@ -189,6 +190,7 @@ from omnigent.server.scheduled.trigger_check import (
     decide_check,
     format_seen,
     format_since,
+    item_key_hash,
     parse_trigger_config,
     query_since,
     seen_keys,
@@ -813,8 +815,24 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
     return busy_until
 
 
+async def enter_owner_identity(
+    stack: contextlib.AsyncExitStack, task: ScheduledTask, fire_identity: FireIdentity | None
+) -> None:
+    """Act as the task's owner until *stack* closes: the identity hook, then the authority scopes.
+
+    A fire and a trigger check both enter this, so both act with the same owner authority.
+    Raises :class:`FireIdentityRevoked` when the owner can no longer be acted for.
+    """
+    if fire_identity is not None:
+        await stack.enter_async_context(fire_identity(task))
+    stack.enter_context(account_authority_scope(task.user_id, task.account_generation))
+    stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
+
+
 def build_trigger_check(
-    deps: FireDeps, resolver: TriggerPollResolver | None = None
+    deps: FireDeps,
+    resolver: TriggerPollResolver | None = None,
+    fire_identity: FireIdentity | None = None,
 ) -> TriggerCheck:
     """Build the check that tells the scheduler a trigger's poll can be skipped.
 
@@ -830,11 +848,18 @@ def build_trigger_check(
     async def trigger_check(task: ScheduledTask, now: int) -> bool:
         try:
             # Bound here, so the conversation read, runner routing and label writes all
-            # act in the task's workspace, whichever workspace the scheduler runs in.
+            # act in the task's workspace, whichever workspace the scheduler runs in. The
+            # owner's identity is entered first, as a fire enters it before touching a session.
             with workspace_scope(task.workspace_id):
-                return await asyncio.wait_for(
-                    _run_trigger_check(deps, task, now, settings), TRIGGER_CHECK_TIMEOUT_SECONDS
-                )
+                async with contextlib.AsyncExitStack() as stack:
+                    try:
+                        await enter_owner_identity(stack, task, fire_identity)
+                    except FireIdentityRevoked:
+                        return _inconclusive(task, "not_authorized")
+                    return await asyncio.wait_for(
+                        _run_trigger_check(deps, task, now, settings),
+                        TRIGGER_CHECK_TIMEOUT_SECONDS,
+                    )
         except TimeoutError:
             return _inconclusive(task, "timeout")
         except Exception:  # noqa: BLE001
@@ -938,6 +963,12 @@ async def _run_trigger_check(
     adapter = trigger_check_adapter(config.get("source")) if config is not None else None
     if config is None or adapter is None or task.session_id is None:
         return False
+    # The owner registration is checked first, as a fire checks it before anything else.
+    if await _owner_is_deleted(deps, task):
+        return _inconclusive(task, "not_authorized")
+    # A factory-managed trigger's gate prepares the manager, so only a fire runs it.
+    if factory_target(task.prompt) is not None:
+        return _inconclusive(task, "not_authorized")
     fingerprint = trigger_config_fingerprint(config)
     conversation = await asyncio.to_thread(
         deps.conversation_store.get_conversation,
@@ -946,6 +977,15 @@ async def _run_trigger_check(
     )
     if conversation is None:
         return _inconclusive(task, "no_runner")
+    # The same ownership and session rules a continued fire applies to the session.
+    refusal = await continued_session_problem(
+        task,
+        conversation,
+        host_store=deps.host_store,
+        permission_store=deps.permission_store,
+    )
+    if refusal is not None:
+        return _inconclusive(task, "not_authorized")
     if task.execution_target == "managed_sandbox" and conversation.host_id != (
         continued_task_sandbox_host_id(task)
     ):
@@ -963,6 +1003,9 @@ async def _run_trigger_check(
     )
     if runner_client is None:
         return _inconclusive(task, "no_runner")
+    # Enablement may have changed while the runner was being looked up.
+    if not _live_check_enabled(resolver, task, now):
+        return _inconclusive(task, "disabled")
     tools = await _runner_tools(runner_client, conversation.id)
     if tools is None:
         return _inconclusive(task, "tools_unavailable")
@@ -987,6 +1030,11 @@ async def _run_trigger_check(
             {TRIGGER_CHECK_SINCE_LABEL: format_since(now, fingerprint)},
         )
         return True
+    unseen = {key for key in result.keys if item_key_hash(key) not in handled}
+    if len(unseen) > TRIGGER_CHECK_MAX_HANDLED_PER_POLL:
+        # The manager handles a bounded number per run, so this poll would leave some unhandled.
+        # Leaving the state unchanged keeps the next check answering "new".
+        return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     # The poll is sent with these items, so the next check must not report them again.
@@ -4224,10 +4272,7 @@ class ClaimedRunExecutor:
     async def _enter_owner_identity(
         self, stack: contextlib.AsyncExitStack, task: ScheduledTask
     ) -> None:
-        if self._fire_identity is not None:
-            await stack.enter_async_context(self._fire_identity(task))
-        stack.enter_context(account_authority_scope(task.user_id, task.account_generation))
-        stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
+        await enter_owner_identity(stack, task, self._fire_identity)
 
     async def _inspect_startup(self, run: ScheduledTaskRun) -> RecoveryResult | None:
         from omnigent.server.scheduled.schedule import sandbox_host_id

@@ -31,8 +31,12 @@ TRIGGER_CHECK_HASH_CHARS = 10
 TRIGGER_CHECK_FINGERPRINT_CHARS = 8
 # Items requested per check; a result short of this page is complete without a count.
 TRIGGER_CHECK_PAGE_SIZE = 20
-# Queries start this long before the later of the stored check times.
-TRIGGER_CHECK_OVERLAP = timedelta(seconds=120)
+# Queries start this long before the later of the stored check times. It matches the manager
+# template's search overlap, so an item indexed a few minutes late is still in the next window.
+TRIGGER_CHECK_OVERLAP = timedelta(seconds=300)
+# The manager handles at most this many unseen items in one run. A check with more than this
+# many unseen items does not record them, so the next check still answers "new".
+TRIGGER_CHECK_MAX_HANDLED_PER_POLL = 10
 # The window with no valid check time, matching the lookback the trigger prompt names.
 TRIGGER_CHECK_LOOKBACK = timedelta(hours=1)
 # A poll is sent when the last recorded poll is at least this old, so a quiet source never stalls.

@@ -16,11 +16,15 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.server.routes import sessions
 from omnigent.server.scheduled import fire as fire_mod
 from omnigent.server.scheduled import trigger_check as trigger_check_module
-from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+from omnigent.server.scheduled.dispatch_scheduler import (
+    FireIdentityRevoked,
+    PersistentTaskScheduler,
+)
 from omnigent.server.scheduled.fire import FireDeps, build_trigger_check
 from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_LABEL_MAX_LENGTH,
     TRIGGER_CHECK_LOOKBACK,
+    TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_IN_FLIGHT,
     TRIGGER_CHECK_MAX_SKIP_SECONDS,
     TRIGGER_CHECK_OVERLAP,
@@ -57,6 +61,7 @@ TRIGGER_HEADER = f"<!-- omnigent-trigger v1 {json.dumps(FAKE_CONFIG)} -->\n"
 TRIGGER_BODY = "This automation watches Slack and starts one Omnigent session per message."
 TRIGGER_PROMPT = TRIGGER_HEADER + TRIGGER_BODY
 SESSION_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "trigger-check-session").hex
+AGENT_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "trigger-check-agent").hex
 TOOL = "fake_source__list_items"
 GITHUB_CONFIG = {"source": "github", "event": "issue", "scope": "owner/repo"}
 GITHUB_FP = trigger_config_fingerprint(GITHUB_CONFIG)
@@ -92,14 +97,15 @@ def _task(
     last_run_at: int | None = NOW - 600,
     seed: str = "trigger-check",
     session_id: str = SESSION_ID,
+    user_id: str | None = None,
 ):
     task = store.create(
         uuid.uuid5(uuid.NAMESPACE_DNS, seed).hex,
         seed,
         prompt,
         "FREQ=MINUTELY;INTERVAL=10",
-        None,
-        uuid.uuid4().hex,
+        user_id,
+        AGENT_ID,
         "UTC",
         session_mode="continue",
         session_id=session_id,
@@ -189,19 +195,28 @@ class _Conversations:
             for key, value in self.labels.items()
             if label_keys is None or key in label_keys
         }
-        return SimpleNamespace(id=conversation_id, host_id=None, labels=projected)
+        # The fields the session rules read: an unarchived top-level session of the task's agent.
+        return SimpleNamespace(
+            id=conversation_id,
+            host_id=None,
+            labels=projected,
+            archived=False,
+            parent_conversation_id=None,
+            agent_id=AGENT_ID,
+            live_status=None,
+        )
 
     def set_labels(self, conversation_id: str, updates: dict[str, str]) -> None:
         self.writes.append(updates)
         self.labels.update(updates)
 
 
-def _deps(conversation_store, runner_router=None) -> FireDeps:
+def _deps(conversation_store, runner_router=None, permission_store=None) -> FireDeps:
     return FireDeps(
         scheduled_task_store=Mock(),
         agent_store=Mock(),
         conversation_store=conversation_store,
-        permission_store=None,
+        permission_store=permission_store,
         host_store=None,
         host_registry=None,
         runner_router=runner_router,
@@ -402,18 +417,6 @@ async def test_a_label_for_another_scope_does_not_move_this_window(store, monkey
     await build_trigger_check(_deps(conversations))(_task(store, prompt=prompt), NOW)
 
     assert adapter.since == [datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK]
-
-
-async def test_new_items_send_the_poll_and_record_the_keys_they_sent(store, monkeypatch) -> None:
-    _connect(monkeypatch, _Runner())
-    conversations = _Conversations()
-
-    assert await _check(store, conversations, _task(store), adapter_answer=True) is False
-
-    # A "new" answer stores no check time: the window stays where the last sent poll put it.
-    assert not any(TRIGGER_CHECK_SINCE_LABEL in write for write in conversations.writes)
-    [write] = conversations.writes
-    assert set(write) == {TRIGGER_CHECK_SEEN_LABEL}
 
 
 async def test_a_first_poll_is_sent_without_touching_the_runner(store, monkeypatch) -> None:
@@ -698,8 +701,10 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     task_id = _task(store, prompt=GITHUB_PROMPT).id
     conversations = _Conversations()
 
-    # A is new: the poll is sent, and the seen label records A with this check's time.
+    # A is new: the poll is sent, and the seen label records A with this check's time. A new
+    # answer never writes the since label, so the window keeps starting at the last sent poll.
     assert await _check_stored(store, conversations, task_id, NOW) is False
+    assert not any(TRIGGER_CHECK_SINCE_LABEL in write for write in conversations.writes)
     assert parse_seen(conversations.labels[TRIGGER_CHECK_SEEN_LABEL], GITHUB_FP) == (
         datetime.fromtimestamp(NOW, tz=UTC),
         frozenset({item_key_hash(ITEM_A)}),
@@ -819,7 +824,9 @@ async def test_an_item_created_during_a_long_run_is_reported_by_the_next_check(
     # The window starts at the check time T less the overlap, so B is in it and unseen.
     assert await _check_stored(store, conversations, task_id, NOW + 700) is False
     query = runner.calls[-1]["params"]["arguments"]["query"]
-    window_start = datetime.fromtimestamp(NOW - 120, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    window_start = datetime.fromtimestamp(
+        NOW - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert query.endswith(f"created:>={window_start}")
 
 
@@ -832,7 +839,7 @@ async def test_the_label_read_and_write_round_trip_through_the_real_conversation
     conversation_store = SqlAlchemyConversationStore(db_uri)
     unrelated = "omnigent.unrelated.large"
     with workspace_scope(workspace):
-        conversation = conversation_store.create_conversation()
+        conversation = conversation_store.create_conversation(agent_id=AGENT_ID)
         conversation_store.set_labels(conversation.id, {unrelated: "x" * 200})
         task = _task(store, prompt=GITHUB_PROMPT, session_id=conversation.id)
     _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}', conversation.id))
@@ -942,30 +949,6 @@ async def test_the_runner_is_read_without_being_woken(store, monkeypatch) -> Non
     assert conversations.writes == []
 
 
-async def test_disabling_the_feature_stops_a_check_before_its_call_and_writes(
-    store, monkeypatch
-) -> None:
-    gate, entered = asyncio.Event(), asyncio.Event()
-    runner = _HeldListRunner(gate, entered)
-    _connect(monkeypatch, runner)
-    conversations = _Conversations()
-    register_trigger_check_adapter("fake", _FakeAdapter(False))
-    enabled = {"on": True}
-    task_id = _task(store).id
-
-    pending = asyncio.create_task(
-        _check_stored(store, conversations, task_id, NOW, lambda: enabled["on"])
-    )
-    # The check is provably inside its tools/list call before the feature is switched off.
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    enabled["on"] = False
-    gate.set()
-
-    assert await pending is False
-    assert not any(call["method"] == "tools/call" for call in runner.calls)
-    assert conversations.writes == []
-
-
 async def test_flag_off_polls_without_asking_the_check_and_adds_no_database_work(
     store, monkeypatch, db_uri
 ) -> None:
@@ -1050,25 +1033,6 @@ async def test_an_empty_github_search_skips_the_poll_with_the_builtin_adapter(
     query = runner.calls[1]["params"]["arguments"]["query"]
     assert query.startswith("repo:owner/repo is:issue created:>=")
     assert conversations.writes and TRIGGER_CHECK_SINCE_LABEL in conversations.writes[0]
-
-
-async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(store, monkeypatch) -> None:
-    # A busy session defers the poll, so last_run_at stays older than the checks. The item
-    # stays new, and each window keeps starting from the check's own hour.
-    _connect(monkeypatch, _Runner())
-    conversations = _Conversations()
-    adapter = _FakeAdapter(True)
-    register_trigger_check_adapter("fake", adapter)
-    task = _task(store)
-
-    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
-    assert await build_trigger_check(_deps(conversations))(task, NOW + 120) is False
-
-    assert adapter.since == [
-        datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK,
-        datetime.fromtimestamp(NOW + 120, tz=UTC) - TRIGGER_CHECK_LOOKBACK,
-    ]
-    assert not any(TRIGGER_CHECK_SINCE_LABEL in write for write in conversations.writes)
 
 
 async def test_a_check_started_for_a_task_reads_its_conversation_in_the_tasks_workspace(
@@ -1333,6 +1297,35 @@ async def test_disabling_a_trigger_through_the_hook_cancels_its_pending_check(st
     await scheduler.stop()
 
 
+async def test_disabling_the_feature_stops_a_check_before_its_call_and_writes(
+    store, monkeypatch
+) -> None:
+    gate, looked_up = asyncio.Event(), asyncio.Event()
+    runner = _Runner()
+
+    async def suspended_lookup(*_args, **_kwargs):
+        looked_up.set()
+        await gate.wait()
+        return runner
+
+    monkeypatch.setattr(sessions, "_get_runner_client", suspended_lookup)
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    enabled = {"on": True}
+    conversations = _Conversations()
+    task_id = _task(store).id
+
+    pending = asyncio.create_task(
+        _check_stored(store, conversations, task_id, NOW, lambda: enabled["on"])
+    )
+    await asyncio.wait_for(looked_up.wait(), timeout=5)
+    enabled["on"] = False
+    gate.set()
+
+    assert await pending is False
+    assert runner.calls == []
+    assert conversations.writes == []
+
+
 async def test_disabling_a_trigger_through_the_hook_stops_its_check_before_its_runner_call(
     store, monkeypatch
 ) -> None:
@@ -1355,3 +1348,213 @@ async def test_disabling_a_trigger_through_the_hook_stops_its_check_before_its_r
     assert await pending is False
     assert not any(call["method"] == "tools/call" for call in runner.calls)
     assert conversations.writes == []
+
+
+async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
+    store, monkeypatch, github_builtin
+) -> None:
+    _connect(monkeypatch, _github_runner(_search(ITEM_A)))
+    task = _task(store, prompt=GITHUB_PROMPT, last_run_at=None)
+    store.update(task.id, last_run_at=task.next_run_at - 600)
+    task = store.get(task.id)
+    conversations = _Conversations()
+    busy = {"until": None}
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=build_trigger_check(_deps(conversations)),
+        busy_until=AsyncMock(side_effect=lambda _task, _now: busy["until"]),
+    )
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    clock["now"] = task.next_run_at
+
+    # The check starts and finds A new; its answer is read by the next due poll.
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    fire.assert_not_awaited()
+
+    # A busy session defers the due poll to the next check time: no run is recorded.
+    busy["until"] = clock["now"] + 90
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    busy["until"] = None
+
+    # At the moved occurrence the check runs again and still finds A new, because no poll
+    # was recorded with it. The poll is sent with A.
+    clock["now"] = task.next_run_at + 90
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_awaited_once()
+
+    # The fire mock records no poll, so the next check still treats A as new and sends again.
+    clock["now"] = store.get(task.id).next_run_at
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fire.await_count == 2
+    await scheduler.stop()
+
+
+async def test_an_item_indexed_three_minutes_late_is_inside_the_next_window(
+    store, monkeypatch, github_builtin
+) -> None:
+    runner = _github_runner(_search(ITEM_A))
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT).id
+    conversations = _Conversations()
+    assert await _check_stored(store, conversations, task_id, NOW) is False
+    store.update(task_id, last_run_at=NOW + 60)
+
+    # B was created three minutes before the next check, but only became searchable now.
+    runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
+    assert await _check_stored(store, conversations, task_id, NOW + 600) is False
+
+    query = runner.calls[-1]["params"]["arguments"]["query"]
+    start = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
+    assert start <= datetime.fromtimestamp(NOW - 180, tz=UTC)
+
+
+@pytest.mark.parametrize("unseen", [10, 15], ids=["at-cap", "over-cap"])
+async def test_a_check_with_more_unseen_items_than_one_poll_handles_records_nothing(
+    store, monkeypatch, github_builtin, unseen: int
+) -> None:
+    urls = [f"https://example.test/owner/repo/issues/{n}" for n in range(unseen)]
+    _connect(monkeypatch, _github_runner(_search(*urls)))
+    task_id = _task(store, prompt=GITHUB_PROMPT).id
+    conversations = _Conversations()
+
+    assert await _check_stored(store, conversations, task_id, NOW) is False
+
+    if unseen <= TRIGGER_CHECK_MAX_HANDLED_PER_POLL:
+        assert TRIGGER_CHECK_SEEN_LABEL in conversations.labels
+    else:
+        # The poll may not handle them all, so the next identical check still answers "new".
+        assert TRIGGER_CHECK_SEEN_LABEL not in conversations.labels
+        store.update(task_id, last_run_at=NOW + 60)
+        assert await _check_stored(store, conversations, task_id, NOW + 120) is False
+        assert TRIGGER_CHECK_SEEN_LABEL not in conversations.labels
+
+
+# Authorization: a check acts with the owner's authority, and refuses what a fire refuses.
+
+
+class _Permissions:
+    """The permission store's two reads that a continued fire makes: the owner and access."""
+
+    def __init__(self, *, owner_exists: bool = True, may_own_session: bool = True) -> None:
+        self.owner = SimpleNamespace(account_generation=None) if owner_exists else None
+        self.may_own_session = may_own_session
+
+    def get_user(self, user_id):
+        return self.owner
+
+    def check_access(self, user_id, conversation_id, level):
+        return self.may_own_session
+
+
+class _RevokedIdentity:
+    """A fire identity whose owner can no longer be acted for."""
+
+    def __call__(self, task):
+        return self
+
+    async def __aenter__(self):
+        raise FireIdentityRevoked("the owner can no longer be acted for")
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+async def _check_as_owner(store, monkeypatch, permissions, *, fire_identity=None):
+    runner = _github_runner('{"total_count": 0, "items": []}')
+    lookup = _connect(monkeypatch, runner)
+    register_builtin_trigger_check_adapters()
+    task = _task(store, prompt=GITHUB_PROMPT, user_id="owner-1")
+    conversations = _Conversations()
+    deps = _deps(conversations, permission_store=permissions)
+    resolver = _resolver(True)
+    result = await build_trigger_check(deps, resolver, fire_identity)(task, NOW)
+    return result, runner, lookup, conversations
+
+
+async def test_a_revoked_owner_registration_is_refused_before_any_runner_call(
+    store, monkeypatch, github_builtin
+) -> None:
+    result, runner, lookup, conversations = await _check_as_owner(
+        store, monkeypatch, _Permissions(owner_exists=False)
+    )
+
+    assert result is False
+    lookup.assert_not_awaited()
+    assert runner.calls == []
+    assert conversations.writes == []
+
+
+async def test_a_lost_manager_session_ownership_is_refused_before_any_runner_call(
+    store, monkeypatch, github_builtin
+) -> None:
+    result, runner, lookup, conversations = await _check_as_owner(
+        store, monkeypatch, _Permissions(may_own_session=False)
+    )
+
+    assert result is False
+    lookup.assert_not_awaited()
+    assert runner.calls == []
+    assert conversations.writes == []
+
+
+async def test_a_revoked_fire_identity_is_refused_before_any_runner_call(
+    store, monkeypatch, github_builtin
+) -> None:
+    result, runner, lookup, conversations = await _check_as_owner(
+        store, monkeypatch, _Permissions(), fire_identity=_RevokedIdentity()
+    )
+
+    assert result is False
+    lookup.assert_not_awaited()
+    assert runner.calls == []
+    assert conversations.writes == []
+
+
+async def test_an_authorized_owner_gets_the_check_unchanged(
+    store, monkeypatch, github_builtin
+) -> None:
+    result, runner, lookup, conversations = await _check_as_owner(
+        store, monkeypatch, _Permissions()
+    )
+
+    assert result is True
+    lookup.assert_awaited_once()
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
+    assert conversations.writes and TRIGGER_CHECK_SINCE_LABEL in conversations.writes[0]
+
+
+async def test_a_revoked_owner_is_never_skipped_by_the_scheduler(
+    store, monkeypatch, github_builtin
+) -> None:
+    _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}'))
+    task = _task(store, prompt=GITHUB_PROMPT, user_id="owner-1")
+    deps = _deps(_Conversations(), permission_store=_Permissions(owner_exists=False))
+    scheduler, clock = _scheduler(store, trigger_check=build_trigger_check(deps))
+    fire = AsyncMock()
+    scheduler._on_fire = fire
+    clock["now"] = task.next_run_at
+
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    # The normal fire would refuse this owner, so the poll goes to it and fails there.
+    fire.assert_awaited_once()
+    await scheduler.stop()

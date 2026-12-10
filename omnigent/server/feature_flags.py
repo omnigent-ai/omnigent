@@ -287,8 +287,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.TRIGGER_MCP_CHECK,
         description=(
             "Before a trigger automation's poll, ask its session's runner for one cheap MCP "
-            "check of its source, and skip the poll when nothing is new. Only trigger "
-            "adapters registered by the deployment take part; with none, polls run as before"
+            "check of its source, and skip the poll when nothing is new. The built-in GitHub "
+            "and Jira adapters, and any the deployment registers, take part; a source without "
+            "an adapter, or a check that declines, polls as before"
         ),
         owner="server",
         review_by_release="0.27.0",

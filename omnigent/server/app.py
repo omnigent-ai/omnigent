@@ -2799,7 +2799,7 @@ def create_app(
                     session_busy=build_session_busy(fire_deps),
                     # Like busy checks, the check assumes the built-in executor's delivery.
                     trigger_check=(
-                        build_trigger_check(fire_deps, trigger_poll)
+                        build_trigger_check(fire_deps, trigger_poll, dispatch_hooks.fire_identity)
                         if dispatch_hooks.on_fire is None
                         else None
                     ),
