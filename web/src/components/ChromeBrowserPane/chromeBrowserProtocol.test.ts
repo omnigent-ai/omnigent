@@ -86,6 +86,12 @@ describe("parseServerMessage", () => {
     expect(parseServerMessage('{"type":"ready","read_only":true}')).toEqual({
       type: "ready",
       readOnly: true,
+      tabControls: false,
+    });
+    expect(parseServerMessage('{"type":"ready","read_only":false,"tab_controls":true}')).toEqual({
+      type: "ready",
+      readOnly: false,
+      tabControls: true,
     });
     expect(parseServerMessage('{"type":"notice","message":"hi"}')).toEqual({
       type: "notice",

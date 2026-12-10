@@ -60,7 +60,8 @@ export interface ChromeBrowserProfile {
 }
 
 export type ChromeBrowserServerMessage =
-  | { type: "ready"; readOnly: boolean }
+  /** `tabControls`: the runner opens and closes tabs; an older one only selects them. */
+  | { type: "ready"; readOnly: boolean; tabControls: boolean }
   | { type: "state"; state: ChromeBrowserState }
   | { type: "notice"; message: string }
   | { type: "profile"; profile: ChromeBrowserProfile };
@@ -92,7 +93,10 @@ export type ChromeBrowserClientMessage =
   | { type: "text"; text: string }
   | { type: "navigate"; url: string }
   | { type: "back" | "forward" | "reload" }
-  | { type: "select_tab"; id: string };
+  | { type: "select_tab"; id: string }
+  /** Open a tab, blank without `url`, and show it. */
+  | { type: "new_tab"; url?: string }
+  | { type: "close_tab"; id: string };
 
 export type MouseButtonName = "none" | "left" | "middle" | "right";
 
@@ -149,7 +153,13 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
   }
   if (typeof payload !== "object" || payload === null) return null;
   const message = payload as Record<string, unknown>;
-  if (message.type === "ready") return { type: "ready", readOnly: message.read_only === true };
+  if (message.type === "ready") {
+    return {
+      type: "ready",
+      readOnly: message.read_only === true,
+      tabControls: message.tab_controls === true,
+    };
+  }
   if (message.type === "notice" && typeof message.message === "string") {
     return { type: "notice", message: message.message };
   }
