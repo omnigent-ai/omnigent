@@ -42,7 +42,8 @@
 //     stream, fetches the items snapshot, and merges into blocks
 //     deduping by item id.
 
-import { getCachedServerInfo } from "@/lib/capabilities";
+import { startVisibleInterval } from "@/lib/visibleInterval";
+import { getCachedServerInfo, reducedUiPollingEnabled } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import type {
@@ -56,6 +57,7 @@ import type {
   UserMessageBlock,
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
+import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   itemIdsShownBy,
@@ -114,6 +116,7 @@ import { createPresenceIdleTracker } from "@/lib/presenceIdle";
 import { randomUUID } from "@/lib/randomUUID";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
+import { rateLimitWaitMs } from "@/lib/throttleWindow";
 import { describeSendFailure } from "@/lib/sendFailure";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
@@ -4188,8 +4191,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 nativeDelivery: { ...b.nativeDelivery, state: "sending", action },
                 response: responseValue,
+                sendFailure: null,
               }
-            : { ...b, status: "responded", response: responseValue }
+            : { ...b, status: "responded", response: responseValue, sendFailure: null }
           : b,
       ),
     }));
@@ -4224,16 +4228,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
-    } catch {
+    } catch (error) {
       cancelLocalElicitationResolution(elicitationId, holdToken);
-      // Roll back to pending so the user can retry. Surfacing the
-      // error is a future affordance — for now, the buttons
-      // reappear and the user can try again.
+      // Back to pending with the verdict kept, so the card can say it wasn't sent and offer Retry.
       //
       // Targets the conversation whose card this is: the approval POST can
       // outlive a switch away, and rolling back the VISIBLE conversation would
       // reopen an unrelated chat's card while leaving this one wrongly
       // answered.
+      const sendFailure: ApprovalSendFailure = {
+        reason: approvalSendFailureReason(error),
+        action,
+        ...(content === undefined ? {} : { content }),
+        ...(meta === undefined ? {} : { meta }),
+      };
       write((s) => ({
         blocks: s.blocks.map((b) =>
           b.type === "elicitation" &&
@@ -4243,6 +4251,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 status: "pending",
                 response: null,
+                sendFailure,
                 ...(b.nativeDelivery ? { nativeDelivery: originalBlock?.nativeDelivery } : {}),
               }
             : b,
@@ -7496,16 +7505,20 @@ export async function startStreamPump(
   // snapshot fetch (or the periodic tick) is skipped rather than issuing a
   // duplicate concurrent backfill.
   const runGuardedStatusReconcile = (): void => {
-    if (statusReconcileInFlight) return;
+    if (
+      statusReconcileInFlight ||
+      (reducedUiPollingEnabled() && document.visibilityState === "hidden")
+    )
+      return;
     statusReconcileInFlight = true;
     void reconcileActiveSessionStatus(id, controller, set, get, missedEventRecovery).finally(() => {
       statusReconcileInFlight = false;
     });
   };
-  const statusReconcileTimer =
-    typeof window === "undefined"
-      ? null
-      : window.setInterval(runGuardedStatusReconcile, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+  const stopStatusReconcile = startVisibleInterval(
+    runGuardedStatusReconcile,
+    ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+  );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring
   // reconnects (the ~5-min ingress recycle) would accumulate timers on the
@@ -7558,18 +7571,25 @@ export async function startStreamPump(
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
-      // failedOpens at 0, so it reconnects instantly with no delay.
+      // failedOpens at 0, so it reconnects instantly with no delay, unless
+      // the page is being rate limited: then it waits that out first, once.
       if (failedOpens > 0) {
         await awaitReconnectDelay(failedOpens, controller.signal);
         if (controller.signal.aborted || isConversationDisposed(id)) break;
-      } else if (hasConnected && conversationRegistry.getActive()?.id !== id) {
+      } else if (hasConnected) {
         // Stagger a BACKGROUND conversation's reconnect. The ingress caps every
         // stream at ~5 minutes, and streams opened together recycle together, so
         // without this a tab holding N conversations fires N reconnects — each
         // with a snapshot + items fetch — in one burst. The conversation on
-        // screen is never delayed.
-        await abortableDelay(backgroundReconnectJitter(), controller.signal);
-        if (controller.signal.aborted || isConversationDisposed(id)) break;
+        // screen is never delayed by this.
+        const waitMs = Math.max(
+          rateLimitWaitMs(),
+          conversationRegistry.getActive()?.id !== id ? backgroundReconnectJitter() : 0,
+        );
+        if (waitMs > 0) {
+          await abortableDelay(waitMs, controller.signal);
+          if (controller.signal.aborted || isConversationDisposed(id)) break;
+        }
       }
 
       // Presence and host-routing changes recycle only this connection.
@@ -7781,7 +7801,7 @@ export async function startStreamPump(
     }
   } finally {
     unsubscribeHost?.();
-    if (statusReconcileTimer !== null) window.clearInterval(statusReconcileTimer);
+    stopStatusReconcile();
     clearCatchupTimers();
     if (get().abortController === controller) {
       set({ abortController: null });

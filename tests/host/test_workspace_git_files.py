@@ -121,6 +121,24 @@ async def test_an_untracked_listing_failure_leaves_the_tracked_list(
     assert listing.untracked is None
 
 
+async def test_lists_only_tracked_files_without_walking_when_untracked_ones_arent_wanted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Walking a large checkout for untracked files takes minutes, so this never does."""
+    root = _fake_git(
+        tmp_path,
+        monkeypatch,
+        f'echo "$*" >> "{tmp_path}/calls"\nprintf "a.txt\\0b.txt\\0"\n',
+    )
+
+    listing = await WorkspaceFiles(root).list_files(Deadline(10), untracked=False)
+
+    assert listing is not None
+    assert listing.tracked == ["a.txt", "b.txt"] and listing.untracked is None
+    calls = (tmp_path / "calls").read_text()
+    assert "--cached" in calls and "--others" not in calls
+
+
 async def test_a_tracked_listing_failure_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

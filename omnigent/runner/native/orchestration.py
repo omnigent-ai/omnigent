@@ -8833,6 +8833,21 @@ def _claude_terminal_launch_env(
     """
     Return the environment the native Claude terminal process starts with.
 
+    See :func:`_resolve_claude_terminal_launch_env`.
+
+    :param spec: The Claude terminal launch spec.
+    :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
+    :returns: The effective environment.
+    """
+    return _resolve_claude_terminal_launch_env(spec, require_resolved=require_resolved)[0]
+
+
+def _resolve_claude_terminal_launch_env(
+    spec: TerminalEnvSpec, *, require_resolved: bool = False
+) -> tuple[dict[str, str], bool]:
+    """
+    Return the environment the native Claude terminal process starts with.
+
     Mirrors the pane launch: the runner environment (when inherited), the
     spec's overrides and removals, then the options and assignments of an
     ``env`` wrapper command. Trust seeding uses it so the runner writes the
@@ -8842,7 +8857,8 @@ def _claude_terminal_launch_env(
         ``command="env"`` and ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
     :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
     :returns: The effective environment, e.g.
-        ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``.
+        ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``, and
+        ``True`` only when the command is Claude or a modeled ``env`` wrapper of it.
     """
     env = _claude_terminal_pre_wrapper_env(spec)
     wrapper = env_wrapper_environment(spec.command or "", list(spec.args), env)
@@ -8870,7 +8886,16 @@ def _claude_terminal_launch_env(
         for key in wrapper.unset:
             env.pop(key, None)
         env.update(wrapper.variables)
-    return env
+    # Only Claude itself, directly or as the target of a modeled env wrapper,
+    # is positively resolved; other wrappers may change the environment.
+    target = (
+        env_wrapper_command(
+            spec.command or "", list(spec.args), _claude_terminal_pre_wrapper_env(spec)
+        )
+        if wrapper is not None
+        else (spec.command or "", [])
+    )
+    return env, target is not None and Path(target[0]).name == "claude"
 
 
 def _publish_terminal_pending(
@@ -10603,7 +10628,7 @@ async def _auto_create_claude_terminal(
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
 
         launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
-        launch_env = _claude_terminal_launch_env(
+        launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
             env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
         )
         wrapped_command = env_wrapper_command(
@@ -10615,6 +10640,7 @@ async def _auto_create_claude_terminal(
             env=launch_env,
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
+            launch_env_resolved=launch_env_resolved,
         )
         ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
     except BaseException as seed_error:
@@ -10654,6 +10680,28 @@ async def _auto_create_claude_terminal(
         env_spec.scrollback,
         extra={"session_id": session_id},
     )
+    from omnigent.harnesses.claude_native.caller_settings import (
+        claude_settings_args_start,
+        prepare_claude_caller_settings,
+    )
+
+    settings_start = claude_settings_args_start(
+        env_spec.command or "",
+        list(env_spec.args),
+        len(launch_args) - len(claude_args),
+        _claude_terminal_pre_wrapper_env(env_spec),
+        selected_command=launch_command,
+    )
+
+    async def prepare_settings(instance: TerminalInstance) -> None:
+        await prepare_claude_caller_settings(
+            instance,
+            bridge_dir=bridge_dir,
+            args_start=settings_start,
+            active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+            selected_command=launch_command,
+        )
+
     timings.mark("prepare_terminal")
     try:
         terminal_view = await resource_registry.launch_required_terminal(
@@ -10665,6 +10713,7 @@ async def _auto_create_claude_terminal(
             # Mark this as the claude-native agent terminal so its pane
             # activity drives the session's PTY-derived working status.
             resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+            prepare_terminal=prepare_settings,
         )
     except (Exception, asyncio.CancelledError) as launch_error:
         release_offer()
@@ -10961,12 +11010,12 @@ async def _delete_native_bridge_dirs(
     holding a bridge token / auth secret + MCP config — secret material. Closing
     the pane does not remove it, so without this they accumulate even on a clean
     session delete (issue #1350). We don't know which harness this session used,
-    so delete every candidate dir for all 11 native families
+    so check every candidate dir for all 11 native families
     (antigravity/claude/codex/cursor/goose/hermes/kimi/kiro/opencode/pi/qwen);
     the per-target ``FileNotFoundError`` swallow makes wrong-harness / already-gone
     cases a no-op, while other ``OSError``s are logged at debug rather than hidden.
     Antigravity/claude/codex/opencode bridge ids can be rotated via a session
-    label, so resolve those too (falling back to *session_id*, the un-rotated key);
+    label, so resolve those too and check which session their records serve;
     the remaining families key purely on *session_id*.
 
     :param server_client: Omnigent server client used to resolve rotated bridge
@@ -11019,6 +11068,10 @@ async def _delete_native_bridge_dirs(
         bridge_dir_for_session_id as qwen_bridge_dir,
     )
     from omnigent.inner.native_attachments import attachment_cache_dir
+    from omnigent.native.native_bridge_common import (
+        bridge_dir_preparation_lock,
+        bridge_serves_session,
+    )
 
     labels: dict[str, str] = {}
     if server_client is not None:
@@ -11027,28 +11080,74 @@ async def _delete_native_bridge_dirs(
             session_id=session_id,
         )
 
+    labelled = (
+        (
+            ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
+            antigravity_bridge_dir,
+            "state.json",
+            ("session_id",),
+        ),
+        (
+            BRIDGE_ID_LABEL_KEY,
+            claude_bridge_dir,
+            "bridge.json",
+            ("active_session_id", "conversation_id"),
+        ),
+        (CODEX_NATIVE_BRIDGE_ID_LABEL_KEY, codex_bridge_dir, "state.json", ("session_id",)),
+        (OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY, opencode_bridge_dir, "state.json", ("session_id",)),
+    )
+    ownership: dict[Path, tuple[str, tuple[str, ...], tuple[Path, ...]]] = {
+        directory: (record, session_keys, (bridge_dir(session_id),))
+        for label_key, bridge_dir, record, session_keys in labelled
+        for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
+    }
     targets = {
-        antigravity_bridge_dir(labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        antigravity_bridge_dir(session_id),
-        claude_bridge_dir(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
-        claude_bridge_dir(session_id),
-        codex_bridge_dir(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        codex_bridge_dir(session_id),
+        directory
+        for directory, (record, session_keys, own_dirs) in ownership.items()
+        if bridge_serves_session(
+            directory,
+            session_id,
+            record=record,
+            session_keys=session_keys,
+            own_dirs=own_dirs,
+        )
+    }
+    other_targets = {
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
         hermes_bridge_dir(session_id),
         kimi_bridge_dir(session_id),
         kiro_bridge_dir(session_id),
-        opencode_bridge_dir(labels.get(OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
-        opencode_bridge_dir(session_id),
         pi_bridge_dir(session_id),
         qwen_bridge_dir(session_id),
     }
-    # A cache can survive a missing bridge directory, including after a reboot.
-    targets.update(attachment_cache_dir(target) for target in tuple(targets))
-    for target in targets:
+    targets.update(other_targets)
+    ownership.update(
+        (target, ("state.json", ("active_session_id", "conversation_id", "session_id"), (target,)))
+        for target in other_targets
+    )
+    # Attachment-cache deletion is independent of bridge ownership.
+    cache_targets = {attachment_cache_dir(target) for target in ownership}
+
+    def remove_target(target: Path) -> None:
         try:
-            shutil.rmtree(target, ignore_errors=False)
+            if not target.exists():
+                return
+            if target in cache_targets:
+                shutil.rmtree(target, ignore_errors=False)
+                return
+            record, session_keys, own_dirs = ownership[target]
+            with bridge_dir_preparation_lock(target):
+                # Recheck ownership while excluding bridge preparation and Claude handoff.
+                if not bridge_serves_session(
+                    target,
+                    session_id,
+                    record=record,
+                    session_keys=session_keys,
+                    own_dirs=own_dirs,
+                ):
+                    return
+                shutil.rmtree(target, ignore_errors=False)
         except FileNotFoundError:
             pass
         except OSError as exc:
@@ -11058,6 +11157,9 @@ async def _delete_native_bridge_dirs(
                 session_id,
                 exc,
             )
+
+    for target in targets | cache_targets:
+        await asyncio.to_thread(remove_target, target)
 
 
 async def _claude_native_bridge_id_for_session(

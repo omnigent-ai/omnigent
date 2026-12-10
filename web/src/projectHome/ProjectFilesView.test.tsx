@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+// Guards file permissions, previews, mutations and navigation through the HTTP adapters.
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -118,10 +119,12 @@ function serve(
   });
 }
 
-function show(ui: React.ReactNode) {
-  const client = new QueryClient({
+function show(
+  ui: React.ReactNode,
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
+  }),
+) {
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter>{ui}</MemoryRouter>
@@ -163,7 +166,7 @@ describe("Factory files", () => {
     expect(await screen.findByRole("button", { name: /Open folder research/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
     expect(screen.queryByLabelText("Upload project file")).toBeNull();
-    expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New" })).toBeNull();
 
     expect(
       vi
@@ -322,7 +325,7 @@ describe("Factory files", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: /Design notes/ })).toBeNull());
     expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
     expect(screen.queryByLabelText("Upload project file")).toBeNull();
-    expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "New" })).toBeNull();
   });
 
   it.each(["text/plain", "video/mp4"])(
@@ -459,8 +462,104 @@ describe("Factory files", () => {
     expect(screen.queryByLabelText("File comment")).toBeNull();
   });
 
-  it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
+  // This journey guards normalized destinations and failed retries through the HTTP adapter.
+  it("moves a file, reports failures, and retries without losing the destination", async () => {
+    let stored = { ...file };
+    let fail = true;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    serve(async (path, init) => {
+      if (path !== `${base}/files/file`) return undefined;
+      if (init?.method === "PATCH") {
+        await pending;
+        if (fail) return json({ error: { code: "conflict", message: "Try the move again" } }, 409);
+        stored = { ...stored, folder: JSON.parse(String(init.body)).folder };
+      }
+      return json(stored);
+    });
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    const move = await screen.findByRole("button", { name: "Move" });
+    expect(move).toBeDisabled();
+    const destination = screen.getByRole("textbox", { name: "Move to folder" });
+    for (const alias of ["/", " // \\\\ / ", "\u001c \u0085/\u001f"]) {
+      fireEvent.change(destination, { target: { value: alias } });
+      expect(move).toBeDisabled();
+    }
+    fireEvent.change(destination, { target: { value: " archive " } });
+    fireEvent.click(move);
+    await waitFor(() => expect(move).toBeDisabled());
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
+    release();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Try the move again");
+    expect(destination).toHaveValue(" archive ");
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(within(confirmation).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    fail = false;
+    fireEvent.click(move);
+    expect(await screen.findByRole("status")).toHaveTextContent("Moved to archive");
+    expect(destination).toHaveValue("archive");
+    for (const alias of ["archive/", "/ archive //", "\\archive\\"]) {
+      fireEvent.change(destination, { target: { value: alias } });
+      expect(move).toBeDisabled();
+    }
+    fireEvent.change(destination, { target: { value: " archive // cafe\u0301 / " } });
+    fireEvent.click(move);
+    expect(await screen.findByRole("status")).toHaveTextContent("Moved to archive/café");
+    expect(destination).toHaveValue("archive/café");
+    expect(move).toBeDisabled();
+    fireEvent.change(destination, { target: { value: "" } });
+    fireEvent.click(move);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Moved to root"));
+    expect(stored.folder).toBe("");
+  });
+
+  // A deferred HTTP refusal guards against hiding errors during modal dismissal.
+  it("keeps a pending delete open through dismissal attempts", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
+    );
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
+      expect(
+        within(confirmation).getByRole("button", { name: "Delete permanently" }),
+      ).toBeDisabled(),
+    );
+    expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(
+      within(confirmation).getByRole("button", { name: "Delete permanently" }),
+    ).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(confirmation, { key: "Escape" });
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
+    finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, 500));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
+    expect(confirmation).toBeVisible();
+    expect(within(confirmation).getByRole("alert")).toBeVisible();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
+  });
+
+  it("cancels and retries deletion, then refreshes attachment history across a remount", async () => {
     let removed = false;
+    let rejectDelete = true;
     let finishDelete!: () => void;
     const pendingDelete = new Promise<void>((resolve) => {
       finishDelete = resolve;
@@ -486,6 +585,10 @@ describe("Factory files", () => {
         );
       if (path === `${base}/files/file`) {
         if (init?.method === "DELETE") {
+          if (rejectDelete) {
+            rejectDelete = false;
+            return json({ error: { code: "conflict", message: "Delete could not finish" } }, 409);
+          }
           return pendingDelete.then(() => {
             removed = true;
             return json({ deleted: true });
@@ -496,22 +599,35 @@ describe("Factory files", () => {
       if (path === `${base}/files/other`) return json(other);
       return undefined;
     });
-    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
+    const client = show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />);
     fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(confirmation).toHaveTextContent(file.filename);
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Delete file…" })).toHaveFocus());
     expect(screen.queryByRole("button", { name: "Delete permanently" })).toBeNull();
     expect(
       vi.mocked(authenticatedFetch).mock.calls.some(([, init]) => init?.method === "DELETE"),
     ).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    const retryDialog = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(await within(retryDialog).findByRole("alert")).toHaveTextContent(
+      "Delete could not finish",
+    );
+    expect(removed).toBe(false);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("heading", { name: "Design notes", hidden: true })).toBeInTheDocument();
+    fireEvent.click(within(retryDialog).getByRole("button", { name: "Delete permanently" }));
     await waitFor(() =>
       expect(
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
-      ).toHaveLength(1),
+      ).toHaveLength(2),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    // The cache survives replacing the parent during the pending deletion.
+    cleanup();
+    show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />, client);
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
     const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
     fireEvent.change(newerDraft, { target: { value: "Keep the second file draft" } });
@@ -521,13 +637,13 @@ describe("Factory files", () => {
     expect(newerDraft).toHaveValue("Keep the second file draft");
     expect(
       vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("keeps another project file open when an earlier deletion finishes", async () => {
+  it("refreshes a deleted file without disturbing a remounted viewer and its draft", async () => {
     let finishFirstDelete!: () => void;
     const pendingFirstDelete = new Promise<void>((resolve) => {
       finishFirstDelete = resolve;
@@ -559,7 +675,9 @@ describe("Factory files", () => {
       }
       return undefined;
     });
-    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    const client = show(
+      <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+    );
     fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
@@ -568,7 +686,12 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(1),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    // Pending writes block dismissal; a remount establishes the separate cache boundary.
+    cleanup();
+    show(
+      <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+      client,
+    );
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
     const newerDraft = await screen.findByRole("textbox", { name: "File comment" });
     fireEvent.change(newerDraft, { target: { value: "Keep the project file draft" } });
@@ -617,7 +740,17 @@ describe("Factory files", () => {
       expect(
         screen.queryByText("Removing a folder placeholder keeps its files and subfolders."),
       ).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+      fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      await waitFor(() => expect(screen.getByLabelText("New folder name")).toHaveFocus());
+      fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
+      await waitFor(() => expect(screen.getByLabelText("New folder name")).toHaveFocus());
+      fireEvent.keyDown(screen.getByLabelText("New folder name"), { key: "Escape" });
+      expect(screen.queryByLabelText("New folder name")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "New" })).toHaveFocus();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
       fireEvent.change(screen.getByLabelText("New folder name"), { target: { value: " notes " } });
       fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
       await waitFor(() =>
@@ -1342,6 +1475,104 @@ describe("Factory files", () => {
   });
 });
 
+async function openProjectLinkDialog() {
+  fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Link…" }));
+  await screen.findByRole("heading", { name: "Add a link" });
+}
+
+it("adds an optional-name link through New and uses ordinary row actions", async () => {
+  let saved: ProjectFile | undefined;
+  const writes: unknown[] = [];
+  serve((path, init) => {
+    if (path === `${base}/files/links` && init?.method === "POST") {
+      const fields = JSON.parse(String(init.body));
+      writes.push(fields);
+      saved = { ...file, ...fields, id: "link", type: "link", filename: "link", bytes: 0 };
+      return json(saved, 201);
+    }
+    if (path === `${base}/files`) return json(page(saved ? [saved] : []));
+    if (path === `${base}/files/link/link` && init?.method === "PATCH") {
+      saved = { ...saved!, ...JSON.parse(String(init.body)) };
+      return json(saved);
+    }
+    if (path === `${base}/files/link`) {
+      if (init?.method === "DELETE") {
+        saved = undefined;
+        return json({ deleted: true });
+      }
+      if (init?.method === "PATCH") saved = { ...saved!, ...JSON.parse(String(init.body)) };
+      return json(saved);
+    }
+    return undefined;
+  });
+  const client = show(
+    <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open folder design" }));
+  await openProjectLinkDialog();
+  await waitFor(() => expect(screen.getByLabelText("URL")).toHaveFocus());
+  expect(screen.getByText("Saved in design.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Add link" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("URL"), { target: { value: "javascript:alert(1)" } });
+  expect(screen.getByRole("button", { name: "Add link" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://example.com/doc" } });
+  expect(screen.getByLabelText("Name")).toHaveValue("");
+  fireEvent.click(screen.getByRole("button", { name: "Add link" }));
+  const destination = await screen.findByRole("link", { name: "Open link: example.com" });
+  expect(destination).toHaveAttribute("href", "https://example.com/doc");
+  expect(destination).toHaveAttribute("rel", "noopener noreferrer");
+  expect(writes).toEqual([
+    {
+      title: "example.com",
+      link_url: "https://example.com/doc",
+      description: "",
+      folder: "design",
+    },
+  ]);
+
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Actions for example.com" }), {
+    button: 0,
+  });
+  expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+    "Rename…",
+    "Move to…",
+    "Delete…",
+  ]);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  expect(await screen.findByRole("heading", { name: "Rename link" })).toBeInTheDocument();
+  expect(screen.queryByLabelText("URL")).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Planning doc" } });
+  saved = { ...saved!, link_url: "https://example.com/current", description: "Changed remotely" };
+  await client.invalidateQueries({ queryKey: factoryKeys.file("project", "link"), exact: true });
+  await screen.findByText("Changed remotely");
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(await screen.findByRole("link", { name: "Open link: Planning doc" })).toHaveAttribute(
+    "href",
+    "https://example.com/current",
+  );
+  expect(saved?.description).toBe("Changed remotely");
+
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Actions for Planning doc" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Move to…" }));
+  fireEvent.change(await screen.findByLabelText("Move to folder"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Move" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(saved?.folder).toBe("");
+  fireEvent.click(screen.getByRole("button", { name: "Example" }));
+  fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for Planning doc" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Delete…" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Delete permanently" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("link", { name: "Open link: Planning doc" })).not.toBeInTheDocument(),
+  );
+  expect(saved).toBeUndefined();
+});
+
 it("retains refused and reopened link drafts across delayed saves", async () => {
   let refuse = true;
   let completeSave: ((response: Response) => void) | undefined;
@@ -1360,104 +1591,287 @@ it("retains refused and reopened link drafts across delayed saves", async () => 
   const client = show(
     <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
-  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Design doc" } });
+  await openProjectLinkDialog();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Design doc" } });
   fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://example.com/doc" } });
-  fireEvent.change(screen.getByLabelText("Description (optional)"), { target: { value: "Draft" } });
-  fireEvent.click(screen.getAllByRole("button", { name: "Save link" }).at(-1)!);
+  fireEvent.click(screen.getAllByRole("button", { name: "Add link" }).at(-1)!);
   await screen.findByText("Use an HTTP or HTTPS link");
-  expect(screen.getByLabelText("Title")).toHaveValue("Design doc");
+  expect(screen.getByLabelText("Name")).toHaveValue("Design doc");
   refuse = false;
-  fireEvent.click(screen.getAllByRole("button", { name: "Save link" }).at(-1)!);
-  await waitFor(() => expect(screen.getByLabelText("Title")).toBeDisabled());
+  fireEvent.click(screen.getAllByRole("button", { name: "Add link" }).at(-1)!);
+  await waitFor(() => expect(screen.getByLabelText("Name")).toBeDisabled());
   expect(screen.getByLabelText("URL")).toBeDisabled();
-  expect(screen.getByLabelText("Description (optional)")).toBeDisabled();
   await waitFor(() => expect(completeSave).toBeDefined());
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   await waitFor(() => expect(screen.queryByLabelText("URL")).not.toBeInTheDocument());
-  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
-  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Another draft" } });
+  await openProjectLinkDialog();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Another draft" } });
   fireEvent.change(screen.getByLabelText("URL"), {
     target: { value: "https://example.com/another" },
   });
   completeSave!(json({ ...file, type: "link", link_url: "https://example.com/doc" }, 201));
   await waitFor(() => expect(client.isMutating()).toBe(0));
-  expect(screen.getByLabelText("Title")).toHaveValue("Another draft");
+  expect(screen.getByLabelText("Name")).toHaveValue("Another draft");
   expect(screen.getByLabelText("URL")).toHaveValue("https://example.com/another");
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(writes).toEqual(
     Array(2).fill({
       title: "Design doc",
       link_url: "https://example.com/doc",
-      description: "Draft",
+      description: "",
       folder: "",
     }),
   );
 });
 
-it("opens and edits saved links without content or comment requests", async () => {
-  const saved = {
+it("keeps a newer row dialog open when an earlier rename finishes", async () => {
+  const links = ["first", "second"].map((id) => ({
     ...file,
+    id,
+    title: id,
     type: "link",
-    bytes: 0,
-    content_type: "application/x.omnigent-link",
-    link_url: "https://example.com/doc",
-  };
+    link_url: `https://example.com/${id}`,
+  }));
+  let finish: ((response: Response) => void) | undefined;
+  serve((path, init) => {
+    if (path === `${base}/files`) return json(page(links));
+    if (path === `${base}/files/first/link` && init?.method === "PATCH")
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    const link = links.find((entry) => path === `${base}/files/${entry.id}`);
+    return link ? json(link) : undefined;
+  });
+  const client = show(
+    <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
+  );
+  fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for first" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "First renamed" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(finish).toBeDefined());
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for second" }), {
+    button: 0,
+  });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Rename…" }));
+  fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Second draft" } });
+  finish!(json({ ...links[0], title: "First renamed" }));
+  await waitFor(() => expect(client.isMutating()).toBe(0));
+  expect(screen.getByLabelText("Name")).toHaveValue("Second draft");
+});
+
+it("lets Rename correct an unsafe stored URL instead of silently disabling the form", async () => {
+  const saved = { ...file, type: "link", link_url: "javascript:alert(1)" };
+  const closed = vi.fn();
   let updated: unknown;
   serve((path, init) => {
     if (path === `${base}/files/file/link` && init?.method === "PATCH") {
       updated = JSON.parse(String(init.body));
-      return json({ ...saved, title: "Revised title" });
+      return json({ ...saved, ...(updated as object) });
     }
-    if (path === `${base}/files/file`) return json(saved);
-    return undefined;
+    return path === `${base}/files/file` ? json(saved) : undefined;
   });
   show(
     <ProjectFileViewer
       projectId="project"
       fileId="file"
       level={LEVEL_EDIT}
-      onClose={vi.fn()}
+      initialAction="rename"
+      onClose={closed}
       onDeleted={vi.fn()}
     />,
   );
-  const link = await screen.findByRole("link", { name: "Open link: https://example.com/doc" });
+  expect(await screen.findByLabelText("URL")).toHaveValue("javascript:alert(1)");
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("URL"), {
+    target: { value: "https://example.com/corrected" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(closed).toHaveBeenCalledOnce());
+  expect(updated).toEqual({
+    title: file.title,
+    link_url: "https://example.com/corrected",
+    description: "",
+  });
+});
+
+it("opens and edits saved links without content or comment requests", async () => {
+  let current = {
+    ...file,
+    type: "link",
+    bytes: 0,
+    content_type: "application/x.omnigent-link",
+    link_url: "https://example.com/doc",
+    description: "Existing description",
+  };
+  let updated: unknown;
+  serve((path, init) => {
+    if (path === `${base}/files/file/link` && init?.method === "PATCH") {
+      updated = JSON.parse(String(init.body));
+      current = { ...current, ...(updated as object) };
+      return json(current);
+    }
+    if (path === `${base}/files`) return json(page([current]));
+    if (path === `${base}/files/file`) return json(current);
+    return undefined;
+  });
+  show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+  const link = await screen.findByRole("link", { name: "Open link: Design notes" });
   expect(link).toHaveAttribute("href", "https://example.com/doc");
   expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  fireEvent.click(screen.getByRole("button", { name: "Design notes" }));
+  expect(await screen.findByRole("heading", { name: "Edit link" })).toBeInTheDocument();
+  expect(await screen.findByText("Existing description")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Download" })).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Revised title" } });
+  fireEvent.change(screen.getByLabelText("URL"), {
+    target: { value: "https://example.com/revised" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() =>
+    expect(updated).toEqual({
+      title: "Revised title",
+      link_url: "https://example.com/revised",
+      description: "Existing description",
+    }),
+  );
+  expect(await screen.findByRole("button", { name: "Revised title" })).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Open link: Revised title" })).toHaveAttribute(
+    "href",
+    "https://example.com/revised",
+  );
+  expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
   expect(
     vi
       .mocked(authenticatedFetch)
       .mock.calls.some(([path]) => /\/(content|comments)$/.test(String(path))),
   ).toBe(false);
-  fireEvent.click(screen.getByRole("button", { name: "Edit link" }));
-  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Revised title" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
-  await waitFor(() =>
-    expect(updated).toEqual({ title: "Revised title", link_url: saved.link_url, description: "" }),
-  );
 });
 
-it("keeps saved links read-only for viewers and refuses unsafe stored destinations", async () => {
-  serve((path) =>
-    path === `${base}/files/file`
-      ? json({ ...file, type: "link", link_url: "javascript:alert(1)" })
-      : undefined,
-  );
-  show(
-    <ProjectFileViewer
-      projectId="project"
-      fileId="file"
-      level={LEVEL_READ}
-      onClose={vi.fn()}
-      onDeleted={vi.fn()}
-    />,
-  );
-  await screen.findByText("This link cannot be opened safely.");
-  expect(screen.queryByRole("link")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Edit link" })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Delete file…" })).not.toBeInTheDocument();
-});
+it.each([
+  ["edit", 401, true],
+  ["edit", 403, true],
+  ["edit", 404, true],
+  ["edit", 403, false],
+  ["move", 403, true],
+] as const)(
+  "refetches a denied link %s (%s, read denied: %s)",
+  async (action, status, readDenied) => {
+    const saved = {
+      ...file,
+      type: "link",
+      link_url: "https://example.com/doc",
+      description: "Protected design review description",
+    };
+    let denied = false;
+    let reads = 0;
+    serve((path, init) => {
+      const writePath = action === "move" ? `${base}/files/file` : `${base}/files/file/link`;
+      if (path === writePath && init?.method === "PATCH") {
+        denied = true;
+        return json({ error: { code: "forbidden", message: "Change refused" } }, status);
+      }
+      if (path === `${base}/files/file`) {
+        reads++;
+        return denied && readDenied
+          ? json({ error: { code: "not_found", message: "File unavailable" } }, status)
+          : json(saved);
+      }
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={vi.fn()}
+        onDeleted={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+    expect(await screen.findByText(saved.description)).toBeInTheDocument();
+    if (action === "move") {
+      fireEvent.pointerDown(screen.getByRole("button", { name: `Actions for ${file.title}` }), {
+        button: 0,
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+      fireEvent.change(await screen.findByLabelText("Move to folder"), {
+        target: { value: "design" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Move" }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Edit link" }));
+      fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Pending edit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    }
+    await waitFor(() => {
+      expect(reads).toBe(2);
+      expect(client.isFetching()).toBe(0);
+    });
+    if (!readDenied) {
+      expect(screen.getByLabelText("Name")).toHaveValue("Pending edit");
+      expect(screen.getByRole("alert")).toHaveTextContent("Change refused");
+      return;
+    }
+    expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByText(saved.description)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Move to folder")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Open link:/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
+    denied = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+    expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+  },
+);
+
+it.each(["https://example.com/doc", "javascript:alert(1)"])(
+  "keeps link rows read-only and refuses unsafe opening: %s",
+  async (destination) => {
+    const saved = {
+      ...file,
+      type: "link",
+      link_url: destination,
+      description: "Existing description",
+    };
+    serve((path) =>
+      path === `${base}/files`
+        ? json(page([saved]))
+        : path === `${base}/files/file`
+          ? json(saved)
+          : undefined,
+    );
+    show(
+      <ProjectFilesView
+        projectId="project"
+        projectName="Example"
+        level={LEVEL_READ}
+        canEdit={false}
+      />,
+    );
+    const name = await screen.findByRole("button", { name: /Design notes/ });
+    expect(screen.queryByRole("button", { name: /^Actions for/ })).not.toBeInTheDocument();
+    if (destination.startsWith("https:"))
+      expect(screen.getByRole("link", { name: "Open link: Design notes" })).toHaveAttribute(
+        "rel",
+        "noopener noreferrer",
+      );
+    else expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    fireEvent.click(name);
+    expect(await screen.findByText("Existing description")).toBeInTheDocument();
+    if (!destination.startsWith("https:")) {
+      expect(await screen.findByText("This link cannot be opened safely.")).toBeInTheDocument();
+      expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    }
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit link" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Actions for/ })).not.toBeInTheDocument();
+  },
+);
 
 it.each([405, 501])(
   "disables unsupported saved links across surfaces while keeping uploads available (%s)",
@@ -1478,28 +1892,30 @@ it.each([405, 501])(
         />
       </>,
     );
-    fireEvent.click(screen.getAllByRole("button", { name: "Save link" })[0]!);
-    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Document" } });
+    await openProjectLinkDialog();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Document" } });
     fireEvent.change(screen.getByLabelText("URL"), {
       target: { value: "https://example.com/doc" },
     });
-    fireEvent.click(screen.getAllByRole("button", { name: "Save link" }).at(-1)!);
+    fireEvent.click(screen.getAllByRole("button", { name: "Add link" }).at(-1)!);
     await screen.findAllByText("Saved links are not available on this server. Uploads still work.");
     await waitFor(() =>
       expect(
         screen
-          .getAllByRole("button", { name: "Save link" })
+          .getAllByRole("button", { name: "Add link" })
           .every((button) => button.hasAttribute("disabled")),
       ).toBe(true),
     );
-    expect(screen.getByLabelText("Title")).toHaveValue("Document");
+    expect(screen.getByLabelText("Name")).toHaveValue("Document");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("button", { name: "Upload" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Upload file" })).toBeEnabled();
-    expect(
-      screen
-        .getAllByRole("button", { name: "Save link" })
-        .every((button) => button.hasAttribute("disabled")),
-    ).toBe(true);
+    expect(screen.getByRole("button", { name: "Add link" })).toBeDisabled();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "New" }), { button: 0 });
+    expect(await screen.findByRole("menuitem", { name: "Link…" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByRole("menuitem", { name: "Folder…" })).not.toHaveAttribute("aria-disabled");
   },
 );

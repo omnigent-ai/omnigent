@@ -18,7 +18,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import project_settings
+from omnigent.factory import notifications, project_settings
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
@@ -30,6 +30,11 @@ from omnigent.factory.identity_store import (
     SqlAlchemyProjectIdentityStore,
 )
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.ticket_store import (
+    NOTIFICATION_DIGEST_PENDING,
+    NOTIFICATION_PENDING,
+    NOTIFICATION_QUEUED,
+)
 from omnigent.host.frames import (
     HOST_CAPABILITIES,
     HostCreateWorktreeFrame,
@@ -46,6 +51,7 @@ from omnigent.server.routes._session_create_validation import resolve_project_se
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -107,9 +113,18 @@ MANAGER_OVERRIDES: dict[str, Any] = {
 }
 
 
+async def _remove_creation_session(client: httpx.AsyncClient, identity: dict[str, Any]) -> None:
+    if session_id := identity["active_session_id"]:
+        factory = client._transport.app.state.factory
+        assert await factory.conversation_store.delete_conversation(session_id)
+        stored = factory.identities.get_identity(identity["project_id"], identity["id"])
+        assert stored is not None and stored.active_session_id is None
+
+
 async def _create(client: httpx.AsyncClient, project_id: str, name: str, **body: Any) -> str:
     created = await client.post(_url(project_id), json={"name": name, **body}, headers=AS_ALICE)
     assert created.status_code == 200, created.text
+    await _remove_creation_session(client, created.json())
     return created.json()["id"]
 
 
@@ -480,6 +495,127 @@ async def test_only_the_owner_in_person_chooses_the_reviewer(board: Any, db_uri:
     ] is None
     cleared = await client.put(url, json={"identity_id": None}, headers=AS_ALICE)
     assert cleared.status_code == 200 and cleared.json()["identity_id"] is None
+
+
+async def test_reviewer_repair_restores_review_relay_and_approval_authority(
+    board: Any, db_uri: str
+) -> None:
+    """A Reviewer-named role stays digest-only and unauthorized until the owner binds it."""
+    client, app, project_id = board
+    reviewer_id, other_id, engineer_id = [
+        await _create(client, project_id, name) for name in ("Reviewer", "Other", "Engineer")
+    ]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    identity_store = SqlAlchemyProjectIdentityStore(db_uri)
+
+    def role_session(identity_id: str) -> tuple[dict[str, str], str]:
+        headers = _from_agent(db_uri, ALICE)
+        session_id = headers[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_conversation_project(session_id, project_id)
+        conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
+        assert identity_store.set_active_session(project_id, identity_id, session_id)
+        return headers, session_id
+
+    reviewer, reviewer_session = role_session(reviewer_id)
+    other, _other_session = role_session(other_id)
+    engineer, engineer_session = role_session(engineer_id)
+    tickets_url = f"/v1/projects/{project_id}/tickets"
+    created = await client.post(tickets_url, json={"title": "Review the repair"}, headers=AS_ALICE)
+    assert created.status_code == 200, created.text
+    ticket_id = created.json()["id"]
+    linked = await client.put(
+        f"{tickets_url}/{ticket_id}/sessions/{engineer_session}", json={}, headers=AS_ALICE
+    )
+    assert linked.status_code == 200, linked.text
+    for event in app.state.factory.tickets.list_events(project_id, ticket_id, limit=100).items:
+        app.state.factory.tickets.set_notification_state(
+            event, NOTIFICATION_QUEUED, expected=NOTIFICATION_PENDING
+        )
+
+    delivered: list[tuple[str, str | None, str]] = []
+
+    async def deliver(session: Any, text: str, **options: Any) -> bool:
+        delivered.append((session.id, options["automatic"], text))
+        return True
+
+    worker = notifications.FactoryNotifications(app.state.factory, deliver)
+    ticket_url = f"{tickets_url}/{ticket_id}"
+    moved = await client.patch(ticket_url, json={"stage_id": "review"}, headers=engineer)
+    assert moved.status_code == 200, moved.text
+    await worker.run_pass()
+    move_event = app.state.factory.tickets.latest_event(project_id, ticket_id, "updated")
+    assert move_event is not None
+    assert move_event.notification_state == NOTIFICATION_DIGEST_PENDING
+    assert delivered == []
+
+    verdict = await client.post(
+        f"{ticket_url}/comments", json={"text": "Looks good."}, headers=reviewer
+    )
+    assert verdict.status_code == 200, verdict.text
+    await worker.run_pass()
+    verdict_event = app.state.factory.tickets.latest_event(project_id, ticket_id, "comment")
+    assert verdict_event is not None
+    assert verdict_event.notification_state == NOTIFICATION_DIGEST_PENDING
+    refused = await client.patch(
+        ticket_url,
+        json={"add_labels": [{"key": "approved", "value": "a" * 40}]},
+        headers=reviewer,
+    )
+    assert refused.status_code == 403, refused.text
+
+    reviewer_url = f"/v1/projects/{project_id}/factory/reviewer"
+    chosen = await client.put(reviewer_url, json={"identity_ids": [reviewer_id]}, headers=AS_ALICE)
+    assert chosen.status_code == 200, chosen.text
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_ids"] == [reviewer_id]
+    assert {item["id"] for item in listing["data"] if item["reviewer"]} == {reviewer_id}
+
+    delivered.clear()
+    assert (
+        await client.patch(ticket_url, json={"stage_id": "open"}, headers=engineer)
+    ).status_code == 200
+    assert (
+        await client.patch(ticket_url, json={"stage_id": "review"}, headers=engineer)
+    ).status_code == 200
+    await worker.run_pass()
+    assert len(delivered) == 1
+    assert delivered[0][:2] == (reviewer_session, "ticket_update")
+
+    delivered.clear()
+    verdict = await client.post(
+        f"{ticket_url}/comments", json={"text": "Approved after repair."}, headers=reviewer
+    )
+    assert verdict.status_code == 200, verdict.text
+    await worker.run_pass()
+    assert len(delivered) == 1
+    assert delivered[0][0] == engineer_session
+    assert "Approved after repair." in delivered[0][2]
+    approved = await client.patch(
+        ticket_url,
+        json={"add_labels": [{"key": "approved", "value": "b" * 40}]},
+        headers=reviewer,
+    )
+    assert approved.status_code == 200, approved.text
+    still_refused = await client.patch(
+        ticket_url,
+        json={"add_labels": [{"key": "approved", "value": "c" * 40}]},
+        headers=other,
+    )
+    assert still_refused.status_code == 403, still_refused.text
+    kept = await client.get(ticket_url, headers=AS_ALICE)
+    assert kept.status_code == 200, kept.text
+    assert {label["key"]: label["value"] for label in kept.json()["labels"]}["approved"] == (
+        "b" * 40
+    )
+
+    disabled = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": False}, headers=AS_ALICE
+    )
+    assert disabled.status_code == 200, disabled.text
+    assert (await client.get(_url(project_id), headers=AS_ALICE)).status_code == 404
+    assert (
+        await client.put(reviewer_url, json={"identity_ids": [other_id]}, headers=AS_ALICE)
+    ).status_code == 404
 
 
 def _reviewer_url(project_id: str) -> str:
@@ -894,6 +1030,7 @@ async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     )
     assert response.status_code == 200, response.text
     role = response.json()
+    await _remove_creation_session(client, role)
     assert role["agent_id"] == agent_id and role["session_overrides"] == {}
     if legacy:
         store = SqlAlchemyProjectIdentityStore(db_uri)
@@ -1048,16 +1185,18 @@ async def _alice_host(
     app: Any,
     db_uri: str,
     *,
+    host_id: str | None = None,
     fail_worktrees: int = 0,
     release_worktrees: asyncio.Event | None = None,
     removed_worktrees: list[Any] | None = None,
     cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
+    received_frames: list[Any] | None = None,
 ) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
     :returns: The host's id and the worktree-create frames it receives.
     """
-    host_id = uuid.uuid4().hex
+    host_id = host_id or uuid.uuid4().hex
     _check_host_owners(app, db_uri)
     HostStore(db_uri).upsert_on_connect(host_id, "alice-host", ALICE)
     hello = HostHelloFrame(
@@ -1075,6 +1214,8 @@ async def _alice_host(
         nonlocal fail_worktrees
         while (queued := await conn.outbound_queue.get()) is not None:
             frame = decode_host_frame(queued.data)
+            if received_frames is not None:
+                received_frames.append(frame)
             if isinstance(frame, HostStatFrame):
                 pending, reply = conn.pending_stats, {"status": "ok", "exists": True}
                 reply |= {"type": "directory", "canonical_path": frame.path, "error": None}
@@ -1173,6 +1314,8 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
     removed = []
     live: set[str] = set()
     cleanup_snapshots: list[set[str]] = []
+    overrides = {"use_worktree": True} if worktree_from == "identity" else {}
+    builder = await _create(client, project_id, "Builder", session_overrides=overrides)
     async with _alice_host(
         app,
         db_uri,
@@ -1184,8 +1327,6 @@ async def test_an_identity_start_runs_on_the_projects_saved_host(
             {"git": {"branch_name": "feature/project"}} if worktree_from == "project" else {}
         )
         await _save_launch_defaults(client, project_id, host_id=host_id, **saved_git)
-        overrides = {"use_worktree": True} if worktree_from == "identity" else {}
-        builder = await _create(client, project_id, "Builder", session_overrides=overrides)
         if starts <= 0:
             # Owner input and post-launch failures cross lifecycle boundaries a diff can miss.
             from omnigent.db.query_context import current_query_name
@@ -1422,24 +1563,35 @@ async def test_with_factory_off_an_identity_create_takes_no_saved_host(
     """With the factory flag off the server ignores the identity, as before, so the
     create takes neither its overrides nor the project's saved host."""
     client, app, project_id = board
-    async with _alice_host(app, db_uri) as (host_id, worktrees):
+    received_frames: list[Any] = []
+    async with _alice_host(app, db_uri, received_frames=received_frames) as (host_id, worktrees):
         await _save_launch_defaults(client, project_id, host_id=host_id)
         builder = await _create(
             client, project_id, "Builder", session_overrides={"use_worktree": True}
         )
+        worktree_baseline = list(worktrees)
+        host_work_baseline = list(received_frames)
         off, _provider = _app(db_uri, tmp_path / "off", "")
+        off_frames: list[Any] = []
         try:
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=off), base_url="http://test"
-            ) as off_client:
-                created = await off_client.post(
-                    "/v1/sessions",
-                    json={"project_id": project_id, "project_identity_id": builder},
-                    headers=AS_ALICE,
-                )
+            async with _alice_host(off, db_uri, host_id=host_id, received_frames=off_frames) as (
+                _,
+                off_worktrees,
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=off), base_url="http://test"
+                ) as off_client:
+                    created = await off_client.post(
+                        "/v1/sessions",
+                        json={"project_id": project_id, "project_identity_id": builder},
+                        headers=AS_ALICE,
+                    )
         finally:
             off.state.factory.close()
     assert created.status_code == 201, created.text
     session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
     assert session is not None and session.host_id is None and session.git_branch is None
-    assert worktrees == []
+    assert worktrees == worktree_baseline
+    assert received_frames == host_work_baseline
+    assert off_frames == []
+    assert off_worktrees == []

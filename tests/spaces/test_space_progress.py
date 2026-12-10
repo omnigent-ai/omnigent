@@ -314,8 +314,11 @@ def test_a_child_session_keeps_the_action_running_after_the_space_session_hands_
     conversations.set("s_child", status="idle", updated=NOW + 21)
     assert status(service, app, action_id) == ("needs_input", None)
 
-    # The runner goes away mid-action: the action is interrupted, not left running.
+    # The runner goes away mid-action: the question is still open, so the action still waits for
+    # the person. Once it is gone too, the action is interrupted, not left running.
     conversations.set("s_space", seen=NOW - 600)
+    assert status(service, app, action_id) == ("needs_input", None)
+    conversations.rows["s_grandchild"].pending_elicitation_count = 0
     assert status(service, app, action_id) == ("interrupted", "runner_offline")
     item = service.action_progress(app["id"], [action_id])["items"][0]
     assert "s_old_child" not in item["session_ids"]
@@ -427,6 +430,23 @@ def test_actions_that_never_start_or_never_arrive_are_interrupted(
     assert status(service, app, undelivered) == ("pending", None)
     clock["now"] = NOW + service_module.UNDELIVERED_TTL_S + 1
     assert status(service, app, undelivered) == ("interrupted", "not_delivered")
+
+
+def test_a_question_open_on_the_action_session_is_needs_input_whatever_its_runner_reports(
+    spaces: Fixture, clock: dict
+) -> None:
+    conversations = FakeConversations()
+    # The session stopped reporting from its runner, and a question is still open in it.
+    conversations.add("s_space", status="idle", pending=1, seen=NOW - 3600)
+    service = progress_service(spaces, conversations)
+    app = publish_actions_board(service)
+    service.set_space_session(app["id"], {"session_id": "s_space"})
+    action_id = request_and_deliver(service, app, "c1")
+
+    assert status(service, app, action_id) == ("needs_input", None)
+    # Past the start grace period it still waits for the answer, not "never started".
+    clock["now"] = NOW + progress_module.START_GRACE_S + 2
+    assert status(service, app, action_id) == ("needs_input", None)
 
 
 def test_deliveries_go_only_to_the_callers_own_space_session_and_unreadable_sessions_stay_private(

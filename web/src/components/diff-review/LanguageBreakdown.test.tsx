@@ -82,7 +82,7 @@ describe("LanguageBreakdown", () => {
     expect(trigger()).toHaveAccessibleName("1,300 added, 400 removed. Show changes by language");
   });
 
-  it("counts only files not yet viewed on the toolbar, and both totals in the popover", async () => {
+  it("counts only files not yet viewed on the toolbar, and every file's total in the popover", async () => {
     const user = userEvent.setup();
     render(
       <Harness
@@ -95,10 +95,11 @@ describe("LanguageBreakdown", () => {
       "300 added, 200 removed in files not viewed. Show changes by language",
     );
     await user.click(trigger());
-    const totals = within(popover())
-      .getAllByRole("term")
-      .map((term) => `${term.textContent}: ${term.nextElementSibling?.textContent}`);
-    expect(totals).toEqual(["Not viewed: 2 files+300−200", "All files: 6 files+1,300−400"]);
+    // The popover totals every file in one row; only the toolbar counts the files not viewed.
+    expect(within(popover()).queryByText("Not viewed")).toBeNull();
+    const total = within(popover()).getByText("6 files").parentElement!;
+    expect(total).toHaveTextContent("6 files+1,300−400");
+    expect(trigger()).toHaveTextContent("+300−200");
     // The languages keep counting every file, viewed or not.
     expect(row("TypeScript")).toHaveTextContent("TypeScript3 files+1,000−200");
   });
@@ -107,8 +108,6 @@ describe("LanguageBreakdown", () => {
     const user = userEvent.setup();
     render(<Harness dispatchFilter={vi.fn()} />);
     await user.click(trigger());
-    // With no file viewed there's one total, not a Not viewed and an All files pair.
-    expect(within(popover()).queryByRole("term")).toBeNull();
     expect(within(popover()).queryByText("Not viewed")).toBeNull();
     expect(within(popover()).getAllByText("6 files")).toHaveLength(1);
     const rows = within(screen.getByRole("group", { name: "Languages" })).getAllByRole("button");

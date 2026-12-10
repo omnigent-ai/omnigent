@@ -201,6 +201,21 @@ describe("Share and the ⋯ menu", () => {
     expect(await screen.findByRole("menuitem", { name: "Delete space" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
   });
+
+  it("offers no Share in the bar or the menu while space sharing is off", async () => {
+    const info = { ...SPACES_INFO, space_sharing: false, space_template_links: false };
+    const { unmount } = renderWithSpaces(
+      <SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu={false} />,
+      { info },
+    );
+    expect(screen.queryByRole("button", { name: "Share space" })).toBeNull();
+    unmount();
+
+    renderWithSpaces(<SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu />, { info });
+    openMenu();
+    expect(await screen.findByRole("menuitem", { name: "Delete space" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
+  });
 });
 
 describe("Make a copy", () => {

@@ -178,13 +178,32 @@ def test_host_report_after_handoff_preserves_only_completed_turns(
         )
         child = _child_runner(a)
         assert child is not None
-        if phase == "never_connected":
-            child.kill()
         created = pending_create.result(timeout=80)
         created.raise_for_status()
         session_id = created.json()["id"]
         runner_id = _session_snapshot(ca, session_id)["runner_id"]
         assert runner_id
+        if phase == "never_connected":
+
+            def host_launch_recorded() -> bool:
+                host_log = "\n".join(
+                    path.read_text(errors="replace")
+                    for path in (a.runner_home / ".omnigent" / "logs" / "host").glob("*.log")
+                )
+                assert f"Runner launch failed for session '{session_id}'" not in host_log, (
+                    f"Host failed to launch runner {runner_id}:\n{host_log}"
+                )
+                return any(
+                    f"Launched runner {runner_id} " in line and f"(pid={child.pid})" in line
+                    for line in host_log.splitlines()
+                )
+
+            _poll_until(
+                host_launch_recorded,
+                timeout=30,
+                what=f"host launch acknowledgement for runner {runner_id} (pid={child.pid})",
+            )
+            child.kill()
         if phase != "never_connected":
             _send_user_message(ca, session_id)
             if phase == "active":
