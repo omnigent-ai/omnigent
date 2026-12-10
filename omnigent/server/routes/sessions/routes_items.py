@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -12,7 +13,7 @@ from fastapi import (
     Request,
 )
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, PagedList
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
@@ -230,16 +231,21 @@ def register_items_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
-        page = await asyncio.to_thread(
-            conversation_store.list_items,
-            session_id,
-            limit=limit,
-            after=after,
-            before=before,
-            order=order,
-            type=type,
-        )
-        data = [m.to_api_dict() for m in page.data]
+
+        def read_page() -> tuple[PagedList[Any], bool]:
+            # A store that maps rows straight to the API shape skips the item models.
+            dicts = conversation_store.list_item_api_dicts(
+                session_id, limit=limit, after=after, before=before, order=order, type=type
+            )
+            if dicts is not None:
+                return dicts, True
+            items = conversation_store.list_items(
+                session_id, limit=limit, after=after, before=before, order=order, type=type
+            )
+            return items, False
+
+        page, as_api_dicts = await asyncio.to_thread(read_page)
+        data = page.data if as_api_dicts else [m.to_api_dict() for m in page.data]
         if await session_sender_context(request.app, conv):
             harness = canonicalize_harness(
                 await asyncio.to_thread(

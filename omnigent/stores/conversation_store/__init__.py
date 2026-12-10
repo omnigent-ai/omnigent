@@ -1157,6 +1157,28 @@ class ConversationStore(ABC):
         """
         ...
 
+    def list_item_api_dicts(
+        self,
+        conversation_id: str,
+        limit: int = 100,
+        after: str | None = None,
+        before: str | None = None,
+        order: str = "asc",
+        type: str | None = None,
+    ) -> PagedList[dict[str, Any]] | None:
+        """
+        List items like :meth:`list_items`, as :meth:`ConversationItem.to_api_dict` dicts.
+
+        A store that can produce the API shape without building item models
+        overrides this, with the same pages, cursors and errors as
+        :meth:`list_items`. ``None``, the default, tells the caller to use
+        :meth:`list_items`.
+
+        :returns: The page, or ``None`` when this store has no such read.
+        """
+        del conversation_id, limit, after, before, order, type
+        return None
+
     @abstractmethod
     def list_latest_message_items_for_conversations(
         self,

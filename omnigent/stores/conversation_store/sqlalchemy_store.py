@@ -33,9 +33,9 @@ from sqlalchemy import (
     tuple_,
     update,
 )
-from sqlalchemy.engine import CursorResult
+from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import QueryableAttribute, Session, load_only
+from sqlalchemy.orm import QueryableAttribute, Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
@@ -101,6 +101,7 @@ from omnigent.entities import (
     SlashCommandData,
     parse_item_data,
 )
+from omnigent.entities.conversation import stored_item_api_fields
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
@@ -1218,6 +1219,57 @@ def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
         data=parse_item_data(item_type, json.loads(data_json)),
         created_by=row.created_by,
     )
+
+
+# The columns an item page reads, in row order: what _to_item reads plus position,
+# which stitches chunked reads. search_text is a wide Text column (roughly mirrors
+# the message body) that this read path never touches; on Postgres it is TOAST-ed,
+# so omitting it skips a detoast and roughly halves the bytes pulled per row.
+_LISTED_ITEM_COLUMNS = (
+    SqlConversationItem.id,
+    SqlConversationItem.type,
+    SqlConversationItem.status,
+    SqlConversationItem.response_id,
+    SqlConversationItem.created_at,
+    SqlConversationItem.data,
+    SqlConversationItem.created_by,
+    SqlConversationItem.position,
+)
+
+
+def _to_item_api_dict(row: Row[Any], data_json: str) -> dict[str, Any]:
+    """
+    The :meth:`ConversationItem.to_api_dict` of a listed item row.
+
+    Maps the stored data straight to the API fields where
+    :func:`stored_item_api_fields` can, and builds the entity otherwise.
+
+    :param row: A row of :data:`_LISTED_ITEM_COLUMNS`.
+    :param data_json: The row's decoded ``data`` JSON.
+    :returns: The flat API dict.
+    """
+    item_id, type_code, status_code, response_id, created_at, _data, created_by, _pos = row
+    item_type = decode_item_type(type_code)
+    fields = stored_item_api_fields(item_type, data_json)
+    if (
+        fields is None
+        or type(item_id) is not str
+        or type(response_id) is not str
+        or type(created_at) is not int
+        or (created_by is not None and type(created_by) is not str)
+    ):
+        return _to_item(row, data_json).to_api_dict()  # type: ignore[arg-type]
+    item = {
+        "id": item_id,
+        "response_id": response_id,
+        "type": item_type,
+        "status": decode_item_status(status_code),
+        "created_at": created_at,
+        **fields,
+    }
+    if created_by is not None:
+        item["created_by"] = created_by
+    return item
 
 
 def _remap_item_file_references(
@@ -3903,90 +3955,123 @@ class SqlAlchemyConversationStore(ConversationStore):
             :class:`ConversationItem` objects.
         """
         with self._conv_session("list_items") as session:
-            is_asc = order == "asc"
-            sort_fn = asc if is_asc else desc
-            # Load only the columns _to_item reads. search_text is a wide Text
-            # column (roughly mirrors the message body) that this read path never
-            # touches; on Postgres it is TOAST-ed, so omitting it skips a detoast
-            # and roughly halves the bytes pulled per row on a chatty conversation.
-            stmt = (
-                select(SqlConversationItem)
-                .options(
-                    load_only(
-                        SqlConversationItem.id,
-                        SqlConversationItem.type,
-                        SqlConversationItem.status,
-                        SqlConversationItem.response_id,
-                        SqlConversationItem.created_at,
-                        SqlConversationItem.data,
-                        SqlConversationItem.created_by,
-                        # position stitches chunked reads below; loading it here
-                        # avoids a per-chunk lazy refresh that would pull the
-                        # wide search_text column back in.
-                        SqlConversationItem.position,
-                    )
-                )
-                .where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
-                )
+            rows, has_more = self._list_item_rows(
+                session, conversation_id, limit, after, before, order, type, before_position
             )
-            if before_position is not None:
-                stmt = stmt.where(SqlConversationItem.position < before_position)
-            if type is not None:
-                stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
-            if after:
-                after_pos = self._resolve_item_cursor_position(session, conversation_id, after)
-                # "after" = further in sort direction
-                stmt = stmt.where(
-                    SqlConversationItem.position > after_pos
-                    if is_asc
-                    else SqlConversationItem.position < after_pos
-                )
-            if before:
-                before_pos = self._resolve_item_cursor_position(session, conversation_id, before)
-                # "before" = opposite of sort direction
-                stmt = stmt.where(
-                    SqlConversationItem.position < before_pos
-                    if is_asc
-                    else SqlConversationItem.position > before_pos
-                )
-            # Never ask the backend for more than the per-statement row cap:
-            # deployed managed Postgres failed one oversized read of a large
-            # conversation while serving the same rows fine in smaller
-            # statements. Chunks stitch on position (unique per conversation
-            # via the append counter); pages at or under the cap remain the
-            # single statement they always were.
-            stmt = stmt.order_by(sort_fn(SqlConversationItem.position))
-            target = limit + 1  # one sentinel row decides has_more
-            rows: list[SqlConversationItem] = []
-            last_position: int | None = None
-            while len(rows) < target:
-                chunk_stmt = stmt
-                if last_position is not None:
-                    chunk_stmt = chunk_stmt.where(
-                        SqlConversationItem.position > last_position
-                        if is_asc
-                        else SqlConversationItem.position < last_position
-                    )
-                chunk_size = min(target - len(rows), _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
-                chunk = list(session.execute(chunk_stmt.limit(chunk_size)).scalars().all())
-                rows.extend(chunk)
-                if len(chunk) < chunk_size:
-                    break
-                last_position = chunk[-1].position
-            has_more = len(rows) > limit
-            if has_more:
-                rows = rows[:limit]
             decoded = self._decode_item_data_batch([r.data for r in rows])
-            items = [_to_item(r, d) for r, d in zip(rows, decoded, strict=True)]
+            items = [_to_item(r, d) for r, d in zip(rows, decoded, strict=True)]  # type: ignore[arg-type]
             return PagedList(
                 data=items,
                 first_id=items[0].id if items else None,
                 last_id=items[-1].id if items else None,
                 has_more=has_more,
             )
+
+    def list_item_api_dicts(
+        self,
+        conversation_id: str,
+        limit: int = 100,
+        after: str | None = None,
+        before: str | None = None,
+        order: str = "asc",
+        type: str | None = None,
+    ) -> PagedList[dict[str, Any]] | None:
+        """
+        List items like :meth:`list_items`, as their ``to_api_dict`` dicts.
+
+        Maps the stored data of the common item types straight to the API shape
+        instead of building each item's models. Declines with ``None`` when a
+        subclass overrides :meth:`list_items`, so whatever that override does to
+        ids or items still applies through the caller's :meth:`list_items` read.
+        """
+        if self.__class__.list_items is not SqlAlchemyConversationStore.list_items:
+            return None
+        with self._conv_session("list_items") as session:
+            rows, has_more = self._list_item_rows(
+                session, conversation_id, limit, after, before, order, type, None
+            )
+            decoded = self._decode_item_data_batch([r.data for r in rows])
+            data = [_to_item_api_dict(r, d) for r, d in zip(rows, decoded, strict=True)]
+            return PagedList(
+                data=data,
+                first_id=data[0]["id"] if data else None,
+                last_id=data[-1]["id"] if data else None,
+                has_more=has_more,
+            )
+
+    def _list_item_rows(
+        self,
+        session: Session,
+        conversation_id: str,
+        limit: int,
+        after: str | None,
+        before: str | None,
+        order: str,
+        type: str | None,
+        before_position: int | None,
+    ) -> tuple[list[Row[Any]], bool]:
+        """
+        Read one item page as rows of :data:`_LISTED_ITEM_COLUMNS`.
+
+        Selects plain column rows rather than ORM entities: the page is built
+        from the values once, so instance and identity-map bookkeeping per row
+        would be wasted. Arguments as :meth:`list_items`.
+
+        :returns: The page's rows and whether more items follow.
+        """
+        is_asc = order == "asc"
+        sort_fn = asc if is_asc else desc
+        stmt = select(*_LISTED_ITEM_COLUMNS).where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+            SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+        )
+        if before_position is not None:
+            stmt = stmt.where(SqlConversationItem.position < before_position)
+        if type is not None:
+            stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
+        if after:
+            after_pos = self._resolve_item_cursor_position(session, conversation_id, after)
+            # "after" = further in sort direction
+            stmt = stmt.where(
+                SqlConversationItem.position > after_pos
+                if is_asc
+                else SqlConversationItem.position < after_pos
+            )
+        if before:
+            before_pos = self._resolve_item_cursor_position(session, conversation_id, before)
+            # "before" = opposite of sort direction
+            stmt = stmt.where(
+                SqlConversationItem.position < before_pos
+                if is_asc
+                else SqlConversationItem.position > before_pos
+            )
+        # Never ask the backend for more than the per-statement row cap:
+        # deployed managed Postgres failed one oversized read of a large
+        # conversation while serving the same rows fine in smaller
+        # statements. Chunks stitch on position (unique per conversation
+        # via the append counter); pages at or under the cap remain the
+        # single statement they always were.
+        stmt = stmt.order_by(sort_fn(SqlConversationItem.position))
+        target = limit + 1  # one sentinel row decides has_more
+        rows: list[Row[Any]] = []
+        last_position: int | None = None
+        while len(rows) < target:
+            chunk_stmt = stmt
+            if last_position is not None:
+                chunk_stmt = chunk_stmt.where(
+                    SqlConversationItem.position > last_position
+                    if is_asc
+                    else SqlConversationItem.position < last_position
+                )
+            chunk_size = min(target - len(rows), _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
+            chunk = list(session.execute(chunk_stmt.limit(chunk_size)).all())
+            rows.extend(chunk)
+            if len(chunk) < chunk_size:
+                break
+            last_position = chunk[-1].position
+        has_more = len(rows) > limit
+        return (rows[:limit] if has_more else rows), has_more
 
     @staticmethod
     def _resolve_item_cursor_position(
