@@ -45,6 +45,11 @@ import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
 import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import {
+  lostLoadedPullRequest,
+  lostPullRequestReason,
+  PullRequestRefreshFailedError,
+} from "@/lib/pullRequestRefreshFailure";
+import {
   rowBackstopAfter,
   rowBackstopIn,
   rowFollowsSnapshot,
@@ -946,7 +951,15 @@ export function pullRequestInfoQueryOptions(
           });
         return options?.prUrl ? readSettlingMerge(options.prUrl, read) : read();
       });
-      return { ...info, dispatched_at: dispatchedAt };
+      const answered = { ...info, dispatched_at: dispatchedAt };
+      // Once the PR has shown, a read that lost it fails instead: the query keeps the PR, the
+      // page says the update failed, and the failed read's backoff paces the next ones.
+      const previous = client.getQueryData<PullRequestInfo>(queryKey);
+      const next = normalizePullRequestInfo(answered);
+      if (lostLoadedPullRequest(previous && normalizePullRequestInfo(previous), next)) {
+        throw new PullRequestRefreshFailedError(lostPullRequestReason(next));
+      }
+      return answered;
     },
     enabled: readable && !!readSession && mayAskHost,
     retry: (failureCount, error) =>
