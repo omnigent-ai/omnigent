@@ -1561,6 +1561,58 @@ describe("useRenameConversation cache patching", () => {
     return { queryClient, rendered };
   }
 
+  it("keeps a newer rename when an older one refused with 429 would retry after it", async () => {
+    // Short real waits: no Retry-After and no jitter make the refused rename's retry due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const titles: string[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      return Promise.resolve(
+        titles.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_x",
+              object: "conversation",
+              title,
+              created_at: 0,
+              updated_at: 300,
+              labels: {},
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First"]));
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+    // Past the refused rename's retry time: it must not go out.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(titles).toEqual(["First", "Second"]);
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect(row.title).toBe("Second");
+    expect(toasts).toEqual([]);
+  });
+
   it("patches the new title into every cached list variant in place", async () => {
     const { queryClient, rendered } = seedAndRename();
 

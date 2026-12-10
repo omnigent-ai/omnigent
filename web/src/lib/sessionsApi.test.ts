@@ -2208,6 +2208,24 @@ describe("interrupt", () => {
   );
 });
 
+describe("interrupt under a rate limit", () => {
+  it("doesn't resend an interrupt the limiter refused, since a late one could stop a newer turn", async () => {
+    fetchMock.mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { code: "rate_limited", message: "Too many requests" } }),
+        {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        },
+      ),
+    );
+
+    await expect(interrupt("conv_abc")).rejects.toMatchObject({ status: 429 });
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
 describe("stopSession", () => {
   it("posts {type: 'stop_session', data: {}} to the events endpoint", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ queued: false }));

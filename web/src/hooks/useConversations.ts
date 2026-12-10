@@ -1025,11 +1025,16 @@ export function useSessionSearch(
 }
 
 /** PATCH /v1/sessions/{id} — exported for direct unit testing. */
-export async function renameConversation(id: string, title: string): Promise<Conversation> {
+export async function renameConversation(
+  id: string,
+  title: string,
+  signal?: AbortSignal,
+): Promise<Conversation> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
+    signal,
   });
   // Prefer the server's structured message (e.g. a storage backend
   // rejecting characters in titles) over the bare status line, so the
@@ -1105,6 +1110,9 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
  * polls. Callers (the sidebar row) trigger this on blur / Enter in
  * the inline-edit input.
  */
+/** The rename still out for each session, so a newer one can supersede it. */
+const renamesInFlight = new Map<string, AbortController>();
+
 export function useRenameConversation() {
   const queryClient = useQueryClient();
 
@@ -1115,7 +1123,18 @@ export function useRenameConversation() {
     overlayTitleIntoCaches(queryClient, id, title, updatedAt);
 
   return useMutation({
-    mutationFn: ({ id, title }: { id: string; title: string }) => renameConversation(id, title),
+    mutationFn: async ({ id, title }: { id: string; title: string }) => {
+      // A newer rename of the session supersedes one still out: a rate-limited
+      // retry of the older title would otherwise land after it and undo it.
+      renamesInFlight.get(id)?.abort();
+      const rename = new AbortController();
+      renamesInFlight.set(id, rename);
+      try {
+        return await renameConversation(id, title, rename.signal);
+      } finally {
+        if (renamesInFlight.get(id) === rename) renamesInFlight.delete(id);
+      }
+    },
     // Paint the new name immediately; snapshot the current title so a
     // failed PATCH can roll back to whatever the caches held before. The
     // sidebar reads from the ["conversations"] lists, so prefer that row's
@@ -1153,6 +1172,8 @@ export function useRenameConversation() {
       return previous;
     },
     onError: (err, { id, title }, previous) => {
+      // Superseded by a newer rename, which has painted its title and reports for itself.
+      if ((err as { name?: unknown } | null)?.name === "AbortError") return;
       // Restore the first title we managed to snapshot. A snapshotted null
       // (previously-untitled row) is a real value to restore; only skip
       // when we never captured a title at all (all sources undefined).

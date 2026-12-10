@@ -1957,10 +1957,16 @@ export function openSessionStream(
  * Native side chats include their observed response id to target the exact turn.
  */
 export function interrupt(sessionId: string, responseId?: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, {
-    type: "interrupt",
-    data: responseId ? { response_id: responseId } : {},
-  });
+  return postEvent(
+    sessionId,
+    {
+      type: "interrupt",
+      data: responseId ? { response_id: responseId } : {},
+    },
+    // A main-chat interrupt names no turn: replayed after a rate limit, it could stop a turn
+    // the user started meanwhile.
+    { retryRateLimited: false },
+  );
 }
 
 /**
