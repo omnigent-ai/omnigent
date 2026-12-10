@@ -1509,6 +1509,10 @@ describe("Factory ticket owner", () => {
     expect(within(nextRow).getByText("Next")).toBeInTheDocument();
     fireEvent.focus(nextRow);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(target);
+    // Above the row and wrapping, so the email isn't cut off at the screen edge on a phone.
+    const emailTip = document.querySelector('[data-slot="tooltip-content"]');
+    expect(emailTip).toHaveAttribute("data-side", "top");
+    expect(emailTip).toHaveClass("break-all");
     fireEvent.blur(nextRow);
     // The disabled current owner's email must stay reachable by Tab and hover, without activating it.
     const keys = userEvent.setup();

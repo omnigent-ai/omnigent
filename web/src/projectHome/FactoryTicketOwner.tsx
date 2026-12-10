@@ -174,7 +174,15 @@ export function FactoryTicketOwner({
                               </Button>
                             </span>
                           </TooltipTrigger>
-                          <TooltipContent side="right">{user}</TooltipContent>
+                          {/* Above the row, kept on screen, so long emails stay readable on a phone. */}
+                          <TooltipContent
+                            side="top"
+                            align="start"
+                            collisionPadding={8}
+                            className="break-all"
+                          >
+                            {user}
+                          </TooltipContent>
                         </Tooltip>
                       );
                     })}
