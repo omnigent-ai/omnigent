@@ -2176,28 +2176,6 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     ).toEqual(["t2", "t1"]);
   });
 
-  it("passes on a failed tab action, and nothing for other notices", async () => {
-    const { onTabsChange } = renderWithRail({ pickedTabId: "t2" });
-    await connect();
-    onTabsChange.mockClear();
-
-    await receive({
-      type: "notice",
-      message: "The page opened a dialog (alert), which was accepted.",
-    });
-    expect(onTabsChange).not.toHaveBeenCalled();
-    await receive({
-      type: "notice",
-      message: "Chrome doesn't allow showing that tab.",
-      failed_tab_action: "select_tab",
-      tab_id: "t2",
-    });
-
-    expect(onTabsChange).toHaveBeenLastCalledWith(
-      expect.objectContaining({ shownTabId: "t1", failed: { action: "select_tab", tabId: "t2" } }),
-    );
-  });
-
   it("sends the closes the rail recorded, once per connection unless the host refused one", async () => {
     vi.useFakeTimers();
     writeSessionWorkspaceState("conv_1", { closingChromeBrowserTabs: ["t2"] });
@@ -2550,18 +2528,28 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       expect(railTabs()).toEqual(["t1", "t2", "t3"]);
     });
 
-    it("keeps no pick for the tab already on screen, so the host can move on", async () => {
-      writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
-      render(<Rail />);
-      await connect();
+    it.each(["without", "with"])(
+      "switches back when the tab on screen is picked again before an earlier pick lands, %s a report between",
+      async (between) => {
+        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        render(<Rail />);
+        await connect();
 
-      act(() => rail?.select("t1"));
-      expect(rail?.pickedTabId).toBeNull();
-      await receive(stateOn("t2"));
+        act(() => rail?.select("t2"));
+        act(() => rail?.select("t1"));
+        if (between === "with") await receive({ ...stateOn("t1"), title: "Home again" });
+        await receive(stateOn("t2"));
 
-      expect(socket().sentOfType("select_tab")).toEqual([]);
-      expect(rail?.selectedTabId).toBe("t2");
-    });
+        expect(
+          socket()
+            .sentOfType("select_tab")
+            .map((message) => message.id),
+        ).toEqual(["t2", "t1"]);
+        await receive(stateOn("t1"));
+        expect(rail?.selectedTabId).toBe("t1");
+        expect(rail?.pickedTabId).toBeNull();
+      },
+    );
 
     it("finishes a new tab asked for before switching sessions and back", async () => {
       writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
@@ -2684,7 +2672,11 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
       "reopens no remembered page twice when its answer was lost (%s)",
       async (how) => {
         vi.useFakeTimers();
-        writeSessionWorkspaceState("conv_1", { chromeBrowserOpen: true, chromeBrowserTabs: TABS });
+        writeSessionWorkspaceState("conv_1", {
+          chromeBrowserOpen: true,
+          chromeBrowserTabs: TABS,
+          shownChromeBrowserTab: "t1",
+        });
         const view = render(<Rail />);
         const blank = { id: "b0", title: "about:blank", url: "about:blank" };
         await act(async () => {
@@ -2714,6 +2706,8 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
         expect(socket(1).sentOfType("new_tab")).toEqual([]);
         expect(rail?.opening).toEqual([]);
         expect(readSessionWorkspaceState("conv_1").restoringChromeBrowserTabs).toEqual([]);
+        // Home was shown before the restart, though the host ended on Docs.
+        expect(socket(1).sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "n1" }]);
       },
     );
 
@@ -2794,6 +2788,12 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
 
       act(() => rail?.select("t2"));
       expect(socket().sentOfType("select_tab")).toEqual([{ type: "select_tab", id: "t2" }]);
+      // A notice that isn't about the switch leaves the pick alone.
+      await receive({
+        type: "notice",
+        message: "The page opened a dialog (alert), which was accepted.",
+      });
+      expect(rail?.pickedTabId).toBe("t2");
       await receive({
         type: "notice",
         message: "Chrome doesn't allow showing that tab.",

@@ -1,3 +1,4 @@
+// Covers how the real rail hook settles Chrome tabs from the pane's reports.
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { takeChromeBrowserNewTabs } from "@/lib/chromeBrowserCommands";
@@ -85,5 +86,45 @@ describe("useChromeBrowserTab after a reconnect", () => {
 
     expect(results).toEqual([expected]);
     expect(rail.opening.some((tab) => tab.url === url && !tab.restoreId)).toBe(false);
+  });
+});
+
+describe("useChromeBrowserTab picks and restores", () => {
+  const report = (
+    rail: ReturnType<typeof useChromeBrowserTab>,
+    tabs: ChromeBrowserTab[],
+    shownTabId: string,
+    firstOfConnection = false,
+  ) => act(() => rail.applyReport({ tabs, shownTabId, tabControls: true, firstOfConnection }));
+
+  it("keeps no pick for the tab already on screen, so the host can move on", () => {
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, TABS, "t1");
+
+    act(() => result.current.select("t1"));
+    expect(result.current.pickedTabId).toBeNull();
+    report(result.current, TABS, "t2");
+
+    expect(result.current.selectedTabId).toBe("t2");
+  });
+
+  it("reopens each of two remembered tabs at one address, one per open tab", () => {
+    const same = { title: "Docs", url: "https://example.org/" };
+    writeSessionWorkspaceState("conv_h", {
+      chromeBrowserOpen: true,
+      chromeBrowserTabs: [
+        { id: "d1", ...same },
+        { id: "d2", ...same },
+      ],
+    });
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    // Lost on a restart, then one of the two reopened before its answer went missing.
+    report(result.current, [blank("b0")], "b0", true);
+    takeChromeBrowserNewTabs("conv_h");
+    resetChromeBrowserTabsForTests();
+    const reloaded = renderHook(() => useChromeBrowserTab("conv_h")).result;
+    report(reloaded.current, [blank("b0"), { id: "n1", ...same }], "n1", true);
+
+    expect(takeChromeBrowserNewTabs("conv_h")).toEqual([{ url: "https://example.org/" }]);
   });
 });

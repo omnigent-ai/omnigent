@@ -238,9 +238,8 @@ export interface ChromeBrowserPaneProps {
   /** The tab the user picked in the workspace rail; null keeps whatever the host shows. */
   pickedTabId?: string | null;
   /**
-   * Hears the session's tabs once the host has said whether it opens and closes them. With
-   * this set and a host that does, the rail shows the tabs, so the pane drops its tab picker.
-   * The pane then sends the rail's new tabs and the closes recorded in the session's state.
+   * Reports host tabs; supported hosts delegate tab controls to the rail. The pane sends queued
+   * opens and persisted closes.
    */
   onTabsChange?: (report: ChromeBrowserTabsReport) => void;
   /** The rail's queued new tabs were dropped: the host can't open them. */

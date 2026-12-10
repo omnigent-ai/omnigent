@@ -47,6 +47,11 @@ interface RailState {
   shown: string | null;
   /** The tab the user picked, until the host shows it or can't. */
   pick: string | null;
+  /**
+   * An earlier pick still on its way to the host when the user picked the tab on screen
+   * again; that later pick waits for this one to land, then switches back.
+   */
+  pickInFlight: string | null;
   /** Tabs closed here whose close the host hasn't carried out. */
   closing: string[];
   opening: OpeningChromeTab[];
@@ -89,6 +94,7 @@ function readRailState(conversationId: string): RailState {
     tabs: saved.chromeBrowserTabs,
     shown: saved.shownChromeBrowserTab ?? null,
     pick: null,
+    pickInFlight: null,
     closing: saved.closingChromeBrowserTabs ?? [],
     opening: pendingBySession.get(conversationId)?.opening ?? [],
     restoring: saved.restoringChromeBrowserTabs ?? [],
@@ -214,15 +220,21 @@ export function useChromeBrowserTab(conversationId: string) {
   );
   const select = useCallback(
     (id: string) =>
-      update((previous) => ({
-        ...previous,
-        // The tab on screen needs no switch, unless a new tab opening would take its place.
-        pick:
-          id === previous.shown && !previous.opening.some((tab) => !tab.failed && !tab.cancelled)
-            ? null
-            : id,
-        opening: previous.opening.map((tab) => ({ ...tab, show: false })),
-      })),
+      update((previous) => {
+        const onScreen = id === previous.shown;
+        // Picking the tab on screen while another pick is on its way to the host undoes that
+        // one once it lands, so it is kept, with the pick it waits for.
+        const supersedes = onScreen && previous.pick !== null && previous.pick !== id;
+        // Otherwise the tab on screen needs no switch, unless a new tab would take its place.
+        const needless =
+          onScreen && !supersedes && !previous.opening.some((tab) => !tab.failed && !tab.cancelled);
+        return {
+          ...previous,
+          pick: needless ? null : id,
+          pickInFlight: supersedes ? previous.pick : null,
+          opening: previous.opening.map((tab) => ({ ...tab, show: false })),
+        };
+      }),
     [update],
   );
   /** Show a new tab still opening, as soon as the host opens it. */
@@ -231,6 +243,7 @@ export function useChromeBrowserTab(conversationId: string) {
       update((previous) => ({
         ...previous,
         pick: null,
+        pickInFlight: null,
         opening: previous.opening.map((tab) => ({ ...tab, show: tab.key === key })),
       })),
     [update],
@@ -271,6 +284,7 @@ export function useChromeBrowserTab(conversationId: string) {
           // A new tab keeps the Chrome browser open, whatever closing its last tab would do.
           closingLast: null,
           pick: null,
+          pickInFlight: null,
           opening: joined
             ? opening
             : [
@@ -398,6 +412,7 @@ export function useChromeBrowserTab(conversationId: string) {
             tabs: undefined,
             shown: null,
             pick: null,
+            pickInFlight: null,
             closing: [],
             opening: [],
           };
@@ -461,10 +476,18 @@ export function useChromeBrowserTab(conversationId: string) {
             restoring = [...restoring, ...lost];
             if (lost.some((tab) => tab.id === previous.shown)) restoringShown = previous.shown;
           }
-          // One the host has open at its page already, as when its answer was lost, is done.
-          restoring = restoring.filter(
-            (item) => !report.tabs.some((tab) => sameAddress(tab.url, item.url)),
-          );
+          // One the host has open at its page already, as when its answer was lost, is done;
+          // each open tab answers for one remembered page, and the one shown before is shown.
+          const answering = new Set<string>();
+          restoring = restoring.filter((item) => {
+            const open = report.tabs.find(
+              (tab) => !answering.has(tab.id) && sameAddress(tab.url, item.url),
+            );
+            if (open === undefined) return true;
+            answering.add(open.id);
+            if (item.id === restoringShown) pick = open.id;
+            return false;
+          });
           if (restoring.length === 0) restoringShown = null;
           const underway = new Set(opening.map((tab) => tab.restoreId));
           const again = restoring.filter((tab) => !underway.has(tab.id));
@@ -526,12 +549,23 @@ export function useChromeBrowserTab(conversationId: string) {
           closingLast = null;
         }
         if (report.failed?.action === "select_tab" && failedTab === pick) pick = null;
+        // The earlier pick has landed, failed or gone: the later one may now go.
+        let { pickInFlight } = previous;
+        if (
+          pickInFlight !== null &&
+          (report.shownTabId === pickInFlight ||
+            !listed.has(pickInFlight) ||
+            (report.failed?.action === "select_tab" && failedTab === pickInFlight))
+        ) {
+          pickInFlight = null;
+        }
         closing = closing.filter((id) => listed.has(id));
         // A pick is done once the host shows it, unless new tabs would still take its place.
         if (
           pick !== null &&
           (!listed.has(pick) ||
             (pick === report.shownTabId &&
+              pickInFlight === null &&
               // Refused or cancelled new tabs won't take its place.
               !opening.some((tab) => !tab.failed && !tab.cancelled)))
         ) {
@@ -541,6 +575,7 @@ export function useChromeBrowserTab(conversationId: string) {
           ...previous,
           open,
           closingLast,
+          pickInFlight,
           tabs: inRailOrder(previous.tabs, report.tabs),
           shown: report.shownTabId,
           pick,
