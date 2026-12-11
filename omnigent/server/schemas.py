@@ -30,6 +30,8 @@ from pydantic.json_schema import SkipJsonSchema
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
     USER_SESSION_TITLE_MAX_CHARS,
+    A2uiProducerData,
+    A2uiSurfaceMutationData,
     CompactionData,
     ConversationItem,
     ErrorData,
@@ -2357,6 +2359,221 @@ class SessionFamily(BaseModel):
     pinned_at: str | None = None
 
 
+class OpenSurface(BaseModel):
+    """
+    A live A2UI surface instance in a session snapshot.
+
+    A surface instance missing from ``open_surfaces`` renders read-only.
+
+    :param instance_id: Server-assigned instance id.
+    :param surface_id: The producer's ``surfaceId``, e.g. ``"booking"``.
+    :param anchor_item_id: Id of the creating ``a2ui_surface_mutation`` item.
+    :param revision: Latest revision in the transcript.
+    :param title: Display title.
+    :param producer: Who produced the surface.
+    :param interactive: ``False`` for display-only (MCP) surfaces.
+    :param waiter_open: Whether a ``wait=true`` render is waiting on an action.
+    :param action_cursor: Number of actions accepted on the instance.
+    :param consumed_component_ids: One-shot components already used at this revision.
+    """
+
+    instance_id: str
+    surface_id: str
+    anchor_item_id: str | None
+    revision: int
+    title: str | None
+    producer: A2uiProducerData
+    interactive: bool
+    waiter_open: bool = False
+    action_cursor: int = 0
+    consumed_component_ids: list[str] = Field(default_factory=list)
+
+
+class A2uiRenderRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/a2ui/render``.
+
+    :param op_id: Operation id shared by the batch, e.g. the tool call id; a
+        retry with the same id returns the original result.
+    :param messages: A2UI v1.0 ``createSurface`` / ``updateComponents`` /
+        ``updateDataModel`` messages.
+    :param owner_invocation_id: The invocation rendering it, when known.
+    :param wait: Whether to wait for the user's first action.
+    :param producer: Who produces the batch; this route accepts ``tool`` only.
+    """
+
+    op_id: str
+    messages: list[dict[str, Any]]
+    owner_invocation_id: str | None = None
+    wait: bool = False
+    producer: A2uiProducerData
+
+
+class A2uiAcceptedSurface(BaseModel):
+    """One surface a render changed, and the transcript item that records it."""
+
+    surface_id: str
+    instance_id: str
+    revision: int
+    item_id: str
+
+
+class A2uiRenderResponse(BaseModel):
+    """Result of ``POST /v1/sessions/{id}/a2ui/render``."""
+
+    surfaces: list[A2uiAcceptedSurface]
+    waiter_id: str | None = None
+
+
+class A2uiCloseRequest(BaseModel):
+    """Body of ``POST /v1/sessions/{id}/a2ui/surfaces/close``."""
+
+    surface_id: str
+    op_id: str
+
+
+class A2uiCloseResponse(BaseModel):
+    """The closed instance and the ``closed`` mutation item that records it."""
+
+    instance_id: str
+    revision: int
+    item_id: str
+
+
+class A2uiMutationsResponse(BaseModel):
+    """An instance's ``a2ui_surface_mutation`` items, in revision order."""
+
+    instance_id: str
+    items: list[dict[str, Any]]
+
+
+class A2uiError(BaseModel):
+    """A rejected A2UI request, e.g. code ``"VALIDATION_FAILED"`` at a JSON Pointer ``path``."""
+
+    code: str
+    surface_id: str | None = None
+    path: str = ""
+    message: str
+
+
+class A2uiErrorResponse(BaseModel):
+    """``422`` body of the A2UI routes."""
+
+    error: A2uiError
+
+
+class A2uiActionRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/a2ui/surfaces/{instance_id}/actions``.
+
+    :param action_id: Client-minted 32-hex id; a retry with the same id returns
+        the original receipt.
+    :param revision: The surface revision the user acted on.
+    :param component_id: The component whose action fired, e.g. ``"submit"``.
+    :param name: The action's event name.
+    :param context: The action's resolved context values.
+    """
+
+    action_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int
+    component_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class A2uiActionReceipt(BaseModel):
+    """``200`` body of the actions route: how the accepted action reaches the agent."""
+
+    action_id: str
+    status: Literal["accepted"]
+    delivery: Literal["tool_result", "message"]
+    action_cursor: int
+
+
+class A2uiActionRejection(BaseModel):
+    """A rejected action, e.g. code ``"CONSUMED"``; conflicts carry the surface's state."""
+
+    code: str
+    message: str
+    revision: int | None = None
+    action_cursor: int | None = None
+
+
+class A2uiActionRejectionResponse(BaseModel):
+    """``403``/``404``/``409``/``413``/``422`` body of the actions route."""
+
+    error: A2uiActionRejection
+
+
+class A2uiWaitRequest(BaseModel):
+    """Body of ``POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/wait``."""
+
+    timeout_s: float = Field(default=180.0, gt=0)
+
+
+class A2uiWaitAction(BaseModel):
+    """
+    The user's action, returned to a ``wait=true`` render as its tool result.
+
+    :param summary: Host-generated: who submitted which surface, with the
+        producer's title and field labels attributed to the producer.
+    """
+
+    action_id: str
+    surface_id: str
+    instance_id: str
+    name: str
+    component_id: str
+    context: dict[str, Any]
+    submitted_by: str | None
+    summary: str
+
+
+class A2uiWaitResponse(BaseModel):
+    """
+    ``action`` when the user acted; ``still_open`` when the wait ended without one.
+
+    :param lease: With ``action``, the collector's claim on it, which the runner
+        acknowledges once it returns the action as the tool result.
+    """
+
+    status: Literal["action", "still_open"]
+    action: A2uiWaitAction | None = None
+    lease: int | None = None
+
+
+class A2uiAckRequest(BaseModel):
+    """Body of ``POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/ack``."""
+
+    lease: int
+
+
+class A2uiAckResponse(BaseModel):
+    """``delivered`` unless the claim passed on first, e.g. to the recovery sweep."""
+
+    delivered: bool
+
+
+class A2uiReleaseRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/a2ui/waiters/{waiter_id}/release``.
+
+    :param lease: The lease of an ``ack`` the call sent but couldn't follow by
+        returning the action; that delivery is taken back, and the action comes
+        as a message that may duplicate the tool result.
+    """
+
+    reason: Literal["interrupt", "timeout"]
+    lease: int | None = None
+
+
+class A2uiReleaseResponse(BaseModel):
+    """The waiter is closed; an action it had claimed is redelivered as a message."""
+
+    released: bool
+    redelivered_action_id: str | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -2568,6 +2785,11 @@ class SessionResponse(BaseModel):
         Empty list when no prompts are outstanding. Sourced from
         the Omnigent server's in-memory
         :mod:`omnigent.runtime.pending_elicitations` index.
+    :param open_surfaces: The session's live A2UI surface instances, so a
+        client can make them interactive on cold load; an instance missing
+        here renders read-only. Empty while the ``a2ui`` feature is off, and
+        ``None`` when they weren't read, or couldn't be, so a client keeps its
+        own list. Only the session snapshot reads them.
     :param pending_inputs: Accepted messages awaiting consumption, each
         ``{"pending_id", "content"}``. Includes durable managed-startup
         inputs and native messages awaiting a transcript receipt. Clients
@@ -2688,6 +2910,7 @@ class SessionResponse(BaseModel):
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)
+    open_surfaces: list[OpenSurface] | None = None
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
@@ -4301,6 +4524,12 @@ class SessionTerminalCommandItem(_SessionItemCommon, TerminalCommandData):
     type: Literal["terminal_command"]
 
 
+class SessionA2uiSurfaceMutationItem(_SessionItemCommon, A2uiSurfaceMutationData):
+    """``a2ui_surface_mutation`` item: common fields plus ``A2uiSurfaceMutationData``."""
+
+    type: Literal["a2ui_surface_mutation"]
+
+
 class SessionItem(
     RootModel[
         Annotated[
@@ -4314,7 +4543,8 @@ class SessionItem(
             | SessionResourceEventItem
             | SessionRoutingDecisionItem
             | SessionSlashCommandItem
-            | SessionTerminalCommandItem,
+            | SessionTerminalCommandItem
+            | SessionA2uiSurfaceMutationItem,
             Field(discriminator="type"),
         ]
     ]
@@ -5713,6 +5943,17 @@ class UiOpenFileEvent(_SSEEventBase):
     path: str
 
 
+class A2uiActionAcceptedEvent(_SSEEventBase):
+    """An A2UI surface action was accepted; clients mark its button used. Never replayed."""
+
+    type: Literal["a2ui.action.accepted"]
+    instance_id: str
+    action_id: str
+    component_id: str
+    revision: int
+    action_cursor: int
+
+
 class BrowserActionRequestEvent(_SSEEventBase):
     """
     Request that the desktop renderer perform one browser action.
@@ -6358,6 +6599,7 @@ ServerStreamEvent = Annotated[
     # ── Transient (SSE-only) — embedded-browser action request ─
     | BrowserActionRequestEvent
     | UiOpenFileEvent
+    | A2uiActionAcceptedEvent
     # ── Transient (SSE-only) — native policy DENY signal ───────
     | PolicyDeniedEvent
     # ── Transient (SSE-only) — Responses-API turn lifecycle ────

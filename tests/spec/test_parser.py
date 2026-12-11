@@ -3516,6 +3516,32 @@ def test_parse_tool_groups_false_disables_named_groups_only(tmp_path: Path) -> N
     assert spec.tool_groups.agent_discovery is True
 
 
+@pytest.mark.parametrize(
+    ("harness", "tool_groups", "expected"),
+    [
+        ("claude-native", None, True),
+        ("native-codex", None, True),  # a reversed alias
+        ("claude-native", {"a2ui": False}, False),
+        ("goose-native", None, False),
+        ("claude-sdk", None, False),
+    ],
+    ids=["native", "native-alias", "native-opted-out", "native-without-relay", "not-native"],
+)
+def test_parse_tool_groups_a2ui_defaults_on_for_relay_native_harnesses(
+    tmp_path: Path, harness: str, tool_groups: dict | None, expected: bool
+) -> None:
+    """A native harness that reaches the tool relay gets A2UI unless it sets ``a2ui``."""
+    config: dict[str, object] = {
+        "spec_version": 1,
+        "name": "a2ui-default",
+        "executor": {"type": "omnigent", "config": {"harness": harness}},
+    }
+    if tool_groups is not None:
+        config["tool_groups"] = tool_groups
+    (tmp_path / "config.yaml").write_text(yaml.dump(config))
+    assert parse(tmp_path).tool_groups.a2ui is expected
+
+
 def test_parse_tool_groups_rejects_unknown_group(tmp_path: Path) -> None:
     """
     A misspelled group must fail the load: the block exists to remove

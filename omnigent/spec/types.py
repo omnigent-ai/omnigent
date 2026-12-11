@@ -889,10 +889,10 @@ class ToolGroupsConfig:
     """
     Which framework-owned tool groups an agent advertises.
 
-    Every group except ``files`` defaults to ``True``: groups register on every
-    agent unless the spec opts out under a top-level ``tool_groups:`` block (a
-    mapping of group name to boolean). ``files`` is off until an agent opts in
-    with ``files: true``. Trimming a group the agent cannot use keeps the
+    Every group except ``files`` and ``a2ui`` defaults to ``True``: groups register
+    on every agent unless the spec opts out under a top-level ``tool_groups:`` block
+    (a mapping of group name to boolean). ``files`` and ``a2ui`` are off until an
+    agent opts in. Trimming a group the agent cannot use keeps the
     advertised tool payload under a strict provider's byte limit and stops a
     small model from picking an irrelevant tool.
 
@@ -914,6 +914,11 @@ class ToolGroupsConfig:
         default.
     :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
         The runner also drops them unless the server enables the ``spaces`` feature.
+    :param a2ui: ``sys_a2ui_render`` and ``sys_a2ui_delete``, which render interactive
+        A2UI surfaces in the transcript. Off by default, except for the built-in
+        native harnesses that reach the tool relay (see
+        :func:`omnigent.spec.parser.resolve_a2ui_tool_group`); the runner also drops
+        them unless the server enables the ``a2ui`` feature.
     """
 
     browser: bool = True
@@ -927,6 +932,7 @@ class ToolGroupsConfig:
     memory: bool = True
     files: bool = False
     spaces: bool = True
+    a2ui: bool = False
 
 
 @dataclass
