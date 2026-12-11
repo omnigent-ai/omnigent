@@ -3738,15 +3738,20 @@ async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
     assert inherited.status_code == 200, inherited.text
 
 
-async def test_a_role_whose_agent_bundle_is_missing_refuses_a_changed_mode(
-    client_for: Any, db_uri: str
+@pytest.mark.parametrize("bundle", ["missing", "corrupt"])
+async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
+    client_for: Any, db_uri: str, tmp_path: Path, bundle: str
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    # The agent row exists, but its bundle was never stored, so the real loader fails.
+    # The agent row exists, but its stored bundle is absent or not a tarball.
     SqlAlchemyAgentStore(db_uri).create(
         BROKEN_AGENT_ID, "broken-agent", f"{BROKEN_AGENT_ID}/bundle"
     )
+    if bundle == "corrupt":
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(
+            f"{BROKEN_AGENT_ID}/bundle", b"this is not an archive"
+        )
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,

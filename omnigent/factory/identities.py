@@ -48,6 +48,7 @@ from omnigent.factory.ticket_store import parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.spec import AgentSpec
+from omnigent.spec.tar_utils import ExtractionError
 
 _logger = logging.getLogger(__name__)
 
@@ -87,7 +88,7 @@ def _role_agent_and_spec(
                 spec = factory.agent_cache.load_spec(
                     agent.id, agent.bundle_location, expand_env=agent.operator_authored
                 )
-            except (OmnigentError, KeyError, ValueError, ImportError, OSError):
+            except (OmnigentError, ExtractionError, KeyError, ValueError, ImportError, OSError):
                 _logger.warning("agent %r spec failed to load", agent.id)
         cache[key] = (agent, spec)
     return cache[key]
