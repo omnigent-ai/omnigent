@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -104,7 +105,38 @@ def _is_settle_candidate(conv: Conversation) -> bool:
 
 _CATCH_UP_NO_BINDING = "A runner binding token is required for catch-up reads."
 # Items a catch-up request may return across all of its sessions.
-CATCH_UP_MAX_ITEMS = 1000
+
+
+async def _add_sender_context(
+    app: Any,
+    conv: Conversation,
+    data: list[dict[str, Any]],
+    *,
+    agent_store: AgentStore | None,
+    agent_cache: AgentCache | None,
+    gate_by_project: dict[str | None, bool],
+) -> None:
+    """Add each typed user message's sender notice, as the item read and catch-up both do."""
+    if conv.project_id not in gate_by_project:
+        gate_by_project[conv.project_id] = await session_sender_context(app, conv)
+    if not gate_by_project[conv.project_id]:
+        return
+    harness = canonicalize_harness(
+        await asyncio.to_thread(
+            _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+        )
+    )
+    # Only SDK replay reads this; native transcripts replay what was typed.
+    if harness in {None, "auto"} or is_native_harness(harness):
+        return
+    for item in data:
+        content = item.get("content", [])
+        if item.get("type") != "message" or item.get("role") != "user":
+            continue
+        # The same rendering as live delivery: the sender beside the text.
+        rendered = runner_message_content(content, item.get("created_by"), harness)
+        if rendered != content:
+            item["agent_content"] = rendered
 
 
 def register_items_routes(
@@ -247,22 +279,14 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        if await session_sender_context(request.app, conv):
-            harness = canonicalize_harness(
-                await asyncio.to_thread(
-                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-                )
-            )
-            # Only SDK replay reads this; native transcripts replay what was typed.
-            if harness not in {None, "auto"} and not is_native_harness(harness):
-                for item in data:
-                    content = item.get("content", [])
-                    if item.get("type") != "message" or item.get("role") != "user":
-                        continue
-                    # The same rendering as live delivery: the sender beside the text.
-                    rendered = runner_message_content(content, item.get("created_by"), harness)
-                    if rendered != content:
-                        item["agent_content"] = rendered
+        await _add_sender_context(
+            request.app,
+            conv,
+            data,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+            gate_by_project={},
+        )
         return PaginatedList(
             data=data,
             first_id=page.first_id,
@@ -281,53 +305,45 @@ def register_items_routes(
         request: Request, body: SessionItemCatchUpRequest
     ) -> dict[str, list[dict[str, object]]]:
         """
-        Return new items for many sessions bound to the calling runner.
+        New items for up to 33 sessions bound to the calling runner, by binding token.
 
-        The caller proves its runner identity with the tunnel binding token. Items
-        are returned only for sessions bound to that runner; sessions that are
-        unknown or bound elsewhere are skipped. Sessions without new items are
-        absent from ``sessions``. A page with ``has_more`` continues from its last
-        item id.
-
-        :param body: Session cursors and the per-session page limit.
-        :returns: ``{"sessions": [{"session_id", "data", "has_more"}, ...]}``.
-        :raises OmnigentError: 403 if the binding token is missing.
+        Sessions unknown or bound elsewhere are skipped, and sessions without new items
+        are absent. Raises 403 when the binding token is missing.
         """
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         if not token:
             raise OmnigentError(_CATCH_UP_NO_BINDING, code=ErrorCode.FORBIDDEN)
         runner_id = token_bound_runner_id(token)
         session_ids = [cursor.session_id for cursor in body.sessions]
-        conversations = await asyncio.to_thread(conversation_store.get_conversations, session_ids)
-        bound_ids = {
-            session_id
-            for session_id, conversation in conversations.items()
-            if conversation.runner_id == runner_id
-        }
-        # Each session gets an equal share of the response cap, so one request reads at
-        # most CATCH_UP_MAX_ITEMS + len(sessions) rows; a clamped session pages on the next round.
-        per_session_limit = max(
-            1, min(body.limit, CATCH_UP_MAX_ITEMS // max(1, len(body.sessions)))
-        )
+        runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, session_ids)
         pages = await asyncio.to_thread(
             conversation_store.list_items_after_cursors,
             [
                 (cursor.session_id, cursor.after)
                 for cursor in body.sessions
-                if cursor.session_id in bound_ids
+                if runner_ids.get(cursor.session_id) == runner_id
             ],
-            per_session_limit,
+            body.limit,
         )
-        return {
-            "sessions": [
-                {
-                    "session_id": session_id,
-                    "data": [item.to_api_dict() for item in page.data],
-                    "has_more": page.has_more,
-                }
-                for session_id, page in pages.items()
-            ]
-        }
+        if not pages:
+            return {"sessions": []}
+        conversations = await asyncio.to_thread(
+            conversation_store.get_conversations, list(pages), label_keys=()
+        )
+        gate_by_project: dict[str | None, bool] = {}
+        result: list[dict[str, object]] = []
+        for session_id, page in pages.items():
+            data = [item.to_api_dict() for item in page.data]
+            await _add_sender_context(
+                request.app,
+                conversations[session_id],
+                data,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                gate_by_project=gate_by_project,
+            )
+            result.append({"session_id": session_id, "data": data, "has_more": page.has_more})
+        return {"sessions": result}
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
 

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 
@@ -14,7 +15,6 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 import omnigent.runner.app as runner_app_module
-import omnigent.server.routes.sessions.routes_items as routes_items_module
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.runner import create_runner_app
@@ -31,7 +31,8 @@ _RUNNER = token_bound_runner_id(_TOKEN)
 _CATCH_UP_PATH = "/v1/session-items/catch-up"
 _SESSION_COUNT = 300
 _CHANGED_INDEXES = (7, 150, 299)
-_REQUEST_BUDGET = 3
+# ceil(300 / 33): the server takes at most 33 sessions per catch-up request.
+_BATCHES = 10
 
 
 def _message(text: str) -> NewConversationItem:
@@ -72,14 +73,22 @@ class _Wire:
     requests: list[tuple[str, str]] = field(default_factory=list)
     # Items carried by each catch-up batch response, in order.
     batch_item_counts: list[int] = field(default_factory=list)
+    # Catch-up POSTs sent so far, counting from 1 on each read.
+    posts: int = 0
 
 
 @asynccontextmanager
-async def _runner_on(app: FastAPI) -> AsyncIterator[tuple[FastAPI, _Wire]]:
+async def _runner_on(
+    app: FastAPI, on_post: Callable[[_Wire], Awaitable[None]] | None = None
+) -> AsyncIterator[tuple[FastAPI, _Wire]]:
     wire = _Wire()
 
     async def record_request(request: httpx.Request) -> None:
         wire.requests.append((request.method, request.url.path))
+        if request.method == "POST" and request.url.path == _CATCH_UP_PATH:
+            wire.posts += 1
+            if on_post is not None:
+                await on_post(wire)
 
     async def record_response(response: httpx.Response) -> None:
         if response.request.method == "POST" and response.request.url.path == _CATCH_UP_PATH:
@@ -138,7 +147,7 @@ async def test_reconnect_catch_up_stays_within_a_fixed_request_budget(
             await _on_tunnel_reconnect(runner_app.state.catch_up_scan)()
 
             print(f"CATCH-UP REQUESTS: total={len(wire.requests)} for {_SESSION_COUNT} sessions")
-            assert len(wire.requests) <= _REQUEST_BUDGET
+            assert len(wire.requests) == _BATCHES
             for session_id in changed:
                 new_history = json.dumps(histories[session_id][before[session_id] :])
                 assert new_history.index(f"{session_id}-new-a") < new_history.index(
@@ -147,27 +156,26 @@ async def test_reconnect_catch_up_stays_within_a_fixed_request_budget(
                 assert len(histories[session_id]) == before[session_id] + 2
 
 
-async def test_catch_up_pages_sessions_past_the_response_cap_in_order(
+async def test_catch_up_pages_sessions_past_the_page_limit_in_order(
     budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Two sessions cannot share one response past the cap; the deferred one must still catch up.
-    monkeypatch.setattr(routes_items_module, "CATCH_UP_MAX_ITEMS", 150)
+    # Pages of two items: each session is read over several rounds and must still finish in order.
+    monkeypatch.setattr(runner_app_module, "_CATCH_UP_PAGE_LIMIT", 2)
     store = budget_app.state.runner_router._conversation_store
     long_id, short_id = _seed_sessions(store, 2, 2)
     with _isolated_histories() as histories:
         async with _runner_on(budget_app) as (runner_app, wire):
             await _seed_history_and_cursors(runner_app, histories, [long_id, short_id])
-            store.append(long_id, [_message(f"long-{index}") for index in range(250)])
-            store.append(short_id, [_message(f"short-{index}") for index in range(100)])
+            store.append(long_id, [_message(f"long-{index}") for index in range(5)])
+            store.append(short_id, [_message(f"short-{index}") for index in range(3)])
             wire.batch_item_counts.clear()
 
             await runner_app.state.catch_up_scan()
 
             print(f"CATCH-UP BATCH ITEMS: {wire.batch_item_counts}")
-            assert max(wire.batch_item_counts) <= 150
             assert len(wire.batch_item_counts) > 1
-            assert _texts_in_order(histories[long_id], r"long-(\d+)") == list(range(250))
-            assert _texts_in_order(histories[short_id], r"short-(\d+)") == list(range(100))
+            assert _texts_in_order(histories[long_id], r"long-(\d+)") == list(range(5))
+            assert _texts_in_order(histories[short_id], r"short-(\d+)") == list(range(3))
 
 
 async def test_catch_up_route_statement_count_is_flat_in_session_count(
@@ -198,7 +206,7 @@ async def test_catch_up_route_statement_count_is_flat_in_session_count(
 
     try:
         counts = {}
-        for count in (3, 150, 500):
+        for count in (3, 33):
             session_ids = _seed_sessions(store, count, 2)
             first_item_ids = {
                 session_id: store.list_items(session_id, limit=1).data[0].id
@@ -214,9 +222,9 @@ async def test_catch_up_route_statement_count_is_flat_in_session_count(
 async def test_catch_up_request_reads_at_most_the_cap_plus_one_row_per_session(
     budget_app: FastAPI, db_uri: str
 ) -> None:
-    # 500 sessions with deep backlogs: one request reads at most the cap plus one probe row each.
+    # 33 sessions with deep backlogs: one request reads at most one page plus one probe row each.
     store = budget_app.state.runner_router._conversation_store
-    session_ids = _seed_sessions(store, 500, 110)
+    session_ids = _seed_sessions(store, 33, 110)
     server_client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=budget_app),
         base_url="http://server",
@@ -241,11 +249,11 @@ async def test_catch_up_request_reads_at_most_the_cap_plus_one_row_per_session(
         await server_client.aclose()
     assert response.status_code == 200, response.text
     returned = sum(len(entry["data"]) for entry in response.json()["sessions"])
-    cap = routes_items_module.CATCH_UP_MAX_ITEMS
-    print(f"ROWS READ: {rows_read} returned={returned} bound={cap + len(session_ids)}")
+    bound = len(session_ids) * (body["limit"] + 1)
+    print(f"ROWS READ: {rows_read} returned={returned} bound={bound}")
     assert len(rows_read) == 1
-    assert rows_read[0] <= cap + len(session_ids)
-    assert returned <= cap
+    assert rows_read[0] <= bound
+    assert returned <= bound - len(session_ids)
 
 
 async def test_a_trailing_user_input_restarts_its_turn_at_once_after_the_catch_up_read(
@@ -272,3 +280,67 @@ async def test_a_trailing_user_input_restarts_its_turn_at_once_after_the_catch_u
             )
             await runner_app.state.catch_up_scan()
             assert session_id in runner_app.state.active_turns
+
+
+def _user(text: str) -> NewConversationItem:
+    return NewConversationItem(
+        type="message",
+        response_id="resp_catch_up_user",
+        data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+    )
+
+
+async def test_a_transport_failure_between_pages_starts_no_extra_turn(
+    budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first page ends with a user input whose answer is on the second page. A timeout on the
+    # second page must not restart from the first page's prefix, so the answered input runs once.
+    monkeypatch.setattr(runner_app_module, "_CATCH_UP_PAGE_LIMIT", 1)
+    store = budget_app.state.runner_router._conversation_store
+    [session_id] = _seed_sessions(store, 1, 2)
+
+    async def time_out_second_page(wire: _Wire) -> None:
+        if wire.posts == 2:
+            raise httpx.ReadTimeout("second page timed out")
+
+    with _isolated_histories() as histories:
+        async with _runner_on(budget_app, on_post=time_out_second_page) as (runner_app, wire):
+            await _seed_history_and_cursors(runner_app, histories, [session_id])
+            store.append(session_id, [_user("question"), _message("answer")])
+            wire.posts = 0
+
+            await runner_app.state.catch_up_scan()
+
+            texts = json.dumps(histories[session_id])
+            assert texts.count("question") == 1
+            assert texts.count("answer") == 1
+            assert session_id not in runner_app.state.active_turns
+
+
+async def test_a_finished_session_restarts_while_another_sessions_next_page_is_held(
+    budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The finished session's turn starts while the other session's second page is still held.
+    monkeypatch.setattr(runner_app_module, "_CATCH_UP_PAGE_LIMIT", 2)
+    store = budget_app.state.runner_router._conversation_store
+    done_id, busy_id = _seed_sessions(store, 2, 2)
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_second_round(wire: _Wire) -> None:
+        if wire.posts == 2:
+            reached.set()
+            await release.wait()
+
+    with _isolated_histories() as histories:
+        async with _runner_on(budget_app, on_post=hold_second_round) as (runner_app, wire):
+            await _seed_history_and_cursors(runner_app, histories, [done_id, busy_id])
+            store.append(done_id, [_user("finished")])
+            store.append(busy_id, [_message(f"busy-{index}") for index in range(5)])
+            wire.posts = 0
+
+            scan = asyncio.create_task(runner_app.state.catch_up_scan())
+            await asyncio.wait_for(reached.wait(), timeout=10)
+            assert done_id in runner_app.state.active_turns
+            release.set()
+            await scan
+            assert _texts_in_order(histories[busy_id], r"busy-(\d+)") == list(range(5))

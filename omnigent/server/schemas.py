@@ -4340,9 +4340,9 @@ class SessionItemCursor(BaseModel):
 
 
 class SessionItemCatchUpRequest(BaseModel):
-    """A batch of session cursors for the runner's catch-up read, at most 500 sessions."""
+    """A batch of session cursors for the runner's catch-up read, at most 33 sessions."""
 
-    sessions: list[SessionItemCursor] = Field(default_factory=list, max_length=500)
+    sessions: list[SessionItemCursor] = Field(default_factory=list, max_length=33)
     limit: int = Field(default=100, ge=1, le=200)
 
 

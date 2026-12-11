@@ -1458,9 +1458,8 @@ def cancel_timer(session_id: str, timer_id: str) -> bool:
 # create_runner_app; read by tool_dispatch._execute_subagent_tool.
 _session_agent_ids_ref: dict[str, str] = {}
 
-# Reconnect catch-up reads sessions in batches of at most this many, and the
-# server caps a batch at 500 sessions.
-_CATCH_UP_BATCH_SESSIONS = 500
+# Reconnect catch-up reads sessions in batches of this many; the server accepts at most 33.
+_CATCH_UP_BATCH_SESSIONS = 33
 # Items per session in one catch-up page; a session with more continues on the next round.
 _CATCH_UP_PAGE_LIMIT = 100
 
@@ -10285,46 +10284,6 @@ def create_runner_app(
             )
             _background_tasks.add(_turn_task)
 
-    async def _per_session_catch_up(session_ids: list[str]) -> None:
-        """Read each session's new items with one request per page; the pre-batch path."""
-        for session_id in session_ids:
-            try:
-                after_id = _last_server_item_id.get(session_id)
-                all_new: list[_JsonObject] = []
-                while True:
-                    params: dict[str, str] = {
-                        "limit": "100",
-                        "order": "asc",
-                    }
-                    if after_id:
-                        params["after"] = after_id
-                    resp = await server_client.get(
-                        f"/v1/sessions/{session_id}/items",
-                        params=params,
-                        timeout=10.0,
-                    )
-                    if resp.status_code != 200:
-                        break
-                    page = resp.json()
-                    page_items = page.get("data", [])
-                    if not page_items:
-                        break
-                    all_new.extend(page_items)
-                    last_id = page_items[-1].get("id")
-                    if last_id:
-                        after_id = last_id
-                        _last_server_item_id[session_id] = last_id
-                    if not page.get("has_more", False):
-                        break
-                if all_new:
-                    _apply_catch_up_items(session_id, all_new)
-            except (httpx.HTTPError, RuntimeError):
-                _logger.warning(
-                    "Catch-up scan failed for %s",
-                    session_id,
-                    exc_info=True,
-                )
-
     async def _fetch_catch_up_page(pending: list[str]) -> dict[str, _JsonObject] | None:
         """Read one page for the pending sessions, keyed by session id; None if the batch fails."""
         try:
@@ -10350,38 +10309,47 @@ def create_runner_app(
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return None
 
-    async def _batched_catch_up(session_ids: list[str]) -> None:
-        """Read the new items of many sessions in batched requests, then apply them in order."""
-        if not session_ids:
-            return
-        new_by_session: dict[str, list[_JsonObject]] = {}
-        per_session: list[str] = []
+    async def _batched_catch_up(session_ids: list[str]) -> list[str]:
+        """Read new items in batches; a session is applied once its own read completes.
+
+        Returns the sessions whose batch failed, for the per-session read. Their cursors go
+        back to the values they had before the batch, and nothing from them is applied.
+        """
+        fallback: list[str] = []
         for start in range(0, len(session_ids), _CATCH_UP_BATCH_SESSIONS):
-            pending = session_ids[start : start + _CATCH_UP_BATCH_SESSIONS]
+            batch = session_ids[start : start + _CATCH_UP_BATCH_SESSIONS]
+            original_cursors = {
+                session_id: _last_server_item_id.get(session_id) for session_id in batch
+            }
+            buffered: dict[str, list[_JsonObject]] = {}
+            pending = batch
             while pending:
                 entries = await _fetch_catch_up_page(pending)
                 if entries is None:
-                    # Older servers, stale cursors and failed reads take the per-session path.
-                    per_session.extend(pending)
+                    for session_id in pending:
+                        buffered.pop(session_id, None)
+                        cursor = original_cursors[session_id]
+                        if cursor is None:
+                            _last_server_item_id.pop(session_id, None)
+                        else:
+                            _last_server_item_id[session_id] = cursor
+                    fallback.extend(pending)
                     break
-                next_pending: list[str] = []
+                still_pending: list[str] = []
                 for session_id in pending:
                     entry = entries.get(session_id)
-                    if entry is None:
-                        continue
-                    # A session clamped to its share of the response may need another round.
-                    page_items = cast(list[_JsonObject], entry.get("data", []))
+                    page_items = cast(list[_JsonObject], entry.get("data", [])) if entry else []
                     if page_items:
-                        new_by_session.setdefault(session_id, []).extend(page_items)
+                        buffered.setdefault(session_id, []).extend(page_items)
                         _last_server_item_id[session_id] = cast(str, page_items[-1]["id"])
-                    if entry.get("has_more"):
-                        next_pending.append(session_id)
-                pending = next_pending
-        for session_id in session_ids:
-            if session_id in new_by_session:
-                _apply_catch_up_items(session_id, new_by_session[session_id])
-        if per_session:
-            await _per_session_catch_up(per_session)
+                    if entry is not None and entry.get("has_more"):
+                        still_pending.append(session_id)
+                    else:
+                        items = buffered.pop(session_id, [])
+                        if items:
+                            _apply_catch_up_items(session_id, items)
+                pending = still_pending
+        return fallback
 
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
@@ -10430,13 +10398,55 @@ def create_runner_app(
         # bounded retries; the server is reachable again now, so re-deliver
         # those stranded wakes or the parent never learns its child finished.
         _retry_stranded_wakes()
-        session_ids = [
-            session_id for session_id in _session_histories if not _is_native_harness(session_id)
-        ]
         if _use_batched_catch_up():
-            await _batched_catch_up(session_ids)
+            per_session_ids = await _batched_catch_up(
+                [
+                    session_id
+                    for session_id in _session_histories
+                    if not _is_native_harness(session_id)
+                ]
+            )
         else:
-            await _per_session_catch_up(session_ids)
+            per_session_ids = list(_session_histories)
+        for session_id in per_session_ids:
+            if _is_native_harness(session_id):
+                continue
+            try:
+                after_id = _last_server_item_id.get(session_id)
+                all_new: list[_JsonObject] = []
+                while True:
+                    params: dict[str, str] = {
+                        "limit": "100",
+                        "order": "asc",
+                    }
+                    if after_id:
+                        params["after"] = after_id
+                    resp = await server_client.get(
+                        f"/v1/sessions/{session_id}/items",
+                        params=params,
+                        timeout=10.0,
+                    )
+                    if resp.status_code != 200:
+                        break
+                    page = resp.json()
+                    page_items = page.get("data", [])
+                    if not page_items:
+                        break
+                    all_new.extend(page_items)
+                    last_id = page_items[-1].get("id")
+                    if last_id:
+                        after_id = last_id
+                        _last_server_item_id[session_id] = last_id
+                    if not page.get("has_more", False):
+                        break
+                if all_new:
+                    _apply_catch_up_items(session_id, all_new)
+            except (httpx.HTTPError, RuntimeError):
+                _logger.warning(
+                    "Catch-up scan failed for %s",
+                    session_id,
+                    exc_info=True,
+                )
 
     app.state.catch_up_scan = _catch_up_scan
 

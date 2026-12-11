@@ -21,6 +21,7 @@ from omnigent.harnesses.claude_native.main import _claude_transcript_records_fro
 from omnigent.inner.claude_native_executor import _content_to_text
 from omnigent.inner.native_attachments import framework_notices, framework_text_notice_block
 from omnigent.runner.app import _prompt_wait_expired_failure
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.prompt import (
     sender_notice,
@@ -812,3 +813,40 @@ def test_claude_sdk_notices_stop_at_compact() -> None:
         {"type": "text", "text": "after"}
     ]
     assert _current_turn_notices(replayed) == sender_notice(BOB)
+
+
+async def test_batch_catch_up_replays_the_same_sender_context_as_the_item_read(
+    sender_session: Any,
+) -> None:
+    # The batched catch-up read carries the sender notice exactly as the item read does.
+    app, store, conv, _runner, _sent = sender_session
+    token = "sender-context-catch-up-token"
+    store.update_conversation(conv.id, harness_override="openai-agents")
+    store.replace_runner_id(conv.id, token_bound_runner_id(token))
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="turn",
+                created_by=BOB,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+            )
+        ],
+    )
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        read = await client.get(
+            f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+        )
+        batch = await client.post(
+            "/v1/session-items/catch-up",
+            json={"sessions": [{"session_id": conv.id}], "limit": 100},
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
+        )
+    assert read.status_code == batch.status_code == 200
+    [session] = batch.json()["sessions"]
+    assert session["data"] == read.json()["data"]
+    assert any("agent_content" in row for row in session["data"])

@@ -43,7 +43,7 @@ def test_batched_read_runs_the_same_statements_for_any_session_count(
 ) -> None:
     # A per-session loop would add a read per conversation; the counts must not move.
     small = _seed(conversation_store, 3, 4)
-    large = _seed(conversation_store, 150, 4)
+    large = _seed(conversation_store, 33, 4)
     with recorded_statements(db_uri) as small_statements:
         conversation_store.list_items_after_cursors([(cid, ids[0]) for cid, ids in small], 100)
     with recorded_statements(db_uri) as large_statements:
@@ -110,6 +110,41 @@ def test_batched_read_results_are_conversation_items(
     assert all(isinstance(item, ConversationItem) for item in result[conversation_id].data)
     assert [item.id for item in result[conversation_id].data] == item_ids
     assert result[conversation_id].has_more is False
+
+
+def test_cursor_read_binds_fit_d1_at_the_session_cap(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    # Cloudflare D1 allows 100 binds per query, so a full batch of 33 sessions must fit.
+    from sqlalchemy import event
+
+    sessions = _seed(conversation_store, 33, 3)
+    cursors = [(conversation_id, item_ids[0]) for conversation_id, item_ids in sessions]
+    binds: list[int] = []
+
+    def count_binds(connection, cursor, statement, parameters, context, executemany) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            binds.append(len(parameters))
+
+    engine = conversation_store._engine
+    event.listen(engine, "before_cursor_execute", count_binds)
+    try:
+        result = conversation_store.list_items_after_cursors(cursors, 100)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_binds)
+    print(f"CURSOR READ BINDS PER STATEMENT: {binds}")
+    assert len(result) == 33
+    assert len(binds) == 2
+    assert max(binds) <= 100
+
+
+def test_cursor_read_refuses_more_than_the_session_cap(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    # One more session than the cap would exceed D1's bind budget, so the store refuses it.
+    sessions = _seed(conversation_store, 34, 1)
+    with pytest.raises(ValueError):
+        conversation_store.list_items_after_cursors([(cid, None) for cid, _ in sessions], 100)
 
 
 @pytest.mark.parametrize("arrival", ["reversed", "shuffled"])

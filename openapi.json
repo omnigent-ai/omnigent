@@ -11553,7 +11553,7 @@
         "title": "SessionItem"
       },
       "SessionItemCatchUpRequest": {
-        "description": "A batch of session cursors for the runner's catch-up read, at most 500 sessions.",
+        "description": "A batch of session cursors for the runner's catch-up read, at most 33 sessions.",
         "properties": {
           "limit": {
             "default": 100,
@@ -11567,7 +11567,7 @@
             "items": {
               "$ref": "#/components/schemas/SessionItemCursor"
             },
-            "maxItems": 500,
+            "maxItems": 33,
             "title": "Sessions",
             "type": "array"
           }
@@ -23819,7 +23819,7 @@
     },
     "/v1/session-items/catch-up": {
       "post": {
-        "description": "Return new items for many sessions bound to the calling runner.\n\nThe caller proves its runner identity with the tunnel binding token. Items\nare returned only for sessions bound to that runner; sessions that are\nunknown or bound elsewhere are skipped. Sessions without new items are\nabsent from `sessions`. A page with `has_more` continues from its last\nitem id.\n\n**Parameters**\n\n- `body` \u2014 Session cursors and the per-session page limit.\n\n**Returns:** `{\"sessions\": [{\"session_id\", \"data\", \"has_more\"}, ...]}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the binding token is missing.",
+        "description": "New items for up to 33 sessions bound to the calling runner, by binding token.\n\nSessions unknown or bound elsewhere are skipped, and sessions without new items\nare absent. Raises 403 when the binding token is missing.",
         "operationId": "catch_up_session_items_v1_session_items_catch_up_post",
         "requestBody": {
           "content": {
