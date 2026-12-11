@@ -271,6 +271,25 @@ describe("FilesTree", () => {
     );
   });
 
+  it("says why a folder couldn't be listed, and asks once", async () => {
+    const reason = "This folder is outside what this session can open.";
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      Response.json({ detail: reason }, { status: 403 }),
+    );
+    // A folder no other case opens: the tree remembers open folders per session.
+    renderTree([folder("linked-out"), file("README.md")]);
+
+    fireEvent.click(await screen.findByRole("treeitem", { name: "linked-out" }));
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      `Couldn’t load linked-out: ${reason}`,
+    );
+    // The refusal doesn't change on a second try, so it isn't asked again.
+    const asked = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([input]) => String(input).includes("/filesystem/linked-out?"));
+    expect(asked).toHaveLength(1);
+  });
+
   it("names a nested folder that stopped short only while it's open", async () => {
     vi.mocked(authenticatedFetch).mockImplementation(async () =>
       // The host says more lie past these two, but gives no cursor to read them by.

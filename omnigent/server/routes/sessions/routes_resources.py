@@ -234,6 +234,17 @@ _PR_ATTACHMENT_PROXY_TIMEOUT_S = 120.0
 _MAX_PR_ATTACHMENT_BYTES = 70 * 1024 * 1024
 # Room in a workspace API upload's body for its URL, name and protobuf framing.
 _UPLOAD_FIELDS_MARGIN_BYTES = 64 * 1024
+# The runner's typed filesystem refusals, which reach the caller with the runner's status
+# instead of a 502. Callers other than the owner get this text, never the runner's, which
+# can name host paths such as a link's target.
+_RUNNER_FILESYSTEM_REFUSALS = {
+    (400, "invalid_path"): "This path leads outside the session's workspace.",
+    (403, "path_unreachable"): "This folder is outside what this session can open.",
+    (403, "permission_denied"): "This path can't be opened in this session.",
+    (409, "directory_not_empty"): "This folder isn't empty.",
+    (413, "file_too_large"): "This file is too large to open here.",
+    (415, "unsupported_media_type"): "This file type can't be opened here.",
+}
 
 # Automatic previews can require this acknowledgement when talking to older servers.
 _WORKSPACE_FILE_SCOPE_HEADERS = {
@@ -646,6 +657,7 @@ def register_resources_routes(
         unsupported_endpoint_message: str | None = None,
         *,
         for_control: bool = False,
+        filesystem_refusals: Literal["runner_message", "generic_message"] | None = None,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
 
@@ -657,6 +669,9 @@ def register_resources_routes(
         :param timeout: Seconds to wait for the runner response.
         :param unsupported_endpoint_message: Upgrade guidance for an unregistered runner route.
         :param for_control: Read registry metadata without admitting execution.
+        :param filesystem_refusals: Relay the runner's typed filesystem refusals
+            (:data:`_RUNNER_FILESYSTEM_REFUSALS`) with their status, carrying the
+            runner's message or a generic one. ``None`` reports them as 502.
         :returns: Parsed JSON response body.
         :raises OmnigentError: ``runner_unavailable`` (503) for an unsupported endpoint;
             typed ``not_found`` (404) or
@@ -717,10 +732,16 @@ def register_resources_routes(
             ):
                 raise HTTPException(status_code=400, detail=response_payload["detail"])
             msg = "runner resource endpoint failed"
+            refusal = None
             if isinstance(response_payload, dict):
                 error = response_payload.get("error")
                 if isinstance(error, dict) and isinstance(error.get("message"), str):
                     msg = error["message"] or msg
+                if isinstance(error, dict) and isinstance(error.get("code"), str):
+                    refusal = _RUNNER_FILESYSTEM_REFUSALS.get((resp.status_code, error["code"]))
+            if filesystem_refusals is not None and refusal is not None:
+                detail = msg if filesystem_refusals == "runner_message" else refusal
+                raise HTTPException(status_code=resp.status_code, detail=detail)
             raise HTTPException(status_code=502, detail=msg)
         if not isinstance(response_payload, dict):
             raise HTTPException(
@@ -738,6 +759,7 @@ def register_resources_routes(
         runner_params: dict[str, str] | None = None,
         host_workspace_resolver: Callable[[], Awaitable[str]] | None = None,
         runner_timeout: float = 10.0,
+        filesystem_refusals: Literal["runner_message", "generic_message"] | None = None,
     ) -> dict[str, Any]:
         """Serve a filesystem read, falling back to the host when offline.
 
@@ -770,6 +792,8 @@ def register_resources_routes(
             would refuse absolute browsing on exactly those sessions even
             though the online runner can serve them.
         :param runner_timeout: Seconds to wait for the runner's response.
+        :param filesystem_refusals: How the runner's typed filesystem refusals reach
+            the caller; see :func:`_proxy_get_to_runner`.
         :returns: The runner-shaped filesystem result.
         :raises OmnigentError: Re-raised runner-offline error when the
             host cannot serve the read either.
@@ -782,6 +806,7 @@ def register_resources_routes(
                 conversation,
                 params=runner_params,
                 timeout=runner_timeout,
+                filesystem_refusals=filesystem_refusals,
             )
         except OmnigentError as exc:
             # Only the runner-offline case is a candidate for the host
@@ -3752,6 +3777,8 @@ def register_resources_routes(
                 },
                 runner_path=path,
                 host_workspace_resolver=resolver,
+                # The runner's text can name the owner's host paths; others get a generic one.
+                filesystem_refusals="runner_message" if owner else "generic_message",
             ),
         )
 

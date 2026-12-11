@@ -13004,3 +13004,67 @@ async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
     assert resp.status_code == status, resp.text
     # A caller who can't close the terminal never reaches the runner.
     assert bool(runner.calls) == (status == 200)
+
+
+_RUNNER_REFUSAL = "Path '/srv/cache/execroot' is outside this session's reach"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_status", "runner_code", "level", "status", "detail"),
+    [
+        # The owner sees the runner's own reason, naming the owner's paths.
+        (403, "path_unreachable", LEVEL_OWNER, 403, _RUNNER_REFUSAL),
+        # Anyone else sees the refusal, not where the folder leads.
+        (
+            403,
+            "path_unreachable",
+            LEVEL_EDIT,
+            403,
+            "This folder is outside what this session can open.",
+        ),
+        (400, "invalid_path", LEVEL_EDIT, 400, "This path leads outside the session's workspace."),
+        (403, "permission_denied", LEVEL_EDIT, 403, "This path can't be opened in this session."),
+        # Anything else from the runner is still a gateway failure.
+        (403, "unrecognized_refusal", LEVEL_OWNER, 502, _RUNNER_REFUSAL),
+        (500, "internal_error", LEVEL_OWNER, 502, _RUNNER_REFUSAL),
+    ],
+)
+async def test_folder_listing_relays_the_runners_filesystem_refusals(
+    runner_globals_reset: None,
+    runner_status: int,
+    runner_code: str,
+    level: int,
+    status: int,
+    detail: str,
+) -> None:
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, level)
+    listing = f"/v1/sessions/{session_id}/resources/environments/default/filesystem/bazel-out"
+    refusal = (runner_status, {"error": {"code": runner_code, "message": _RUNNER_REFUSAL}})
+    # The owner's listing may follow outward links; the runner answers either form the same way.
+    fake_runner = _FakeRunnerClient(
+        responses={
+            f"{listing}?limit=1000&order=asc": refusal,
+            f"{listing}?limit=1000&order=asc&scope=reach": refusal,
+        }
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    app = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        resp = await client.get(
+            listing,
+            params={"limit": "1000", "order": "asc"},
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+
+    assert resp.status_code == status, resp.text
+    assert resp.json() == {"detail": detail}
