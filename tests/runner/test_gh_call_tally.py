@@ -107,3 +107,23 @@ def test_the_tally_on_logs_once_per_window_by_caller(
     assert line.startswith("gh calls: 4 in 300s: 3x pr view @ghe.example.com by _poll_the")
     assert "1x auth status @ghe.example.com" in line
     assert tally.snapshot() == {}
+
+
+def test_every_gh_start_reaches_the_tally_with_its_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_gh`` hands each start to the tally, naming the step's host when the argv doesn't."""
+    tally = GhCallTally(clock=lambda: 0.0)
+    monkeypatch.setattr(gh_call_tally, "TALLY", tally)
+    monkeypatch.setattr(github_resource, "_run", lambda argv, **_: (0, "", ""))
+
+    monkeypatch.delenv(TALLY_ENV, raising=False)
+    github_resource._gh(["pr", "view", "1", "-R", "ghe.example.com/o/r"], cwd="/root")
+    assert tally.snapshot() == {}
+
+    monkeypatch.setenv(TALLY_ENV, "1")
+    github_resource._gh(["pr", "view", "1", "-R", "ghe.example.com/o/r"], cwd="/root")
+    with github_resource.gh_target_host_scope("Other.example.com"):
+        github_resource._gh(["auth", "status", "--json", "hosts"], cwd="/root")
+    assert {(command, host) for command, host, _caller in tally.snapshot()} == {
+        ("pr view", "ghe.example.com"),
+        ("auth status", "other.example.com"),
+    }
