@@ -8,11 +8,12 @@ Adds a nullable, compressed ``pull_request_summary`` column to
 first linked pull request and whether its list is synced, so session lists can
 show it without reading the whole ``pull_requests`` document.
 
-This database-only revision adds the column; application code does not read or
-write it yet. Additive with no default or backfill: ``NULL`` means readers use
-the document, so existing rows need no backfill. Deploy before the server that
-writes it; older servers ignore the column. Downgrade discards the summaries,
-which are recomputed from the document on its next write.
+This revision adds the column; no store sets or reads it yet. Additive with no
+default or backfill: ``NULL`` means readers use the document, so existing rows
+need no backfill. Apply it before starting a build that includes this revision,
+because the model lists the column in every metadata insert (as ``NULL``).
+Older servers ignore the column. Downgrade discards the summaries, which are
+recomputed from the document on its next write.
 """
 
 from __future__ import annotations
