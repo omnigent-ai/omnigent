@@ -593,7 +593,7 @@ function ProjectMarkdownLink({
   if (!target || !/^(https?:|mailto:|#|\/[^?#]*v1\/projects\/)/i.test(target))
     return <span>{children}</span>;
   return (
-    <a
+    <ExternalPreviewLink
       {...props}
       href={withBasePath(target)}
       target="_blank"
@@ -611,7 +611,7 @@ function ProjectMarkdownLink({
       }}
     >
       {children}
-    </a>
+    </ExternalPreviewLink>
   );
 }
 
