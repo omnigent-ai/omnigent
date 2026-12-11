@@ -1,5 +1,9 @@
 """Compaction exports preserve retained context and reject incomplete boundaries."""
 
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
 import pytest
 
 from omnigent.inner.claude_compaction import ClaudeCompactionTranscript
@@ -235,3 +239,101 @@ def test_custom_transport_preserves_permission_routing_and_live_stderr_callback(
     options.stderr = None
     transport._options.stderr("closed")
     assert lines == ["connected"]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "accept",
+        "decline",
+        "cancel",
+        "cli_cancel",
+        "close",
+        "force_close",
+        "force_close_other_loop",
+    ],
+)
+async def test_transport_answers_mcp_forms_without_blocking_other_control_frames(
+    monkeypatch, outcome
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_agent_sdk import ClaudeAgentOptions
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    from omnigent.inner.claude_compaction import compaction_transport
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    started, release, finished, written = (asyncio.Event() for _ in range(4))
+    request = {"subtype": "elicitation", "message": "Which environment?"}
+    unrelated = [
+        {
+            "type": "control_request",
+            "request_id": "permission",
+            "request": {"subtype": "can_use_tool"},
+        },
+        {"type": "control_cancel_request", "request_id": "permission"},
+    ]
+    responses = []
+    verdict = {"action": outcome}
+    if outcome == "accept":
+        verdict["content"] = {"answer": "prod"}
+
+    async def answer(payload):
+        assert payload == request
+        started.set()
+        try:
+            await release.wait()
+            return verdict
+        finally:
+            finished.set()
+
+    async def frames(self):
+        yield {"type": "control_request", "request_id": "form", "request": request}
+        await started.wait()
+        for frame in unrelated:
+            yield frame
+        if outcome == "cli_cancel":
+            yield {"type": "control_cancel_request", "request_id": "form"}
+
+    async def write(self, data):
+        responses.append(json.loads(data))
+        written.set()
+
+    monkeypatch.setattr(SubprocessCLITransport, "read_messages", frames)
+    monkeypatch.setattr(SubprocessCLITransport, "write", write)
+    monkeypatch.setattr(SubprocessCLITransport, "close", AsyncMock())
+    transport = compaction_transport(
+        ClaudeAgentOptions(), ClaudeCompactionTranscript(), elicitation_handler=answer
+    )
+    try:
+        async with asyncio.timeout(2):
+            assert [frame async for frame in transport.read_messages()] == unrelated
+            assert not responses
+            if outcome in ("cli_cancel", "close", "force_close", "force_close_other_loop"):
+                if outcome.startswith("force_close"):
+                    client = SimpleNamespace(_transport=transport, _query=None)
+                    cleanup = ClaudeSDKExecutor._force_close_client(client)
+                    if outcome == "force_close_other_loop":
+                        await asyncio.to_thread(asyncio.run, cleanup)
+                    else:
+                        await asyncio.create_task(cleanup)
+                else:
+                    await transport.close()
+                await finished.wait()
+                assert not responses
+            else:
+                release.set()
+                await written.wait()
+                assert responses == [
+                    {
+                        "type": "control_response",
+                        "response": {
+                            "subtype": "success",
+                            "request_id": "form",
+                            "response": verdict,
+                        },
+                    }
+                ]
+    finally:
+        await transport.close()
