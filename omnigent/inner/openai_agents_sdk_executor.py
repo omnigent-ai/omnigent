@@ -36,9 +36,15 @@ from omnigent.llms.errors import is_context_length_exceeded as _is_context_lengt
 from omnigent.models import model_catalog
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.process_logging import redact_log_text
+from omnigent.runtime.compaction import clear_stale_tool_results, crosses_compaction_threshold
+from omnigent.runtime.harnesses._executor_adapter import classify_inner_exception
 from omnigent.spec.types import RetryPolicy
 from omnigent.util.json_types import JsonObject as _JsonObject
-from omnigent.util.reasoning_effort import OPENAI_AGENTS_EFFORTS, validate_effort
+from omnigent.util.reasoning_effort import (
+    OPENAI_AGENTS_EFFORTS,
+    validate_effort,
+    validate_thinking_level,
+)
 
 from .async_utils import run_sync_on_thread
 from .executor import (
@@ -880,6 +886,11 @@ class _AgentsSessionState:
     :param rollback_to_item_count: When non-``None``, the next
         ``run_turn`` rewinds the SDK session to this length
         before starting. Set by :meth:`interrupt_session`.
+    :param context_window: Resolved context window for
+        *context_window_model*, e.g. ``1048576``; ``None`` when unknown.
+    :param context_window_model: Model *context_window* was resolved for.
+    :param stale_tool_results_latched: Whether model input drops old tool
+        result bodies (latched once the prompt nears the window).
     """
 
     sdk_session: _SDKSession
@@ -894,6 +905,86 @@ class _AgentsSessionState:
     history_cursor: int = 0
     run_item_count_before: int | None = None
     rollback_to_item_count: int | None = None
+    # Context window for ``context_window_model``; ``None`` when no source knows it.
+    context_window: int | None = None
+    context_window_model: str | None = None
+    # Set once a prompt crosses the compaction threshold; stays set so the
+    # history never regrows to full size on the next call.
+    stale_tool_results_latched: bool = False
+
+
+def _resolve_session_context_window(model: str) -> int | None:
+    """
+    Resolve *model*'s context window for proactive compaction.
+
+    :param model: The turn's model, e.g. ``"databricks-gpt-5-5"``.
+    :returns: The window in tokens, or ``None`` when no metadata source knows
+        the model, so an unknown window never triggers early clearing.
+    """
+    from omnigent.llms.context_window import find_model_context_window
+
+    try:
+        return find_model_context_window(model)
+    except Exception:  # a lookup failure only disables proactive clearing
+        logger.debug("OpenAIAgentsSDKExecutor: context window lookup failed", exc_info=True)
+        return None
+
+
+# Skips the slow window lookup for small prompts: 32K is 80% of a 40K window,
+# so no window of 40K tokens or more can need clearing yet.
+_WINDOW_LOOKUP_MIN_PROMPT_TOKENS = 32_000
+
+
+async def _record_prompt_tokens(
+    state: _AgentsSessionState, model: str, prompt_tokens: int
+) -> None:
+    """
+    Latch tool-result clearing once a model call's prompt nears the window.
+
+    :param state: The session whose latest model call reported usage.
+    :param model: The model that served the call, e.g. ``"databricks-gpt-5-5"``.
+    :param prompt_tokens: Provider-billed input tokens of that call, e.g. ``850000``.
+    """
+    if state.stale_tool_results_latched or prompt_tokens < _WINDOW_LOOKUP_MIN_PROMPT_TOKENS:
+        return
+    if state.context_window_model != model:
+        state.context_window = await run_sync_on_thread(_resolve_session_context_window, model)
+        state.context_window_model = model
+    window = state.context_window
+    if window is None or not crosses_compaction_threshold(prompt_tokens, window):
+        return
+    state.stale_tool_results_latched = True
+    logger.info(
+        "OpenAIAgentsSDKExecutor: prompt reached %d of %d context tokens; "
+        "clearing tool results outside the recent window",
+        prompt_tokens,
+        window,
+    )
+
+
+def _prompt_usage_hooks(state: _AgentsSessionState, model: str) -> object:
+    """
+    Build SDK run hooks that feed each model call's usage to *state*.
+
+    ``on_llm_end`` runs before the SDK prepares the next call, so the input
+    filter sees the latch the very next request.
+
+    :param state: The session to update.
+    :param model: The turn's model, e.g. ``"databricks-gpt-5-5"``.
+    :returns: An ``agents.RunHooks`` instance for ``Runner.run_streamed``.
+    """
+    from agents import Agent, ModelResponse, RunContextWrapper, RunHooks
+
+    class _PromptUsageHooks(RunHooks[None]):
+        async def on_llm_end(
+            self,
+            context: RunContextWrapper[None],  # noqa: ARG002 — the SDK passes it by name
+            agent: Agent[None],  # noqa: ARG002
+            response: ModelResponse,
+        ) -> None:
+            await _record_prompt_tokens(state, model, response.usage.input_tokens or 0)
+
+    return _PromptUsageHooks()
 
 
 # ``_sanitize_replay_item`` walks replay values recursively. At the
@@ -1011,8 +1102,18 @@ def _tool_args_from_raw_item(raw_item: RawToolItem) -> RawToolItemParts:
     return RawToolItemParts(name=resolved_name, args=args, call_id=call_id)
 
 
-def _build_reasoning_model_settings(effort: str | None) -> dict[str, object]:
-    """Build ModelSettings kwargs for reasoning effort."""
+def _build_reasoning_model_settings(
+    effort: str | None, thinking_level: str | None = None
+) -> dict[str, object]:
+    """Build ModelSettings kwargs for reasoning effort or a Gemini thinking level.
+
+    Gemini rejects ``thinking_config`` combined with ``reasoning_effort``, so a
+    configured *thinking_level* replaces *effort*.
+    """
+    if thinking_level is not None:
+        # include_thoughts keeps the reasoning stream the effort setting would show.
+        thinking_config = {"thinking_level": thinking_level, "include_thoughts": True}
+        return {"extra_body": {"google": {"thinking_config": thinking_config}}}
     if effort is None:
         return {}
     try:
@@ -1333,6 +1434,7 @@ class OpenAIAgentsSDKExecutor(Executor):
         gateway_host: str | None = None,
         gateway_auth_command: str | None = None,
         reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
+        thinking_level: str | None = None,
     ) -> None:
         """Create an OpenAIAgentsSDKExecutor.
 
@@ -1382,11 +1484,15 @@ class OpenAIAgentsSDKExecutor(Executor):
             ``"preserve"`` retains reasoning item IDs; ``"omit"`` is available
             for legacy providers that reject orphaned reasoning items. ``None``
             leaves the setting unspecified and uses the SDK default.
+        :param thinking_level: Gemini-native thinking level, e.g. ``"medium"``,
+            sent as ``extra_body.google.thinking_config`` in place of any
+            reasoning effort. ``None`` leaves the model's default thinking.
         :raises ValueError: If *reasoning_item_id_policy* is not ``"preserve"``
-            or ``"omit"``.
+            or ``"omit"``, or *thinking_level* is not a Gemini thinking level.
         """
         if reasoning_item_id_policy not in (None, "preserve", "omit"):
             raise ValueError("reasoning_item_id_policy must be 'preserve', 'omit', or unset")
+        self._thinking_level = validate_thinking_level(thinking_level)
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         raw_client = (
             client
@@ -1740,7 +1846,7 @@ class OpenAIAgentsSDKExecutor(Executor):
             model_settings=agents_sdk.ModelSettings(
                 parallel_tool_calls=parallel_tool_calls,
                 max_tokens=max_tokens,
-                **_build_reasoning_model_settings(reasoning_effort),
+                **_build_reasoning_model_settings(reasoning_effort, self._thinking_level),
             ),
             tools=self._build_tools(agents_sdk, tools),
             tool_use_behavior="run_llm_again",
@@ -1859,7 +1965,7 @@ class OpenAIAgentsSDKExecutor(Executor):
             "model": model,
             "model_provider": provider,
             "tracing_disabled": True,
-            "call_model_input_filter": self._filter_model_input,
+            "call_model_input_filter": self._session_model_input_filter(state),
         }
         if self._reasoning_item_id_policy is not None:
             run_config_kwargs["reasoning_item_id_policy"] = self._reasoning_item_id_policy
@@ -1935,6 +2041,7 @@ class OpenAIAgentsSDKExecutor(Executor):
                         session=state.sdk_session,
                         max_turns=max_turns,
                         run_config=run_config,
+                        hooks=_prompt_usage_hooks(state, model),
                     ),
                 )
                 state.active_result = result
@@ -2085,7 +2192,17 @@ class OpenAIAgentsSDKExecutor(Executor):
                         redact_log_text(log_detail),
                         redact_log_text(traceback.format_exc()),
                     )
-                    yield ExecutorError(message=f"OpenAI Agents SDK error: {safe_detail}")
+                    # The message is text only, so carry the SDK error's class as a code.
+                    code = classify_inner_exception(exc)
+                    if code == "connection_error":
+                        # The runner reads connection_error as its own link to the
+                        # harness dropping and rebinds; this is the provider's link.
+                        code = "transient_upstream_error"
+                    if code == "timeout":
+                        self._log_abandoned_generations()
+                    yield ExecutorError(
+                        message=f"OpenAI Agents SDK error: {safe_detail}", code=code
+                    )
                 return
             finally:
                 # If the outer generator was aclose'd before the
@@ -2247,6 +2364,38 @@ class OpenAIAgentsSDKExecutor(Executor):
                     break
 
         yield TurnComplete(response=final_text, usage=turn_usage)
+
+    def _log_abandoned_generations(self) -> None:
+        """Warn that each timed-out attempt left a generation running server-side."""
+        logger.warning(
+            "OpenAIAgentsSDKExecutor: model request timed out after up to %d attempt(s) "
+            "(per-attempt timeout: %s). Every timed-out attempt abandons a generation the "
+            "provider may still be running and billing.",
+            self._retry_policy.max_retries + 1,
+            self._retry_policy.timeout_per_request_s or "SDK default",
+        )
+
+    def _session_model_input_filter(
+        self, state: _AgentsSessionState
+    ) -> Callable[[_CallModelData], _ModelInputData]:
+        """
+        Build the per-call input filter for *state*'s turn.
+
+        Once the prompt has neared the window (see :func:`_record_prompt_tokens`),
+        old tool result bodies are cleared from each request so the next call
+        does not overflow. The SDK session keeps the full items.
+
+        :param state: The session the turn runs in.
+        :returns: A ``RunConfig.call_model_input_filter`` callable.
+        """
+
+        def _filter(data: _CallModelData) -> _ModelInputData:
+            model_data = self._filter_model_input(data)
+            if state.stale_tool_results_latched:
+                clear_stale_tool_results(cast(list[_JsonObject], model_data.input))
+            return model_data
+
+        return _filter
 
     @staticmethod
     def _filter_model_input(data: _CallModelData) -> _ModelInputData:

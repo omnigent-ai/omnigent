@@ -6,7 +6,11 @@ import re
 from dataclasses import dataclass, field
 
 from omnigent.spec.types import AgentSpec, ToolRuntime
-from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
+from omnigent.util.reasoning_effort import (
+    EFFORT_VALUES,
+    validate_effort,
+    validate_thinking_level,
+)
 
 _SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9-]+$")
 # Agent names appear as components of the ``model`` field in API responses
@@ -88,6 +92,7 @@ def validate(spec: AgentSpec) -> ValidationResult:
     _validate_executor_type(spec, result)
     _validate_llm(spec, result)
     _validate_reasoning_effort(spec, result)
+    _validate_thinking_level(spec, result)
     _validate_interaction(spec, result)
     _validate_skills(spec, result)
     _validate_mcp_servers(spec, result)
@@ -240,6 +245,19 @@ def _validate_reasoning_effort(spec: AgentSpec, result: ValidationResult) -> Non
         validate_effort(spec.executor.reasoning_effort, "reasoning_effort", EFFORT_VALUES)
     except ValueError as exc:
         result.add("executor.reasoning_effort", str(exc))
+
+
+def _validate_thinking_level(spec: AgentSpec, result: ValidationResult) -> None:
+    """
+    Validate ``executor.thinking_level`` so a bad value fails at load, not at launch.
+
+    :param spec: The agent spec to check.
+    :param result: Accumulator for any validation errors found.
+    """
+    try:
+        validate_thinking_level(spec.executor.config.get("thinking_level"))
+    except ValueError as exc:
+        result.add("executor.thinking_level", str(exc))
 
 
 def _validate_interaction(spec: AgentSpec, result: ValidationResult) -> None:

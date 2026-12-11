@@ -110,6 +110,7 @@ from omnigent.spec.types import (
 )
 from omnigent.stores import ConversationStore
 from omnigent.util.env_credentials import expand_envvars_with_omnigent_prefix
+from omnigent.util.reasoning_effort import validate_thinking_level
 
 # ── Module-level constants ────────────────────────────────────
 
@@ -2344,6 +2345,14 @@ def _set_openai_agents_reasoning_item_id_policy_env(
     env["HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY"] = value
 
 
+def _set_openai_agents_thinking_level_env(env: dict[str, str], value: object | None) -> None:
+    """Validate and encode the Gemini thinking level for the OpenAI Agents SDK.
+
+    Always set, so an inherited level never applies to another agent's harness.
+    """
+    env["HARNESS_OPENAI_AGENTS_THINKING_LEVEL"] = validate_thinking_level(value) or ""
+
+
 def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:
     """
     Build the env-var dict the openai-agents harness wrap reads.
@@ -2383,6 +2392,7 @@ def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:
         env,
         spec.executor.config.get("reasoning_item_id_policy"),
     )
+    _set_openai_agents_thinking_level_env(env, spec.executor.config.get("thinking_level"))
 
     # ── Auth resolution ────────────────────────────────────────────────
     # Priority: generic provider → spec.executor.auth → global config auth →
