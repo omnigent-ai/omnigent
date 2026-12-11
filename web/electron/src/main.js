@@ -91,6 +91,11 @@ const { registerWorkspaceRootBounce } = require("./workspace-root-bounce");
 const { registerServerAwayWatch, AWAY_BANNER_DELAY_MS } = require("./away_banner");
 const { createReturnBanner } = require("./return_banner");
 const { createReconnectOverlay } = require("./reconnect_overlay");
+const {
+  currentBrowserPage,
+  nativeBrowserPreviewEnabled,
+  openNativeBrowserWindow,
+} = require("./nativeBrowserWindow");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
@@ -380,6 +385,12 @@ const BROWSER_VIEW_PRELOAD =
 const ICON_PNG = path.join(__dirname, "..", "icons", "icon.png");
 
 const isDevBuild = !app.isPackaged || omnigentBuild === "dev";
+const nativeBrowserPreview = nativeBrowserPreviewEnabled({
+  packaged: app.isPackaged,
+  platform: process.platform,
+  systemVersion: process.platform === "darwin" ? process.getSystemVersion() : "",
+  requested: app.commandLine.hasSwitch("owl-browser"),
+});
 const getUserDefault =
   !app.isPackaged && process.platform === "darwin"
     ? getDevUserDefault
@@ -4428,6 +4439,21 @@ function buildMenu() {
         enabled: canRun("new-browser-tab"),
         click: () => focusAppAndSend("new-browser-tab"),
       },
+      ...(nativeBrowserPreview
+        ? [
+            {
+              label: currentBrowserPage(windows.get(activeWindow())?.browserRegistry)
+                ? "Open Current Page in Native Browser"
+                : "New Native Browser Window",
+              click: () =>
+                openNativeBrowserWindow({
+                  BrowserWindow,
+                  dialog,
+                  initialUrl: currentBrowserPage(windows.get(activeWindow())?.browserRegistry),
+                }),
+            },
+          ]
+        : []),
       {
         id: "focus_address_bar",
         label: "Focus Address Bar",
@@ -7472,6 +7498,7 @@ if (!gotLock) {
     } else {
       createWindow();
     }
+    if (nativeBrowserPreview) openNativeBrowserWindow({ BrowserWindow, dialog });
     updater.init();
     // The menu reflects the focused window: Sign Out of Server, and the
     // commands (and Pin/Archive labels) its SPA reported.
