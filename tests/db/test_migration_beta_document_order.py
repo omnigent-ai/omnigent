@@ -13,7 +13,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
-from omnigent.db.db_models import SqlProjectTicketSession
+from omnigent.db.db_models import SqlConversationItem, SqlProjectTicketSession
 from omnigent.db.utils import _get_current_db_revision
 from tests.db.test_migration_beta_events_purge_index import _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
@@ -23,8 +23,34 @@ _REVISION = "c4e8a136d702"
 _INDEX = "ix_beta_factory_docs_oldest"
 
 
-@pytest.fixture(params=["documents", "ticket-sessions"])
+@pytest.fixture(params=["documents", "ticket-sessions", "pending-inputs"])
 def ordered_index(request):
+    if request.param == "pending-inputs":
+        # The head schema has no created_by column, so select only the migrated columns.
+        row = {
+            "workspace_id": 7,
+            "conversation_id": "a" * 32,
+            "id": "b" * 32,
+            "response_id": "pending",
+            "created_at": 42,
+            "status": 2,
+            "position": 0,
+            "type": 1,
+            "data": "{}",
+            "search_text": "",
+        }
+        columns = SqlConversationItem.__table__.c
+        items = sa.table(
+            "conversation_items", *(sa.column(name, columns[name].type) for name in row)
+        )
+        return (
+            items,
+            row,
+            "6f11a0d98172",
+            "5edec2531dd2",
+            "ix_conversation_items_response_position",
+            ["workspace_id", "conversation_id", "response_id", "position", "id"],
+        )
     if request.param == "ticket-sessions":
         return (
             SqlProjectTicketSession.__table__,
