@@ -133,7 +133,7 @@ def _role_permission(
     if spec is None and factory.agent_cache is not None:
         # The agent exists but its spec failed to load, so none of the role's modes are known.
         return _RolePermission(None, None, None)
-    native = native_coding_agent_for_agent_name(agent.name) if agent is not None else None
+    native = native_coding_agent_for_agent_name(agent.name)
     declared = spec_harness(spec)
     declared = canonicalize_harness(declared) or declared
     setting = overrides.get("harness") or project.config.get("harness")

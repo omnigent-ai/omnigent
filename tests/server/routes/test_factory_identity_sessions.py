@@ -3755,6 +3755,19 @@ async def test_a_role_with_no_agent_refuses_a_mode_and_takes_inherit(
     )
     assert refused.status_code == 400, refused.text
     assert "Choose an agent for this role" in refused.text, refused.text
+    # An approval-skipping mode gets the store's own refusal, not the agent one.
+    skipping = await client.patch(
+        url,
+        json={
+            "session_overrides": {
+                "workspace": "/work/reviewer",
+                "permission_mode": "bypassPermissions",
+            }
+        },
+        headers=HEADERS,
+    )
+    assert skipping.status_code == 400, skipping.text
+    assert "a mode that skips approval" in skipping.text, skipping.text
     stored = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, identity_id)
     assert stored is not None and stored.session_overrides == {"workspace": "/work/reviewer"}
 
