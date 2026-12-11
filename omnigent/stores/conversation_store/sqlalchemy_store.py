@@ -111,6 +111,7 @@ from omnigent.session_recovery import (
     SessionRecovery,
     reject_recovery_labels,
 )
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
@@ -946,7 +947,10 @@ def _fetch_labels_bulk(
     rows = session.execute(statement).all()
     out: dict[str, dict[str, str]] = {}
     for conv_id, key, value in rows:
-        if not key.startswith(RECOVERY_LABEL_PREFIX):
+        # Recovery pages opt into the expiry count; ordinary reads keep it private.
+        if not key.startswith(RECOVERY_LABEL_PREFIX) or (
+            key == EXPIRED_AUTOMATIC_LABEL and keys is not None and key in keys
+        ):
             out.setdefault(conv_id, {})[key] = value
     return out
 
@@ -3620,7 +3624,104 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    # The host listing list_host_startup_work_page filters; an override or a replacement
+    # of the method no longer matches it.
+    _startup_work_listing = list_host_conversation_ids
+
+    def list_host_startup_work_page(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 500,
+    ) -> tuple[list[str], str | None]:
+        """
+        Read a window of the host's sessions, then which of them have startup work.
+
+        The window is up to *limit* sessions from the host index in id order, read with
+        their runner ids, where a move's claim shows. The window's ids then bound one
+        read of their saved inputs still waiting (``in_progress`` or ``incomplete``) and
+        one of their startup and catch-up labels.
+
+        A store whose host listing isn't the one defined here (a subclass that
+        translates ids, say, or a wrapper set on the class or the instance) gets the
+        unfiltered default through that listing, unless it overrides this method too;
+        such an override may call this one.
+        """
+        if (
+            getattr(self.list_host_conversation_ids, "__func__", None)
+            is not SqlAlchemyConversationStore._startup_work_listing
+            and getattr(self.list_host_startup_work_page, "__func__", None)
+            is SqlAlchemyConversationStore._startup_work_page
+        ):
+            return super().list_host_startup_work_page(host_id, after=after, limit=limit)
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        from omnigent.server.managed_hosts import is_move_claim
+        from omnigent.stores.automatic_updates import (
+            EXPIRED_AUTOMATIC_LABEL,
+            parse_automatic_expiry,
+        )
+
+        query = select(SqlConversationMetadata.id, SqlConversationMetadata.runner_id).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.host_id == host_id,
+        )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
+        with self._session("list_host_startup_work") as session:
+            window = session.execute(query.order_by(SqlConversationMetadata.id).limit(limit)).all()
+        next_after = window[-1].id if len(window) == limit else None
+        if not window:
+            return [], next_after
+        ids = [row.id for row in window]
+        with self._conv_session("list_host_startup_work_flags") as session:
+            waiting = set(
+                session.scalars(
+                    select(SqlConversationItem.conversation_id)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id.in_(ids),
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status.in_(
+                            [encode_item_status("in_progress"), encode_item_status("incomplete")]
+                        ),
+                    )
+                    .distinct()
+                )
+            )
+            labels = session.execute(
+                select(
+                    SqlConversationLabel.conversation_id,
+                    SqlConversationLabel.key,
+                    SqlConversationLabel.value,
+                ).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(ids),
+                    SqlConversationLabel.key.in_([STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL]),
+                )
+            ).all()
+        startup = {row.conversation_id: row.value for row in labels if row.key == STARTUP_LABEL}
+        unreported = {
+            row.conversation_id
+            for row in labels
+            if row.key == EXPIRED_AUTOMATIC_LABEL and parse_automatic_expiry(row.value).count
+        }
+        # Recovery's own order: a move's claim first, then a failed startup ends it.
+        return [
+            row.id
+            for row in window
+            if is_move_claim(row.runner_id)
+            or (
+                startup.get(row.id) != "failed"
+                and (row.id in startup or row.id in waiting or row.id in unreported)
+            )
+        ], next_after
+
+    _startup_work_page = list_host_startup_work_page
+
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        """Find pending work for at most 200 session IDs with one indexed, unordered read."""
         if not session_ids:
             return []
         if len(session_ids) > 200:

@@ -12892,9 +12892,18 @@ _SHELL_PATH = f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/terminal_bash_
 _TERMINAL_NOT_FOUND = {"error": {"code": "not_found", "message": "Terminal not found"}}
 
 
+@pytest.fixture
+def _generous_shell_proxy_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a CI pause from turning a non-timeout shell test into a timeout 502."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
+
+
 @pytest.mark.asyncio
 async def test_terminal_shell_rebuilds_the_runners_answer_from_expected_fields(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     """Extra fields are dropped and the name is cleaned again before it reaches the client."""
     fake_runner = _FakeRunnerClient(
@@ -12957,7 +12966,10 @@ async def test_terminal_shell_validates_the_terminal_id_before_calling_the_runne
     ids=["runner miss with detail", "runner miss", "unknown session"],
 )
 async def test_terminal_shell_answers_every_miss_with_the_same_404(
-    client: httpx.AsyncClient, path: str, runner_body: dict[str, Any] | None
+    client: httpx.AsyncClient,
+    path: str,
+    runner_body: dict[str, Any] | None,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     responses = {path: (404, runner_body)} if runner_body is not None else None
     fake_runner = _FakeRunnerClient(responses=responses)
@@ -13003,12 +13015,8 @@ async def test_terminal_shell_turns_runner_failures_into_fixed_messages(
     runner: _FakeRunnerClient,
     status: int,
     body: str,
-    monkeypatch: pytest.MonkeyPatch,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
-    from omnigent.server.routes.sessions import routes_resources
-
-    # A CI pause must not turn a mapped error into a timeout 502; that path has its own test.
-    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
 
     resp = await client.get(_SHELL_PATH)
@@ -13063,7 +13071,9 @@ class _UnroutableRunnerRouter(_FakeRunnerRouter):
 
 @pytest.mark.asyncio
 async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_resend(
-    app: FastAPI, client: httpx.AsyncClient
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     from omnigent.errors import WrongReplicaError
 
@@ -13091,6 +13101,7 @@ async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_r
 @pytest.mark.asyncio
 async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     offline = OmnigentError("runner 'laptop' is offline", code=ErrorCode.RUNNER_UNAVAILABLE)
     set_runner_router(_UnroutableRunnerRouter(offline))  # type: ignore[arg-type]
@@ -13109,6 +13120,7 @@ async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
 @pytest.mark.asyncio
 async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_502(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     runner = _FakeRunnerClient(status_code=500, payload={"error": "ps failed at pid 900"})
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
@@ -13126,7 +13138,10 @@ async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_50
     ids=["no access", "read only", "edit", "owner"],
 )
 async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
-    runner_globals_reset: None, level: int | None, status: int
+    runner_globals_reset: None,
+    level: int | None,
+    status: int,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     del runner_globals_reset
     permissions = _StubPermissionStore()

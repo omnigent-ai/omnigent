@@ -673,7 +673,7 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     # A retried input is capped again when it is claimed, though its earlier end cleared the
     # cap; dropping the claim-time reservation would let the retry run uncapped.
     assert replica.transition_pending_input(sid, saved.id, expected="incomplete", status="failed")
-    assert await recovered.retry(sid)
+    assert (await recovered.retry(sid)).changed
     retried = StartupInputContext(
         app, Headers(), requester, saved.id, factory_level_cap=LEVEL_EDIT
     )
@@ -684,7 +684,7 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     # A winner whose cap can't be saved puts the unsent input back, so it fails cleanly
     # rather than looking sent and waiting out a receipt that never comes.
     assert replica.transition_pending_input(sid, saved.id, expected="incomplete", status="failed")
-    assert await recovered.retry(sid)
+    assert (await recovered.retry(sid)).changed
     store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
     with pytest.raises(OmnigentError, match="cannot be saved or read"):
         await retried.claim(SqlAlchemyConversationStore(db_uri), sid)
