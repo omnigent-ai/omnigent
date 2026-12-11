@@ -1637,8 +1637,6 @@ def _board_mark(
         stage_id,
         owner,
     ]
-    if selected.number is not None:
-        scope.extend(["number", selected.number])
     if kind is not None:
         scope.extend(["kind", kind])
     return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
@@ -1785,19 +1783,23 @@ def _board_listing(
         if number is not None and after is None
         else None
     )
-    found, cursor = _board_scan(
-        factory,
-        caller,
-        selected,
-        stage_id=stage_id,
-        owner=owner,
-        after=_store_cursor(after, mark),
-        limit=max(1, _page(limit) - (named is not None)),
-        budget=[SCAN_MAX],
-        kind=kind,
-        skip_number=number,
+    budget = [SCAN_MAX]
+    found, cursor = _named_first(
+        named,
+        lambda size: _board_scan(
+            factory,
+            caller,
+            selected,
+            stage_id=stage_id,
+            owner=owner,
+            after=_store_cursor(after, mark),
+            limit=size,
+            budget=budget,
+            kind=kind,
+            skip_number=number,
+        ),
+        _page(limit),
     )
-    found = [named, *found] if named is not None else found
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
     return {
         "data": [
@@ -2304,6 +2306,27 @@ def _query_match(ticket: Ticket, terms: list[str], number: int | None) -> dict[s
     return {"field": "description", "snippet": search_snippet(ticket.description, pattern)}
 
 
+# Larger than any stored id, so a cursor at a ticket's second resumes before that ticket.
+_TOP_ID = "f" * 32
+
+
+def _named_first(
+    named: tuple[Ticket, dict[str, str]] | None,
+    scan: Callable[[int], tuple[list[tuple[Ticket, dict[str, str]]], str | None]],
+    limit: int,
+) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
+    """*named* in the first of *limit* slots, then what *scan* finds. A one-ticket page
+    holds only *named*, and its cursor resumes just before the first mention."""
+    if named is None:
+        return scan(limit)
+    found, cursor = scan(max(1, limit - 1))
+    if limit > 1:
+        return [named, *found], cursor
+    if not found:
+        return [named], cursor
+    return [named], f"{found[0][0].created_at}:{_TOP_ID}"
+
+
 class _ScanStop(Exception):
     """Raised by a scan's *hit* to end the call before the ticket it was given."""
 
@@ -2392,24 +2415,25 @@ def _number_search(
     limit: int,
 ) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
     """The ticket numbered *number* first on the first page, read directly, then the
-    newest tickets that mention that number. A one-ticket page can hold both."""
+    newest tickets that mention that number."""
     named = None
     if after is None:
         with _store_errors():
             named = factory.tickets.get_ticket_by_number(caller.project.id, number)
         if named is not None and stage_id is not None and named.stage_id != stage_id:
             named = None
-    found, cursor = _scan(
-        factory,
-        caller,
-        lambda ticket: None if ticket.number == number else _query_match(ticket, [], number),
-        stage_id=stage_id,
-        after=after,
-        limit=max(1, limit - (named is not None)),
+    return _named_first(
+        (named, {"field": "number", "snippet": ""}) if named is not None else None,
+        lambda size: _scan(
+            factory,
+            caller,
+            lambda ticket: None if ticket.number == number else _query_match(ticket, [], number),
+            stage_id=stage_id,
+            after=after,
+            limit=size,
+        ),
+        limit,
     )
-    if named is None:
-        return found, cursor
-    return [(named, {"field": "number", "snippet": ""}), *found], cursor
 
 
 def search_tickets(

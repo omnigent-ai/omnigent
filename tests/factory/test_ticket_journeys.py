@@ -1,5 +1,7 @@
 """Ticket journeys through HTTP, project access, the service and the database."""
 
+import hashlib
+import json
 import time
 import uuid
 from collections.abc import Iterator
@@ -629,19 +631,23 @@ async def test_number_search_puts_the_named_ticket_first_without_longer_numbers(
         title="Follow-up",
         description=f"Supersedes T-{number}3. " + "Notes. " * 60 + f"Blocked on #{number} today",
     )
+    newest = await call("POST", title=f"Retry T{number}")
     await call("PATCH", "/" + target["id"], stage_id="done", comment=FINAL, final=True)
     for form in (f"T-{number}", f"t-{number}", f"T{number}", f"#{number}", f" T-{number} "):
         found = (await call("GET", "/search?q=" + form.replace("#", "%23")))["data"]
-        assert [item["id"] for item in found] == [target["id"], mention["id"]], form
+        assert found[0]["id"] == target["id"], form
+        assert sorted(item["id"] for item in found[1:]) == sorted([newest["id"], mention["id"]])
         assert found[0]["match"] == {"field": "number", "snippet": ""}
-        assert found[1]["match"]["snippet"].endswith(f"Blocked on #{number} today")
+        quoted = next(item for item in found if item["id"] == mention["id"])
+        assert quoted["match"]["snippet"].endswith(f"Blocked on #{number} today")
     counts = (await call("GET", f"/summary?q=T-{number}"))["stages"]
     assert {stage["id"]: stage["count"] for stage in counts if stage["count"]} == {
-        "open": 1,
+        "open": 2,
         "done": 1,
     }
+    expected = [item["id"] for item in found]
     owned = (await call("GET", f"/search?q=T-{number}&owner={ALICE}"))["data"]
-    assert [item["id"] for item in owned] == [target["id"], mention["id"]]
+    assert [item["id"] for item in owned] == expected
     assert (await call("GET", f"/search?q=T-{number}&owner=missing"))["data"] == []
     assert (await call("GET", "/search?q=T-999"))["data"] == []
     words = (await call("GET", f"/search?q=production+T-{number}65"))["data"]
@@ -649,14 +655,21 @@ async def test_number_search_puts_the_named_ticket_first_without_longer_numbers(
     fillers = (await call("GET", "/search?q=filler&limit=50"))["data"]
     assert sorted(item["id"] for item in fillers) == sorted(item["id"] for item in made)
     assert all(item["match"]["field"] == "title" for item in fillers)
-    one = await call("GET", f"/search?q=T-{number}&limit=1")
-    assert [item["id"] for item in one["data"]] == [target["id"], mention["id"]]
-    cursor, later = one["next_cursor"], []
-    while cursor:
-        page = await call("GET", f"/search?q=T-{number}&limit=1&after={cursor}")
-        later += page["data"]
-        cursor = page["next_cursor"]
-    assert later == []
+    for filtered in ("", f"&owner={ALICE}"):
+        cursor, pages = None, []
+        while True:
+            suffix = f"&after={cursor}" if cursor else ""
+            page = await call("GET", f"/search?q=T-{number}&limit=1{filtered}{suffix}")
+            assert len(page["data"]) <= 1
+            pages += [item["id"] for item in page["data"]]
+            if not (cursor := page["next_cursor"]):
+                break
+        assert pages == expected, filtered
+    # A filtered cursor keeps main's fingerprint, so old and new servers accept each other's.
+    first = await call("GET", f"/search?q=T-{number}&limit=1&owner={ALICE}")
+    scope = [0, board.project, ALICE, "search", None, [f"t-{number}"], None, ALICE]
+    mark = hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
+    assert first["next_cursor"].startswith(f"f1.{mark}.")
     await call("GET", f"/search?q=T-{number}", user=AS_BOB, status=404)
 
 
