@@ -760,9 +760,11 @@ def _refuse_agent_approval_skip(
     """Refuse a skip mode an agent in a Factory project sets on an automation."""
     if agent_source_id is None or permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
         return
+    if factory is None or not factory.may_be_enabled():
+        return
     source = conversation_store.get_conversation(agent_source_id)
     project_id = source.project_id if source is not None else None
-    if factory is None or project_id is None or not factory.may_be_enabled():
+    if project_id is None:
         return
     project = factory.project(project_id)
     if project is None or not factory.project_active(project):
