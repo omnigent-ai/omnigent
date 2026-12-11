@@ -686,13 +686,25 @@ export function useSpaceRailTabState(
     },
     [location.key, conversationId],
   );
+  // The URL this panel wrote for its full screen space, and the location it replaced.
+  const ownUrlWriteRef = useRef<{ fromKey: string; search: string } | null>(null);
   useEffect(() => {
+    // The first location after that write is the write, not a link asking to show the space.
+    const ownWrite = ownUrlWriteRef.current;
+    const landed = ownWrite !== null && ownWrite.fromKey !== location.key;
+    if (landed) ownUrlWriteRef.current = null;
+    const wroteThisUrl =
+      landed && ownWrite.search === new URLSearchParams(location.search).toString();
     if (urlSpace === null) {
       handledUrlRef.current = null;
       return;
     }
     const marker = `${location.key}\n${urlSpace}`;
     if (handledUrlRef.current === marker) return;
+    if (wroteThisUrl) {
+      handledUrlRef.current = marker;
+      return;
+    }
     // Asked for only once the session's spaces are known, and only with spaces on: a stale
     // link, or one on a server without spaces, never opens the workspace for nothing.
     if (loading || !enabled) return;
@@ -729,6 +741,7 @@ export function useSpaceRailTabState(
   }, [
     urlSpace,
     location.key,
+    location.search,
     conversationId,
     fullScreenSpaceId,
     keepSidebar,
@@ -748,6 +761,7 @@ export function useSpaceRailTabState(
     const current = params.get(SPACE_FULL_SCREEN_PARAM);
     if (fullScreenSpaceId !== null && current !== fullScreenSpaceId) {
       params.set(SPACE_FULL_SCREEN_PARAM, fullScreenSpaceId);
+      ownUrlWriteRef.current = { fromKey: location.key, search: params.toString() };
       replaceSearchParams(params);
     } else if (fullScreenSpaceId === null && previous !== null && current === previous) {
       params.delete(SPACE_FULL_SCREEN_PARAM);

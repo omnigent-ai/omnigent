@@ -26,6 +26,7 @@ import {
 } from "@/spaces/api/spaceApi";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
+import { sessionSpacesKey } from "@/spaces/ui/spaceQueries";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 import { resetSpaceDrafts } from "@/spaces/ui/spaceDrafts";
 import { renderWithSpaces, spaceFixture } from "@/spaces/ui/testUtils";
@@ -508,6 +509,22 @@ describe("space tabs in the tabs sidebar", () => {
     await act(() => queryClient.invalidateQueries());
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
     await waitFor(() => expect(fullScreenShown()).toHaveTextContent("false"));
+  });
+
+  it("doesn't show a space again that the session stops showing as it fills the screen", async () => {
+    const { queryClient } = renderFullScreen();
+    // The list drops Board in the render that also brings the URL naming it full screen.
+    const unsubscribe = useSpaceRailRequest.subscribe((state) => {
+      if (state.fullScreenSpaceId !== "board") return;
+      unsubscribe();
+      shown = [];
+      queryClient.setQueryData(sessionSpacesKey(SESSION), []);
+    });
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    await waitFor(() => expect(fullScreenShown()).toHaveTextContent("false"));
+    await settle();
+    expect(linkSpaceToSession).not.toHaveBeenCalled();
+    expect(spaceTabsInStore()).toHaveLength(0);
   });
 
   it("keeps full screen when another space's tab takes a closed one's place", async () => {
