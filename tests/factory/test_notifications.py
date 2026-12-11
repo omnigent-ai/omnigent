@@ -842,6 +842,51 @@ async def test_indented_list_mentions_reach_the_named_role(board: _Board) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "router_name",
+    ["Product Manager", "PM-2.1+beta", "Ops `Lead`"],
+    ids=["spaced", "punctuated", "backtick"],
+)
+async def test_wake_comment_reaches_a_custom_router_by_name(
+    board: _Board, router_name: str
+) -> None:
+    """The Wake comment's @-mention reaches a custom router, and a backtick name never does."""
+    from omnigent.factory.assignees import identity_assignee
+    from omnigent.factory.identity_store import ROUTER_SETTING
+
+    project = board.project()
+    board.lead(project)
+    router = board.role(project, router_name)
+    builder = board.role(project, "Builder")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+    )
+    # The card's Wake text, with the same template the web card builds.
+    wake = (
+        f"@{router_name} Wake from the board: this ticket has had no one on it for 2h. "
+        "Please find out why and get it moving."
+    )
+    ticket = tickets.create_ticket(
+        board.factory,
+        board.person(project),
+        title="Stalled work",
+        labels=[{"key": "assignee", "value": identity_assignee(builder.id)}],
+    )["id"]
+    for event in board.factory.tickets.list_events(project.id, ticket).items:
+        board.factory.tickets.set_notification_state(event, NOTIFICATION_QUEUED)
+    board.comment(project, ticket, wake)
+
+    await board.worker.run_pass()
+
+    if "`" in router_name:
+        # The mention resolves to no role, so the assignee gets the comment instead.
+        assert board.sent.to() == [builder.active_session_id]
+    else:
+        assert board.sent.to()[0] == router.active_session_id
+        assert MENTIONED in board.sent.turns[0].text
+
+
+@pytest.mark.asyncio
 async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,5 +1,5 @@
 // Guards that a stalled card shows its stall note and one Wake comment to the router, waits for the router's name, and shows neither on a moving card.
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -154,6 +154,69 @@ describe("ticket card stall note", () => {
       `@Lead ${WAKE_TEXT}`,
       `@Lead ${WAKE_TEXT}`,
     ]);
+  });
+
+  it("withholds the note once its observation expires, and shows it again on a fresh read", () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      const start = Date.parse("2026-12-11T10:00:00Z");
+      vi.setSystemTime(start);
+      stubNetwork();
+      // Received 29 min 50 s into a 30-minute limit: the limit passes 10 s after receipt.
+      const observed = (receivedMs: number): Ticket => {
+        const ticket = cardWith({ idle_since: start / 1000 - 1790, after_s: 1800 });
+        return {
+          ...ticket,
+          card_status: {
+            ...ticket.card_status!,
+            observed_at: receivedMs / 1000,
+            receivedAt: receivedMs,
+          },
+        };
+      };
+      const tree = (ticket: Ticket) => (
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <MemoryRouter>
+            <CardStatusProvider projectId="project" enabled visible>
+              <ul>
+                <TicketCard ticket={ticket} unread={false} cancelled={false} selected={false} />
+              </ul>
+            </CardStatusProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+      const view = render(tree(observed(start)));
+      const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+      advance(5_000);
+      expect(screen.queryByTestId("factory-card-stall")).toBeNull();
+      advance(10_000);
+      expect(screen.getByTestId("factory-card-stall")).toBeInTheDocument();
+      // A minute after receipt the observation is expired: no note, no Wake, though the limit has passed.
+      advance(46_000);
+      expect(screen.queryByTestId("factory-card-stall")).toBeNull();
+      expect(screen.queryByRole("button", { name: /Wake/ })).toBeNull();
+      // A fresh read of the same idle ticket brings the note back.
+      view.rerender(tree(observed(start + 61_000)));
+      expect(screen.getByTestId("factory-card-stall")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disables Wake, with a reason, when the router's name has a backtick", async () => {
+    const comments = stubNetwork({ router: { id: "ops-role", name: "Ops `Lead`" } });
+    renderCard(cardWith({ idle_since: nowSeconds() - 2 * 3600, after_s: 1800 }));
+    expect(
+      await screen.findByText(/can't @-mention a router whose name has a backtick/),
+    ).toBeInTheDocument();
+    const wake = screen.getByRole("button", { name: "Wake" });
+    expect(wake).toBeDisabled();
+    fireEvent.click(wake);
+    expect(comments).toHaveLength(0);
   });
 
   it("shows neither the note nor Wake on a card that is moving again", () => {
