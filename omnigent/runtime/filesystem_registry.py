@@ -439,13 +439,13 @@ def _normalize_path(path: str, cwd: Path) -> str | None:
     :param path: File path, either absolute or relative to the workspace root.
     :param cwd: Workspace root.  Must already be a fully resolved path (as
         returned by :meth:`pathlib.Path.resolve`).
-    :returns: Path relative to the workspace root as a plain string, or
-        ``None`` when the path escapes the workspace root.
+    :returns: Path relative to the workspace root with ``/`` separators on every
+        OS, or ``None`` when the path escapes the workspace root.
     """
     p = Path(path)
     resolved = p.resolve(strict=False) if p.is_absolute() else (cwd / p).resolve(strict=False)
     try:
-        return str(resolved.relative_to(cwd))
+        return resolved.relative_to(cwd).as_posix()
     except ValueError:
         return None
 
@@ -1594,7 +1594,7 @@ class GitFilesystemRegistry(FilesystemRegistry):
         """
         abs_path = self._git_root / git_path
         try:
-            return str(abs_path.relative_to(self._cwd))
+            return abs_path.relative_to(self._cwd).as_posix()
         except ValueError:
             return None
 

@@ -2023,6 +2023,35 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
 
 
+@pytest.mark.parametrize("multi_repository", [False, True])
+def test_nested_changed_file_paths_use_forward_slashes(
+    tmp_path: Path, multi_repository: bool
+) -> None:
+    """Nested changed-file paths use ``/`` on every OS and read back by the same path.
+
+    The web groups folders and builds links on ``/``; a Windows host must not
+    report ``docs\\guide\\notes.md``.
+    """
+    repo = tmp_path / "alpha" if multi_repository else tmp_path
+    (repo / "docs" / "guide").mkdir(parents=True)
+    _init_git_with_commit(repo, "docs/guide/notes.md", "one\n")
+    (repo / "docs" / "guide" / "notes.md").write_text("two\n")
+    (repo / "docs" / "guide" / "new.md").write_text("new\n")
+    registry = create_filesystem_registry(tmp_path)
+    if multi_repository:
+        assert isinstance(registry, MultiRepositoryFilesystemRegistry)
+        registry = registry.with_git_runner(_trusted_test_git)
+    prefix = "alpha/" if multi_repository else ""
+    changed = f"{prefix}docs/guide/notes.md"
+
+    paths = {record["path"] for record in registry.list_changed_files("session", limit=100)}
+
+    assert paths == {changed, f"{prefix}docs/guide/new.md"}
+    record = registry.get_changed_file("session", changed)
+    assert record is not None and record["path"] == changed
+    assert registry.get_baseline(changed) == "one\n"
+
+
 def test_git_line_counts_modified(tmp_path: Path) -> None:
     """A tracked modified file reports added/removed line counts from numstat."""
     _init_git_with_commit(tmp_path, "f.py", "a\nb\nc\n")
