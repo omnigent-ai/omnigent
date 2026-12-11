@@ -1125,13 +1125,15 @@ export function FactoryTicketBoard({
   const navigationType = useNavigationType();
   const hasUrlFilters = hasTicketFilterParams(searchParams);
   // A link return takes the saved choice; Back and Forward show the entry's own filters.
-  const restoresSaved = !hasUrlFilters && navigationType !== "POP";
+  // Only an in-app link return restores the saved choice; a fresh load, Back or Forward, and the
+  // board's own replaces show what their URL names.
+  const restoresSaved = !hasUrlFilters && navigationType === "PUSH";
   // Until the saved state catches up with a new key, the saved choice for that key is read directly.
   const savedChoice = saved.key === filterKey ? saved.filters : readSavedTicketFilters(filterKey);
   const requested: TicketFilters =
     hasUrlFilters && urlBelongsHere
       ? ticketFiltersFromSearch(searchParams)
-      : hasUrlFilters || restoresSaved
+      : restoresSaved
         ? savedChoice
         : { owners: [] };
   const ownerSupported = groupings.includes("owner");
@@ -1198,6 +1200,8 @@ export function FactoryTicketBoard({
   const requestedNeeds = requested.needs;
   const requestedOwnersKey = requested.owners.join();
   const savedFilters = savedChoice;
+  const requestedKey = JSON.stringify(requested);
+  const savedKey = JSON.stringify(savedFilters);
   useEffect(() => {
     if (
       pendingSelection !== null &&
@@ -1211,10 +1215,16 @@ export function FactoryTicketBoard({
       // The board opened before identity resolved; the viewer it resolves to is its own.
       setOpened({ projectId: openedProjectId, viewerId });
     } else if (ownerLost) {
-      // Owners this board can't filter by leave the URL, and the saved choice unless a Back or
-      // Forward entry named them; saving only a change keeps this effect from re-running.
+      // Owners this board can't filter by leave the URL. Only the saved choice's own owners, or
+      // a choice that came from the saved state, correct it; a link's filters don't. Saving only
+      // a change keeps this effect from re-running.
       const kept: TicketFilters = { needs: requestedNeeds, owners: [] };
-      if (navigationType !== "POP" && JSON.stringify(savedFilters) !== JSON.stringify(kept)) {
+      const fromSaved = !hasUrlFilters || !urlBelongsHere || requestedKey === savedKey;
+      if (
+        fromSaved &&
+        navigationType !== "POP" &&
+        JSON.stringify(savedFilters) !== JSON.stringify(kept)
+      ) {
         writeSavedTicketFilters(filterKey, kept);
         setSaved({ key: filterKey, filters: kept });
       }
@@ -1228,6 +1238,9 @@ export function FactoryTicketBoard({
       } else if (openedProjectId !== projectId || openedViewerId !== viewerId) {
         setOpened({ projectId, viewerId });
       }
+    } else if (!urlBelongsHere) {
+      // A URL without filters owes nothing to another project or viewer, so this one adopts it.
+      setOpened({ projectId, viewerId });
     } else if (restoresSaved && hasTicketFilters(appliedRef.current)) {
       // A return that names no filters takes the saved choice into the URL, so Back keeps it.
       replaceSearchParams(withTicketFilters(searchParams, appliedRef.current));
@@ -1252,6 +1265,8 @@ export function FactoryTicketBoard({
     navigationType,
     ownerLost,
     requestedNeeds,
+    requestedKey,
+    savedKey,
   ]);
   const selectionAtRequest = selectionGeneration.current;
   const actions: TicketActions = actionsAvailable
@@ -1267,8 +1282,9 @@ export function FactoryTicketBoard({
           )
             return;
           const kept = applied.owners.slice(0, 1);
-          // A Back or Forward entry's own owner limit isn't a choice, so it isn't remembered.
-          applyFilters({ needs: appliedRef.current.needs, owners: kept }, navigationType !== "POP");
+          // Only a trim of the saved owners corrects the saved choice; a link's owners don't.
+          const remember = JSON.stringify(applied) === savedKey;
+          applyFilters({ needs: appliedRef.current.needs, owners: kept }, remember);
           setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
           setOwnerLimitedKey(filterKey);
         },

@@ -344,6 +344,8 @@ function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
       <Link to="/elsewhere">Leave project</Link>
       <Link to="/projects/Payments">Back to project</Link>
       <Link to="/projects/Ledger">Open Ledger</Link>
+      <Link to="/projects/Payments?needs=input&owner=sam%40example.test">Open filtered link</Link>
+      <Link to="/projects/Payments?owner=sam%40example.test">Open owner link</Link>
       {sideChat && ticketId && (
         <Link to={projectTicketChatSearch(ticketId, "lead-1", search)}>Open ticket side chat</Link>
       )}
@@ -5458,8 +5460,10 @@ describe("Factory ticket filters across navigation", () => {
   }
 
   /** Serves Payments (with its Lead) and Ledger, each with its own tickets and settings. */
-  function serveProjects() {
+  function serveProjects(options: { handoffs?: boolean; level?: number } = {}) {
     identity.owner = VIEWER;
+    const state = { handoffs: options.handoffs ?? false };
+    const level = options.level ?? LEVEL_EDIT;
     const projects = [
       { id: PROJECT_ID, name: "Payments", rows: PAYMENTS_ROWS },
       { id: LEDGER_ID, name: "Ledger", rows: LEDGER_ROWS },
@@ -5467,7 +5471,7 @@ describe("Factory ticket filters across navigation", () => {
     const roster = serveRoster();
     serve({
       owned: true,
-      level: LEVEL_EDIT,
+      level,
       override: (method, path, _body, url) => {
         if (path === "/v1/sessions/projects")
           return [200, projects.map(({ id, name }) => ({ id, name }))];
@@ -5494,9 +5498,10 @@ describe("Factory ticket filters across navigation", () => {
                 ],
                 initial_stage_id: "open",
               },
-              permission_level: LEVEL_EDIT,
+              permission_level: level,
               max_concurrent_helpers: 10,
               ticket_filters: true,
+              ticket_owner_handoffs: state.handoffs,
               ticket_filter_groups: ["owner"],
               ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
             },
@@ -5527,6 +5532,7 @@ describe("Factory ticket filters across navigation", () => {
         return undefined;
       },
     });
+    return state;
   }
 
   const controls = () => within(screen.getByRole("region", { name: "Board controls" }));
@@ -5656,6 +5662,58 @@ describe("Factory ticket filters across navigation", () => {
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
     await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
+  });
+
+  it("keeps the saved choice when a filtered link names an owner the viewer can't use", async () => {
+    serveProjects();
+    renderHome(true);
+    await toggleFilter(/^Ticket action/, "Needs you");
+    await waitFor(() =>
+      expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+    // A link's own filters, which name an owner this viewer can't filter by, are not a choice.
+    fireEvent.click(screen.getByRole("link", { name: "Open filtered link" }));
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("owner="));
+
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(paymentsBoard().queryByRole("link", { name: /Payments mine quiet/ })).toBeNull();
+    expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
+  });
+
+  it("keeps the saved choice and shows defaults when Back lands on an owner the viewer lost", async () => {
+    // Sam can be filtered by while the owner link is opened, and not after handoffs are off.
+    const state = serveProjects({ handoffs: true, level: LEVEL_MANAGE });
+    const client = renderHome(true);
+    await toggleFilter(/^Ticket action/, "Needs you");
+    await waitFor(() =>
+      expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Open owner link" }));
+    await paymentsBoard().findByRole("link", { name: /Payments Sam quiet/ });
+
+    state.handoffs = false;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    // Back lands on the owner entry, where the board now drops the owner it can't filter by.
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("owner="));
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    expect(screen.getByTestId("location")).not.toHaveTextContent("needs=");
     expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
@@ -6904,7 +6962,7 @@ describe("Factory board groups", () => {
     await screen.findByRole("link", { name: /first@example.com first/ });
     expect(screen.queryByRole("link", { name: /first@example.com later/ })).toBeNull();
     await toggleFilter("Owner", "Yours");
-    expect(screen.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
     const beforeViewer = recorded.length;
     viewer = "second@example.com";
     rendered.rerender(subject());
