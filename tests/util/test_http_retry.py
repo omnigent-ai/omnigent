@@ -188,6 +188,32 @@ async def test_wait_out_rate_limits(
     assert response.status_code == expected_status
 
 
+@pytest.mark.asyncio
+async def test_wait_out_rate_limits_waits_a_long_hint_in_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Retry-After the budget allows is waited in full, even past the default hint cap."""
+    monkeypatch.setattr(http_retry.random, "random", lambda: 0.0)
+    now = [0.0]
+    sends: list[float] = []
+
+    async def _sleep(delay: float) -> None:
+        now[0] += delay
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: now[0])
+    monkeypatch.setattr(http_retry, "_sleep", _sleep)
+    pending = iter([429, 200])
+
+    async def _send() -> httpx.Response:
+        sends.append(now[0])
+        return httpx.Response(next(pending), headers={"Retry-After": "180"})
+
+    response = await http_retry.wait_out_rate_limits(_send, budget_s=300.0)
+
+    assert sends == [0.0, 180.0]
+    assert response.status_code == 200
+
+
 def test_rate_limit_gate_backs_off_across_requests_until_a_success(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
