@@ -3,6 +3,7 @@
 import {
   githubRecovery,
   isSignInReadReason,
+  listingSaysSignedOut,
   pullRequestRead,
   pullRequestReadCopy,
 } from "@/lib/codeHostRecovery";
@@ -14,19 +15,6 @@ export class PullRequestRefreshFailedError extends Error {
     super(message);
     this.name = "PullRequestRefreshFailedError";
   }
-}
-
-/**
- * Whether `gh` checked the host's sign-in and found every listed account failing. An empty
- * listing (an older gh's plain check gives one), an unchecked or timed-out account, or a check
- * with no answer says nothing.
- */
-function definitelySignedOut(next: NormalizedPullRequestInfo): boolean {
-  const accounts = next.auth.accounts;
-  if (next.auth.authenticated || next.accounts_check === "failed" || !accounts?.length) {
-    return false;
-  }
-  return accounts.every((account) => account.state === "error");
 }
 
 /** Whether `next` is a GitHub read, with no PR, of the same PR `previous` showed. */
@@ -57,7 +45,7 @@ export function lostLoadedPullRequest(
   if (!readOfShownPullRequest(previous, next)) return false;
   const { auth, repo } = next;
   if (auth.cli?.available === false && !auth.authenticated) return false;
-  if (definitelySignedOut(next)) return false;
+  if (listingSaysSignedOut(next)) return false;
   return !auth.authenticated || !repo?.name_with_owner;
 }
 
@@ -85,6 +73,8 @@ export function refreshFailureReason(
   next: NormalizedPullRequestInfo,
 ): string | null {
   const read = next.provider === "github" ? pullRequestRead(next) : null;
+  // A sign-in gh checked and found broken is an answer, whatever the PR read said.
+  if (read && read.outcome !== "answered" && listingSaysSignedOut(next)) return null;
   if (read?.outcome === "no_answer") return pullRequestReadCopy(read.reason);
   if (read?.outcome === "failed") {
     if (isSignInReadReason(read.reason) || !readOfShownPullRequest(previous, next)) return null;

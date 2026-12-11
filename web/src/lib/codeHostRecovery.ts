@@ -199,7 +199,10 @@ export function githubRecovery(info: NormalizedPullRequestInfo): CodeHostRecover
   if (info.provider !== "github") return null;
   const { auth } = info;
   const read = pullRequestRead(info);
-  if (read && read.outcome !== "answered") return pullRequestReadRecovery(info, read);
+  // A sign-in gh checked and found broken outranks why the PR read failed.
+  if (read && read.outcome !== "answered" && !listingSaysSignedOut(info)) {
+    return pullRequestReadRecovery(info, read);
+  }
   if (auth.authenticated && info.repo?.name_with_owner) return null;
   const accounts = auth.accounts;
   if (accounts === null) {
@@ -223,6 +226,19 @@ export function githubRecovery(info: NormalizedPullRequestInfo): CodeHostRecover
   // The panel's account selector offers every listed account where the provider can switch.
   const canPickAccount = info.capabilities.account_switching && accounts.length > 1;
   return { kind: "repo-check-failed", accounts: working, canPickAccount };
+}
+
+/**
+ * Whether `gh auth status` answered and found every listed account failing. An empty listing (an
+ * older gh's plain check gives one), an unchecked or timed-out account, or a check with no answer
+ * says nothing.
+ */
+export function listingSaysSignedOut(info: NormalizedPullRequestInfo): boolean {
+  const accounts = info.auth.accounts;
+  if (info.auth.authenticated || info.accounts_check === "failed" || !accounts?.length) {
+    return false;
+  }
+  return accounts.every((account) => account.state === "error");
 }
 
 /** The recovery for a PR read the host classified; the account listing may be minutes old. */

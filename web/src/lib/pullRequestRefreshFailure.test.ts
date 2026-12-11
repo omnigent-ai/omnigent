@@ -163,3 +163,20 @@ describe("refreshFailureReason", () => {
     expect(refreshFailureReason(undefined, info(UNOPENED))).toBeNull();
   });
 });
+
+describe("refreshFailureReason when gh auth status says the sign-in is broken", () => {
+  const broken = { ...UNOPENED, accounts: [{ ...ACCOUNT, state: "error" }] };
+
+  it.each([
+    ["failed", "other"],
+    ["failed", "forbidden"],
+    ["no_answer", "unavailable"],
+  ])(
+    "replaces a shown PR, and takes a first read, over a %s/%s PR read",
+    (pr_read, pr_read_reason) => {
+      const next = info({ ...broken, pr_read, pr_read_reason });
+      expect(refreshFailureReason(SHOWN, next)).toBeNull();
+      expect(refreshFailureReason(undefined, next)).toBeNull();
+    },
+  );
+});

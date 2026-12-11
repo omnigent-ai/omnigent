@@ -340,3 +340,30 @@ describe("githubRecovery with the host's PR read outcome", () => {
     ).toBeNull();
   });
 });
+
+describe("githubRecovery when gh auth status says the sign-in is broken", () => {
+  const broken = [account("octo", "error")];
+
+  it.each([
+    ["failed", "other"],
+    ["failed", "not_found"],
+    ["no_answer", "unavailable"],
+  ])("shows the sign-in state over a %s/%s PR read", (pr_read, pr_read_reason) => {
+    expect(githubRecovery(info({ accounts: broken, pr_read, pr_read_reason }))).toMatchObject({
+      kind: "sign-in-not-working",
+    });
+  });
+
+  it("keeps the PR read's reason when the listing check itself got no answer", () => {
+    expect(
+      githubRecovery(
+        info({
+          accounts: broken,
+          accounts_check: "failed",
+          pr_read: "failed",
+          pr_read_reason: "other",
+        }),
+      ),
+    ).toMatchObject({ kind: "read-failed", reason: "other" });
+  });
+});
