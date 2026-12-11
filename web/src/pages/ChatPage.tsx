@@ -312,7 +312,13 @@ import { useSandboxLaunchModelOptions } from "@/hooks/useSandboxModelOptions";
 import { useSandboxLaunchSelectionCheck } from "@/hooks/useSandboxLaunchSelectionCheck";
 import { useRememberSandboxSessionCatalog } from "@/hooks/useSandboxSessionCatalog";
 import { ComposerWorkspaceStatus } from "@/components/composer/ComposerWorkspaceStatus";
+import {
+  buildFixSessionPrompt,
+  ComposerFixSessionChip,
+} from "@/components/composer/ComposerFixSessionChip";
 import { ComposerPrLink } from "@/components/composer/ComposerPrLink";
+import { getSessionState } from "@/hooks/useSessionState";
+import { latestActivityErrorState, latestErrorFromLabels } from "@/lib/sessionError";
 import { ComposerContextRing } from "@/components/composer/ComposerContextRing";
 import {
   ComposerContextTray,
@@ -2625,6 +2631,7 @@ function ComposerImpl(
   const [commandError, setCommandError] = useState<string | null>(null);
   useDismissOnEscape(commandError !== null, () => setCommandError(null));
   const pendingSideChatSessionsRef = useRef(new Set<string>());
+  const [fixingSessionId, setFixingSessionId] = useState<string | null>(null);
   const [planModeBusy, setPlanModeBusy] = useState(false);
   const [goalDialogOpen, setGoalDialogOpen] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
@@ -3265,7 +3272,62 @@ function ComposerImpl(
   }, [conversationId, settledConversationId, fullText, files, storedReplyDraft]);
 
   const terminalPending = useChatStore((s) => s.terminalPending);
+  const composerBlocks = useChatStore((s) => s.blocks);
+  const loadingConversation = useChatStore((s) => s.loadingConversation);
+  const conversationLoadError = useChatStore((s) => s.conversationLoadError);
   const hostOnline = useSessionHostOnline(composerSessionId ?? undefined);
+  const composerConversation = useLoadedConversation(composerSessionId ?? undefined);
+  const sessionInErrorState = useMemo(() => {
+    if (composerSessionId === null || loadingConversation || conversationLoadError !== null) {
+      return false;
+    }
+    if (isStreaming || terminalPending) return false;
+    const effectiveHostOnline =
+      hostOnline ?? composerSession?.hostOnline ?? composerConversation?.host_online;
+    const liveError = latestActivityErrorState(composerBlocks, effectiveHostOnline, sessionStatus);
+    const resolvedError =
+      liveError !== undefined
+        ? liveError
+        : latestErrorFromLabels(
+            composerSession?.labels ?? composerConversation?.labels,
+            effectiveHostOnline,
+          );
+    const rawStatus = sessionStatus ?? composerSession?.status ?? composerConversation?.status;
+    const lifecycleStatus =
+      rawStatus === "running" || rawStatus === "failed" || rawStatus === "idle"
+        ? rawStatus
+        : undefined;
+    const derived = getSessionState(
+      {
+        status: lifecycleStatus,
+        pending_elicitations_count:
+          composerConversation?.pending_elicitations_count ?? (hasPendingElicitation ? 1 : 0),
+        background_work_running: composerConversation?.background_work_running,
+        blocked_on: composerConversation?.blocked_on,
+      },
+      resolvedError,
+    );
+    return derived?.kind === "error";
+  }, [
+    composerBlocks,
+    composerConversation?.background_work_running,
+    composerConversation?.blocked_on,
+    composerConversation?.host_online,
+    composerConversation?.labels,
+    composerConversation?.pending_elicitations_count,
+    composerConversation?.status,
+    composerSession?.hostOnline,
+    composerSession?.labels,
+    composerSession?.status,
+    composerSessionId,
+    conversationLoadError,
+    hasPendingElicitation,
+    hostOnline,
+    isStreaming,
+    loadingConversation,
+    sessionStatus,
+    terminalPending,
+  ]);
   const {
     skills: discoveredSkills,
     skillsWarnings,
@@ -4990,6 +5052,56 @@ function ComposerImpl(
     () => (composerSessionId ? () => startSideChatIn(composerSessionId) : undefined),
     [composerSessionId, startSideChatIn],
   );
+  const fixSessionIn = useStableCallback((sourceId: string) => {
+    if (useChatStore.getState().conversationId !== sourceId) return;
+    if (pendingSideChatSessionsRef.current.has(sourceId)) return;
+    const prompt = buildFixSessionPrompt(sourceId);
+    trackClick("chat.composer.fix_session", "button");
+    if (usesNativeSideChatFork(sessionHarness)) {
+      const targetAgentId = boundAgentId ?? selectedAgentId ?? composerSession?.agentId ?? null;
+      if (!targetAgentId) {
+        toast.error("Couldn't start a side chat for this session.");
+        return;
+      }
+      pendingSideChatSessionsRef.current.add(sourceId);
+      setFixingSessionId(sourceId);
+      void useChatStore
+        .getState()
+        .send(SIDE_CHAT_COMMAND_PREFIX + prompt, targetAgentId, undefined, {
+          pinnedConversationId: sourceId,
+          onError: (message) => toast.error(message),
+        })
+        .finally(() => {
+          pendingSideChatSessionsRef.current.delete(sourceId);
+          setFixingSessionId((current) => (current === sourceId ? null : current));
+        });
+      return;
+    }
+    pendingSideChatSessionsRef.current.add(sourceId);
+    setFixingSessionId(sourceId);
+    void createSideChat(sourceId)
+      .then(
+        ({ childSessionId }) => {
+          useChatStore.getState().openSideChatWithDraft(childSessionId, prompt, sourceId);
+        },
+        () => toast.error("Couldn't start a side chat for this session."),
+      )
+      .finally(() => {
+        pendingSideChatSessionsRef.current.delete(sourceId);
+        setFixingSessionId((current) => (current === sourceId ? null : current));
+      });
+  });
+  const canFixSession =
+    composerSessionId !== null &&
+    sessionInErrorState &&
+    showSide &&
+    !isReadOnly &&
+    !unreachable &&
+    !disabled;
+  const onFixSession = useMemo(
+    () => (canFixSession ? () => fixSessionIn(composerSessionId) : null),
+    [canFixSession, composerSessionId, fixSessionIn],
+  );
   const runSavedWorkflow = useStableCallback((workflow: SavedWorkflow) =>
     openWorkflowDialog("", workflow),
   );
@@ -5142,6 +5254,11 @@ function ComposerImpl(
                     openGithubTab ? (prUrl) => openComposerGithubTab(composerGit, prUrl) : null
                   }
                   conversationId={composerSessionId ?? undefined}
+                />
+                <ComposerFixSessionChip
+                  visible={canFixSession}
+                  pending={composerSessionId !== null && fixingSessionId === composerSessionId}
+                  onFix={onFixSession}
                 />
                 <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
                   <div

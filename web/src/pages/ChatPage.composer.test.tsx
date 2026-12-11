@@ -9475,6 +9475,108 @@ describe("Composer startSideChat (text-select → Ask in side chat)", () => {
   });
 });
 
+describe("Composer Fix session chip", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    composerSessionSnapshot.sideChatAllowed = true;
+    setComposerState({
+      conversationId: "conv_err",
+      skills: [],
+      sessionHarness: "claude-native",
+      sessionStatus: "failed",
+      boundAgentId: "agent_1",
+      blocks: [],
+      loadingConversation: false,
+      conversationLoadError: null,
+      sideChatToOpen: null,
+      sideChatDrafts: {},
+      sideChatComposers: {},
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    composerSessionSnapshot.sideChatAllowed = null;
+    setOmnigentHostConfig({});
+    vi.restoreAllMocks();
+  });
+
+  it("hides the Fix session chip when the session is healthy or read-only", () => {
+    setComposerState({ sessionStatus: "idle", blocks: [] });
+    const { rerender } = renderWithTooltips(<Composer {...composerProps()} />);
+    expect(screen.queryByTestId("composer-fix-session-chip")).toBeNull();
+
+    setComposerState({ sessionStatus: "failed" });
+    rerender(<Composer {...composerProps({ permissionLevel: 1 })} />);
+    expect(screen.queryByTestId("composer-fix-session-chip")).toBeNull();
+  });
+
+  it("shows Fix session when the session is errored and launches a side chat with the troubleshooting prompt", async () => {
+    const createSideChat = vi
+      .spyOn(sessionsApi, "createSideChat")
+      .mockResolvedValue({ childSessionId: "conv_fix_side" });
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+
+    renderWithTooltips(<Composer {...composerProps()} />);
+    const chip = screen.getByTestId("composer-fix-session-chip");
+    expect(chip).toHaveTextContent("Fix session");
+
+    fireEvent.click(chip);
+
+    await waitFor(() =>
+      expect(useChatStore.getState().sideChatToOpen).toEqual({
+        childId: "conv_fix_side",
+        parentId: "conv_err",
+      }),
+    );
+    expect(createSideChat).toHaveBeenCalledExactlyOnceWith("conv_err");
+    expect(useChatStore.getState().sideChatDrafts.conv_fix_side).toContain("conv_err");
+    expect(analytics).toHaveBeenCalledWith(
+      expect.objectContaining({ componentId: "chat.composer.fix_session" }),
+    );
+  });
+
+  it("also triggers for a latest error block on an idle session", () => {
+    setComposerState({
+      sessionStatus: "idle",
+      blocks: [
+        {
+          type: "error",
+          source: "model",
+          code: "rate_limit",
+          message: "Rate limit exceeded",
+          ctx: {
+            responseId: "resp_1",
+            turn: 1,
+            agent: "main",
+            depth: 0,
+            timestamp: 1_700_000_000,
+            itemId: "item_err_1",
+          },
+        },
+      ],
+    });
+    renderWithTooltips(<Composer {...composerProps()} />);
+    expect(screen.getByTestId("composer-fix-session-chip")).toBeInTheDocument();
+  });
+
+  it("routes Codex native sessions through /side send with the troubleshooting prompt", async () => {
+    setComposerState({ sessionHarness: "codex-native", sessionStatus: "failed" });
+    const sendSpy = vi.spyOn(useChatStore.getState(), "send").mockResolvedValue();
+
+    renderWithTooltips(<Composer {...composerProps()} />);
+    fireEvent.click(screen.getByTestId("composer-fix-session-chip"));
+
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy.mock.calls[0]?.[0]).toMatch(/^\/side .*conv_err/);
+    expect(sendSpy.mock.calls[0]?.[1]).toBe("agent_1");
+    expect(sendSpy.mock.calls[0]?.[3]).toEqual(
+      expect.objectContaining({ pinnedConversationId: "conv_err" }),
+    );
+  });
+});
+
 // Attaching a file via the paperclip button routes through the hidden file
 // <input>, whose click (and the OS file dialog) pulls focus off the composer.
 // The change handler must hand focus back so the user can keep typing the
