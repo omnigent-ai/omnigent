@@ -116,17 +116,17 @@ describe("canAutoWakeSandbox", () => {
 
 describe("useSandboxPrewarmOnTyping", () => {
   /** The open session's auto-wake listener beside a composer's prewarm on typing. */
-  function renderPrewarm(sessionId: string) {
+  function renderPrewarm(sessionId: string, initialCanWake: boolean | null = true) {
     const wake = vi.fn();
     let draft = "";
     const hook = renderHook(
-      ({ id }: { id: string }) => {
-        useSandboxAutoWake(id, true, wake);
+      ({ id, canWake }: Props) => {
+        useSandboxAutoWake(id, canWake, wake);
         return useSandboxPrewarmOnTyping(id, draft);
       },
-      { initialProps: { id: sessionId } },
+      { initialProps: { id: sessionId, canWake: initialCanWake } },
     );
-    let props = { id: sessionId };
+    let props: Props = { id: sessionId, canWake: initialCanWake };
     /** Types `text` as the whole draft, as the composer's change handler reports it. */
     const type = (text: string) => {
       draft = text;
@@ -138,8 +138,8 @@ describe("useSandboxPrewarmOnTyping", () => {
       draft = text;
       hook.rerender(props);
     };
-    const rerender = (next: { id: string }) => {
-      props = next;
+    const rerender = (next: Partial<Props>) => {
+      props = { ...props, ...next };
       hook.rerender(props);
     };
     return { wake, type, setDraft, rerender };
@@ -151,6 +151,37 @@ describe("useSandboxPrewarmOnTyping", () => {
     expect(wake).not.toHaveBeenCalled();
 
     type("Hello!");
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it("can prewarm a draft edited while online after the sandbox sleeps", () => {
+    const { wake, type, rerender } = renderPrewarm("a", false);
+    type("A long draft");
+    expect(wake).not.toHaveBeenCalled();
+
+    rerender({ canWake: true });
+    expect(wake).not.toHaveBeenCalled();
+    type("A long draft with an edit");
+    type("A long draft with another edit");
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it("prewarms only once when eligibility resolves after typing", () => {
+    const { wake, type, rerender } = renderPrewarm("a", null);
+    type("A long draft");
+    type("A longer draft");
+    rerender({ canWake: true });
+    type("A longer draft with an edit");
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries on a later edit if pending eligibility resolves false", () => {
+    const { wake, type, rerender } = renderPrewarm("a", null);
+    type("A long draft");
+    rerender({ canWake: false });
+    expect(wake).not.toHaveBeenCalled();
+    rerender({ canWake: true });
+    type("A long draft with an edit");
     expect(wake).toHaveBeenCalledTimes(1);
   });
 
