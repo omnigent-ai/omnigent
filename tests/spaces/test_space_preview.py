@@ -230,10 +230,14 @@ def test_every_method_the_sdk_can_call_gets_an_answer(tmp_path: Path) -> None:
     ]
     responses = _run_stand_in(tmp_path, SEED, requests)["responses"]
     assert len(responses) == len(capabilities)
-    unanswered = [
+    # Every method gets a real answer: a success or an error the host chose, never silence.
+    silent = [item["method"] for item in responses if item["answered"] is not True]
+    assert silent == []
+    assert all("ok" in item for item in responses)
+    unsupported = [
         item["method"] for item in responses if item.get("error", {}).get("code") == "UNSUPPORTED"
     ]
-    assert unanswered == []
+    assert unsupported == []
 
 
 # -- Driver logic that needs no browser ----------------------------------------------------------
@@ -459,6 +463,38 @@ def test_a_declared_action_replays_its_original_receipt_under_the_same_key(tmp_p
     assert reorder["result"] == first["result"]
     # A changed nested value under the same operation ID is a conflict.
     assert different["error"]["code"] == "CONFLICT"
+
+
+def test_a_malformed_failure_rule_is_refused_before_any_browser_work(tmp_path: Path) -> None:
+    preview = _preview()
+    out = tmp_path / "out"
+    for rule, message in [
+        ("data.v1.list:UNAVAILABLE:many", "whole number"),
+        ("data.v1.list:UNAVAILABLE:0", "at least 1"),
+        ("data.v1.list", "METHOD:CODE"),
+    ]:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPTS_DIR / "preview.py"),
+                str(SKILL_DIR / "references" / "example-page.html"),
+                "--out",
+                str(out),
+                "--fail",
+                rule,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert completed.returncode == 2, (rule, completed.stderr)
+        assert message in completed.stderr, (rule, completed.stderr)
+        assert "Traceback" not in completed.stderr
+        assert "browser" not in completed.stderr.lower(), completed.stderr
+        assert not out.exists()
+    assert preview.parse_failures(["data.v1.list:UNAVAILABLE:3"])[0]["count"] == 3
 
 
 @pytest.mark.parametrize(

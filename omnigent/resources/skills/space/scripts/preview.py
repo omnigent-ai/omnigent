@@ -277,11 +277,15 @@ def parse_failures(values: list[str]) -> list[dict[str, Any]]:
         parts = value.split(":")
         if len(parts) not in (2, 3):
             raise PreviewError(f"--fail expects METHOD:CODE[:COUNT], got {value!r}")
-        rule = {
-            "method": parts[0],
-            "code": parts[1],
-            "count": int(parts[2]) if len(parts) == 3 else 1,
-        }
+        count = 1
+        if len(parts) == 3:
+            try:
+                count = int(parts[2])
+            except ValueError as error:
+                raise PreviewError(
+                    f"--fail COUNT must be a whole number, got {parts[2]!r}"
+                ) from error
+        rule = {"method": parts[0], "code": parts[1], "count": count}
         failures.append(rule)
     return checked_failures(failures)
 
@@ -480,7 +484,7 @@ def run_combination(
         # Faults and latency first: the frame's first call after connect() must see them.
         page.evaluate(
             "settings => window.OmnigentPreviewHost.configure(settings)",
-            {"latencyMs": args.latency_ms, "failures": parse_failures(args.fail)},
+            {"latencyMs": args.latency_ms, "failures": args.failures},
         )
         page.evaluate(
             "options => window.OmnigentPreviewHost.mount(options)",
@@ -758,6 +762,8 @@ def main(argv: list[str]) -> int:
     for scheme in schemes:
         if scheme not in ("light", "dark"):
             raise PreviewError(f"--scheme takes light or dark, got {scheme!r}")
+    # Parsed once, before the matrix and before Playwright: a bad rule is one setup error.
+    args.failures = parse_failures(args.fail)
     if not schemes or not widths:
         # An empty matrix would run no renderings and still report success; refuse it up front.
         raise PreviewError("--scheme and --width each need at least one value")
