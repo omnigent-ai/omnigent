@@ -351,17 +351,29 @@ def test_continuation_policy_is_evaluated_at_most_once_per_continuation() -> Non
 
     kept = drop_disallowed_continuation_grants(state, grants, load_workspace=read_workspace)
 
+    expected_kept = {
+        "owner@example.com": LEVEL_OWNER,
+        RESERVED_USER_PUBLIC: LEVEL_READ,
+        **{f"user-{index}@example.com": LEVEL_READ for index in range(0, 50, 2)},
+    }
     assert counts == {"mode": 1, "public": 1, "ceiling": 1, "workspace": 1}
-    assert len(kept) == 27  # owner + public + 25 read users
+    assert kept == expected_kept
 
-    # Owner-only session skips policy evaluation altogether.
-    owner_only_counts = {"mode": 0, "workspace": 0}
+    # Owner-only session skips every policy evaluation altogether.
+    owner_only_counts = {"mode": 0, "public": 0, "ceiling": 0, "workspace": 0}
     kept_owner_only = drop_disallowed_continuation_grants(
         SimpleNamespace(
             sharing_mode=lambda: (
                 owner_only_counts.__setitem__("mode", owner_only_counts["mode"] + 1)
                 or SharingMode.OFF
-            )
+            ),
+            public_sharing=lambda: (
+                owner_only_counts.__setitem__("public", owner_only_counts["public"] + 1) or False
+            ),
+            public_sharing_max_level=lambda: (
+                owner_only_counts.__setitem__("ceiling", owner_only_counts["ceiling"] + 1)
+                or PublicSharingMaxLevel.READ
+            ),
         ),
         {"owner@example.com": LEVEL_OWNER},
         load_workspace=lambda: (
@@ -369,4 +381,4 @@ def test_continuation_policy_is_evaluated_at_most_once_per_continuation() -> Non
         ),
     )
     assert kept_owner_only == {"owner@example.com": LEVEL_OWNER}
-    assert owner_only_counts == {"mode": 0, "workspace": 0}
+    assert owner_only_counts == {"mode": 0, "public": 0, "ceiling": 0, "workspace": 0}
