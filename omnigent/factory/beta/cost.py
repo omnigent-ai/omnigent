@@ -67,7 +67,7 @@ FLUSH_SECONDS = 30.0
 BUFFER_MAX = 10_000
 #: Least time between two warnings about dropped amounts.
 DROP_LOG_SECONDS = 60.0
-#: How long shutdown waits for a running flush to end before its last flush.
+#: Seconds to join the timer; shutdown still waits for any running flush.
 CLOSE_WAIT_SECONDS = 5.0
 #: Most days one spend read covers: as long as a day's totals are kept.
 SPEND_DAYS_MAX = 400
@@ -144,13 +144,22 @@ class CostBuffer:
         project = event.conversation.project_id
         if project is None:
             return
-        day, root = day_of(self._clock()), event.conversation.root_conversation_id
+        day = event.day if event.day is not None else day_of(self._clock())
+        root = event.conversation.root_conversation_id
         if not math.isfinite(event.delta_usd) or not DOC_KINDS[_KIND].key.matches(
             total_key(day, root)
         ):
             self._drop(1)
             return
-        micros = round(event.delta_usd * 1_000_000)
+        try:
+            micros = (
+                event.micro_usd
+                if event.micro_usd is not None
+                else round(event.delta_usd * 1_000_000)
+            )
+        except OverflowError:
+            self._drop(1)
+            return
         if not micros:
             return
         total = _Total(current_workspace_id(), project, day, root)

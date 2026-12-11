@@ -1248,6 +1248,7 @@ async def test_workspace_direct_access_is_owner_only(
         "ResolveWorkingCopyBase",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
         "ResolveRepositoryContext",
@@ -1257,7 +1258,7 @@ async def test_workspace_api_follows_the_file_read_gate(
     client: httpx.AsyncClient, session: str, passes: bool, method: str
 ) -> None:
     """A view-only collaborator reads the workspace API only where files are shared."""
-    streaming = method in ("ReadFile", "SearchText", "ReadBaseFile")
+    streaming = method in ("ReadFile", "SearchText", "ReadBaseFile", "ReadComparisonPatch")
     resp = await client.post(
         f"/v1/sessions/{session}/workspace"
         f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
@@ -1286,6 +1287,7 @@ async def test_workspace_api_follows_the_file_read_gate(
         "ResolveWorkingCopyBase",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
     ],
@@ -1295,7 +1297,7 @@ async def test_workspace_api_gates_a_repository_folder_like_the_workspace(
 ) -> None:
     """Naming a folder inside the workspace needs the same file read gate, and no other."""
     body = b'{"repository": ".worktrees/feature"}'
-    streaming = method == "ReadBaseFile"
+    streaming = method in ("ReadBaseFile", "ReadComparisonPatch")
     resp = await client.post(
         f"/v1/sessions/{session}/workspace"
         f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
@@ -1323,27 +1325,13 @@ _PR_BROWSE_READS = [
 ]
 
 
-# Each valid for the server, so a call past the gate reaches the missing host.
-_PR_OWNER_METHODS = {
-    "ListLabels": {},
-    "ListReviewerCandidates": {},
-    "GetMergeOptions": {},
+# One owner method per way through the route, each valid for the server so a call past
+# the gate reaches the missing host. The host-side gate table test pins every other one.
+_PR_OWNER_METHOD_CASES = {
+    # A change.
     "CreateComment": {"body": "Looks good"},
-    "CreateReviewThread": {"body": "Why this?"},
-    "ReplyToReviewThread": {"threadId": "thread_1", "body": "Done"},
-    "UpdatePullRequestDetails": {"title": "A clearer title"},
-    "UpdateLabels": {"add": ["bug"]},
-    "UpdateReviewers": {"add": [{"login": "octocat", "kind": "user"}]},
-    "SetPullRequestAccount": {"account": "octocat"},
-    "MergePullRequest": {"mergeMethod": "squash", "expectedHeadOid": "a" * 40},
-    "MergePullRequestAsAccount": {
-        "mergeMethod": "squash",
-        "expectedHeadOid": "a" * 40,
-        "account": "octocat",
-    },
-    "DisableAutoMerge": {},
-    "SetPullRequestState": {"state": "closed"},
-    "SetPullRequestDraft": {"draft": True},
+    # A read that only feeds a change control.
+    "ListLabels": {},
     # A batch names its pull requests in its list, not in ``prUrl``.
     "EnableAutoMerge": {
         "pullRequests": [
@@ -1354,61 +1342,18 @@ _PR_OWNER_METHODS = {
             }
         ]
     },
-    "GetPendingReview": {},
-    "StartPendingReview": {"commitOid": "a" * 40},
-    "AddPendingReviewComment": {
-        "body": "Why?",
-        "inReplyToThreadId": "PRRT_1",
-        "pendingReviewId": "PRR_1",
-        "expectedHeadOid": "a" * 40,
-    },
-    "UpdatePendingReviewComment": {
-        "commentNodeId": "PRRC_1",
-        "body": "Better",
-        "expectedBodySha256": "c" * 64,
-        "pendingReviewId": "PRR_1",
-    },
-    "DeletePendingReviewComment": {"commentNodeId": "PRRC_1", "pendingReviewId": "PRR_1"},
-    "SubmitPendingReview": {
-        "event": "APPROVE",
-        "commitOid": "a" * 40,
-        "pendingReviewId": "PRR_1",
-    },
-    "DiscardPendingReview": {"pendingReviewId": "PRR_1"},
-    "SubmitReview": {"event": "COMMENT", "body": "Nit", "commitOid": "a" * 40},
-    "SubmitReviewVerdict": {"event": "APPROVE", "commitOid": "a" * 40},
-    "SetReviewThreadResolved": {"threadId": "PRRT_1", "resolved": True},
-    "EditComment": {
-        "kind": "issue",
-        "commentId": "5",
-        "body": "Mine",
-        "expectedBodySha256": "c" * 64,
-    },
-    "DeleteComment": {"kind": "review", "commentId": "5"},
-    "AddReaction": {"kind": "issue", "commentId": "5", "content": "HEART"},
-    "RemoveReaction": {"kind": "issue", "commentId": "5", "content": "HEART"},
-    # JSON carries the bytes base64-encoded.
+    # The owner alone gets the larger read limit; JSON carries the bytes base64-encoded.
     "UploadAttachment": {"name": "shot.png", "content": "iVBORw0KGgo="},
-    "GetMergeQueue": {},
-    "EnqueuePullRequest": {"expectedHeadOid": "a" * 40},
-    "DequeuePullRequest": {},
-    "GetPullRequestStack": {},
-    "GetPullRequestNativeStack": {},
-    "SearchReviewers": {"text": "al", "pageSize": 5},
-    "SearchCompletions": {"kind": "COMPLETION_KIND_MENTION", "text": "al"},
-    "LookupPullRequest": {},
-    # Names its pull requests in a list of URLs, not in ``prUrl``.
-    "GetPullRequestListStats": {"prUrls": ["https://github.com/example/app/pull/8"]},
-    # Names no pull request: it finds them by the workspace's branch.
-    "ListBranchPullRequests": {"branch": "main"},
+    # The owner stream.
     "ReadPullRequestImage": {
         "imageUrl": "https://github.com/user-attachments/assets/0f1e2d3c-aaaa"
     },
 }
 
 
-def test_every_owner_method_has_a_gate_case() -> None:
-    assert set(_PR_OWNER_METHODS) == _PULL_REQUEST_OWNER_METHODS
+def test_the_owner_method_cases_are_owner_methods() -> None:
+    assert set(_PR_OWNER_METHOD_CASES) <= _PULL_REQUEST_OWNER_METHODS
+    assert set(_PR_OWNER_METHOD_CASES) >= _PULL_REQUEST_OWNER_STREAMS
 
 
 def _pull_request_call_passes(method: str, caller: str | None, session: str) -> int:
@@ -1417,7 +1362,7 @@ def _pull_request_call_passes(method: str, caller: str | None, session: str) -> 
         return 401
     if caller == "manager@example.com" and session == "conv_open":
         return 404  # No grant on this session: it isn't revealed.
-    if method == "GetPullRequest" or method in _PR_OWNER_METHODS:
+    if method == "GetPullRequest" or method in _PULL_REQUEST_OWNER_METHODS:
         # Its overview carries the host account's identities: the owner grant only, no admin.
         return 503 if caller == "real-owner@example.com" else 403
     if method in _PR_BROWSE_READS and caller == "viewer@example.com" and session == "conv_share":
@@ -1425,89 +1370,104 @@ def _pull_request_call_passes(method: str, caller: str | None, session: str) -> 
     return 503
 
 
+_PR_GATE_CALLERS = (
+    "real-owner@example.com",
+    "owner@example.com",
+    "manager@example.com",
+    "viewer@example.com",
+    "admin@example.com",
+    None,
+)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session", ["conv_share", "conv_open"])
-@pytest.mark.parametrize(
-    "caller",
-    [
-        "real-owner@example.com",
-        "owner@example.com",
-        "manager@example.com",
-        "viewer@example.com",
-        "admin@example.com",
-        None,
-    ],
-    ids=["owner", "editor", "manager", "viewer", "admin", "anonymous"],
-)
-@pytest.mark.parametrize(
-    "method", ["GetPullRequest", *_PR_BROWSE_READS, "ListReviewThreadComments"]
-)
 async def test_workspace_api_pull_request_reads_keep_their_rest_gates(
-    client: httpx.AsyncClient, session: str, caller: str | None, method: str
+    client: httpx.AsyncClient, subtests: Any
 ) -> None:
     """Each read has its REST route's gate; GetPullRequest is the owner's alone for now."""
-    headers = {"Content-Type": "application/json"}
-    if caller is not None:
-        headers["X-Forwarded-Email"] = caller
-    resp = await client.post(
-        f"/v1/sessions/{session}/workspace"
-        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
-        headers=headers,
-        content=b'{"prUrl": "https://github.com/example/app/pull/7"}',
-    )
+    for method in ["GetPullRequest", *_PR_BROWSE_READS, "ListReviewThreadComments"]:
+        for caller in _PR_GATE_CALLERS:
+            for session in ("conv_share", "conv_open"):
+                with subtests.test(method=method, caller=caller, session=session):
+                    # Give each request its own runner call logs.
+                    set_runner_router(_FakeRunnerRouter(_RecordingRunnerClient()))
+                    headers = {"Content-Type": "application/json"}
+                    if caller is not None:
+                        headers["X-Forwarded-Email"] = caller
+                    resp = await client.post(
+                        f"/v1/sessions/{session}/workspace"
+                        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                        headers=headers,
+                        content=b'{"prUrl": "https://github.com/example/app/pull/7"}',
+                    )
 
-    assert resp.status_code == _pull_request_call_passes(method, caller, session), resp.text
-    if resp.status_code == 503:
-        assert b"unavailable" in resp.content
+                    assert resp.status_code == _pull_request_call_passes(
+                        method, caller, session
+                    ), resp.text
+                    if resp.status_code == 503:
+                        assert b"unavailable" in resp.content
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session", ["conv_share", "conv_open"])
-@pytest.mark.parametrize(
-    "caller",
-    [
-        "real-owner@example.com",
-        "owner@example.com",
+async def test_workspace_api_refuses_every_owner_method_to_anyone_but_the_owner(
+    client: httpx.AsyncClient, subtests: Any
+) -> None:
+    """The route refuses each owner method before reading its body, so a new one is covered too."""
+    callers = (
+        "owner@example.com",  # an edit collaborator, despite the name
         "manager@example.com",
         "viewer@example.com",
         "admin@example.com",
-        None,
-    ],
-    ids=["owner", "editor", "manager", "viewer", "admin", "anonymous"],
-)
-@pytest.mark.parametrize("method", sorted(_PR_OWNER_METHODS))
+    )
+    for method in sorted(_PULL_REQUEST_OWNER_METHODS):
+        for caller in callers:
+            with subtests.test(method=method, caller=caller):
+                resp = await client.post(
+                    "/v1/sessions/conv_share/workspace"
+                    f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                    headers={"X-Forwarded-Email": caller, "Content-Type": "application/json"},
+                    content=b"{}",
+                )
+
+                assert resp.status_code == 403, resp.text
+                assert "Only the session's owner can use this" in resp.text
+
+
+@pytest.mark.asyncio
 async def test_workspace_api_pull_request_changes_are_the_session_owners_alone(
-    client: httpx.AsyncClient, session: str, caller: str | None, method: str
+    client: httpx.AsyncClient, subtests: Any
 ) -> None:
     """They act as the host's account, so no editor or admin makes them, as on REST."""
-    headers = {"Content-Type": "application/json"}
-    if caller is not None:
-        headers["X-Forwarded-Email"] = caller
-    fields = _PR_OWNER_METHODS[method]
-    named = "pullRequests" in fields or "prUrls" in fields or "branch" in fields
-    pr_url = {} if named else {"prUrl": "https://github.com/example/app/pull/7"}
-    body = {**pr_url, **fields}
-    content = json.dumps(body).encode()
-    expected = _pull_request_call_passes(method, caller, session)
-    if method in _PULL_REQUEST_OWNER_STREAMS:
-        content = connect_frame(content)
-        headers["Content-Type"] = "application/connect+json"
-        # A stream that got past the gate ends with its error inside a 200 answer.
-        expected = 200 if expected == 503 else expected
-    resp = await client.post(
-        f"/v1/sessions/{session}/workspace"
-        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
-        headers=headers,
-        content=content,
-    )
+    for method, fields in _PR_OWNER_METHOD_CASES.items():
+        for caller in _PR_GATE_CALLERS:
+            for session in ("conv_share", "conv_open"):
+                with subtests.test(method=method, caller=caller, session=session):
+                    # Give each request its own runner call logs.
+                    set_runner_router(_FakeRunnerRouter(_RecordingRunnerClient()))
+                    headers = {"Content-Type": "application/json"}
+                    if caller is not None:
+                        headers["X-Forwarded-Email"] = caller
+                    named = "pullRequests" in fields
+                    pr_url = {} if named else {"prUrl": "https://github.com/example/app/pull/7"}
+                    content = json.dumps({**pr_url, **fields}).encode()
+                    expected = _pull_request_call_passes(method, caller, session)
+                    if method in _PULL_REQUEST_OWNER_STREAMS:
+                        content = connect_frame(content)
+                        headers["Content-Type"] = "application/connect+json"
+                        # A stream past the gate ends with its error inside a 200 answer.
+                        expected = 200 if expected == 503 else expected
+                    resp = await client.post(
+                        f"/v1/sessions/{session}/workspace"
+                        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                        headers=headers,
+                        content=content,
+                    )
 
-    assert resp.status_code == expected, resp.text
-    if method in _PULL_REQUEST_OWNER_STREAMS and expected == 200:
-        assert b"unavailable" in resp.content
-    if resp.status_code == 403:
-        assert "Only the session's owner can use this" in resp.text
-    if resp.status_code == 503:
-        assert b"unavailable" in resp.content
+                    assert resp.status_code == expected, resp.text
+                    if resp.status_code == 403:
+                        assert "Only the session's owner can use this" in resp.text
+                    if expected in (200, 503):
+                        assert b"unavailable" in resp.content
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { RenderItem } from "@/lib/renderItems";
 import { writeTerminalThemeMode } from "@/lib/terminalThemePreferences";
@@ -1192,13 +1194,24 @@ describe("ToolCard shell terminal panel", () => {
 describe("ToolCard shell terminal theme", () => {
   afterEach(() => writeTerminalThemeMode("auto"));
 
-  function renderExpandedShell() {
-    const { container } = renderCard({
+  function renderExpandedShell({ themeColors = false } = {}) {
+    const info = {
+      ...SERVER_INFO_OFFLINE_FALLBACK,
+      features: { terminal_theme_colors: themeColors },
+    };
+    const card = createElement(ToolCard, {
       name: "Bash",
       arguments: { command: "ls" },
       output: "README.md",
       state: "output-available",
     });
+    const { container } = render(
+      createElement(
+        CapabilitiesContext.Provider,
+        { value: info },
+        createElement(TooltipProvider, null, card),
+      ),
+    );
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     return screen.getByTestId("shell-tool-terminal");
   }
@@ -1222,6 +1235,15 @@ describe("ToolCard shell terminal theme", () => {
     act(() => writeTerminalThemeMode("light"));
     expect(terminal).toHaveAttribute("data-terminal-theme", "light");
     expect(terminal.style.getPropertyValue("--background")).toBe("");
+  });
+
+  it("repaints a pinned block in the theme's own colors with terminal_theme_colors on", () => {
+    writeTerminalThemeMode("dark");
+    const terminal = renderExpandedShell({ themeColors: true });
+    // The theme's own dark colors, here the default palette's.
+    expect(terminal.style.getPropertyValue("--background")).toBe("#0e0b19");
+    // Selected text takes the dark side's selection color, not the light app's.
+    expect(terminal.style.getPropertyValue("--selection-foreground")).toBe("#f9a8d4");
   });
 });
 
@@ -1290,5 +1312,35 @@ describe("ToolGroupSummary", () => {
       ),
     );
     expect(screen.getByText("Ran 1 shell command, read 2 files")).toBeInTheDocument();
+  });
+});
+
+describe("Antigravity ToolCard rendering", () => {
+  it("shows run_command output and Cwd without inferring a status from stdout", () => {
+    const { container } = renderCard({
+      name: "run_command",
+      arguments: { CommandLine: "pytest -q", Cwd: "/home/u/ws" },
+      output: "1 failed\n[exit code: 2]",
+      state: "output-available",
+    });
+    const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+    expect(trigger.textContent).toContain("pytest -q");
+    fireEvent.click(trigger);
+
+    const terminal = screen.getByTestId("shell-tool-terminal");
+    expect(terminal).toHaveTextContent("/home/u/ws");
+    expect(terminal).toHaveTextContent("1 failed");
+    expect(terminal).toHaveTextContent("[exit code: 2]");
+    expect(screen.queryByText("exit 2")).not.toBeInTheDocument();
+  });
+
+  it("links Antigravity file:// URIs to FileViewer as workspace-relative paths", () => {
+    const openFile = vi.fn();
+    renderFileToolCard(
+      { openFile, workspaceRoot: "/home/u/ws", workspaceHome: "/home/u" },
+      { name: "view_file", arguments: { absolutePathUri: "file:///home/u/ws/src/app.ts" } },
+    );
+    fireEvent.click(screen.getByRole("link", { name: "src/app.ts" }));
+    expect(openFile).toHaveBeenCalledWith("src/app.ts");
   });
 });

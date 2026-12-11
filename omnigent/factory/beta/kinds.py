@@ -1,4 +1,4 @@
-"""The beta document kinds, event streams and work queues, with the limits the store enforces.
+"""The beta document kinds and event streams, with the limits the store enforces.
 
 This is the one registry of stored codes: features add their entries here and keep
 none of their own. Codes are stored and imported by name, so entries are append-only:
@@ -64,6 +64,8 @@ def literal(text: str) -> KeyPart:
 GIT_SHA = external_id("git_sha", "[0-9a-f]{40}", "0123456789abcdef0123456789abcdef01234567")
 SLACK_ID = external_id("slack_id", "[A-Z0-9]{1,32}", "C0123456789")
 SLACK_TS = external_id("slack_ts", r"[0-9]{1,12}\.[0-9]{1,8}", "1700000000.000100")
+#: Top-level hourly reply markers use this non-numeric thread component, never a Slack timestamp.
+SLACK_TOP_LEVEL = "top-level"
 #: A session id in its public form, kept as an opaque token and never parsed.
 SESSION_ID = external_id("session_id", "[0-9A-Za-z_-]{1,64}", "0e5d2c9a7b8f4e3d9c1a2b3c4d5e6f70")
 
@@ -134,6 +136,10 @@ class HeldBy:
         return f"{self.kind}.{self.key_field}"
 
 
+#: Most documents one project keeps across its kinds.
+PROJECT_DOC_CAP = 50_000
+
+
 @dataclass(frozen=True)
 class DocKind:
     """A document kind.
@@ -149,6 +155,8 @@ class DocKind:
     :param burst: Per-pod token-bucket size.
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
+    :param project_total_cap: Shared total allowed when this kind inserts a new key.
+        Build rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
@@ -162,6 +170,7 @@ class DocKind:
     burst: int = 20
     ttl_days: int | None = None
     held_by: HeldBy | None = None
+    project_total_cap: int = PROJECT_DOC_CAP
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -190,33 +199,15 @@ class EventStream:
     burst: int = 50
 
 
-@dataclass(frozen=True)
-class WorkQueue:
-    """A leased work queue.
-
-    :param code: Stored queue code.
-    :param max_attempts: Claims an item gets before it becomes a dead letter.
-    :param lease_seconds: How long a claim holds an item before it is due again.
-    :param backoff_seconds: The first retry's delay; each later retry doubles it.
-    :param writes_per_second: Per-pod token-bucket refill for each (project, queue).
-    :param burst: Per-pod token-bucket size.
-    """
-
-    code: int
-    max_attempts: int = 5
-    lease_seconds: int = 60
-    backoff_seconds: int = 30
-    writes_per_second: float = 2.0
-    burst: int = 20
-
-
 #: The store's own per-(scope, kind) and per-scope document counters.
 COUNTER_KIND_CODE = 0
-#: Queue items that ran out of attempts, kept as documents until they expire.
+#: Reserved for old dead-letter documents. Never reuse this kind code.
 DEAD_LETTER_KIND_CODE = 1
 #: Worker leases, one queue row per worker.
 LEASE_QUEUE_CODE = 0
-#: The first code a feature's kind, stream or queue may take.
+#: Queue code 100 held slack_out. It must never be reused.
+RESERVED_QUEUE_CODES = frozenset({100})
+#: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
 #: Feature document kinds by name. A later change brings back the Inbox's attention
@@ -228,7 +219,14 @@ DOC_KINDS: dict[str, DocKind] = {
     # Rebuilt from ticket events: ticket, then position.
     "stage_moves": DocKind(code=102, cap=20_000, key=key_format(ID, REVISION)),
     # Keyed by the sha256 of the PR's canonical URL; the URL is in the payload.
-    "merged_prs": DocKind(code=103, cap=2_000, key=key_format(HASH)),
+    "merged_prs": DocKind(
+        code=103,
+        cap=4_000,
+        key=key_format(ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
     # A project's link to one Slack channel; its payload names the channel.
     "slack_binding": DocKind(code=105, cap=50, key=key_format(ID)),
@@ -241,6 +239,7 @@ DOC_KINDS: dict[str, DocKind] = {
         key=one_of(
             key_format(literal("r"), REPLY_ID),
             key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
+            key_format(HOUR, SLACK_ID, literal(SLACK_TOP_LEVEL), REPLY_ID),
         ),
         ttl_days=30,
     ),
@@ -264,6 +263,57 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
         held_by=HeldBy("slack_binding", "channel_id"),
     ),
+    # One rolling read window per source project, retained through a short outage.
+    "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
+    "ticket_intake_window": DocKind(code=116, cap=500, key=key_format(ID), ttl_days=2),
+    "spend_attribution": DocKind(
+        code=117,
+        cap=20_000,
+        key=one_of(
+            key_format(ID, literal("r"), ID),
+            key_format(ID, literal("r"), literal("orchestrator")),
+            key_format(ID, literal("t"), ID),
+            key_format(
+                ID,
+                literal("a"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,53}", SESSION_ID.example),
+                DAY,
+                ID,
+            ),
+            key_format(
+                ID,
+                literal("l"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,60}", SESSION_ID.example),
+                ID,
+            ),
+            key_format(ID, literal("a"), literal("i"), ID, DAY, ID),
+            key_format(ID, literal("l"), literal("i"), ID, ID),
+            key_format(ID, literal("c"), ID),
+            key_format(ID, literal("s"), DAY, SESSION_ID),
+        ),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
+    "spend_attribution_head": DocKind(
+        code=118,
+        cap=3,
+        key=key_format(external_id("days", r"[1-9][0-9]?|[1-3][0-9]{2}|400", "30")),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
+    "merged_prs_cursor": DocKind(
+        code=120, cap=2_000, key=key_format(HASH), writes_per_second=10, burst=50, ttl_days=1
+    ),
+    "merged_prs_staging": DocKind(
+        code=119,
+        cap=2_000,
+        key=key_format(ID, ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
 }
 
 
@@ -282,14 +332,10 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
 
 check_doc_kinds(DOC_KINDS)
 
-#: Feature event streams by name. Code 101 stays reserved: it held cost deltas, before
-#: ``cost_day`` documents kept the totals in place. Never give it to another stream.
+#: Feature event streams by name. Code 101 is retired; never reuse it.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
-}
-
-#: Feature work queues by name.
-QUEUES: dict[str, WorkQueue] = {
-    "slack_out": WorkQueue(code=100),
+    "board_reads": EventStream(code=103, ttl_days=30),
+    "ticket_intakes": EventStream(code=104, ttl_days=30),
 }

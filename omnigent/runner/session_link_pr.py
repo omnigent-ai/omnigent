@@ -43,7 +43,7 @@ async def execute_link_pr_tool(
         result = response.json()
         if not isinstance(result, dict):
             raise ValueError("Expected PR panel state")
-        return json.dumps(result)
+        return json.dumps(_link_summary(result, url, action))
     except (httpx.HTTPError, ValueError):
         if requested:
             return json.dumps(
@@ -55,3 +55,25 @@ async def execute_link_pr_tool(
         return json.dumps(
             {"error": "Could not resolve PR linking capability or target host; no update was sent"}
         )
+
+
+def _link_summary(result: dict[str, Any], url: str, action: str) -> dict[str, Any]:
+    """What the agent needs from the server's answer: the PR, its title and state, the count.
+
+    An older server answers with the whole panel, so this reads only fields both answers have.
+    """
+    listed = [entry for entry in result.get("prs") or [] if isinstance(entry, dict)]
+    if action == "remove":
+        return {"unlinked": url, "linked_count": len(listed)}
+    linked = (
+        result.get("selected_pr_url") if isinstance(result.get("selected_pr_url"), str) else url
+    )
+    entry = next((entry for entry in listed if entry.get("url") == linked), {})
+    pr = result.get("pr") if isinstance(result.get("pr"), dict) else {}
+    summary = {
+        "linked": linked,
+        "title": entry.get("title") or pr.get("title"),
+        "state": entry.get("state") or pr.get("state"),
+        "linked_count": len(listed),
+    }
+    return {key: value for key, value in summary.items() if value is not None}

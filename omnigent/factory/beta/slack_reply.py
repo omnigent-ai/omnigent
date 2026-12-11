@@ -14,11 +14,12 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from omnigent.factory.beta.kinds import SLACK_ID, SLACK_TS, key_format
+from omnigent.factory.beta.kinds import SLACK_ID, SLACK_TOP_LEVEL, SLACK_TS, key_format
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
 
 KIND = "slack_msg"
 PROJECT_HOURLY_LIMIT = 20
+# Applies to a thread or the channel's top-level bucket.
 THREAD_HOURLY_LIMIT = 10
 POST_TIMEOUT_SECONDS = 60
 
@@ -48,31 +49,37 @@ def reserve_reply(
     reply_id: str,
     digest: str,
     channel_id: str,
-    thread_ts: str,
+    thread_ts: str | None = None,
 ) -> ReplyReservation | None:
     """Reserve one reply atomically, or return its previous outcome or a refusal.
 
     The digest is the lowercase SHA-256 hex digest of the reply content. Reusing
     an id with a different digest or destination returns ``conflict``. No content
-    is stored, and no repeat permits another posting attempt.
+    is stored, and no repeat permits another posting attempt. Omitting *thread_ts*
+    reserves a top-level post in the channel's own hourly bucket.
     """
     if not _DIGEST.fullmatch(digest):
         raise BetaStoreError("a reply digest is a lowercase SHA-256 hex digest")
-    if not key_format(SLACK_ID).matches(channel_id) or not key_format(SLACK_TS).matches(thread_ts):
-        raise BetaStoreError("a reply destination needs a Slack channel id and thread timestamp")
+    if not key_format(SLACK_ID).matches(channel_id) or (
+        thread_ts is not None and not key_format(SLACK_TS).matches(thread_ts)
+    ):
+        raise BetaStoreError(
+            "a reply destination needs a Slack channel id and optional thread timestamp"
+        )
+    destination = SLACK_TOP_LEVEL if thread_ts is None else thread_ts
     now = int(store.now())
     hour = now // 3600
     prefix = f"h{hour:07d}:"
-    fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": thread_ts}
+    fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": destination}
     reservation = store.reserve_doc(
         project_id,
         KIND,
         f"r:{reply_id}",
         {"v": 1, **fingerprint, "status": "pending", "reserved_at": now},
-        marker=f"{prefix}{channel_id}:{thread_ts}:{reply_id}",
+        marker=f"{prefix}{channel_id}:{destination}:{reply_id}",
         limits=(
             (prefix, PROJECT_HOURLY_LIMIT),
-            (f"{prefix}{channel_id}:{thread_ts}:", THREAD_HOURLY_LIMIT),
+            (f"{prefix}{channel_id}:{destination}:", THREAD_HOURLY_LIMIT),
         ),
     )
     if reservation is None:

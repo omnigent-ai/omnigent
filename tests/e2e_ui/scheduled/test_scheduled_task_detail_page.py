@@ -32,6 +32,7 @@ server path can exercise.
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from pathlib import Path
@@ -137,7 +138,9 @@ def test_scheduled_task_detail_page_run_now_records_run_row(
     expect(page).to_have_url(f"{base_url}/inbox")
     entry = page.get_by_test_id("inbox-automation-item").filter(has_text=task_name)
     expect(entry).to_have_count(1)
-    entry.get_by_role("button", name=f"Automation failed: {task_name}").click()
+    entry.get_by_role(
+        "button", name=re.compile(f"Automation failed.*{re.escape(task_name)}")
+    ).click()
     expect(entry).to_contain_text("Host · None of your hosts was online.")
     expect(entry.get_by_role("link", name="Open automation")).to_have_attribute(
         "href", f"/tasks/{task_id}"
@@ -145,7 +148,9 @@ def test_scheduled_task_detail_page_run_now_records_run_row(
     entry.get_by_role("link", name="Open automation").click()
     page.wait_for_url(f"**/tasks/{task_id}")
     page.goto(f"{base_url}/inbox")
-    entry.get_by_role("button", name=f"Automation failed: {task_name}").click()
+    entry.get_by_role(
+        "button", name=re.compile(f"Automation failed.*{re.escape(task_name)}")
+    ).click()
     entry.get_by_role("button", name="Mark as read").click()
     expect(entry).to_have_count(0)
     page.reload()

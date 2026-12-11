@@ -85,6 +85,40 @@ def _claude_osc_peer(path: Path, *, error_detail: str | None = None) -> Path:
     return path
 
 
+@pytest.mark.posix_only
+def test_claude_osc_peer_preserves_keys_around_negotiation_replies(tmp_path: Path) -> None:
+    import pty
+    import select
+
+    from tests._helpers.live_server import terminate_process
+
+    master, slave = pty.openpty()
+    try:
+        peer = _claude_osc_peer(tmp_path / "peer.py")
+        process = subprocess.Popen(
+            [sys.executable, str(peer), "osc"],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert select.select([process.stdout], [], [], 5)[0], "The peer did not negotiate."
+            assert os.read(process.stdout.fileno(), 4096) == b"\x1b]7501;?\x1b\\\x1b[c"
+            os.write(master, b"b\x1b]7501;?1\x1b\\d\x1b[?1;2cq")
+            output, errors = process.communicate(timeout=5)
+            assert process.returncode == 0, errors.decode()
+            assert output == (
+                b"\x1b]7501;state=working:app=claude-code\x07"
+                b"\x1b]7501;app=claude-code:state=blocked:kind=permission\x1b\\"
+                b"\x1b]7501;app=claude-code:state=done\x1b\\"
+            )
+        finally:
+            terminate_process(process)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 def _claude_osc_spec(
     tmp_path: Path, peer: Path, protocol: str, sandbox_type: str
 ) -> TerminalEnvSpec:
@@ -615,6 +649,7 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     registry = SessionResourceRegistry(terminal_registry=terminal_registry)
     instance = make_test_terminal_instance("codex", "main", tmp_path)
     registry.set_client_surface("conv_codex", "desktop")
+    registry.set_execution_source("conv_codex", "automation")
 
     async def _fake_launch(
         conversation_id: str,
@@ -634,7 +669,11 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
         :returns: The fake terminal instance.
         """
         del kwargs
-        assert spec.env == {"OMNIGENT_CLIENT_SURFACE": "desktop", "KEEP_ME": "present"}
+        assert spec.env == {
+            "OMNIGENT_CLIENT_SURFACE": "desktop",
+            "OMNIGENT_EXECUTION_SOURCE": "automation",
+            "KEEP_ME": "present",
+        }
         terminal_registry._by_conversation.setdefault(conversation_id, {})[
             (terminal_name, session_key)
         ] = instance
@@ -689,7 +728,10 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     assert record.attributes["terminal_id"] == view.id
     assert record.attributes["terminal_instance_id"] == instance.diagnostic_id
     await registry.cleanup_session("conv_codex")
-    assert registry.client_surface_env("conv_codex") == {"OMNIGENT_CLIENT_SURFACE": "unknown"}
+    assert registry.client_surface_env("conv_codex") == {
+        "OMNIGENT_CLIENT_SURFACE": "unknown",
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
+    }
 
 
 @pytest.mark.asyncio

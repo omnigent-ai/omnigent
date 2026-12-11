@@ -37,6 +37,7 @@ from omnigent.inner.datamodel import (
 )
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
 from omnigent.inner.sandbox import containment_prefix
+from omnigent.session_level_cap import reject_level_cap_labels
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     MEMORY_TOOL_NAMES,
@@ -1238,6 +1239,12 @@ def _parse_os_env_sandbox(
             f"os_env.sandbox must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.inner.datamodel import parse_docker_build
+
+    try:
+        docker_build = parse_docker_build(raw.get("docker_build", False))
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
     read_paths_raw = raw.get("read_paths")
     write_paths_raw = raw.get("write_paths")
     write_files_raw = raw.get("write_files")
@@ -1327,6 +1334,7 @@ def _parse_os_env_sandbox(
         )
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=docker_build,
         read_paths=[str(p) for p in read_paths_raw] if read_paths_raw is not None else None,
         write_paths=parsed_write_paths,
         write_files=[str(p) for p in write_files_raw] if write_files_raw is not None else None,
@@ -3700,6 +3708,7 @@ def _parse_label_defs(
             f"guardrails.labels: must be a mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
+    reject_level_cap_labels(str(key) for key in raw)
     defs: dict[str, LabelDef] = {}
     for key, entry in raw.items():
         defs[str(key)] = _parse_single_label_def(str(key), entry)

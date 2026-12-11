@@ -8,10 +8,17 @@ fenced block it can't close, marked as data rather than the owner's instructions
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 
 from omnigent.factory.instructions import fenced_data
-from omnigent.factory.ticket_store import Ticket
+from omnigent.factory.ticket_store import (
+    BATCH_TEXT_MAX_BYTES,
+    Ticket,
+    TicketEvent,
+    TicketValueTooLargeError,
+    public_event_payload,
+)
 
 #: Why a session gets a person's comment.
 MENTIONED = "They @mentioned you."
@@ -71,6 +78,7 @@ def _ticket_text(ticket: Ticket, text: str) -> str:
     return f"Ticket title: {ticket.title}\n\n{text}"
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str:
     """The turn a session gets for a person's comment."""
     person = author or "The project owner"
@@ -81,6 +89,7 @@ def comment_turn(ticket: Ticket, author: str | None, text: str, why: str) -> str
     )
 
 
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def review_turn(ticket: Ticket, stage_name: str) -> str:
     """The turn the Reviewer gets when a ticket moves into the review stage."""
     description = _ticket_text(ticket, ticket.description or "(no description)")
@@ -94,6 +103,62 @@ def review_turn(ticket: Ticket, stage_name: str) -> str:
     )
 
 
+# Reserve this many bytes for each long snapshot, including its truncation marker.
+BATCH_SNAPSHOT_MIN_BYTES = 128
+_TRUNCATED_SNAPSHOT = "… [truncated]"
+
+
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
+def ticket_batch_turn(events: list[TicketEvent]) -> str:
+    """Quote snapshots within 8 KiB, or require a split to keep useful content."""
+    heading = (
+        "Ticket activity for you as the project's router. Read the tickets and triage the work.\n"
+    )
+    members: list[tuple[str, str, str]] = []
+    closing = "\nTICKET_EVENT>>>"
+    for event in events:
+        source = (
+            f"session {event.actor.session_id}"
+            if event.actor.session_id is not None
+            else event.actor.user_id or "the project owner"
+        )
+        source = f"Ticket activity from {source}"
+        opening = fenced_data("TICKET_EVENT", source, "").removesuffix(closing)
+        snapshot = json.dumps(public_event_payload(event), ensure_ascii=False, sort_keys=True)
+        # Budget the defused text, since escaping delimiter runs can expand it.
+        snapshot = (
+            fenced_data("TICKET_EVENT", source, snapshot)
+            .removeprefix(opening)
+            .removesuffix(closing)
+        )
+        prefix = f"\nTicket `{event.ticket_id}`: {event.kind}.\n" + opening
+        members.append((prefix, snapshot, closing))
+    available = (
+        BATCH_TEXT_MAX_BYTES
+        - len(heading.encode())
+        - sum(len(prefix.encode()) + len(suffix.encode()) for prefix, _, suffix in members)
+    )
+    minimums = [
+        min(len(snapshot.encode()), BATCH_SNAPSHOT_MIN_BYTES) for _, snapshot, _ in members
+    ]
+    if available < sum(minimums):
+        raise TicketValueTooLargeError("notification snapshots require a smaller batch")
+    extra = (available - sum(minimums)) // max(1, len(members))
+    parts = [heading]
+    for (prefix, snapshot, suffix), minimum in zip(members, minimums, strict=True):
+        budget = minimum + extra
+        if len(snapshot.encode()) > budget:
+            snapshot = (
+                snapshot.encode()[: budget - len(_TRUNCATED_SNAPSHOT.encode())].decode(
+                    errors="ignore"
+                )
+                + _TRUNCATED_SNAPSHOT
+            )
+        parts.append(prefix + snapshot + suffix)
+    return "".join(parts)
+
+
+# web/src/lib/ticketUpdateMessage.ts parses this text into chat ticket cards; change both together.
 def relay_turn(ticket: Ticket, author_session_id: str, text: str, *, to_reviewer: bool) -> str:
     """The turn that passes an agent's comment on a ticket in review to the other side."""
     role = "the ticket's worker" if to_reviewer else "the Reviewer"

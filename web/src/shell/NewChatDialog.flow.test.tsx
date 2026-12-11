@@ -114,6 +114,8 @@ const PROMPT_HISTORY_KEY = "omnigent:prompt-history:conv_new";
 // The seeded working directory (from the host's persisted recent) that the
 // create body must carry through.
 const SEEDED_WORKSPACE = "/Users/corey/universe/src/foo";
+// Another host's recent, so a create can't pass by keeping host_1's directory.
+const REMOTE_WORKSPACE = "/home/corey/src/foo";
 
 // The landing screen navigates via the embed-aware routing abstraction
 // (`@/lib/routing`), not react-router directly — mock that so the create
@@ -162,6 +164,7 @@ vi.mock("@/lib/identity", () => ({
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({
     data: [
@@ -935,9 +938,17 @@ describe("NewChatLandingScreen in the floating panel", () => {
     },
   );
 
-  it("offers only this Mac's host, and doesn't start on a remembered other host", async () => {
+  it("offers every online host, starts on a remembered one, and sends offline hosts to the main window", async () => {
     inDesktopShell({ cliInstalled: true, hostId: "host_1" });
-    setHosts([host(), host({ host_id: "host_2", name: "build-box" })]);
+    setHosts([
+      host(),
+      host({ host_id: "host_2", name: "build-box" }),
+      host({ host_id: "host_3", name: "old-box", status: "offline" }),
+    ]);
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify({ host_1: [SEEDED_WORKSPACE], host_2: [REMOTE_WORKSPACE] }),
+    );
     writeLastHostChoice("host_2");
     vi.mocked(authenticatedFetch).mockResolvedValueOnce({
       ok: true,
@@ -949,49 +960,68 @@ describe("NewChatLandingScreen in the floating panel", () => {
     await waitForWorkspaceSeed();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
     expect(screen.getByTestId("new-chat-landing-host-host_1")).toBeInTheDocument();
-    expect(screen.queryByTestId("new-chat-landing-host-host_2")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-host-host_2")).toBeInTheDocument();
+    expect(screen.queryByTestId("new-chat-landing-host-host_3")).toBeNull();
+    expect(screen.queryByText("Offline hosts (1)")).toBeNull();
+    expect(screen.getByTestId("new-chat-landing-offline-hosts-hint")).toHaveTextContent(
+      "Offline hosts: open the main window to use them",
+    );
     fireEvent.keyDown(document, { key: "Escape" });
 
     typeMessage("inspect the repo");
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
     await waitFor(() => expect(panel.launch).toHaveBeenCalled());
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(init.body as string)).toMatchObject({ host_id: "host_1" });
+    expect(JSON.parse(init.body as string)).toMatchObject({
+      host_id: "host_2",
+      workspace: REMOTE_WORKSPACE,
+    });
   });
 
   it.each([
     ["a null identity", null],
     ["an identity without a host", { cliInstalled: true, hostId: null }],
   ])(
-    "never takes the only online host for this Mac when the shell gives %s",
+    "starts on the only online host without calling it this Mac when the shell gives %s",
     async (_label, identity) => {
       inDesktopShell(identity);
       setHosts([host({ host_id: "host_other", name: "build-box" })]);
+      localStorage.setItem(RECENT_KEY, JSON.stringify({ host_other: [SEEDED_WORKSPACE] }));
+      vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
       const panel = floatingPanel();
 
       renderLanding([], {}, panel);
-      // Let the shell's answer land, so what follows isn't just the wait for it.
-      await act(async () => {});
-      typeMessage("inspect the repo");
+      await waitForWorkspaceSeed();
       fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
-      expect(screen.queryByTestId("new-chat-landing-host-host_other")).toBeNull();
+      // Listed under its own name: only the shell's answer names this Mac.
+      expect(screen.getByTestId("new-chat-landing-host-host_other")).toHaveTextContent(
+        /^build-box/,
+      );
       // With the CLI installed, this Mac isn't a host yet, so the panel offers to start it.
       if (identity?.cliInstalled) {
         expect(screen.getByTestId("new-chat-landing-run-on-this-machine")).toBeInTheDocument();
       }
       fireEvent.keyDown(document, { key: "Escape" });
-      expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+      typeMessage("inspect the repo");
       fireEvent.keyDown(screen.getByTestId("new-chat-landing-input"), {
         key: "Enter",
         metaKey: true,
       });
-      expect(authenticatedFetch).not.toHaveBeenCalled();
-      expect(panel.launch).not.toHaveBeenCalled();
+      await waitFor(() => expect(panel.launch).toHaveBeenCalled());
+      const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(init.body as string)).toMatchObject({ host_id: "host_other" });
     },
   );
 
-  it("moves a restored draft off a host the panel can't start on", async () => {
+  it("keeps a restored draft on an online host other than this Mac", async () => {
     setHosts([host(), host({ host_id: "host_2", name: "build-box" })]);
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify({ host_1: [SEEDED_WORKSPACE], host_2: [REMOTE_WORKSPACE] }),
+    );
     renderLanding();
     await waitForWorkspaceSeed();
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
@@ -1012,12 +1042,51 @@ describe("NewChatLandingScreen in the floating panel", () => {
     await waitFor(() => expect(panel.launch).toHaveBeenCalled());
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string)).toMatchObject({
-      host_id: "host_1",
-      workspace: SEEDED_WORKSPACE,
+      host_id: "host_2",
+      workspace: REMOTE_WORKSPACE,
     });
   });
 
-  it("starts nowhere until the desktop shell names this Mac's host", async () => {
+  it("keeps a picked host that goes offline, and doesn't start there", async () => {
+    inDesktopShell({ cliInstalled: true, hostId: "host_1" });
+    setHosts([host(), host({ host_id: "host_2", name: "build-box" })]);
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify({ host_1: [SEEDED_WORKSPACE], host_2: [SEEDED_WORKSPACE] }),
+    );
+    const panel = floatingPanel();
+    renderLanding([], {}, panel);
+    await waitForWorkspaceSeed();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_2"));
+
+    setHosts([host(), host({ host_id: "host_2", name: "build-box", status: "offline" })]);
+    typeMessage("inspect the repo");
+    expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(
+      "Host: build-box, Offline",
+    );
+    // Still listed so the choice is visible, but not a launch target.
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    expect(screen.getByTestId("new-chat-landing-host-host_2")).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByTestId("new-chat-landing-host-host_1")).not.toHaveAttribute("aria-disabled");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-submit").parentElement!);
+    expect(screen.getByTestId("new-chat-landing-submit-error-tooltip")).toHaveTextContent(
+      "Selected host is unavailable. Reconnect it or choose another host.",
+    );
+    fireEvent.keyDown(screen.getByTestId("new-chat-landing-input"), {
+      key: "Enter",
+      metaKey: true,
+    });
+    expect(authenticatedFetch).not.toHaveBeenCalled();
+    expect(panel.launch).not.toHaveBeenCalled();
+  });
+
+  it("starts nowhere until the desktop shell answers, then on this Mac before other hosts", async () => {
     let answer!: (identity: { cliInstalled: boolean; hostId: string }) => void;
     const shell = window as unknown as { omnigentDesktop?: unknown };
     shell.omnigentDesktop = {
@@ -1030,15 +1099,25 @@ describe("NewChatLandingScreen in the floating panel", () => {
     onTestFinished(() => {
       delete shell.omnigentDesktop;
     });
+    // Listed first, so only the wait for the shell keeps the panel off it.
+    setHosts([host({ host_id: "host_2", name: "build-box" }), host()]);
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    const panel = floatingPanel();
 
-    renderLanding([], {}, floatingPanel());
+    renderLanding([], {}, panel);
     typeMessage("inspect the repo");
     await waitFor(() => expect(answer).toBeDefined());
     expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
 
     await act(async () => answer({ cliInstalled: true, hostId: "host_1" }));
     await waitForWorkspaceSeed();
-    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() => expect(panel.launch).toHaveBeenCalled());
+    const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toMatchObject({ host_id: "host_1" });
   });
 
   it("keeps desktop controls in a window narrower than the page's mobile layout", async () => {

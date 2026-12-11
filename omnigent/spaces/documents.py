@@ -259,6 +259,16 @@ class StoreLimits:
 DEFAULT_LIMITS: Final = StoreLimits()
 
 
+@dataclass
+class WriteOutcome:
+    """Set by a document write (``create`` or ``replace``) that wrote its revision.
+
+    A replay of an earlier identical request leaves it unset.
+    """
+
+    created: bool = False
+
+
 @dataclass(frozen=True)
 class Document:
     id: str
@@ -687,8 +697,19 @@ class ImmutableDocumentStore:
     # -- writes -------------------------------------------------------------
 
     def create(
-        self, collection: str, id: str, value: Any, operation_id: str, actor: str
+        self,
+        collection: str,
+        id: str,
+        value: Any,
+        operation_id: str,
+        actor: str,
+        *,
+        outcome: WriteOutcome | None = None,
     ) -> Document:
+        """Create a document, or answer an identical earlier create.
+
+        With *outcome*, its ``created`` is set only by the call that wrote the document.
+        """
         ref = self._ref(collection, id)
         clean = self._validate_value(value)
         _validate_operation_id(operation_id)
@@ -738,7 +759,17 @@ class ImmutableDocumentStore:
             if replay is not None:
                 return _expect_document(self._replay_create(ref, head, replay, digest))
         return _expect_document(
-            self._append(ref, head, _CREATE, clean, operation_id, actor, digest, claim=claim)
+            self._append(
+                ref,
+                head,
+                _CREATE,
+                clean,
+                operation_id,
+                actor,
+                digest,
+                claim=claim,
+                outcome=outcome,
+            )
         )
 
     def replace(
@@ -749,6 +780,8 @@ class ImmutableDocumentStore:
         if_version: str,
         operation_id: str,
         actor: str,
+        *,
+        outcome: WriteOutcome | None = None,
     ) -> Document:
         ref = self._ref(collection, id)
         clean = self._validate_value(value)
@@ -764,7 +797,9 @@ class ImmutableDocumentStore:
             has_value=True,
         )
         return _expect_document(
-            self._mutate_existing(ref, _REPLACE, clean, if_version, operation_id, actor, digest)
+            self._mutate_existing(
+                ref, _REPLACE, clean, if_version, operation_id, actor, digest, outcome
+            )
         )
 
     def delete(
@@ -901,6 +936,7 @@ class ImmutableDocumentStore:
         operation_id: str,
         actor: str,
         digest: str,
+        outcome: WriteOutcome | None = None,
     ) -> Document | DeleteResult:
         head = self._check_version_token(if_version, ref, self._load_head(ref))
         # The whole replay window, even when the caller names the current version: an
@@ -919,7 +955,7 @@ class ImmutableDocumentStore:
                 reason="version_mismatch",
                 current_version=current,
             )
-        return self._append(ref, head, kind, value, operation_id, actor, digest)
+        return self._append(ref, head, kind, value, operation_id, actor, digest, outcome=outcome)
 
     def _append(
         self,
@@ -932,6 +968,7 @@ class ImmutableDocumentStore:
         digest: str,
         *,
         claim: str | None = None,
+        outcome: WriteOutcome | None = None,
     ) -> Document | DeleteResult:
         """Write the revision after *head* (the first one when ``None``).
 
@@ -945,7 +982,9 @@ class ImmutableDocumentStore:
         with self._record_lock(ref) as held:
             if not held:
                 raise Conflict("document is busy; retry shortly", reason="concurrent_write")
-            return self._append_locked(ref, head, kind, value, operation_id, actor, digest, claim)
+            return self._append_locked(
+                ref, head, kind, value, operation_id, actor, digest, claim, outcome
+            )
 
     def _append_locked(
         self,
@@ -957,6 +996,7 @@ class ImmutableDocumentStore:
         actor: str,
         digest: str,
         claim: str | None,
+        outcome: WriteOutcome | None = None,
     ) -> Document | DeleteResult:
         now = self._now()
         if head is None:
@@ -1034,6 +1074,9 @@ class ImmutableDocumentStore:
             raise Conflict(
                 "document was removed while it was written", reason="concurrent_write"
             ) from None
+        if outcome is not None:
+            # Only the create-only write above can make the document; a replay never does.
+            outcome.created = True
         if kind == _CREATE:
             self._index_create(ref, operation_id, number)
         if self._changes is not None and kind in _CHANGING:

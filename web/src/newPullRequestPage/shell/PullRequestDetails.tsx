@@ -1005,7 +1005,7 @@ function PullRequestDescriptionEditor({
             if (!saving && draft.uploading === 0) save();
           }}
           onCancel={cancel}
-          submitLabel="Save Description"
+          submitLabel="Save description"
           submitVerb="save"
           size="document"
           label="Pull request description"
@@ -1210,7 +1210,7 @@ function PullRequestDescriptionEditor({
           </DialogHeader>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setConfirmingDiscard(false)}>
-              Keep Editing
+              Keep editing
             </Button>
             <Button
               variant="destructive"

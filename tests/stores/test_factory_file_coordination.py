@@ -4,21 +4,32 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from omnigent.entities import StoredFile
 from omnigent.errors import OmnigentError
-from omnigent.factory.file_lifecycle import scope
-from omnigent.stores.file_store.sqlalchemy_store import merge_file_metadata
-from tests.factory.test_file_lifecycle import _register, lifecycle  # noqa: F401
+from omnigent.factory import file_lifecycle
+from omnigent.factory.file_lifecycle import FactoryFileLifecycle, scope
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
+from tests._helpers.factory_files import file_lifecycle_project, register_file
 
 
-def test_project_marker_waits_for_guarded_metadata_commit(lifecycle: Any) -> None:  # noqa: F811
+@pytest.fixture
+def lifecycle(
+    db_uri: str, tmp_path: Path
+) -> tuple[FactoryFileLifecycle, SqlAlchemyFileStore, LocalArtifactStore, str]:
+    return file_lifecycle_project(db_uri, tmp_path / "blobs")
+
+
+def test_project_marker_waits_for_guarded_metadata_commit(lifecycle: Any) -> None:
     service, files, blobs, project = lifecycle
-    active = _register(service, project)
+    active = register_file(service, project)
     service.publish(project, active.id, b"notes", blobs)
     entered, release, marking = threading.Event(), threading.Event(), threading.Event()
 
@@ -67,20 +78,18 @@ def test_project_marker_waits_for_guarded_metadata_commit(lifecycle: Any) -> Non
     "transition", ["publish", "stale_publish", "queue_delete", "finish_delete"]
 )
 def test_active_move_does_not_invert_publication_lock(
-    lifecycle: Any,  # noqa: F811
+    lifecycle: Any,
     monkeypatch: pytest.MonkeyPatch,
     transition: str,
 ) -> None:
     service, files, blobs, project = lifecycle
     if files._engine.dialect.name == "sqlite":
         pytest.skip("Requires independent row locks; SQLite uses a database writer reservation")
-    active = _register(service, project)
+    active = register_file(service, project)
     service.publish(project, active.id, b"notes", blobs)
-    pending = _register(service, project)
+    pending = register_file(service, project)
     moving, proceed, changed = threading.Event(), threading.Event(), threading.Event()
     merge_allowed, publication_waiting = threading.Event(), threading.Event()
-    from omnigent.factory import file_lifecycle
-
     original_project = file_lifecycle._project
 
     def project_guard(session: Session, project_id: str) -> Any:
@@ -164,7 +173,7 @@ def test_active_move_does_not_invert_publication_lock(
 
 
 def test_folder_duplicate_savepoint_keeps_later_ancestors(
-    lifecycle: Any,  # noqa: F811
+    lifecycle: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
@@ -197,3 +206,75 @@ def test_folder_duplicate_savepoint_keeps_later_ancestors(
     rows = files.list(file_folders.folders_scope(project_id)).data
     assert sorted(row.filename for row in rows) == ["a", "b"]
     assert sum(row.id == existing for row in rows) == 1
+
+
+@pytest.mark.parametrize("cleanup", ["drain", "recover"])
+def test_drain_and_recovery_wait_for_publication_then_recheck_state(
+    lifecycle: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup: str,
+) -> None:
+    service, files, blobs, project = lifecycle
+    now = file_lifecycle.now_epoch()
+    with monkeypatch.context() as clock:
+        if cleanup == "recover":
+            clock.setattr(
+                file_lifecycle, "now_epoch", lambda: now - file_lifecycle.PENDING_TTL_SECONDS - 1
+            )
+        pending = register_file(service, project)
+    entered, release, deleting = threading.Event(), threading.Event(), threading.Event()
+    original_put = blobs.put
+
+    def paused_put(key: str, content: bytes) -> None:
+        entered.set()
+        assert release.wait(10)
+        original_put(key, content)
+
+    monkeypatch.setattr(blobs, "put", paused_put)
+    other = FactoryFileLifecycle(SqlAlchemyFileStore(db_uri), db_uri)
+
+    delete_thread: int | None = None
+
+    def before_sql(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if threading.get_ident() == delete_thread and (
+            statement == "BEGIN IMMEDIATE"
+            or ("FROM files" in statement and "FOR UPDATE" in statement)
+        ):
+            deleting.set()
+
+    def drain() -> bool:
+        nonlocal delete_thread
+        delete_thread = threading.get_ident()
+        if cleanup == "recover":
+            other.recover(project, blobs)
+            return True
+        return other.drain(project, blobs, max_batches=3, batch_size=1)
+
+    event.listen(files._engine, "before_cursor_execute", before_sql)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            published = pool.submit(service.publish, project, pending.id, b"notes", blobs)
+            try:
+                assert entered.wait(10)
+                removed = pool.submit(drain)
+                assert deleting.wait(10)
+                with pytest.raises(TimeoutError):
+                    removed.result(timeout=0.2)
+            finally:
+                release.set()
+            try:
+                assert published.result(timeout=10).id == pending.id
+            except OmnigentError as exc:
+                assert cleanup == "drain" and "being removed" in str(exc)
+            assert removed.result(timeout=10)
+    finally:
+        event.remove(files._engine, "before_cursor_execute", before_sql)
+    if cleanup == "recover":
+        assert files.get(pending.id, session_id=scope(project)) is not None
+        assert blobs.get(pending.id) == b"notes"
+    else:
+        assert files.get(pending.id) is None and not blobs.exists(pending.id)
+        with pytest.raises(OmnigentError, match="being removed"):
+            register_file(service, project)

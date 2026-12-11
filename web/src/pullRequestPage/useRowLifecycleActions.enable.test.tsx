@@ -1,4 +1,4 @@
-// Which merge options let a row's Enable Auto-merge… be turned on, and why not the others.
+// Which merge options let a row's Enable auto-merge… be turned on, and why not the others.
 
 import { describe, expect, it } from "vitest";
 

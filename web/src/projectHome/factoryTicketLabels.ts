@@ -10,9 +10,11 @@ import {
 } from "@/lib/factoryApi";
 
 export const ASSIGNEE_LABEL = "assignee";
+export const APPROVED_LABEL = "approved";
 export const NEEDS_HUMAN_LABEL = "needs-human";
 /** Prefix of a requester outside the project, such as an imported pull request's author. */
 const OUTSIDE_REQUESTER_PREFIX = "github:";
+const PROJECT_REQUESTER_PREFIX = "project:";
 /** How labels name the Lead's stored id; the identities API calls it `orchestrator`. */
 const STORED_LEAD_ID = "00000000000000000000000000000001";
 
@@ -77,6 +79,14 @@ export function labelText(label: TicketLabel): string {
   return `${label.key}: ${isCommitSha(label.value) ? label.value.slice(0, 7) : label.value}`;
 }
 
+/** The approved sign-off in plain words: "Approved at 3b43db9" for the commit it names. */
+export function approvedText(label: TicketLabel): string {
+  if (!label.value) return "Approved";
+  return isCommitSha(label.value)
+    ? `Approved at ${label.value.slice(0, 7)}`
+    : `Approved: ${label.value}`;
+}
+
 /** Chips in reading order: who it needs and who has it first, then the rest as stored. */
 export function orderedLabels(labels: readonly TicketLabel[]): TicketLabel[] {
   const rank = (label: TicketLabel) =>
@@ -89,6 +99,7 @@ export function personName(userId: string): string {
   if (userId.startsWith(OUTSIDE_REQUESTER_PREFIX)) {
     return `GitHub: ${userId.slice(OUTSIDE_REQUESTER_PREFIX.length)}`;
   }
+  if (userId.startsWith(PROJECT_REQUESTER_PREFIX)) return userId;
   const local = userId.split("@", 1)[0] || userId;
   const words = local.split(/[._+-]+/).filter(Boolean);
   if (words.length === 0) return userId;

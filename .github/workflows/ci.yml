@@ -71,6 +71,7 @@ jobs:
       dependency: ${{ steps.scope.outputs.dependency }}
       backend: ${{ steps.scope.outputs.backend }}
       database: ${{ steps.scope.outputs.database }}
+      beta_database: ${{ steps.scope.outputs.beta_database }}
       python_matrix: ${{ steps.scope.outputs.python_matrix }}
       omnidev: ${{ steps.scope.outputs.omnidev }}
       sidecar: ${{ steps.scope.outputs.sidecar }}
@@ -91,7 +92,7 @@ jobs:
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
     # coreutils on ubuntu-26.04 differs from what host env-wrapper tests compare against; keep 24.04 until tests are updated.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.group == 'server-rest' && 40 || 30 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.python_matrix) }}
@@ -301,6 +302,7 @@ jobs:
 
       - name: Upload Claude CLI test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: claude-containment-${{ github.run_id }}
@@ -382,6 +384,7 @@ jobs:
 
       - name: Upload Seatbelt test report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: seatbelt-containment-${{ github.run_id }}
@@ -393,7 +396,7 @@ jobs:
   stores-postgres:
     name: Pytest (stores-postgres)
     needs: scope
-    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
+    if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -419,11 +422,11 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --locked --extra all --group test --extra databricks
-      - name: Run store + DB tests against PostgreSQL
+      - name: Run store, DB and beta store tests against PostgreSQL
         env:
           OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_plane_processes.py tests/factory/test_ticket_journeys.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
@@ -495,7 +498,7 @@ jobs:
   stores-mysql:
     name: Pytest (stores-mysql)
     needs: scope
-    if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
+    if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -523,11 +526,11 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -q libmysqlclient-dev
       - name: Install dependencies
         run: uv sync --locked --extra all --group test --extra databricks && uv pip install mysqlclient
-      - name: Run store + DB tests against MySQL
+      - name: Run store, DB and beta store tests against MySQL
         env:
           OMNIGENT_TEST_DB_URI: mysql+mysqldb://root:omnigent@127.0.0.1:3306/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \

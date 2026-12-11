@@ -1,12 +1,14 @@
+// Clipboard helpers preserve rich link payloads and plain-text fallbacks.
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { copyRichText, copyText, readClipboardText } from "./clipboard";
+import { copyLink, copyRichText, copyText, readClipboardText } from "./clipboard";
 
 const clipboardDescriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, "clipboard");
 const execCommandDescriptor = Object.getOwnPropertyDescriptor(Document.prototype, "execCommand");
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   document.body.innerHTML = "";
   document.getSelection()?.removeAllRanges();
 
@@ -166,6 +168,60 @@ describe("copyRichText", () => {
 
     expect(writeText).toHaveBeenCalledWith("hi");
   });
+});
+
+describe("copyLink", () => {
+  it("offers an escaped HTML link alongside the exact plain-text label", async () => {
+    class FakeClipboardItem {
+      items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+      }
+    }
+    const write = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(Navigator.prototype, "clipboard", {
+      configurable: true,
+      value: { write },
+    });
+
+    const label = `T-7 <>&"'`;
+    await copyLink(label, 'https://example.com/projects/Example?ticket=abc&projectId="project"');
+
+    expect(write).toHaveBeenCalledTimes(1);
+    const [item] = write.mock.calls[0]![0] as FakeClipboardItem[];
+    expect(Object.keys(item!.items)).toEqual(["text/html", "text/plain"]);
+    expect(item!.items["text/html"]!.type).toBe("text/html");
+    expect(item!.items["text/plain"]!.type).toBe("text/plain");
+    expect(await item!.items["text/plain"]!.text()).toBe(label);
+    expect(await item!.items["text/html"]!.text()).toBe(
+      '<a href="https://example.com/projects/Example?ticket=abc&amp;projectId=&quot;project&quot;">T-7 &lt;&gt;&amp;&quot;&#39;</a>',
+    );
+  });
+
+  it.each(["no ClipboardItem", "no write", "write rejects", "constructor throws"])(
+    "falls back to plain-text copying when %s",
+    async (failure) => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      const write = vi.fn().mockRejectedValue(new Error("Clipboard denied"));
+      vi.stubGlobal(
+        "ClipboardItem",
+        failure === "no ClipboardItem"
+          ? undefined
+          : function FakeClipboardItem() {
+              if (failure === "constructor throws") throw new Error("Unsupported type");
+            },
+      );
+      Object.defineProperty(Navigator.prototype, "clipboard", {
+        configurable: true,
+        value: { writeText, ...(failure === "no write" ? {} : { write }) },
+      });
+
+      await copyLink("T-7", "https://example.com/projects/Example?ticket=abc");
+
+      expect(writeText).toHaveBeenCalledExactlyOnceWith("T-7");
+    },
+  );
 });
 
 describe("readClipboardText", () => {

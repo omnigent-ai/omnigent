@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -13,6 +15,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import func, select
 
 from omnigent.db.db_models import INBOX_MAX_STORED_BYTES, SqlInboxItem
@@ -36,6 +39,7 @@ from omnigent.stores.inbox_item_store import InboxItemTooLargeError
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+from tests.debug_log_helpers import capture_debug_rows
 
 _INBOX_AGENT = "1" * 32
 _PLAIN_AGENT = "2" * 32
@@ -163,6 +167,101 @@ async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNam
     assert (item["status"], item["resolution"]) == ("unread", "none")
 
 
+async def test_post_event_identifies_owner_and_source_without_content(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    session_id = _session(stores)
+    owner = "alice@example.com"
+    stores.permissions.grant(owner, session_id, LEVEL_OWNER)
+    transport = httpx.ASGITransport(app=_app(stores, tmp_path, auth=True))
+    body = _body()
+    with capture_debug_rows("server") as rows:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/v1/inbox/items",
+                json=body,
+                headers={**_from(session_id), "X-Forwarded-Email": owner},
+            )
+    assert response.status_code == 200, response.text
+    item = response.json()["item"]
+    [event] = [row for row in rows if row["event_name"] == "inbox_item_posted"]
+    assert (event["user_id"], event["session_id"]) == (owner, session_id)
+    assert (
+        event["attributes"].items()
+        >= {
+            "item_id": item["id"],
+            "kind": "followup",
+            "replaced_expired": "False",
+        }.items()
+    )
+    for content in (
+        body["title"],
+        body["body_md"],
+        body["topic"],
+        body["links"][0]["ref"],
+        body["actions"][0]["prompt"],
+        item["topic"],
+        item["primary_link"],
+    ):
+        assert content not in str(event)
+
+
+@pytest.mark.parametrize("expired_competitor", [False, True])
+async def test_post_events_follow_the_committed_collision_outcome(
+    client: httpx.AsyncClient, stores: SimpleNamespace, expired_competitor: bool
+) -> None:
+    pending_headers = _from(_session(stores))
+    competitor_headers = _from(_session(stores))
+    preflight_missed = threading.Event()
+    resume = threading.Event()
+
+    def pause_first_preflight(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if "inbox_items.dedupe_key =" in statement and not preflight_missed.is_set():
+            # The SELECT has executed against an empty key; let the other POST commit.
+            preflight_missed.set()
+            assert resume.wait(timeout=10)
+
+    engine = stores.inbox._engine
+    sqlalchemy_event.listen(engine, "after_cursor_execute", pause_first_preflight)
+    try:
+        with capture_debug_rows("server") as rows:
+            pending = asyncio.create_task(
+                client.post("/v1/inbox/items", json=_body(), headers=pending_headers)
+            )
+            try:
+                assert await asyncio.to_thread(preflight_missed.wait, 10)
+                competitor = await client.post(
+                    "/v1/inbox/items",
+                    json=_body(expires_at=1 if expired_competitor else None),
+                    headers=competitor_headers,
+                )
+                assert competitor.status_code == 200, competitor.text
+            finally:
+                resume.set()
+                response = await pending
+    finally:
+        sqlalchemy_event.remove(engine, "after_cursor_execute", pause_first_preflight)
+
+    assert response.status_code == 200, response.text
+    first = competitor.json()
+    second = response.json()
+    assert first["duplicate"] is False
+    assert second["duplicate"] is not expired_competitor
+    assert (first["item"]["id"] != second["item"]["id"]) is expired_competitor
+    events = [row for row in rows if row["event_name"] == "inbox_item_posted"]
+    assert len(events) == (2 if expired_competitor else 1)
+    assert {
+        event["attributes"]["item_id"]: event["attributes"]["replaced_expired"] for event in events
+    } == {
+        first["item"]["id"]: "False",
+        **({second["item"]["id"]: "True"} if expired_competitor else {}),
+    }
+    assert (
+        stores.inbox.get_by_dedupe_key("local", second["item"]["dedupe_key"]).id
+        == second["item"]["id"]
+    )
+
+
 async def test_post_stores_a_chart_block(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
@@ -247,15 +346,17 @@ async def test_repeat_post_returns_the_existing_item(
     headers = _from(_session(stores))
     first = (await client.post("/v1/inbox/items", json=_body(), headers=headers)).json()
 
-    again = await client.post(
-        "/v1/inbox/items",
-        json=_body(
-            links=[{"type": "pr", "ref": "https://github.com/ACME/app/pull/7"}], title="Other"
-        ),
-        headers=headers,
-    )
+    with capture_debug_rows("server") as rows:
+        again = await client.post(
+            "/v1/inbox/items",
+            json=_body(
+                links=[{"type": "pr", "ref": "https://github.com/ACME/app/pull/7"}], title="Other"
+            ),
+            headers=headers,
+        )
 
     assert again.json() == {"item": first["item"], "duplicate": True}
+    assert not any(row["event_name"] == "inbox_item_posted" for row in rows)
 
 
 async def test_an_expired_item_is_replaced(
@@ -266,10 +367,14 @@ async def test_an_expired_item_is_replaced(
         await client.post("/v1/inbox/items", json=_body(expires_at=1), headers=headers)
     ).json()
 
-    again = (await client.post("/v1/inbox/items", json=_body(), headers=headers)).json()
+    with capture_debug_rows("server") as rows:
+        again = (await client.post("/v1/inbox/items", json=_body(), headers=headers)).json()
 
     assert again["duplicate"] is False
     assert again["item"]["id"] != first["item"]["id"]
+    [event] = [row for row in rows if row["event_name"] == "inbox_item_posted"]
+    assert event["attributes"]["replaced_expired"] == "True"
+    assert event["attributes"]["item_id"] == again["item"]["id"]
 
 
 @pytest.mark.parametrize(
@@ -397,12 +502,14 @@ async def test_post_cap_holds_under_concurrency_and_id_spellings(
 async def test_post_rejects_items_it_cannot_store(
     client: httpx.AsyncClient, stores: SimpleNamespace, overrides: dict[str, Any], expected: int
 ) -> None:
-    resp = await client.post(
-        "/v1/inbox/items", json=_body(**overrides), headers=_from(_session(stores))
-    )
+    with capture_debug_rows("server") as rows:
+        resp = await client.post(
+            "/v1/inbox/items", json=_body(**overrides), headers=_from(_session(stores))
+        )
 
     # Request validation is 422; a payload the store refuses to hold is 400.
     assert resp.status_code == expected, resp.text
+    assert not any(row["event_name"] == "inbox_item_posted" for row in rows)
 
 
 def _scalar(db_uri: str, statement: Any) -> Any:
@@ -528,6 +635,7 @@ async def test_feedback_the_store_refuses_names_the_stored_size_limit(
 
 
 async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespace) -> None:
+    fields = ("resolution", "action_index", "status", "operation")
     headers = _from(_session(stores))
     item = (await client.post("/v1/inbox/items", json=_body(), headers=headers)).json()["item"]
     url = f"/v1/inbox/items/{item['id']}"
@@ -537,29 +645,63 @@ async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespa
     assert (listed["unread_count"], listed["unread_count_capped"]) == (1, False)
     assert listed["next_cursor"] is None
 
-    taken = await client.patch(url, json={"resolution": "action_taken", "resolution_action": 0})
+    with capture_debug_rows("server") as rows:
+        taken = await client.patch(
+            url, json={"resolution": "action_taken", "resolution_action": 0}
+        )
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("action_taken", "0", "done", "patch")
     assert taken.status_code == 200
     assert (taken.json()["status"], taken.json()["resolution_action"]) == ("done", 0)
     # Each change reports the caller's unread total after it.
     assert (taken.json()["unread_count"], taken.json()["unread_count_capped"]) == (0, False)
-    reopened = (await client.patch(url, json={"resolution": "none"})).json()
+    with capture_debug_rows("server") as rows:
+        reopened = (await client.patch(url, json={"resolution": "none"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("none", "none", "read", "patch")
     assert (reopened["status"], reopened["resolution"]) == ("read", "none")
-    back = (await client.patch(url, json={"status": "unread"})).json()
+    with capture_debug_rows("server") as rows:
+        back = (await client.patch(url, json={"status": "unread"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("mark_unread", "none", "unread", "patch")
     assert (back["status"], back["unread_count"], back["unread_count_capped"]) == (
         "unread",
         1,
         False,
     )
+    with capture_debug_rows("server") as rows:
+        marked = (await client.patch(url, json={"status": "read"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("mark_read", "none", "read", "patch")
+    assert (marked["status"], marked["unread_count"]) == ("read", 0)
     # "Already done" closes the item as done, not as a dismissal.
-    already = (await client.patch(url, json={"resolution": "already_done"})).json()
+    with capture_debug_rows("server") as rows:
+        already = (await client.patch(url, json={"resolution": "already_done"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("already_done", "none", "done", "patch")
     assert (already["status"], already["resolution"]) == ("done", "already_done")
     done = (await client.get("/v1/inbox/items", params={"status": "done"})).json()
     assert [entry["id"] for entry in done["data"]] == [item["id"]]
     assert (await client.get("/v1/inbox/items", params={"status": "dismissed"})).json()[
         "data"
     ] == []
-    assert (await client.patch(url, json={"resolution": "none"})).json()["status"] == "read"
-    dismissed = (await client.patch(url, json={"resolution": "not_now"})).json()
+    with capture_debug_rows("server") as rows:
+        assert (await client.patch(url, json={"resolution": "none"})).json()["status"] == "read"
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("none", "none", "read", "patch")
+    with capture_debug_rows("server") as rows:
+        useful = (await client.patch(url, json={"resolution": "useful"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("useful", "none", "dismissed", "patch")
+    assert (useful["status"], useful["resolution"]) == ("dismissed", "useful")
+    with capture_debug_rows("server") as rows:
+        assert (await client.patch(url, json={"resolution": "none"})).json()["status"] == "read"
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("none", "none", "read", "patch")
+    with capture_debug_rows("server") as rows:
+        dismissed = (await client.patch(url, json={"resolution": "not_now"})).json()
+    [event] = (row["attributes"] for row in rows if row["event_name"] == "inbox_item_updated")
+    assert tuple(event[field] for field in fields) == ("not_now", "none", "dismissed", "patch")
     assert (dismissed["status"], dismissed["resolution"]) == ("dismissed", "not_now")
     unread = (await client.get("/v1/inbox/items", params={"status": "unread"})).json()
     assert (unread["data"], unread["unread_count"]) == ([], 0)
@@ -578,6 +720,68 @@ async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespa
     assert too_late.status_code == 422
     late_read = (await client.patch(url, json={"status": "read"})).json()
     assert (late_read["status"], late_read["resolution"]) == ("dismissed", "not_now")
+
+
+async def test_response_event_records_bounded_fields_without_feedback(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session_id = _session(stores)
+    body = _body(actions=[{"label": "Private action", "prompt": "Private prompt"}])
+    posted = await client.post("/v1/inbox/items", json=body, headers=_from(session_id))
+    item = posted.json()["item"]
+    with capture_debug_rows("server") as rows:
+        response = await client.patch(
+            f"/v1/inbox/items/{item['id']}",
+            json={
+                "resolution": "action_taken",
+                "resolution_action": 0,
+                "feedback_text": "Private feedback",
+            },
+        )
+    assert response.status_code == 200, response.text
+    [event] = [row for row in rows if row["event_name"] == "inbox_item_updated"]
+    assert (event["user_id"], event["session_id"]) == (item["user_id"], session_id)
+    assert (
+        event["attributes"].items()
+        >= {
+            "item_id": item["id"],
+            "operation": "patch",
+            "resolution": "action_taken",
+            "action_index": "0",
+            "status": "done",
+            "item_count": "1",
+        }.items()
+    )
+    assert "Private" not in str(event)
+    for content in (
+        body["title"],
+        body["body_md"],
+        body["topic"],
+        body["links"][0]["ref"],
+        item["topic"],
+        item["primary_link"],
+    ):
+        assert content not in str(event)
+
+
+async def test_non_responses_do_not_emit_update_events(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    posted = await client.post("/v1/inbox/items", json=_body(), headers=_from(_session(stores)))
+    url = f"/v1/inbox/items/{posted.json()['item']['id']}"
+    await client.patch(url, json={"resolution": "already_done"})
+    with capture_debug_rows("server") as rows:
+        assert (await client.patch(url, json={})).status_code == 200
+        assert (await client.patch(url, json={"feedback_text": "Private"})).status_code == 200
+        assert (await client.patch(url, json={"status": "read"})).status_code == 200
+        assert (
+            await client.patch(url, json={"resolution": "action_taken", "resolution_action": 2})
+        ).status_code == 400
+        assert (await client.patch(url, json={"resolution": "invalid"})).status_code == 422
+        assert (
+            await client.patch(f"/v1/inbox/items/{'0' * 32}", json={"resolution": "useful"})
+        ).status_code == 404
+    assert not any(row["event_name"] == "inbox_item_updated" for row in rows)
 
 
 async def test_mark_read_marks_every_unread_item_and_reports_the_total(
@@ -599,9 +803,22 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
         "unread_count": 2,
         "unread_count_capped": False,
     }
-    marked = (
-        await client.post("/v1/inbox/items/mark-read", json={"agent_id": _INBOX_AGENT})
-    ).json()
+    with capture_debug_rows("server") as rows:
+        marked = (
+            await client.post("/v1/inbox/items/mark-read", json={"agent_id": _INBOX_AGENT})
+        ).json()
+    [event] = [row for row in rows if row["event_name"] == "inbox_item_updated"]
+    assert event["user_id"] == "local"
+    assert (
+        event["attributes"].items()
+        >= {
+            "operation": "mark_read_batch",
+            "resolution": "mark_read",
+            "action_index": "none",
+            "status": "read",
+            "item_count": "2",
+        }.items()
+    )
     assert sorted(marked["marked_ids"]) == sorted(ids[1:])
     assert (marked["next_cursor"], marked["unread_count"]) == (None, 0)
     listed = (await client.get("/v1/inbox/items", params={"status": "read"})).json()
@@ -609,12 +826,65 @@ async def test_mark_read_marks_every_unread_item_and_reports_the_total(
     # The dismissed item stays dismissed.
     dismissed = (await client.get("/v1/inbox/items", params={"status": "dismissed"})).json()
     assert [entry["id"] for entry in dismissed["data"]] == [ids[0]]
-    assert (await client.post("/v1/inbox/items/mark-read", json={})).json()["marked_ids"] == []
+    with capture_debug_rows("server") as rows:
+        assert (await client.post("/v1/inbox/items/mark-read", json={})).json()["marked_ids"] == []
+    assert not any(row["event_name"] == "inbox_item_updated" for row in rows)
     assert (
         await client.post("/v1/inbox/items/mark-read", json={"agent_id": "not-an-id"})
     ).status_code == 422
     assert (await client.post("/v1/inbox/items/mark-read", json={"after": "x"})).status_code == 400
     assert (await client.get("/v1/info")).json()["inbox_mark_all_read"] is True
+
+
+async def test_telemetry_failure_does_not_change_successful_writes(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    attempted: list[tuple[str, str | None]] = []
+
+    class Unavailable(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            attempted.append((record.event_name, record.attributes.get("operation")))
+            raise RuntimeError("telemetry unavailable")
+
+    logger = logging.getLogger("omnigent.server.routes.inbox_items")
+    previous_level = logger.level
+    handler = Unavailable()
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        posted = await client.post(
+            "/v1/inbox/items", json=_body(), headers=_from(_session(stores))
+        )
+        assert posted.status_code == 200, posted.text
+        item_id = posted.json()["item"]["id"]
+        [persisted] = (await client.get("/v1/inbox/items")).json()["data"]
+        assert (persisted["id"], persisted["status"]) == (item_id, "unread")
+
+        marked = await client.post("/v1/inbox/items/mark-read", json={})
+        assert marked.status_code == 200, marked.text
+        assert marked.json()["marked_ids"] == [item_id]
+        [persisted] = (await client.get("/v1/inbox/items")).json()["data"]
+        assert (persisted["id"], persisted["status"]) == (item_id, "read")
+
+        answered = await client.patch(
+            f"/v1/inbox/items/{item_id}", json={"resolution": "already_done"}
+        )
+        assert answered.status_code == 200 and answered.json()["status"] == "done"
+        [persisted] = (await client.get("/v1/inbox/items")).json()["data"]
+        assert (persisted["id"], persisted["status"], persisted["resolution"]) == (
+            item_id,
+            "done",
+            "already_done",
+        )
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+        handler.close()
+    assert attempted == [
+        ("inbox_item_posted", None),
+        ("inbox_item_updated", "mark_read_batch"),
+        ("inbox_item_updated", "patch"),
+    ]
 
 
 async def test_mark_read_continues_from_the_cursor(

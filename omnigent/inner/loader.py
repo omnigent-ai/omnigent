@@ -615,7 +615,14 @@ def _parse_policy(name: str, data: YamlData | str | bool | None, *, expand_env: 
         factory: DynamicCallable | None = None
         if has_factory_params and callable_obj is not None:
             factory = callable_obj
-            factory_result = callable_obj(**factory_params)
+            try:
+                factory_result = callable_obj(**factory_params)
+            except (TypeError, ValueError) as exc:
+                if type(exc) not in (TypeError, ValueError):
+                    # Subclasses may not accept a single message; keep them untouched.
+                    raise
+                # Preserve exception types while identifying the policy.
+                raise type(exc)(f"guardrails policy {name!r} is invalid: {exc}") from exc
             if not callable(factory_result):
                 raise ValueError(
                     f"Policy factory '{callable_path}' returned non-callable: "
@@ -821,6 +828,8 @@ def _parse_terminal_env_spec(data: YamlData | str | bool | None) -> TerminalEnvS
 
 
 def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandboxSpec:
+    from .datamodel import parse_docker_build
+
     if isinstance(data, str):
         from .sandbox import _resolve_sandbox_type
 
@@ -917,6 +926,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
     mask_paths_raw = data.get("mask_paths")
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=parse_docker_build(data.get("docker_build", False)),
         read_paths=data.get("read_paths"),
         write_paths=parsed_write_paths,
         write_files=(

@@ -25,6 +25,10 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._session_create_validation import (
+    factory_project_runtime_target,
+    validate_factory_project_runtime_config,
+)
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     CreateProjectRequest,
@@ -114,6 +118,17 @@ def create_projects_router(
                 permission_store,
             )
 
+    async def _validate_factory_runtime(
+        request: Request,
+        user_id: str | None,
+        config: dict[str, Any],
+    ) -> None:
+        await validate_factory_project_runtime_config(
+            config,
+            user_id=user_id,
+            host_store=getattr(request.app.state, "host_store", None),
+        )
+
     @router.post("/projects")
     async def create_project(
         request: Request,
@@ -129,6 +144,8 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
+        if body.factory_enabled:
+            await _validate_factory_runtime(request, user_id, body.config)
         project = await asyncio.to_thread(
             project_store.create,
             uuid.uuid4().hex,
@@ -264,13 +281,32 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        project = await asyncio.to_thread(
-            project_store.update,
-            project_id,
-            user_id=user_id,
-            name=body.name,
-            config=body.config,
-        )
+        expected_runtime_config: dict[str, Any] | None = None
+        if body.config is not None:
+            factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
+            if callable(factory_enabled_for) and factory_enabled_for(user_id):
+                current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                if current is None:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                settings = current.config.get("factory")
+                runtime_changed = factory_project_runtime_target(
+                    body.config
+                ) != factory_project_runtime_target(current.config)
+                if (
+                    runtime_changed
+                    and isinstance(settings, dict)
+                    and settings.get("enabled") is True
+                ):
+                    await _validate_factory_runtime(request, user_id, body.config)
+                expected_runtime_config = current.config
+        update_kwargs: dict[str, Any] = {
+            "user_id": user_id,
+            "name": body.name,
+            "config": body.config,
+        }
+        if expected_runtime_config is not None:
+            update_kwargs["expected_runtime_config"] = expected_runtime_config
+        project = await asyncio.to_thread(project_store.update, project_id, **update_kwargs)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         # A rename/config change is only ever seen by other connected clients
@@ -297,43 +333,46 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        factory = getattr(request.app.state, "factory", None)
-        project = None
-        cleanup_users = None
-        if factory is not None:
-            project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-            if project is not None and "factory" in project.config:
-                remaining = await asyncio.to_thread(
-                    factory.tickets.count_project_tickets, project.id, limit=1
-                )
-                if remaining:
-                    raise OmnigentError(
-                        "Delete this project's tickets first",
-                        code=ErrorCode.CONFLICT,
+        with project_store.project_deletion_scope():
+            factory = getattr(request.app.state, "factory", None)
+            project = None
+            cleanup_users = None
+            if factory is not None:
+                project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+                if factory.tables_ready() and project is not None and "factory" in project.config:
+                    remaining = await asyncio.to_thread(
+                        factory.tickets.count_project_tickets, project.id, limit=1
                     )
-                cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
-                if not await asyncio.to_thread(factory.prepare_project_deletion, project):
-                    raise OmnigentError(
-                        "Project cleanup is incomplete; retry deletion",
-                        code=ErrorCode.CONFLICT,
-                    )
-        deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
-        if not deleted:
-            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        if factory is not None and project is not None:
-            # The project is committed; collect cleanup failures without leaking their content.
-            (cleanup,) = await asyncio.gather(
-                asyncio.to_thread(factory.delete_project_data, project, user_ids=cleanup_users),
-                return_exceptions=True,
-            )
-            if isinstance(cleanup, Exception):
-                _logger.warning(
-                    "Post-delete Factory cleanup failed for project %s (%s)",
-                    project_id,
-                    type(cleanup).__name__,
+                    if remaining:
+                        raise OmnigentError(
+                            "Delete this project's tickets first",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
+                    if not await asyncio.to_thread(factory.prepare_project_deletion, project):
+                        raise OmnigentError(
+                            "Project cleanup is incomplete; retry deletion",
+                            code=ErrorCode.CONFLICT,
+                        )
+            deleted = await asyncio.to_thread(project_store.delete, project_id, user_id=user_id)
+            if not deleted:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if factory is not None and project is not None:
+                # The project is committed; collect cleanup failures without leaking their content.
+                (cleanup,) = await asyncio.gather(
+                    asyncio.to_thread(
+                        factory.delete_project_data, project, user_ids=cleanup_users
+                    ),
+                    return_exceptions=True,
                 )
-        # Drop the folder from the owner's other connected clients live.
-        announce_projects_changed(user_id)
-        return {"id": project_id, "object": "project.deleted", "deleted": True}
+                if isinstance(cleanup, Exception):
+                    _logger.warning(
+                        "Post-delete Factory cleanup failed for project %s (%s)",
+                        project_id,
+                        type(cleanup).__name__,
+                    )
+            # Drop the folder from the owner's other connected clients live.
+            announce_projects_changed(user_id)
+            return {"id": project_id, "object": "project.deleted", "deleted": True}
 
     return router

@@ -27,6 +27,7 @@ open on both axes.
 
 from __future__ import annotations
 
+import configparser
 import logging
 import os
 import subprocess
@@ -36,6 +37,7 @@ from pathlib import Path
 
 import omnigent.onboarding.kimi_auth as _kimi_auth
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+from omnigent.errors import OmnigentError
 from omnigent.harness_aliases import HARNESS_ALIASES, NATIVE_HARNESSES, canonicalize_harness
 from omnigent.harness_availability import (
     CODEX_CANONICAL_HARNESSES,
@@ -284,15 +286,13 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
 
         return cursor_api_key_configured() or bool(os.environ.get("CURSOR_API_KEY"))
     if canonical == COPILOT_KEY:
-        # Copilot runs in-process via the ``github-copilot-sdk`` package (the
-        # SDK bundles the CLI binary it drives, so there is no separate binary to
-        # gate on) and authenticates against GitHub's Copilot backend with a
-        # GitHub token. So, like cursor, readiness is whether a token is
-        # resolvable — one stored by ``omnigent setup`` (the ``copilot:`` config
-        # block — see :mod:`omnigent.onboarding.copilot_auth`) or inherited from
-        # the environment. A bad / Copilot-less token surfaces at run time.
+        # In-process SDK (no binary to gate on). Ready with a stored or env GitHub
+        # token, a Databricks provider or credentialed profile, or a gh login.
         from omnigent.onboarding.copilot_auth import (
+            COPILOT_BACKEND_GITHUB,
             COPILOT_TOKEN_ENV_VARS,
+            copilot_backend,
+            copilot_databricks_default_provider,
             copilot_github_host,
             copilot_github_token_configured,
             gh_cli_github_token,
@@ -301,6 +301,15 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         if copilot_github_token_configured() or any(
             os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
+            return True
+        try:
+            if copilot_databricks_default_provider() is not None:
+                return True
+        except OmnigentError as exc:
+            _logger.debug(
+                "readiness: copilot databricks provider check failed (%s)", type(exc).__name__
+            )
+        if copilot_backend() != COPILOT_BACKEND_GITHUB and _databricks_workspace_configured():
             return True
         # A ``gh auth login`` session is a usable Copilot credential, so a
         # logged-in user is ready without pasting a token into setup.
@@ -613,6 +622,48 @@ def _claude_code_login_configured() -> bool:
         return False
 
 
+def _databricks_section_usable(section: configparser.SectionProxy) -> bool:
+    """Whether one config section names a workspace plus usable auth material."""
+    if not section.get("host", "").strip():
+        return False
+    has_pat = bool(section.get("token", "").strip())
+    has_oauth = bool(
+        section.get("client_id", "").strip() and section.get("client_secret", "").strip()
+    )
+    has_basic = bool(section.get("username", "").strip() and section.get("password", "").strip())
+    auth_type = section.get("auth_type", "").strip().lower()
+    if not auth_type:
+        if has_pat or has_oauth or has_basic:
+            return True
+        return False
+    # An explicit auth_type selects ONE method; require that method's
+    # locally stored material rather than trusting the declaration.
+    if auth_type == "pat":
+        if has_pat:
+            return True
+        return False
+    if auth_type == "basic":
+        if has_basic:
+            return True
+        return False
+    if auth_type in ("oauth-m2m", "oauth"):
+        if has_oauth:
+            return True
+        return False
+    if auth_type == "azure-client-secret":
+        if (
+            section.get("azure_client_id", "").strip()
+            and section.get("azure_client_secret", "").strip()
+            and section.get("azure_tenant_id", "").strip()
+        ):
+            return True
+        return False
+    # Externally resolved methods (databricks-cli, external-browser,
+    # metadata-service, github-oidc, azure-cli, …) keep their material
+    # outside this file; the declaration is the local signal.
+    return True
+
+
 def _databricks_file_credentialed_profile(path: str) -> str | None:
     """Return the first locally usable Databricks profile in a config file.
 
@@ -635,8 +686,6 @@ def _databricks_file_credentialed_profile(path: str) -> str | None:
     :returns: The matching profile name, or ``None`` when none carries a
         workspace host plus authentication material.
     """
-    import configparser
-
     try:
         if not os.path.exists(path):
             return None
@@ -645,48 +694,14 @@ def _databricks_file_credentialed_profile(path: str) -> str | None:
         section_names = list(parser.sections())
         if parser.defaults():
             section_names.append(parser.default_section)
+        # An explicit ambient selector names the profile the SDK/CLI will use, so
+        # report it (when usable) ahead of the first credentialed section.
+        selected = os.environ.get("DATABRICKS_CONFIG_PROFILE", "").strip()
+        if selected and selected in section_names and _databricks_section_usable(parser[selected]):
+            return selected
         for name in section_names:
-            section = parser[name]
-            if not section.get("host", "").strip():
-                continue
-            has_pat = bool(section.get("token", "").strip())
-            has_oauth = bool(
-                section.get("client_id", "").strip() and section.get("client_secret", "").strip()
-            )
-            has_basic = bool(
-                section.get("username", "").strip() and section.get("password", "").strip()
-            )
-            auth_type = section.get("auth_type", "").strip().lower()
-            if not auth_type:
-                if has_pat or has_oauth or has_basic:
-                    return name
-                continue
-            # An explicit auth_type selects ONE method; require that method's
-            # locally stored material rather than trusting the declaration.
-            if auth_type == "pat":
-                if has_pat:
-                    return name
-                continue
-            if auth_type == "basic":
-                if has_basic:
-                    return name
-                continue
-            if auth_type in ("oauth-m2m", "oauth"):
-                if has_oauth:
-                    return name
-                continue
-            if auth_type == "azure-client-secret":
-                if (
-                    section.get("azure_client_id", "").strip()
-                    and section.get("azure_client_secret", "").strip()
-                    and section.get("azure_tenant_id", "").strip()
-                ):
-                    return name
-                continue
-            # Externally resolved methods (databricks-cli, external-browser,
-            # metadata-service, github-oidc, azure-cli, …) keep their material
-            # outside this file; the declaration is the local signal.
-            return name
+            if _databricks_section_usable(parser[name]):
+                return name
         return None
     except Exception as exc:
         # Log only the exception class: configparser errors can embed the
@@ -724,6 +739,23 @@ def _databricks_credential_source() -> str | None:
         # Class-only: the config path/parse error may embed credential material.
         _logger.debug("readiness: databricks profile check failed (%s)", type(exc).__name__)
         return None
+
+
+def _databricks_credentialed_profile_name() -> str | None:
+    """Return the named profile behind the ambient Databricks credential, if any.
+
+    Mirrors :func:`_databricks_credential_source`: environment credentials win
+    and carry no profile name, so only a config-file profile is returned.
+
+    :returns: The credentialed ``~/.databrickscfg`` (or
+        ``DATABRICKS_CONFIG_FILE``) profile that made readiness pass, or
+        ``None`` when the source is the environment or nothing resolves.
+    """
+    source = _databricks_credential_source()
+    prefix = "Databricks profile "
+    if source is None or not source.startswith(prefix):
+        return None
+    return source[len(prefix) :]
 
 
 def _databricks_workspace_configured() -> bool:

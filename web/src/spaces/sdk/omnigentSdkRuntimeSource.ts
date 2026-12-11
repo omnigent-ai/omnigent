@@ -7,6 +7,7 @@
 // Keep this source free of backticks, `${`, backslashes, and the sequence `</script`:
 // it is embedded in a template literal and then in an HTML script element.
 
+import { SPACE_THEME_TOKEN_NAMES } from "./spaceDesignKit";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
   SPACE_HELLO_MESSAGE_TYPE,
@@ -14,7 +15,9 @@ import {
   SPACE_LIMITS,
   SPACE_METHOD_CAPABILITY,
   SPACE_MUTATING_METHODS,
+  SPACE_PROJECT_ID_PATTERN,
   SPACE_PROTOCOL_VERSION,
+  SPACE_REPORT_MESSAGE_TYPE,
 } from "./spaceProtocol";
 
 export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
@@ -32,6 +35,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var PROTOCOL = config.protocol;
   var METHOD_CAPABILITY = config.methodCapability;
   var MUTATING = config.mutatingMethods;
+  var PROJECT_ID_PATTERN = new RegExp(config.projectIdPattern);
   var KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
   var RETRYABLE_CODES = ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'RESOURCE_EXHAUSTED'];
   var MAY_HAVE_APPLIED = ' The change may still have been applied; retry with the same idempotency key.';
@@ -60,9 +64,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var client = null;
   var disposed = false;
   var pending = new Map();
+  // Whether the viewer's decision on letting the space see their sessions is open. Session calls
+  // made meanwhile, and those already waiting, have no deadline until it is made.
+  var consentHeld = false;
   var watches = new Set();
   // Viewer-wide action watches; a request queued from this page wakes each one.
   var actionWakers = new Set();
+  // All action watches, including watches for specific IDs.
+  var actionWatches = new Set();
+  var startingRefresh = null;
+  var deliveredActions = new Map();
   // When this page last queued an action; a viewer watch created soon after starts on the requested cadence.
   var lastActionSubmittedAt = null;
   function wakeActionWatches() {
@@ -129,6 +140,37 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return Promise.reject(new OmnigentError(code, message, false, operationId));
   }
 
+  // Values keep non-ASCII text (font family names) but no control characters, escapes, braces,
+  // semicolons or angle brackets, and no url(), so a value cannot end its declaration or name a resource.
+  function themeValueAllowed(value) {
+    if (typeof value !== 'string' || value.length === 0 || value.length > 300) return false;
+    for (var index = 0; index < value.length; index += 1) {
+      var code = value.charCodeAt(index);
+      if (code < 32 || code === 127 || code === 92 || ';{}<>'.indexOf(value.charAt(index)) !== -1) return false;
+    }
+    return value.toLowerCase().indexOf('url(') === -1;
+  }
+
+  // The token values sit in a stylesheet before the page's own styles, so a page's :root rule wins.
+  // A live change also updates client.ui.colorScheme; the connect-time scheme is the host's own.
+  function applyTheme(theme, changesScheme) {
+    var scheme = theme.colorScheme === 'dark' ? 'dark' : 'light';
+    var tokens = theme.tokens && typeof theme.tokens === 'object' ? theme.tokens : {};
+    var declarations = '';
+    config.themeTokens.forEach(function (name) {
+      if (themeValueAllowed(tokens[name])) {
+        declarations += name + ':' + tokens[name] + ';';
+      }
+    });
+    if (changesScheme && initContext !== null) {
+      initContext.colorScheme = scheme;
+    }
+    var style = typeof document !== 'undefined' && document.getElementById ? document.getElementById('omni-theme') : null;
+    if (style) {
+      style.textContent = ':root{' + declarations + '--omni-scheme:' + scheme + ';}';
+    }
+  }
+
   function onPortMessage(event) {
     var data = event.data;
     if (!data || typeof data !== 'object' || data.v !== PROTOCOL) {
@@ -137,6 +179,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
       initContext = data.context;
       seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
+      if (data.context.theme) {
+        applyTheme(data.context.theme, false);
+      }
       startPermissionGuards(initContext);
       var waiters = connectWaiters;
       connectWaiters = [];
@@ -149,12 +194,28 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       setAgentStarting(data.starting);
       return;
     }
+    if (data.kind === 'event' && data.event === 'sessions.consent' && typeof data.pending === 'boolean') {
+      holdSessionDeadlines(data.pending);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'ui.theme' && data.theme && typeof data.theme === 'object') {
+      applyTheme(data.theme, true);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'ui.visibility' && typeof data.hidden === 'boolean') {
+      setHostHidden(data.hidden);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
-      deliverPendingInput(data.items);
+      deliverPendingInput(data.items, data.answered);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInputClosed' && typeof data.token === 'string') {
       settlePendingInputShown(data.token, data.answered === true);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInputFocus' && typeof data.token === 'string') {
+      restorePendingInputFocus(data.token);
       return;
     }
     if (data.kind !== 'response' || typeof data.id !== 'string') {
@@ -364,6 +425,77 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     );
   }
 
+  // Omnigent keeps a page it took off screen running, to show it again at once. Its polls wait
+  // meanwhile, so a page nobody sees asks the server nothing, and all run once it shows again.
+  var hostHidden = false;
+  var shownWaiters = [];
+  function setHostHidden(hidden) {
+    var wasHidden = hostHidden;
+    hostHidden = hidden;
+    if (hidden || !wasHidden) {
+      return;
+    }
+    var waiters = shownWaiters;
+    shownWaiters = [];
+    waiters.forEach(function (waiter) {
+      waiter();
+    });
+    // A poll timed before the page left still waits out its old time: what shows is checked now.
+    if (changeFeed.timer !== null) {
+      scheduleChangeCheck(0);
+    }
+    if (changeFeed.state === 'unsupported') {
+      feedWatchers.forEach(function (record) {
+        record.resume();
+      });
+    }
+    watches.forEach(function (handle) {
+      if (typeof handle.refresh === 'function') {
+        handle.refresh();
+      }
+    });
+  }
+  // A poll's call: sent now, or once the page shows again. One sent as the page left the screen
+  // is turned away by Omnigent, which is no failure: it is asked again once the page shows.
+  function pollCall(method, params, options, watchRead) {
+    if (!hostHidden) {
+      return call(method, params, options, undefined, watchRead).then(null, function (error) {
+        if (hostHidden && error && error.code === 'UNAVAILABLE') {
+          return pollCall(method, params, options, watchRead);
+        }
+        throw error;
+      });
+    }
+    var signal = options && options.signal;
+    return new Promise(function (resolve, reject) {
+      // A poll cancelled while it waits (its watch was disposed) stops waiting then, rather
+      // than being kept until the page shows.
+      function cancelled() {
+        var at = shownWaiters.indexOf(shown);
+        if (at !== -1) {
+          shownWaiters.splice(at, 1);
+        }
+        reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
+      }
+      function shown() {
+        if (signal) {
+          signal.removeEventListener('abort', cancelled);
+        }
+        resolve();
+      }
+      if (signal && signal.aborted) {
+        cancelled();
+        return;
+      }
+      shownWaiters.push(shown);
+      if (signal) {
+        signal.addEventListener('abort', cancelled);
+      }
+    }).then(function () {
+      return pollCall(method, params, options, watchRead);
+    });
+  }
+
   function call(method, params, options, operationId, watchRead) {
     options = options || {};
     if (MUTATING.indexOf(method) !== -1) {
@@ -381,6 +513,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (options.signal && options.signal.aborted) {
       return rejected('CANCELLED', 'The call was cancelled', operationId);
+    }
+    if (method === 'agent.v1.request' && agentStarting) {
+      return rejected('UNAVAILABLE', 'Your space session is starting. Try again once it has.', operationId);
     }
     if (pending.size >= LIMITS.maxInFlightRequests) {
       return rejected('RESOURCE_EXHAUSTED', 'Too many calls in flight', operationId);
@@ -410,7 +545,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return new Promise(function (resolve, reject) {
       var timer = null;
       var onAbort = null;
+      var sessionCall = method.indexOf('sessions.v1.') === 0 || method.indexOf('tickets.v1.') === 0;
       var entry = {
+        method: method,
+        sessionCall: sessionCall,
         mutating: mutating,
         operationId: operationId,
         resolve: resolve,
@@ -418,9 +556,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         settle: function () {
           pending.delete(id);
           clearTimeout(timer);
+          timer = null;
           if (onAbort && options.signal) {
             options.signal.removeEventListener('abort', onAbort);
           }
+        },
+        hold: function () {
+          clearTimeout(timer);
+          timer = null;
+        },
+        release: function () {
+          if (timer === null && pending.has(id)) arm();
         },
       };
       function abandon(code, text) {
@@ -433,9 +579,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var outcome = mutating ? MAY_HAVE_APPLIED : '';
         reject(new OmnigentError(code, text + outcome, !mutating && code === 'DEADLINE_EXCEEDED', operationId));
       }
-      timer = setTimeout(function () {
-        abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
-      }, deadlineMs);
+      function arm() {
+        timer = setTimeout(function () {
+          abandon('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadlineMs + ' ms.');
+        }, deadlineMs);
+      }
+      // A session or ticket call waits for the viewer's decision with no deadline, as the host's does.
+      if (!(sessionCall && consentHeld)) arm();
       if (options.signal) {
         onAbort = function () {
           abandon('CANCELLED', 'The call was cancelled.');
@@ -450,6 +600,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var code = error && error.name === 'DataCloneError' ? 'INVALID_ARGUMENT' : 'UNAVAILABLE';
         reject(new OmnigentError(code, 'The request could not be sent to Omnigent', !mutating && code === 'UNAVAILABLE', operationId));
       }
+    });
+  }
+
+  // The viewer's decision on letting the space see their sessions opened or closed.
+  function holdSessionDeadlines(held) {
+    consentHeld = held;
+    pending.forEach(function (entry) {
+      if (!entry.sessionCall) return;
+      if (held) entry.hold();
+      else entry.release();
     });
   }
 
@@ -546,7 +706,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var controller = new AbortController();
     changeFeed.controller = controller;
     var params = changeFeed.cursor === null ? {} : { since: changeFeed.cursor };
-    call('data.v1.changes', params, { signal: controller.signal }).then(
+    pollCall('data.v1.changes', params, { signal: controller.signal }).then(
       function (answer) {
         if (generation !== changeFeed.generation) {
           return;
@@ -627,7 +787,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return guarded(function () {
           page = page || {};
           var params = { collection: name, limit: clamp(page.limit, LIMITS.maxListLimit, 1, LIMITS.maxListLimit) };
-          if (page.cursor !== undefined) {
+          // nextCursor is null at the end of the pages, so a null cursor means the first page;
+          // treat it like an omitted cursor so nextCursor can be passed back directly.
+          if (page.cursor !== undefined && page.cursor !== null) {
             params.cursor = requireString(page.cursor, 'cursor', 4096);
           }
           return call('data.v1.list', params, options);
@@ -748,7 +910,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           dirty = false;
           inFlight = true;
           controller = new AbortController();
-          call('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, undefined, true).then(
+          pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
             function (page) {
               inFlight = false;
               if (!active) {
@@ -824,6 +986,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }
             clearTimeout(timer);
             poll();
+          },
+          // The page shows again: a read that waited for that is this one, so only a watch
+          // with none under way reads.
+          resume: function () {
+            if (!inFlight) {
+              record.poll();
+            }
           },
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
@@ -945,6 +1114,25 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var IDLE_ACTION_POLL_MS = 30000;
   // After a request from this page, the requested cadence holds this long even if the first answer shows no action.
   var ACTION_WAKE_WINDOW_MS = 60000;
+  var MAX_DELIVERED_ACTIONS = 100;
+  // A sent receipt outruns a pending progress snapshot; keep the correction bounded.
+  function rememberDelivery(id) {
+    deliveredActions.delete(id);
+    deliveredActions.set(id, Date.now());
+    while (deliveredActions.size > MAX_DELIVERED_ACTIONS) deliveredActions.delete(deliveredActions.keys().next().value);
+  }
+  function actionProgressItems(items) {
+    var now = Date.now();
+    deliveredActions.forEach(function (at, id) { if (now - at >= ACTION_WAKE_WINDOW_MS) deliveredActions.delete(id); });
+    return items.map(function (item) {
+      if (!item || typeof item.id !== 'string' || !deliveredActions.has(item.id)) return item;
+      if (item.status !== 'pending') return item;
+      return Object.assign({}, item, { status: 'queued' });
+    });
+  }
+  function actionProgress(result) {
+    return Object.assign({}, result, { items: actionProgressItems(result.items || []) });
+  }
   // Any other status an item reports, including not_found, counts as finished.
   var OPEN_ACTION_STATUSES = ['pending', 'queued', 'running', 'needs_input'];
   function actionIsSettled(items, actionIds) {
@@ -976,6 +1164,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var openAction = true;
     var wakeUntil = actionIds.length === 0 && lastActionSubmittedAt !== null ? lastActionSubmittedAt + ACTION_WAKE_WINDOW_MS : 0;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
+    var refreshWaiters = [];
+    function finishRefreshWaiters() {
+      var waiters = refreshWaiters.splice(0);
+      waiters.forEach(function (done) { done(); });
+    }
     function cadence() {
       return openAction || Date.now() < wakeUntil ? intervalMs : Math.max(intervalMs, IDLE_ACTION_POLL_MS);
     }
@@ -991,7 +1184,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return null;
     }
     function emit() {
-      var frozen = Object.freeze(Object.assign({}, snapshot, { action: watchedAction(snapshot.items) }));
+      var items = actionProgressItems(snapshot.items);
+      var frozen = Object.freeze(Object.assign({}, snapshot, { items: items, action: watchedAction(items) }));
       try {
         listener(frozen);
       } catch (error) {
@@ -1017,7 +1211,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       generation += 1;
       var mine = generation;
       controller = new AbortController();
-      call('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
+      pollCall('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
         function (result) {
           if (!active || mine !== generation) {
             return;
@@ -1026,6 +1220,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           openAction = !actionIsSettled(result.items, actionIds);
           snapshot = { status: 'live', items: result.items, updatedAt: new Date().toISOString(), error: null };
           emit();
+          finishRefreshWaiters();
           if (mine === generation) {
             schedule(cadence());
           }
@@ -1043,6 +1238,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             error: error instanceof OmnigentError ? error : new OmnigentError('INTERNAL', String(error)),
           };
           emit();
+          finishRefreshWaiters();
           if (!terminal && mine === generation) {
             schedule(Math.min(cadence() * Math.pow(2, failures), LIMITS.maxWatchBackoffMs));
           }
@@ -1072,8 +1268,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         }
         watches.delete(handle);
         actionWakers.delete(wake);
+        actionWatches.delete(actionWatch);
+        finishRefreshWaiters();
       },
     };
+    var actionWatch = {
+      delivered: function (id) {
+        if (!active || (actionIds.length && actionIds.indexOf(id) === -1)) return;
+        emit();
+        handle.refresh();
+      },
+      afterStarting: function (done, alreadyPolling) {
+        if (!active) { done(); return; }
+        refreshWaiters.push(done);
+        if (alreadyPolling) return;
+        snapshot = Object.assign({}, snapshot, { status: 'loading', error: null });
+        emit();
+        handle.refresh();
+      },
+    };
+    actionWatches.add(actionWatch);
     // A request queued from this page: the viewer's own actions may now be open, so poll at the
     // requested cadence and check now.
     function wake() {
@@ -1090,6 +1304,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     watches.add(handle);
     emit();
     poll();
+    if (active && startingRefresh) holdStartingForWatch(actionWatch, startingRefresh, true);
     return Object.freeze(handle);
   }
 
@@ -1103,11 +1318,198 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   function copyPendingInput(items) {
     return Object.freeze(items.map(function (item) { return Object.freeze(Object.assign({}, item)); }));
   }
-  function deliverPendingInput(items) {
+  var pendingInputChips = new Set();
+  var pendingInputChipStyleInstalled = false;
+  function ensurePendingInputChipStyle() {
+    if (pendingInputChipStyleInstalled || typeof document === 'undefined' || !document.head) return;
+    pendingInputChipStyleInstalled = true;
+    var style = document.createElement('style');
+    // :where keeps zero specificity so a space's own stylesheet can override when needed.
+    style.textContent =
+      ':where(button[data-omnigent-pending-input-chip]){display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;border:1px solid color-mix(in srgb,var(--omni-warning,#d97706) 45%,transparent);background:color-mix(in srgb,var(--omni-warning,#d97706) 14%,transparent);color:var(--omni-warning,#b45309);font:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer;white-space:nowrap}' +
+      ':where(button[data-omnigent-pending-input-chip]:hover:not(:disabled)){background:color-mix(in srgb,var(--omni-warning,#d97706) 24%,transparent)}' +
+      ':where(button[data-omnigent-pending-input-chip]:focus-visible){outline:2px solid var(--omni-warning,#d97706);outline-offset:2px}' +
+      ':where(button[data-omnigent-pending-input-chip]:disabled){opacity:0.6;cursor:default}' +
+      ':where(button[data-omnigent-pending-input-chip][hidden]){display:none}' +
+      ':where(button[data-omnigent-pending-input-chip])>:where([data-omnigent-pending-input-dot]){width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}';
+    document.head.appendChild(style);
+  }
+  function pendingInputLabelFor(item, fallback) {
+    if (item && item.kind === 'permission') return 'Needs approval';
+    if (item && item.kind === 'question') return 'Needs answer';
+    return fallback;
+  }
+  var pendingInputChipObserver = null;
+  function nodeWasRemoved(records, target) {
+    for (var i = 0; i < records.length; i += 1) {
+      var removed = records[i].removedNodes;
+      for (var j = 0; j < removed.length; j += 1) {
+        var node = removed[j];
+        if (node === target || (node && typeof node.contains === 'function' && node.contains(target))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function stopPendingInputChipObserverIfEmpty() {
+    if (pendingInputChips.size === 0 && pendingInputChipObserver !== null) {
+      pendingInputChipObserver.disconnect();
+      pendingInputChipObserver = null;
+    }
+  }
+  function ensurePendingInputChipObserver() {
+    if (pendingInputChipObserver !== null || typeof MutationObserver !== 'function') return;
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    pendingInputChipObserver = new MutationObserver(function (records) {
+      Array.from(pendingInputChips).forEach(function (entry) {
+        var button = chipButtonOf(entry);
+        if (!button) {
+          dropPendingInputChip(entry);
+          return;
+        }
+        if (button.isConnected) {
+          entry.seenConnected = true;
+          return;
+        }
+        if (entry.seenConnected || nodeWasRemoved(records, button)) {
+          dropPendingInputChip(entry);
+        }
+      });
+    });
+    pendingInputChipObserver.observe(document.documentElement, { childList: true, subtree: true });
+  }
+  function chipButtonOf(entry) {
+    return entry.buttonRef ? entry.buttonRef.deref() || null : entry.button;
+  }
+  function dropPendingInputChip(entry) {
+    pendingInputChips.delete(entry);
+    if (entry.unsubscribe) {
+      entry.unsubscribe();
+      entry.unsubscribe = null;
+    }
+    stopPendingInputChipObserverIfEmpty();
+  }
+  function syncPendingInputChip(entry, items) {
+    var button = chipButtonOf(entry);
+    if (!button) {
+      dropPendingInputChip(entry);
+      return;
+    }
+    if (button.isConnected) {
+      entry.seenConnected = true;
+    } else if (entry.seenConnected) {
+      dropPendingInputChip(entry);
+      return;
+    }
+    var match = null;
+    if (Array.isArray(items)) {
+      for (var i = 0; i < items.length; i += 1) {
+        if (items[i] && items[i].sessionId === entry.sessionId) {
+          match = items[i];
+          break;
+        }
+      }
+    }
+    var labelNode = button.lastChild;
+    if (labelNode) {
+      labelNode.textContent = pendingInputLabelFor(match, entry.fallbackLabel);
+    }
+    if (!entry.alwaysShow) {
+      button.hidden = match === null;
+    }
+  }
+  function pruneDisconnectedChips() {
+    Array.from(pendingInputChips).forEach(function (entry) {
+      var button = chipButtonOf(entry);
+      if (!button) {
+        dropPendingInputChip(entry);
+      } else if (button.isConnected) {
+        entry.seenConnected = true;
+      } else if (entry.seenConnected) {
+        dropPendingInputChip(entry);
+      }
+    });
+  }
+  function syncPendingInputChips(items) {
+    Array.from(pendingInputChips).forEach(function (entry) {
+      syncPendingInputChip(entry, items);
+    });
+  }
+  function makePendingInputChip(sessionId, options, interactive) {
+    if (typeof sessionId !== 'string' || !sessionId) {
+      throw new TypeError('pendingInputChip needs a sessionId');
+    }
+    pruneDisconnectedChips();
+    options = options || {};
+    ensurePendingInputChipStyle();
+    var fallbackLabel = typeof options.label === 'string' && options.label.trim() ? options.label.trim() : 'Needs response';
+    var alwaysShow = options.alwaysShow === true;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('data-omnigent-pending-input-chip', '');
+    button.setAttribute('data-session-id', sessionId);
+    button.setAttribute('aria-haspopup', 'dialog');
+    var dot = document.createElement('span');
+    dot.setAttribute('data-omnigent-pending-input-dot', '');
+    dot.setAttribute('aria-hidden', 'true');
+    var labelNode = document.createElement('span');
+    labelNode.setAttribute('data-omnigent-pending-input-label', '');
+    labelNode.textContent = fallbackLabel;
+    button.appendChild(dot);
+    button.appendChild(labelNode);
+    if (!interactive) {
+      button.disabled = true;
+      button.hidden = !alwaysShow;
+      return button;
+    }
+    var useWeakRef = typeof WeakRef === 'function';
+    var entry = {
+      sessionId: sessionId,
+      fallbackLabel: fallbackLabel,
+      alwaysShow: alwaysShow,
+      buttonRef: useWeakRef ? new WeakRef(button) : null,
+      button: useWeakRef ? null : button,
+      seenConnected: false,
+      unsubscribe: null,
+    };
+    var opening = false;
+    button.addEventListener('click', function () {
+      if (opening || disposed) return;
+      opening = true;
+      showPendingInput(sessionId, { anchor: button }).then(
+        function (result) {
+          opening = false;
+          if (typeof options.onClose === 'function') {
+            try { options.onClose(result); } catch (thrown) { setTimeout(function () { throw thrown; }, 0); }
+          }
+        },
+        function (error) {
+          opening = false;
+          if (typeof options.onError === 'function') {
+            try { options.onError(error); } catch (thrown) { setTimeout(function () { throw thrown; }, 0); }
+          }
+        },
+      );
+    });
+    pendingInputChips.add(entry);
+    ensurePendingInputChipObserver();
+    syncPendingInputChip(entry, pendingInputItems);
+    if (!alwaysShow) {
+      entry.unsubscribe = onPendingInputChange(function () {}, typeof options.onError === 'function' ? options.onError : undefined);
+    }
+    return button;
+  }
+
+  var noPendingInputChange = Object.freeze({ answeredSessionIds: Object.freeze([]) });
+  function deliverPendingInput(items, answered) {
     pendingInputReports += 1;
     pendingInputItems = copyPendingInput(items);
+    syncPendingInputChips(pendingInputItems);
+    var answeredIds = Array.isArray(answered) ? answered.filter(function (id) { return typeof id === 'string'; }) : [];
+    var change = Object.freeze({ answeredSessionIds: Object.freeze(answeredIds) });
     pendingInputListeners.slice().forEach(function (entry) {
-      try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
+      try { entry.listener(pendingInputItems, change); } catch (error) { setTimeout(function () { throw error; }, 0); }
     });
   }
   function onPendingInputChange(listener, onError) {
@@ -1121,7 +1523,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var report = pendingInputReports;
       setTimeout(function () {
         // A newer report already reached this listener: the one it was added with is out of date.
-        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current);
+        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current, noPendingInputChange);
       }, 0);
     } else if (!pendingInputSubscribing) {
       pendingInputSubscribing = true;
@@ -1142,13 +1544,50 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (index !== -1) pendingInputListeners.splice(index, 1);
     };
   }
-  // The answer UI Omnigent opened for showPendingInput, by token, until it closes.
+  // The answer UI Omnigent opened for showPendingInput, by token, until it closes. Its trigger is the
+  // element that had focus when it was asked for; it takes focus back when the host asks.
   var pendingInputShown = new Map();
+  var pendingFocusReturn = new Map();
+  function applyPendingInputFocus(shown) {
+    // Leave focus alone once the viewer has moved it inside the space, or the client is gone.
+    var active = document.activeElement;
+    var stillWhereSheetLeftIt =
+      !active || active === document.body || active === document.documentElement || active === shown.trigger;
+    if (disposed || !stillWhereSheetLeftIt) return;
+    var target = focusReturnTarget(shown);
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+  function restorePendingInputFocus(token) {
+    var shown = pendingFocusReturn.get(token);
+    if (!shown) return;
+    pendingFocusReturn.delete(token);
+    applyPendingInputFocus(shown);
+  }
   function settlePendingInputShown(token, answered) {
-    var resolve = pendingInputShown.get(token);
-    if (!resolve) return;
+    var shown = pendingInputShown.get(token);
+    if (!shown) return;
     pendingInputShown.delete(token);
-    resolve(Object.freeze({ answered: answered }));
+    shown.resolve(Object.freeze({ answered: answered }));
+    if (!disposed) {
+      pendingFocusReturn.clear();
+      pendingFocusReturn.set(token, shown);
+    }
+  }
+  // The space can re-render the control that opened the answer UI, so its old node may be gone; the
+  // interactive element now at the same spot is the control the viewer used.
+  function focusReturnTarget(shown) {
+    if (
+      shown.trigger &&
+      shown.trigger.isConnected &&
+      shown.trigger !== document.body &&
+      shown.trigger !== document.documentElement
+    ) {
+      return shown.trigger;
+    }
+    var rect = shown.rect;
+    if (!rect || typeof document.elementFromPoint !== 'function') return null;
+    var at = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return at && at.closest ? at.closest('button, a[href], input, select, textarea, [tabindex]') : null;
   }
   function showPendingInput(sessionId, options) {
     options = options || {};
@@ -1156,12 +1595,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
       return rejected('INVALID_ARGUMENT', 'showPendingInput needs an anchor element');
     }
-    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rectOf(anchor) }, options).then(function (result) {
+    var active = document.activeElement;
+    // Prefer the supplied anchor when focus remained on body/root (e.g. pointer clicks in WebKit).
+    var trigger =
+      active && active !== document.body && active !== document.documentElement ? active : anchor;
+    var rect = rectOf(anchor);
+    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rect }, options).then(function (result) {
       var token = result && result.token;
       if (typeof token !== 'string') {
         throw new OmnigentError('INTERNAL', 'The host answered without a token', false);
       }
-      return new Promise(function (resolve) { pendingInputShown.set(token, resolve); });
+      return new Promise(function (resolve) { pendingInputShown.set(token, { resolve: resolve, trigger: trigger, rect: rect }); });
     });
   }
 
@@ -1173,6 +1617,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     Array.from(pendingInputShown.keys()).forEach(function (token) {
       settlePendingInputShown(token, false);
     });
+    pendingFocusReturn.clear();
+    Array.from(pendingInputChips).forEach(function (entry) {
+      dropPendingInputChip(entry);
+    });
+    stopPendingInputChipObserverIfEmpty();
     pendingInputListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
@@ -1208,6 +1657,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // one. Only clicks are held and the root marked; the page's own disabled state is left alone,
   // so nothing needs restoring when the session is ready.
   var agentStarting = false;
+  var startingGeneration = 0;
   var startingListeners = [];
   var startingGuardInstalled = false;
   function holdActionWhileStarting(event) {
@@ -1225,10 +1675,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     event.preventDefault();
     event.stopImmediatePropagation();
   }
-  function setAgentStarting(starting) {
-    if (starting === agentStarting) {
-      return;
-    }
+  function publishAgentStarting(starting) {
+    if (starting === agentStarting) return;
     agentStarting = starting;
     if (typeof document !== 'undefined' && document.documentElement) {
       if (!startingGuardInstalled && typeof document.addEventListener === 'function') {
@@ -1254,6 +1702,35 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     startingListeners.slice().forEach(function (listener) {
       try { listener(starting); } catch (error) { /* A failing listener can't stop the others. */ }
     });
+  }
+  function finishStartingRefresh(batch) {
+    if (!batch.collecting && !batch.remaining && startingRefresh === batch && batch.generation === startingGeneration) {
+      clearTimeout(batch.timer);
+      startingRefresh = null;
+      publishAgentStarting(false);
+    }
+  }
+  function holdStartingForWatch(watch, batch, alreadyPolling) {
+    batch.remaining += 1;
+    watch.afterStarting(function () { batch.remaining -= 1; finishStartingRefresh(batch); }, alreadyPolling);
+  }
+  function setAgentStarting(starting) {
+    var generation = ++startingGeneration;
+    if (startingRefresh) clearTimeout(startingRefresh.timer);
+    if (starting) { startingRefresh = null; publishAgentStarting(true); return; }
+    if (!agentStarting) return;
+    // Keep the guard until the watches answer, but never beyond one request deadline.
+    var batch = { generation: generation, remaining: 0, collecting: true, timer: null };
+    startingRefresh = batch;
+    batch.timer = setTimeout(function () {
+      if (startingRefresh === batch && generation === startingGeneration) {
+        startingRefresh = null;
+        publishAgentStarting(false);
+      }
+    }, LIMITS.defaultDeadlineMs);
+    Array.from(actionWatches).forEach(function (watch) { holdStartingForWatch(watch, batch); });
+    batch.collecting = false;
+    finishStartingRefresh(batch);
   }
   var guardContext = null;
   function blockedReason(context, requirement) {
@@ -1406,6 +1883,31 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return blockedReason(context, requirement) === null;
       },
       data: Object.freeze({ collection: makeCollection }),
+      tickets: Object.freeze({
+        // Only a Home space of a Factory project has a project to read; it is bound by the host.
+        canRead: hasCapability('tickets.read') && context.ticketsAvailable === true,
+        // A space may name any project it knows the ID of; the viewer decides for each one.
+        canReadProjects: hasCapability('tickets.read') && context.ticketProjectsAvailable === true,
+        summary: function (options) {
+          return call('tickets.v1.summary', {}, options);
+        },
+        list: function (params, options) {
+          return call('tickets.v1.list', params || {}, options);
+        },
+        forProject: function (projectId) {
+          if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId)) {
+            throw new OmnigentError('INVALID_ARGUMENT', 'projectId must be 1-128 characters of A-Z, a-z, 0-9, _ . : -');
+          }
+          return Object.freeze({
+            summary: function (options) {
+              return call('tickets.v1.summary', { projectId: projectId }, options);
+            },
+            list: function (params, options) {
+              return call('tickets.v1.list', Object.assign({}, params || {}, { projectId: projectId }), options);
+            },
+          });
+        },
+      }),
       sessions: Object.freeze({
         canList: hasCapability('sessions.read'),
         list: function (params, options) {
@@ -1416,6 +1918,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
         onPendingInputChange: onPendingInputChange,
         showPendingInput: showPendingInput,
+        pendingInputChip: function (sessionId, options) {
+          return makePendingInputChip(sessionId, options, hasCapability('sessions.read') && context.preview !== true);
+        },
       }),
       navigation: Object.freeze({
         newSession: function (params, options) {
@@ -1434,6 +1939,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             options,
           );
         },
+        openUrl: function (url, options) {
+          return call('navigation.v1.openUrl', { url: url }, options);
+        },
       }),
       agent: Object.freeze({
         request: function (action, params, options) {
@@ -1449,6 +1957,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               return receipt;
             }
             var actionId = receipt.actionId;
+            if (receipt.delivery === 'sent' || receipt.delivery === 'merged') {
+              rememberDelivery(actionId);
+              Array.from(actionWatches).forEach(function (watch) { watch.delivered(actionId); });
+            }
             // The receipt can follow its own action: receipt.watch(listener).
             return Object.freeze(Object.assign({}, receipt, {
               id: actionId,
@@ -1460,7 +1972,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           });
         },
         progress: function (actionIds, options) {
-          return call('agent.v1.progress', { actionIds: actionIds || [] }, options);
+          return call('agent.v1.progress', { actionIds: actionIds || [] }, options).then(actionProgress);
         },
         watch: function (first, second, third) {
           var watched = actionWatchArguments(first, second, third);
@@ -1483,7 +1995,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
       }),
       ui: Object.freeze({
-        colorScheme: context.colorScheme === 'dark' ? 'dark' : 'light',
+        // Live: a theme change the host sends updates it.
+        get colorScheme() {
+          return context.colorScheme === 'dark' ? 'dark' : 'light';
+        },
         blockedReason: function (requirement) {
           return blockedReason(context, requirement);
         },
@@ -1542,6 +2057,33 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   window.addEventListener('beforeunload', function () {
     window.parent.postMessage({ type: config.leavingType, frameId: config.frameId, nonce: config.nonce }, '*');
   }, true);
+  // Errors in this document are reported to the host by enumerated value only: never a message,
+  // stack, URL or source text. The host checks each value again before it reaches the server.
+  var errorNames = ['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError'];
+  var policyDirectives = ['default-src', 'script-src', 'style-src', 'img-src', 'font-src', 'media-src', 'connect-src', 'frame-src', 'child-src', 'worker-src', 'object-src', 'form-action', 'manifest-src', 'base-uri'];
+  var reportsSent = 0;
+  function reportFrameError(category, detail) {
+    if (reportsSent >= 5) return;
+    reportsSent += 1;
+    var message = { type: config.reportType, frameId: config.frameId, nonce: config.nonce, category: category };
+    if (detail !== undefined) message.detail = detail;
+    window.parent.postMessage(message, '*');
+  }
+  function errorDetail(value) {
+    var name = value && typeof value.name === 'string' ? value.name : '';
+    return errorNames.indexOf(name) >= 0 ? name : 'other';
+  }
+  window.addEventListener('error', function (event) {
+    reportFrameError('script_error', errorDetail(event.error));
+  });
+  window.addEventListener('unhandledrejection', function (event) {
+    reportFrameError('script_error', errorDetail(event.reason));
+  });
+  window.addEventListener('securitypolicyviolation', function (event) {
+    // The directive's base name only, never the blocked URI.
+    var directive = String(event.violatedDirective || '').split(' ')[0].replace(/-(elem|attr)$/, '');
+    reportFrameError('policy_blocked', policyDirectives.indexOf(directive) >= 0 ? directive : 'other');
+  });
   window.parent.postMessage({ type: config.helloType, frameId: config.frameId, nonce: config.nonce }, '*');
 })`;
 
@@ -1574,10 +2116,13 @@ export function buildOmnigentSdkBootstrapScript({
     protocol: SPACE_PROTOCOL_VERSION,
     helloType: SPACE_HELLO_MESSAGE_TYPE,
     leavingType: SPACE_LEAVING_MESSAGE_TYPE,
+    reportType: SPACE_REPORT_MESSAGE_TYPE,
     connectType: SPACE_CONNECT_MESSAGE_TYPE,
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,
     mutatingMethods: Array.from(SPACE_MUTATING_METHODS),
+    projectIdPattern: SPACE_PROJECT_ID_PATTERN.source,
+    themeTokens: SPACE_THEME_TOKEN_NAMES,
   };
   return `${OMNIGENT_SDK_RUNTIME_SOURCE}(${toInlineScriptJson(config)});`;
 }

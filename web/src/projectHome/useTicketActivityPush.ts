@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { factoryKeys } from "@/lib/factoryApi";
-import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 
 interface PushState {
@@ -24,8 +24,8 @@ export function useTicketActivityPush(projectId: string, ticketId: string, enabl
   useEffect(() => {
     setState({ key: `${projectId}:${ticketId}`, position: null, live: false, removed: false });
     if (!enabled) return;
-    const stopStatus = sessionUpdatesSocket.subscribeStatus(() => {
-      if (!sessionUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
+    const stopStatus = factoryUpdatesSocket.subscribeStatus(() => {
+      if (!factoryUpdatesSocket.isConnected()) setState((current) => ({ ...current, live: false }));
     });
     const stopWatch = watchTicketActivity(
       { project_id: projectId, ticket_id: ticketId },

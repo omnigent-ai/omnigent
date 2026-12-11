@@ -12,7 +12,7 @@ from typing import Any, TypeVar
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlFile, SqlProject, current_workspace_id
+from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlFile, SqlProject, current_workspace_id
 from omnigent.db.utils import (
     generate_file_id,
     get_or_create_engine,
@@ -24,11 +24,7 @@ from omnigent.entities import StoredFile
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.file_store.sqlalchemy_store import (
-    SqlAlchemyFileStore,
-    _effective_blob_key,
-    _to_entity,
-)
+from omnigent.stores.file_store.sqlalchemy_store import _effective_blob_key, _to_entity
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
 from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
@@ -47,11 +43,16 @@ def scope(project_id: str, state: str = "active") -> str:
     return uuid.uuid5(FILES_NAMESPACE, name).hex
 
 
+def is_link(stored: StoredFile) -> bool:
+    """Whether this record represents a saved link with no owned blob."""
+    fields = (stored.source_metadata or {}).get("factory")
+    return isinstance(fields, dict) and fields.get("type") == "link"
+
+
 def supported(file_store: FileStore | None, project_storage_location: str) -> bool:
     """Require the same managed engine for project and file transitions."""
-    return isinstance(
-        file_store, SqlAlchemyFileStore
-    ) and file_store._engine is get_or_create_engine(project_storage_location)
+    engine = getattr(file_store, "transaction_engine", None)
+    return engine is not None and engine is get_or_create_engine(project_storage_location)
 
 
 def _conflict() -> OmnigentError:
@@ -81,15 +82,20 @@ class FactoryFileLifecycle:
             raise OmnigentError(
                 "This server doesn't keep project files", code=ErrorCode.INVALID_INPUT
             )
-        assert isinstance(file_store, SqlAlchemyFileStore)
+        assert file_store is not None
+        engine = file_store.transaction_engine
+        assert engine is not None
         self._files = file_store
         self._session = make_named_managed_session_maker(
-            file_store._engine, query_name_prefix="omnigent.factory.files", immediate=True
+            engine, query_name_prefix="omnigent.factory.files", immediate=True
         )
         self._read = make_named_managed_session_maker(
-            file_store._engine, query_name_prefix="omnigent.factory.files"
+            engine, query_name_prefix="omnigent.factory.files"
         )
-        publications = 1 if file_store._engine.dialect.name == "sqlite" else 4
+        # Publish and finish_delete keep their write transaction open across blob I/O, so
+        # late writes can't escape cleanup and deletions stay retryable. On SQLite that holds
+        # the database-wide writer reservation: slow storage can delay or time out other writes.
+        publications = 1 if engine.dialect.name == "sqlite" else 4
         self._publications = threading.BoundedSemaphore(publications)
 
     def run_locked(self, project_id: str, name: str, write: Callable[[Session], _T]) -> _T:
@@ -109,6 +115,7 @@ class FactoryFileLifecycle:
         content_type: str,
         size: int,
         metadata: dict[str, Any],
+        has_content: bool = True,
     ) -> StoredFile:
         file_id = generate_file_id()
         created_at = now_epoch()
@@ -121,14 +128,15 @@ class FactoryFileLifecycle:
                 filename=filename,
                 bytes=size,
                 content_type=content_type,
-                session_id=scope(project_id, "pending"),
-                blob_key=file_id,
+                session_id=scope(project_id, "pending" if has_content else "active"),
+                blob_key=file_id if has_content else None,
                 source_metadata=json.dumps(metadata),
             )
             session.add(row)
             return _to_entity(row)
 
-        return run_write_transaction(self._session, "register_pending_file", write)
+        name = "register_pending_file" if has_content else "register_project_link"
+        return run_write_transaction(self._session, name, write)
 
     def publish(
         self, project_id: str, file_id: str, content: bytes, artifacts: ArtifactStore
@@ -149,6 +157,104 @@ class FactoryFileLifecycle:
                 return _to_entity(row)
         finally:
             self._publications.release()
+
+    def replace(
+        self,
+        project_id: str,
+        file_id: str,
+        *,
+        filename: str,
+        content_type: str,
+        content: bytes | None,
+        changes: dict[str, Any],
+        check: Callable[[StoredFile], None],
+        artifacts: ArtifactStore,
+    ) -> StoredFile:
+        """Swap a file under its lock, retaining durable ownership of both blobs."""
+
+        def target(session: Session) -> SqlFile:
+            row = session.get(SqlFile, (current_workspace_id(), file_id), with_for_update=True)
+            if row is None or row.session_id != scope(project_id):
+                raise OmnigentError("File not found", code=ErrorCode.NOT_FOUND)
+            check(_to_entity(row))
+            return row
+
+        def metadata(row: SqlFile) -> dict[str, Any]:
+            value = json.loads(row.source_metadata or "{}")
+            fields = dict(value.get("factory", {}))
+            fields.update(changes)
+            value["factory"] = {key: item for key, item in fields.items() if item is not None}
+            if len(json.dumps(value).encode()) > MAX_STORED_VALUE_BYTES:
+                raise OmnigentError("The file metadata is too large", code=ErrorCode.INVALID_INPUT)
+            return value
+
+        if content is None:
+
+            def update(session: Session) -> StoredFile:
+                row = target(session)
+                row.source_metadata = json.dumps(metadata(row))
+                return _to_entity(row)
+
+            return self.run_locked(project_id, "replace_project_link", update)
+
+        if not self._publications.acquire(blocking=False):
+            raise OmnigentError("Too many file uploads; retry later", code=ErrorCode.CONFLICT)
+        pending_id = generate_file_id()
+        try:
+
+            def register(session: Session) -> None:
+                metadata(target(session))
+                session.add(
+                    SqlFile(
+                        id=pending_id,
+                        created_at=now_epoch(),
+                        filename=filename,
+                        bytes=len(content),
+                        content_type=content_type,
+                        session_id=scope(project_id, "pending"),
+                        blob_key=pending_id,
+                    )
+                )
+
+            self.run_locked(project_id, "register_replacement_file", register)
+            # External I/O is never replayed by automatic SQL transaction retries.
+            with self._session("replace_project_file") as session:
+                pending = session.get(
+                    SqlFile, (current_workspace_id(), pending_id), with_for_update=True
+                )
+                if pending is None or pending.session_id != scope(project_id, "pending"):
+                    raise _conflict()
+                # Match pending publication's file-before-project lock order.
+                _project(session, project_id)
+                row = target(session)
+                value = metadata(row)
+                old_key = _effective_blob_key(row)
+                previous = json.loads(row.source_metadata or "{}")
+                owned = old_key == row.id or previous.get("factory_owned_blob") == old_key
+                value["factory_owned_blob"] = pending_id
+                if len(json.dumps(value).encode()) > MAX_STORED_VALUE_BYTES:
+                    raise OmnigentError(
+                        "The file metadata is too large", code=ErrorCode.INVALID_INPUT
+                    )
+                artifacts.put(pending_id, content)
+                row.blob_key = pending_id
+                row.filename, row.content_type, row.bytes = filename, content_type, len(content)
+                row.source_metadata = json.dumps(value)
+                # The old bytes stay tracked if cleanup or this transaction's commit fails.
+                pending.blob_key = old_key
+                pending.source_metadata = json.dumps(
+                    {"factory_owned_blob": old_key} if owned else {}
+                )
+                pending.session_id = scope(project_id, "deleting")
+                stored = _to_entity(row)
+        finally:
+            self._publications.release()
+        try:
+            self.finish_delete(project_id, pending_id, artifacts)
+            self.recover(project_id, artifacts)
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning("Replacement file cleanup deferred: %s", type(exc).__name__)
+        return stored
 
     def deletable(self, project_id: str, file_id: str) -> StoredFile | None:
         for state in ("active", "deleting"):
@@ -185,7 +291,9 @@ class FactoryFileLifecycle:
                 return False
             key = _effective_blob_key(row)
             # Factory writers own fresh blobs; foreign keys never transfer ownership.
-            if key == row.id:
+            metadata = json.loads(row.source_metadata or "{}")
+            owned = key == row.id or metadata.get("factory_owned_blob") == key
+            if owned and not is_link(_to_entity(row)):
                 artifacts.delete(key)
             session.delete(row)
         return True

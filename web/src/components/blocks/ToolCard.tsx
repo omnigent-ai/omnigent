@@ -19,7 +19,7 @@ import {
   CodeBlockContent,
 } from "@/components/ai-elements/code-block";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
-import { useTerminalIsDark } from "@/components/theme/useTerminalIsDark";
+import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -225,7 +225,8 @@ function DefaultToolBody({ call, duration, view }: ToolCardBodyProps) {
   if (shellCall === null || view?.Body !== undefined) {
     return <GenericToolBody call={call} duration={duration} view={view} />;
   }
-  const { cwd } = call.args;
+  const cwd =
+    typeof call.args.cwd === "string" && call.args.cwd.length > 0 ? call.args.cwd : call.args.Cwd;
   return (
     <ShellTerminalPanel
       command={shellCall.command}
@@ -724,7 +725,7 @@ function ShellTerminalPanel({
   const wrap = useCodeBlockWordWrap();
   const [showRaw, setShowRaw] = useState(false);
   const inputJson = useMemo(() => JSON.stringify(args, null, 2), [args]);
-  const terminalIsDark = useTerminalIsDark();
+  const { isDark: terminalIsDark, colors: terminalColors } = useTerminalSurfaceColors();
   const appIsDark = useResolvedThemeMode() === "dark";
   // The terminal theme setting can pin the scheme the app is not in; repaint
   // just this block then, and otherwise keep the app's own palette.
@@ -762,7 +763,11 @@ function ShellTerminalPanel({
         data-testid="shell-tool-terminal"
         data-terminal-theme={terminalIsDark ? "dark" : "light"}
         className="@container/shell"
-        style={pinnedScheme === undefined ? undefined : terminalSurfaceStyle(terminalIsDark)}
+        style={
+          pinnedScheme === undefined
+            ? undefined
+            : terminalSurfaceStyle(terminalColors, terminalIsDark)
+        }
       >
         {cwd !== null && (
           // On a narrow card the folder takes its own line and the actions wrap below

@@ -9,17 +9,18 @@ A project is a Factory project only when ``enabled`` is true and its reserved
 Lead row exists.
 
 Known settings are checked before they're stored, and those naming identities
-(``router_identity``, ``retired_roles``) against the identities under the project
-row's lock. ``stages`` and the end stages' ``stage_outcomes`` change only through
-:meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the tickets of
-removed stages.
+(``router_identity``, ``reviewer_identity``, ``extra_reviewer_identities``,
+``retired_roles``) against the identities
+under the project row's lock. ``stages`` and the end stages' ``stage_outcomes`` change
+only through :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the
+tickets of removed stages.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
@@ -45,18 +46,28 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.file_lifecycle import FILES_DELETING
+from omnigent.factory.helper_limit import (
+    MAX_CONCURRENT_HELPERS_SETTING,
+    validate_max_concurrent_helpers,
+)
 from omnigent.factory.identity_store import (
+    EXTRA_REVIEWERS_SETTING,
     IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
     RETIRE_REASON_MAX_CHARS,
     RETIRED_SETTING,
+    REVIEWER_IDENTITY_MAX,
     REVIEWER_SETTING,
     ROUTER_SETTING,
     SqlAlchemyProjectIdentityStore,
     effective_router,
+    extra_reviewer_identities,
     identity_ids,
     insert_lead_if_missing,
+    named_reviewers,
+    normalize_extra_reviewers,
     retired_identities,
+    reviewer_identities,
 )
 from omnigent.factory.redaction import log_stored_redactions, scan_text
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
@@ -74,6 +85,11 @@ from omnigent.factory.ticket_store import (
     lock_stage_tickets,
     move_locked_ticket,
     parse_id,
+)
+from omnigent.factory.work_rules import (
+    WORK_RULES_SETTING,
+    check_work_rules_change,
+    validate_work_rules,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
@@ -99,9 +115,14 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
         STAGES_SETTING: LEVEL_EDIT,
         "mandate": LEVEL_MANAGE,
         ROUTER_SETTING: LEVEL_MANAGE,
+        REVIEWER_SETTING: LEVEL_MANAGE,
+        EXTRA_REVIEWERS_SETTING: LEVEL_MANAGE,
         RETIRED_SETTING: LEVEL_MANAGE,
+        MAX_CONCURRENT_HELPERS_SETTING: LEVEL_MANAGE,
     }
 )
+#: Setting naming the Space shown in the project's Home tab (owner-only).
+HOME_SPACE_SETTING = "home_space_id"
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
@@ -111,10 +132,14 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "mandate",
         "board_readers",
         "landing",
+        HOME_SPACE_SETTING,
+        WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
+        EXTRA_REVIEWERS_SETTING,
         RETIRED_SETTING,
         REVIEW_STAGE_SETTING,
+        MAX_CONCURRENT_HELPERS_SETTING,
     }
 )
 #: Largest mandate, in UTF-8 bytes.
@@ -127,12 +152,19 @@ PROJECT_MANDATE_MAX_STORED = 40_000
 MAX_BOARD_READERS = 20
 _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 _STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+# Matches SpaceStore's SPACE_ID_PATTERN without importing session-plane stores.
+_SPACE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     """The Factory settings in a project's *config*, or ``{}`` when it has none."""
     settings = config.get(FACTORY_CONFIG_KEY)
     return dict(settings) if isinstance(settings, dict) else {}
+
+
+def home_space_id_or_none(value: object) -> str | None:
+    """*value* as the stored Home space ID, or ``None`` when unset or not a valid ID."""
+    return value if isinstance(value, str) and _SPACE_ID.fullmatch(value) else None
 
 
 @dataclass
@@ -145,7 +177,7 @@ class FactorySettingsSnapshot:
 
     @cached_property
     def _lead_exists(self) -> bool:
-        return self.identities.get_identity(self.project_id, LEAD_IDENTITY_UUID) is not None
+        return self.identities.identity_exists(self.project_id, LEAD_IDENTITY_UUID)
 
 
 def factory_turned_on(snapshot: FactorySettingsSnapshot) -> bool:
@@ -231,39 +263,78 @@ def validate_retired_roles(value: object) -> dict[str, dict[str, Any]]:
     return {key: _retirement(entry) for key, entry in value.items()}
 
 
+def validate_reviewers(value: object) -> tuple[str, ...]:
+    """*value* as the project's reviewers: one identity id, or a list of at most
+    :data:`~omnigent.factory.identity_store.REVIEWER_IDENTITY_MAX` different ones.
+
+    :raises OmnigentError: ``INVALID_INPUT`` otherwise.
+    """
+    named = named_reviewers(value)
+    if named is None or not all(_PROJECT_ID.fullmatch(entry) for entry in named):
+        raise _invalid(f"{REVIEWER_SETTING} must be an identity id or a list of them")
+    if len(set(named)) != len(named):
+        raise _invalid("The reviewers list the same identity twice")
+    if len(named) > REVIEWER_IDENTITY_MAX:
+        raise _invalid(f"A project can have at most {REVIEWER_IDENTITY_MAX} reviewers")
+    return named
+
+
 def _checked(key: str, value: object, project_id: str) -> object:
     """*value*, checked, for the known setting *key*; other keys are stored as given."""
     if key == "enabled" and not isinstance(value, bool):
         raise _invalid("enabled must be true or false")
     if key == "mandate":
         return validate_mandate(value)
+    if key == WORK_RULES_SETTING:
+        return validate_work_rules(value).document()
+    if key == REVIEWER_SETTING:
+        if not isinstance(value, str) or not _PROJECT_ID.fullmatch(value):
+            raise _invalid(f"{REVIEWER_SETTING} must be an identity id")
     if key == "board_readers":
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
+    if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:
+        raise _invalid("home_space_id must be a space id")
+    if key == MAX_CONCURRENT_HELPERS_SETTING:
+        return validate_max_concurrent_helpers(value)
     return value
 
 
 def _check_identity_settings(session: Session, project_id: str, settings: dict[str, Any]) -> None:
     """Refuse identity settings that aren't well formed, name no identity of the
-    project, retire the Lead, or pick a retired identity as the router or reviewer.
+    project, retire the Lead, or pick a retired identity as the router or a reviewer.
     The caller holds the project row's lock and has checked the actor may change them."""
-    chosen = {key: settings.get(key) for key in (ROUTER_SETTING, REVIEWER_SETTING)}
-    for key, value in chosen.items():
-        if value is not None and not (isinstance(value, str) and _PROJECT_ID.match(value)):
-            raise _invalid(f"{key} must be an identity id")
+    router = settings.get(ROUTER_SETTING)
+    if router is not None and not (isinstance(router, str) and _PROJECT_ID.match(router)):
+        raise _invalid(f"{ROUTER_SETTING} must be an identity id")
+    stored = settings.get(REVIEWER_SETTING)
+    if stored is not None:
+        _checked(REVIEWER_SETTING, stored, project_id)
+    extras = extra_reviewer_identities(settings)
+    extra = settings.get(EXTRA_REVIEWERS_SETTING)
+    # A first reviewer changed by an older server leaves harmless, stale extras.
+    if extra is not None and not extras:
+        settings.pop(EXTRA_REVIEWERS_SETTING)
+    reviewers = ({stored} if stored is not None else set()) | set(extras)
     if RETIRED_SETTING in settings:
         settings[RETIRED_SETTING] = validate_retired_roles(settings[RETIRED_SETTING])
     present = set(identity_ids(session, project_id))
+    for identity_id in extras:
+        identity = get_envelope_row(
+            session, SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
+        )
+        if identity is not None and identity.created_by_session_id is not None:
+            raise _invalid("Extra reviewers must be identities created by a person")
     retired = retired_identities(settings)
-    named = set(retired) | {value for value in chosen.values() if value}
+    named = set(retired) | reviewers | ({router} if router else set())
     if named - present:
         raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
     if LEAD_IDENTITY_UUID in retired:
         raise _invalid("The Lead can't be retired")
-    if chosen[ROUTER_SETTING] in retired:
+    if router in retired:
         raise _invalid("A retired identity can't receive routed events")
-    if chosen[REVIEWER_SETTING] in retired:
+    if reviewers & retired.keys():
         raise _invalid("A retired identity can't review changes")
 
 
@@ -380,6 +451,45 @@ class SqlAlchemyFactorySettingsStore:
                 )
             )
 
+    def update_session_defaults(
+        self,
+        project_id: str,
+        *,
+        actor_user_id: str | None,
+        expected: Mapping[str, str | None],
+        changes: Mapping[str, str | None],
+        authorize: Callable[[Project, Session], None],
+    ) -> tuple[Project, bool]:
+        """Compare and set only model and effort under the project's write lock."""
+        if set(changes) - {"model", "effort"}:
+            raise _invalid("Only model and effort can change on this route")
+
+        def write(session: Session) -> tuple[Project, bool]:
+            require_active_account(session, actor_user_id)
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if row is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            project = project_entity(row)
+            authorize(project, session)
+            current = {key: project.config.get(key) for key in ("model", "effort")}
+            if current != dict(expected):
+                return project, False
+            config = dict(project.config)
+            for key, value in changes.items():
+                if value is None:
+                    config.pop(key, None)
+                else:
+                    config[key] = value
+            encoded = encode_config(config)
+            if row.config != encoded:
+                row.config = encoded
+                row.updated_at = now_epoch()
+            return project_entity(row), True
+
+        return run_write_transaction(self._session, "update_session_defaults", write)
+
     def update(
         self,
         project_id: str,
@@ -387,16 +497,19 @@ class SqlAlchemyFactorySettingsStore:
         actor_user_id: str | None,
         changes: Mapping[str, Any],
         actor_level: int | None = None,
+        expected_config: Mapping[str, Any] | None = None,
+        authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
         The owner, the locked row's ``user_id`` and never a level, may change any key,
         so a Manager can't change an owner-only one. Anyone else needs *actor_level*,
         their level in the project as the caller resolved it, to reach each key's level
-        in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. Turning
-        ``enabled`` on also creates the project's Lead when it has none, in the same
-        transaction. The first enable discards settings accepted before owner opt-in;
-        other settings writes require an existing Lead.
+        in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. An
+        *authorize* callback may recheck live access on the locked write connection.
+        Turning ``enabled`` on also creates the project's Lead when it has none, in the
+        same transaction. The first enable discards settings accepted before owner
+        opt-in; other settings writes require an existing Lead.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
@@ -427,7 +540,14 @@ class SqlAlchemyFactorySettingsStore:
             if row is None:
                 return None
             _require_allowed(row, list(checked), actor_user_id, actor_level)
+            if authorize is not None:
+                authorize(project_entity(row), session)
             config = decode_config(row.config)
+            if expected_config is not None and config != expected_config:
+                raise OmnigentError(
+                    "Project settings changed; reload and try again",
+                    code=ErrorCode.CONFLICT,
+                )
             settings = factory_settings(config)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
@@ -447,12 +567,28 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 # Discard keys an older server could have accepted before owner opt-in.
                 settings = {}
+            if WORK_RULES_SETTING in checked:
+                check_work_rules_change(settings, checked[WORK_RULES_SETTING])
+            if EXTRA_REVIEWERS_SETTING not in checked:
+                normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():
                 if value is None:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
-            if {ROUTER_SETTING, REVIEWER_SETTING, RETIRED_SETTING} & checked.keys():
+            if EXTRA_REVIEWERS_SETTING in checked and checked[EXTRA_REVIEWERS_SETTING] is not None:
+                proposed = checked[EXTRA_REVIEWERS_SETTING]
+                if not isinstance(proposed, dict) or not extra_reviewer_identities(settings):
+                    raise _invalid(
+                        "extra_reviewer_identities must name up to four distinct extra reviewers "
+                        "bound to the first"
+                    )
+            if {
+                ROUTER_SETTING,
+                REVIEWER_SETTING,
+                EXTRA_REVIEWERS_SETTING,
+                RETIRED_SETTING,
+            } & checked.keys():
                 _check_identity_settings(session, project_id, settings)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = (
@@ -509,7 +645,7 @@ class SqlAlchemyFactorySettingsStore:
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` below Manager access; ``NOT_FOUND``
             without the identity; ``INVALID_INPUT`` for the Lead, a bad value or a
-            config with no room left; ``CONFLICT`` for the router or the reviewer.
+            config with no room left; ``CONFLICT`` for the router or a reviewer.
         """
         parsed, identity = parse_id(project_id), parse_id(identity_id)
         if parsed is None:
@@ -529,6 +665,7 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, [RETIRED_SETTING], actor_user_id, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
+            normalize_extra_reviewers(session, project_id, settings)
             retired = retired_identities(settings)
             if entry is None:
                 retired.pop(identity, None)
@@ -541,10 +678,10 @@ class SqlAlchemyFactorySettingsStore:
                         "choose another router first",
                         code=ErrorCode.CONFLICT,
                     )
-                if settings.get(REVIEWER_SETTING) == identity:
+                if identity in reviewer_identities(settings):
                     raise OmnigentError(
                         "This identity reviews the project's changes; "
-                        "choose another reviewer first",
+                        "take it off the reviewers first",
                         code=ErrorCode.CONFLICT,
                     )
                 retired[identity] = entry

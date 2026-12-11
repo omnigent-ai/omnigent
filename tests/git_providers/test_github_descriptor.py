@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import json
 import os
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -294,6 +295,47 @@ def test_unreadable_hosts_file_is_ignored(gh_config_dir: Path) -> None:
 
     assert not PROVIDER.matches_host("ghe.example.test", EnvInstances())
     assert resolve_remote(ENTERPRISE_REMOTE) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_a_fifo_in_place_of_the_hosts_file_names_no_hosts_without_blocking(
+    gh_config_dir: Path,
+) -> None:
+    os.mkfifo(gh_config_dir / "hosts.yml")
+    answers: list[bool] = []
+    # A blocking open of a FIFO with no writer never returns.
+    reader = threading.Thread(
+        target=lambda: answers.append(PROVIDER.matches_host("ghe.example.test", EnvInstances())),
+        daemon=True,
+    )
+
+    reader.start()
+    reader.join(timeout=5)
+
+    assert not reader.is_alive()
+    assert answers == [False]
+
+
+def test_a_symlinked_hosts_file_is_followed_as_gh_follows_it(
+    gh_config_dir: Path, tmp_path: Path
+) -> None:
+    target = tmp_path / "shared-hosts.yml"
+    target.write_text("ghe.example.test:\n    user: bob\n", encoding="utf-8")
+    (gh_config_dir / "hosts.yml").symlink_to(target)
+
+    assert PROVIDER.matches_host("ghe.example.test", EnvInstances())
+
+
+def test_the_hosts_file_reads_where_os_has_no_nonblocking_flag(
+    monkeypatch: pytest.MonkeyPatch, gh_config_dir: Path
+) -> None:
+    """Windows has no ``os.O_NONBLOCK``."""
+    monkeypatch.delattr(os, "O_NONBLOCK", raising=False)
+    (gh_config_dir / "hosts.yml").write_text(
+        "ghe.example.test:\n    user: bob\n", encoding="utf-8"
+    )
+
+    assert PROVIDER.matches_host("ghe.example.test", EnvInstances())
 
 
 # ── Hosts file cache ────────────────────────────────────────────────────────

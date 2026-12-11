@@ -25,6 +25,7 @@ type BuiltInFileIconToken =
   | "image"
   | "javascript"
   | "json"
+  | "jsonnet"
   | "markdown"
   | "mcp"
   | "nextjs"
@@ -32,6 +33,7 @@ type BuiltInFileIconToken =
   | "oxc"
   | "postcss"
   | "prettier"
+  | "protobuf"
   | "python"
   | "react"
   | "ruby"
@@ -178,6 +180,11 @@ const sym_json = `<symbol id="file-tree-builtin-json" viewBox="0 0 16 16">
   <path fill="currentColor" d="M13.25 11.5V9.75a.5.5 0 0 1 .36-.48l.55-.15a1.16 1.16 0 0 0 0-2.24l-.55-.15a.5.5 0 0 1-.36-.48V4.5a2.5 2.5 0 0 0-2.5-2.5h-.25a.5.5 0 0 0 0 1h.25a1.5 1.5 0 0 1 1.5 1.5v1.75a1.5 1.5 0 0 0 1.09 1.44l.54.15a.16.16 0 0 1 0 .32l-.54.15a1.5 1.5 0 0 0-1.09 1.44v1.75a1.5 1.5 0 0 1-1.5 1.5h-.25a.5.5 0 0 0 0 1h.25a2.5 2.5 0 0 0 2.5-2.5m-10.5 0V9.75a.5.5 0 0 0-.36-.48l-.55-.15a1.16 1.16 0 0 1 0-2.24l.55-.15a.5.5 0 0 0 .36-.48V4.5A2.5 2.5 0 0 1 5.25 2h.25a.5.5 0 0 1 0 1h-.25a1.5 1.5 0 0 0-1.5 1.5v1.75a1.5 1.5 0 0 1-1.09 1.44l-.54.15a.16.16 0 0 0 0 .32l.54.15a1.5 1.5 0 0 1 1.09 1.45v1.74a1.5 1.5 0 0 0 1.5 1.5h.25a.5.5 0 0 1 0 1h-.25a2.5 2.5 0 0 1-2.5-2.5"/>
 </symbol>`;
 
+const sym_jsonnet = `<symbol id="file-tree-builtin-jsonnet" viewBox="0 0 16 16">
+  <path fill="currentColor" d="M13.25 11.5V9.75a.5.5 0 0 1 .36-.48l.55-.15a1.16 1.16 0 0 0 0-2.24l-.55-.15a.5.5 0 0 1-.36-.48V4.5a2.5 2.5 0 0 0-2.5-2.5h-.25a.5.5 0 0 0 0 1h.25a1.5 1.5 0 0 1 1.5 1.5v1.75a1.5 1.5 0 0 0 1.09 1.44l.54.15a.16.16 0 0 1 0 .32l-.54.15a1.5 1.5 0 0 0-1.09 1.44v1.75a1.5 1.5 0 0 1-1.5 1.5h-.25a.5.5 0 0 0 0 1h.25a2.5 2.5 0 0 0 2.5-2.5m-10.5 0V9.75a.5.5 0 0 0-.36-.48l-.55-.15a1.16 1.16 0 0 1 0-2.24l.55-.15a.5.5 0 0 0 .36-.48V4.5A2.5 2.5 0 0 1 5.25 2h.25a.5.5 0 0 1 0 1h-.25a1.5 1.5 0 0 0-1.5 1.5v1.75a1.5 1.5 0 0 1-1.09 1.44l-.54.15a.16.16 0 0 0 0 .32l.54.15a1.5 1.5 0 0 1 1.09 1.45v1.74a1.5 1.5 0 0 0 1.5 1.5h.25a.5.5 0 0 1 0 1h-.25a2.5 2.5 0 0 1-2.5-2.5"/>
+  <circle cx="8" cy="8" r="1.5" fill="currentColor"/>
+</symbol>`;
+
 const sym_markdown = `<symbol id="file-tree-builtin-markdown" viewBox="0 0 16 16">
   <path fill="currentColor" d="M1 12V4h2l2 2.5L7 4h2v8H7V7.5l-2 2-2-2V12zm9-3 3 3.5L16 9h-2V4h-2v5z"/>
 </symbol>`;
@@ -217,6 +224,11 @@ const sym_prettier = `<symbol id="file-tree-builtin-prettier" viewBox="0 0 16 16
   <path fill="currentColor" d="M11.5 10v1H8v-1zM5 6v1H2V6zm5-2v1H9V4z" opacity=".8"/>
   <path fill="currentColor" d="M6 14v1H2v-1zm-.5-6v1H2V8zM13 4v1h-3V4zM4.93 2v1H2V2z" opacity=".6"/>
   <path fill="currentColor" d="M4.93 12v1H2v-1zM13 8v1H9V8zM5.5 4v1H2V4zM9 2v1H4.93V2z" opacity=".4"/>
+</symbol>`;
+
+const sym_protobuf = `<symbol id="file-tree-builtin-protobuf" viewBox="0 0 16 16">
+  <path fill="currentColor" d="M8 1.40L13.72 4.70L13.72 11.30L8 14.60L2.28 11.30L2.28 4.70z" class="bg" opacity=".25"/>
+  <path fill="currentColor" fill-rule="evenodd" d="M8 1.40L13.72 4.70L13.72 11.30L8 14.60L2.28 11.30L2.28 4.70zM8 2.60L12.68 5.30L12.68 10.70L8 13.40L3.32 10.70L3.32 5.30zM8 5.60L10.08 6.80L10.08 9.20L8 10.40L5.92 9.20L5.92 6.80z" class="fg"/>
 </symbol>`;
 
 const sym_python = `<symbol id="file-tree-builtin-python" viewBox="0 0 16 16">
@@ -351,6 +363,7 @@ const FILE_ICON_SYMBOLS = [
   sym_image,
   sym_javascript,
   sym_json,
+  sym_jsonnet,
   sym_markdown,
   sym_mcp,
   sym_nextjs,
@@ -358,6 +371,7 @@ const FILE_ICON_SYMBOLS = [
   sym_oxc,
   sym_postcss,
   sym_prettier,
+  sym_protobuf,
   sym_python,
   sym_react,
   sym_ruby,
@@ -550,10 +564,18 @@ const BUILT_IN_FILE_EXTENSION_TOKENS: Partial<Record<string, BuiltInFileIconToke
   json5: "json",
   jsonc: "json",
   jsonl: "json",
+  jsonnet: "jsonnet",
+  "jsonnet.templ": "jsonnet",
+  "jsonnet.template": "jsonnet",
+  "jsonnet.tmpl": "jsonnet",
   jsx: "javascript",
   ksh: "bash",
   less: "css",
   LICENSE: "text",
+  libsonnet: "jsonnet",
+  "libsonnet.templ": "jsonnet",
+  "libsonnet.template": "jsonnet",
+  "libsonnet.tmpl": "jsonnet",
   log: "text",
   markdown: "markdown",
   mcp: "mcp",
@@ -565,8 +587,13 @@ const BUILT_IN_FILE_EXTENSION_TOKENS: Partial<Record<string, BuiltInFileIconToke
   mts: "typescript",
   ods: "table",
   otf: "font",
+  pbtxt: "protobuf",
   png: "image",
   postcss: "css",
+  proto: "protobuf",
+  "proto.templ": "protobuf",
+  "proto.template": "protobuf",
+  "proto.tmpl": "protobuf",
   py: "python",
   pyi: "python",
   pyw: "python",
@@ -588,6 +615,7 @@ const BUILT_IN_FILE_EXTENSION_TOKENS: Partial<Record<string, BuiltInFileIconToke
   svg: "svg",
   swift: "swift",
   tar: "zip",
+  textproto: "protobuf",
   tf: "terraform",
   tfstate: "terraform",
   tfvars: "terraform",
@@ -599,6 +627,7 @@ const BUILT_IN_FILE_EXTENSION_TOKENS: Partial<Record<string, BuiltInFileIconToke
   tsx: "typescript",
   ttf: "font",
   txt: "text",
+  txtpb: "protobuf",
   vue: "vue",
   war: "zip",
   wasm: "wasm",
