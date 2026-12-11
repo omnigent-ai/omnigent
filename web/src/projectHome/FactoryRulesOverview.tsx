@@ -496,8 +496,11 @@ export function FactoryRulesOverview({
               </Button>
             )}
           </div>
-          {!onSettings && manage && selected === "advanced" && (
-            <FactorySessionDefaults projectId={projectId} enabled={active} />
+          {!onSettings && manage && (
+            <FactorySessionDefaults
+              projectId={projectId}
+              enabled={active && selected === "advanced"}
+            />
           )}
           {!onSettings && !manage && (
             <p className="text-muted-foreground">

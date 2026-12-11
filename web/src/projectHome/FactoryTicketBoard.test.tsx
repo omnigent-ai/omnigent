@@ -3009,8 +3009,8 @@ describe("Factory Summary navigation", () => {
               base_branch: null,
               agent_id: null,
               agent_name: null,
-              model: null,
-              effort: null,
+              model: "saved-model",
+              effort: "medium",
               can_edit: ["model", "effort"],
               unavailable: {},
             },
@@ -3271,7 +3271,20 @@ describe("Factory Summary navigation", () => {
     const helperLimit = rules().getByRole("spinbutton", {
       name: "Helpers per role at once",
     });
+    const defaultModel = await rules().findByRole("combobox", { name: "Default model" });
+    const defaultEffort = rules().getByRole("combobox", { name: "Default effort" });
+    const sessionDefaultReads = () =>
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/session-defaults`,
+      );
+    const readsWhileAdvancedWasOpen = sessionDefaultReads().length;
+    expect(readsWhileAdvancedWasOpen).toBeGreaterThan(0);
     fireEvent.change(helperLimit, { target: { value: "4" } });
+    fireEvent.pointerDown(defaultModel, { button: 0, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: "Agent default" }));
+    fireEvent.pointerDown(defaultEffort, { button: 0, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: "High" }));
     expect(rules().getByText("Not saved yet.")).toBeVisible();
     fireEvent.click(rulesSections().getByRole("link", { name: "Who approves what" }));
     fireEvent.click(
@@ -3283,11 +3296,44 @@ describe("Factory Summary navigation", () => {
     expect(screen.getByRole("heading", { name: "Routing" })).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
     fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    await act(async () => {});
+    await waitFor(() =>
+      expect(client.getQueryState(["factory", PROJECT_ID, "session-defaults"])?.fetchStatus).toBe(
+        "idle",
+      ),
+    );
+    expect(sessionDefaultReads()).toHaveLength(readsWhileAdvancedWasOpen);
     expect(rules().getByRole("spinbutton", { name: "Helpers per role at once" })).toBe(helperLimit);
     expect(helperLimit).toHaveValue(4);
+    expect(rules().getByRole("combobox", { name: "Default model" })).toBe(defaultModel);
+    expect(defaultModel).toHaveTextContent("Agent default");
+    expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
+    expect(defaultEffort).toHaveTextContent("High");
     expect(rules().getByText("Not saved yet.")).toBeVisible();
     fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
     expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+    const readsBeforeHiddenInvalidation = sessionDefaultReads().length;
+    await act(() =>
+      client.invalidateQueries({
+        queryKey: ["factory", PROJECT_ID, "session-defaults"],
+        exact: true,
+      }),
+    );
+    expect(sessionDefaultReads()).toHaveLength(readsBeforeHiddenInvalidation);
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    await waitFor(() =>
+      expect(sessionDefaultReads().length).toBeGreaterThan(readsBeforeHiddenInvalidation),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(["factory", PROJECT_ID, "session-defaults"])?.fetchStatus).toBe(
+        "idle",
+      ),
+    );
+    expect(rules().getByRole("combobox", { name: "Default model" })).toBe(defaultModel);
+    expect(defaultModel).toHaveTextContent("Agent default");
+    expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
+    expect(defaultEffort).toHaveTextContent("High");
+    fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
     const identityReads = () =>
       recorded.filter(
         ({ method, path }) =>

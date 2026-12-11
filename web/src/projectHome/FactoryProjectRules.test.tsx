@@ -308,6 +308,7 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
   let reads = 0;
   const writes: unknown[] = [];
   let current = { model: "example-model", effort: "medium" };
+  let failReload = false;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const catalog = serveAgentCatalog(url);
@@ -319,14 +320,19 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
       writes.push(JSON.parse(String(init.body)));
       if (writes.length === 1) {
         current = { model: "another-model", effort: "high" };
+        failReload = true;
         return new Response(JSON.stringify({ current }), { status: 409 });
       }
       return new Response(JSON.stringify(current), { status: 403 });
     }
     reads++;
+    if (failReload) {
+      failReload = false;
+      return new Response(JSON.stringify({ detail: "Reload failed" }), { status: 500 });
+    }
     return new Response(JSON.stringify({ ...sessionDefaults, ...current }), { status: 200 });
   });
-  renderRules("rules_section=mandate", LEVEL_MANAGE);
+  const { client } = renderRules("rules_section=mandate", LEVEL_MANAGE);
   expect(reads).toBe(0);
   fireEvent.click(screen.getByRole("link", { name: "Advanced" }));
   const model = await screen.findByRole("combobox", { name: "Default model" });
@@ -363,12 +369,21 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
     { model: "opus", effort: "high", expected: { model: "example-model", effort: "medium" } },
   ]);
   fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
+  await waitFor(() => expect(reads).toBe(2));
+  await waitFor(() =>
+    expect(client.getQueryState(["factory", projectId, "session-defaults"])?.fetchStatus).toBe(
+      "idle",
+    ),
+  );
+  expect(screen.getByRole("button", { name: "Reload session defaults" })).toBeVisible();
+  expect(screen.getByText("Couldn't reload session defaults. Try again.")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
   await waitFor(() =>
     expect(screen.getByRole("combobox", { name: "Default model" }).textContent).toContain(
       "another-model",
     ),
   );
-  expect(reads).toBe(2);
+  expect(reads).toBe(3);
   await pick("Default model", "Agent default");
   fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
   await screen.findByText(
@@ -380,6 +395,55 @@ it("loads Manager session defaults only in Advanced, keeps owner fields read-onl
     expected: { model: "another-model", effort: "high" },
   });
   expect(screen.queryByRole("button", { name: "Save session defaults" })).toBeNull();
+});
+
+it("adopts a saved baseline but requires reload when its verification read fails", async () => {
+  let reads = 0;
+  let failVerification = false;
+  let current: { model: string | null; effort: string | null } = {
+    model: "example-model",
+    effort: "medium",
+  };
+  const writes: unknown[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const catalog = serveAgentCatalog(url);
+    if (catalog) return catalog;
+    if (!url.endsWith("/factory/session-defaults")) {
+      return new Response(JSON.stringify({ data: [], next_cursor: null }), { status: 200 });
+    }
+    if (init?.method === "PATCH") {
+      writes.push(JSON.parse(String(init.body)));
+      failVerification = true;
+      current = { model: "confirmed-model", effort: "medium" };
+      return new Response(JSON.stringify(current), { status: 200 });
+    }
+    reads++;
+    if (failVerification) {
+      failVerification = false;
+      return new Response(JSON.stringify({ detail: "Reload failed" }), { status: 500 });
+    }
+    return new Response(JSON.stringify({ ...sessionDefaults, ...current }), { status: 200 });
+  });
+  renderRules("rules_section=advanced", LEVEL_MANAGE);
+  await screen.findByRole("combobox", { name: "Default model" });
+  await pick("Default model", "Agent default");
+  await pick("Default effort", "High");
+  fireEvent.click(screen.getByRole("button", { name: "Save session defaults" }));
+  expect(
+    await screen.findByText("Saved, but couldn't reload session defaults. Reload to continue."),
+  ).toBeVisible();
+  expect(writes).toEqual([
+    { model: null, effort: "high", expected: { model: "example-model", effort: "medium" } },
+  ]);
+  expect(screen.getByRole("combobox", { name: "Default model" })).toHaveTextContent(
+    "confirmed-model",
+  );
+  expect(screen.getByRole("combobox", { name: "Default effort" })).toHaveTextContent("Medium");
+  fireEvent.click(screen.getByRole("button", { name: "Reload session defaults" }));
+  await waitFor(() => expect(screen.queryByText(/couldn't reload session defaults/)).toBeNull());
+  expect(screen.getByRole("button", { name: "Save session defaults" })).toBeVisible();
+  expect(reads).toBe(3);
 });
 
 /** Serves session defaults with *extra*, records writes, and lists no agents to this Manager. */
