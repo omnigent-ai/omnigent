@@ -8,12 +8,11 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
 import { factoryKeys } from "@/lib/factoryApi";
-import { FileViewer } from "@/shell/FileViewer";
+import { FileViewer, PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import {
