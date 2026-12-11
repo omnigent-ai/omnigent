@@ -34,6 +34,7 @@ import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   isComposerAltNewlineKey,
+  isComposerInterruptSendKey,
   isComposerSendKey,
   isComposerSteerAllKey,
 } from "@/lib/composerSendShortcutPreferences";
@@ -85,6 +86,8 @@ export interface ComposerKeyIntent {
   shouldSubmitFromKeyboard: boolean;
   shouldPreferSendOverCompletion: boolean;
   shouldSteerAllFromKeyboard: boolean;
+  /** Mod+Alt+Enter: stop the running turn and send the draft first. */
+  shouldInterruptAndSendFromKeyboard: boolean;
 }
 
 /** Input props for a composer that only ever renders today's textarea. */
@@ -504,6 +507,10 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     shouldSubmitFromKeyboard,
     shouldPreferSendOverCompletion: keyboard.submitWithModEnter && shouldSubmitFromKeyboard,
     shouldSteerAllFromKeyboard,
+    shouldInterruptAndSendFromKeyboard: isComposerInterruptSendKey(
+      keyEvent,
+      keyboard.preventsKeyboardSubmit,
+    ),
   });
   if (event.defaultPrevented) return;
   const edit = listStartEdit ?? listEdit;

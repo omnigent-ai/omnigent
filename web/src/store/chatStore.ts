@@ -1456,6 +1456,7 @@ export interface ChatActions {
    * `waitingForHost` holds it until `releaseHostHeldMessages`, for a send made
    * while the session's host is offline.
    * `drainInStore` keeps an embedded composer's queue draining after unmount, even if active.
+   * Returns the queued message's id, or `null` when it was sent or dropped instead.
    */
   enqueueMessage: (
     text: string,
@@ -1463,7 +1464,7 @@ export interface ChatActions {
     replyDraft?: StoredReplyDraft,
     conversationId?: string,
     opts?: { waitingForHost?: boolean; drainInStore?: boolean },
-  ) => void;
+  ) => string | null;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
   /** Remove a queued message by id (the strip's per-row delete). */
@@ -1491,6 +1492,14 @@ export interface ChatActions {
    * conversation has nothing queued or no agent to send to.
    */
   steerAllQueuedMessages: (conversationId: string) => void;
+  /**
+   * Stop the visible conversation's running turn and send a queued message
+   * first (the strip's Interrupt and send, and Mod+Alt+Enter). The message
+   * moves to the head of its queue and stays there until the interrupt is
+   * taken, so the idle flush sends it before anything else; a refused
+   * interrupt leaves it queued. With no turn running it sends like a flush.
+   */
+  interruptAndSendQueuedMessage: (queueId: string) => void;
   /**
    * Drop and return all queued messages for a conversation. Called when a
    * conversation is deleted so its queue can't linger in memory (it would never
@@ -2810,9 +2819,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
   enqueueMessage: (text, files, replyDraft, targetId, opts) => {
     const target = queueTarget(get, targetId);
-    if (target === null) return;
+    if (target === null) return null;
     const { conversationId, boundAgentId, sessionHarness, startupPending } = target.state;
-    if (conversationId === null) return;
+    if (conversationId === null) return null;
     const waitingForHost = opts?.waitingForHost === true;
     if (
       !waitingForHost &&
@@ -2824,7 +2833,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         replyDraft,
         pinnedConversationId: conversationId,
       });
-      return;
+      return null;
     }
     queueSeq += 1;
     const queueId = `q_${queueSeq}`;
@@ -2858,6 +2867,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
     if (!waitingForHost) get().maybeFlushQueuedHead(targetId);
+    return queueId;
   },
 
   dequeueMessage: (queueId) => {
@@ -2962,6 +2972,31 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (agentId === null) continue;
       void s.send(m.text, agentId, m.files, queuedSendOptions(m, batchOrder));
     }
+  },
+
+  interruptAndSendQueuedMessage: (queueId) => {
+    const s = get();
+    const target = s.queuedMessages.find((m) => m.queueId === queueId);
+    // Stop interrupts only the visible conversation's turn.
+    if (target === undefined || target.conversationId !== s.conversationId) return;
+    const head = s.queuedMessages.find((m) => m.conversationId === target.conversationId);
+    if (head !== undefined && head.queueId !== queueId)
+      s.reorderQueuedMessage(queueId, head.queueId);
+    // Asking to send it is its retry; left marked, it would hold up the queue it now heads.
+    if (target.requiresRetry) {
+      setActive((state) => ({
+        queuedMessages: state.queuedMessages.map((m) =>
+          m.queueId === queueId ? { ...m, requiresRetry: false } : m,
+        ),
+      }));
+    }
+    // A finished turn with background work left takes the message now, like a flush.
+    if (s.status !== "streaming" && s.sessionStatus !== "running") {
+      get().maybeFlushQueuedHead();
+      return;
+    }
+    // Once the interrupt is taken the session goes idle and the flush sends the head.
+    get().stop();
   },
 
   clearQueuedMessages: (conversationId) => {

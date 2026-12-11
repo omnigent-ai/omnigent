@@ -5,6 +5,8 @@ import type { QueuedMessage } from "@/store/chatStore";
 export interface ComposerSendOptions {
   /** Queue behind the running turn even with Always steer on (Mod+Enter's override). */
   queue?: boolean;
+  /** Stop the running turn and send this message ahead of the queue (Mod+Alt+Enter). */
+  interrupt?: boolean;
 }
 
 // Preserve FIFO even with always-steer enabled or a transient idle status.

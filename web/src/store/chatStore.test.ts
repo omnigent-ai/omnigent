@@ -14759,6 +14759,109 @@ describe("chatStore — client-side message queue", () => {
     expect(sendSpy).toHaveBeenCalledTimes(2);
   });
 
+  describe("interruptAndSendQueuedMessage", () => {
+    function seedRunningTurnWithQueue(answerInterrupt: () => Promise<Response>) {
+      const sendSpy = vi.fn().mockResolvedValue(undefined);
+      const interrupts: unknown[] = [];
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/v1/sessions/conv_abc/events" && init?.method === "POST") {
+          interrupts.push(JSON.parse(String(init.body)));
+          return answerInterrupt();
+        }
+        return defaultFetchHandler(input, init);
+      });
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        boundAgentId: "agent_xyz",
+        status: "idle",
+        sessionStatus: "running",
+        send: sendSpy,
+        queuedMessages: [
+          { queueId: "q_1", text: "keep researching", conversationId: "conv_abc" },
+          { queueId: "o_1", text: "other chat", conversationId: "conv_other" },
+          { queueId: "q_2", text: "no, don't do that", conversationId: "conv_abc" },
+        ],
+      });
+      return { sendSpy, interrupts };
+    }
+
+    it("stops the running turn, then sends the chosen message ahead of the queue", async () => {
+      let answer: (response: Response) => void = () => {};
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // It heads its conversation's queue; nothing is sent until the turn stops.
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual([
+        "q_2",
+        "o_1",
+        "q_1",
+      ]);
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(interrupts).toEqual([{ type: "interrupt", data: {} }]);
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      answer(mockResponse({ queued: false }));
+      await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+      // The composer's idle flush (ChatPage's effect) sends the head first.
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy.mock.calls[0]!.slice(0, 2)).toEqual(["no, don't do that", "agent_xyz"]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual(["o_1", "q_1"]);
+    });
+
+    it("leaves the message at the head of the queue when the stop is refused", async () => {
+      const toastError = vi.spyOn(toast, "error").mockReturnValue("stop-refused");
+      onTestFinished(() => toastError.mockRestore());
+      const { sendSpy } = seedRunningTurnWithQueue(async () =>
+        mockResponse({ error: { code: "conflict", message: "busy" } }, { ok: false, status: 409 }),
+      );
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      await vi.waitFor(() => expect(toastError).toHaveBeenCalledOnce());
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      // The agent keeps working, so the message waits, first in line, for the turn to end.
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages[0]!.queueId).toBe("q_2");
+    });
+
+    it("sends right away with no running turn, and clears a send that needed a retry", () => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState((s) => ({
+        sessionStatus: "waiting",
+        queuedMessages: s.queuedMessages.map((m) =>
+          m.queueId === "q_2" ? { ...m, requiresRetry: true } : m,
+        ),
+      }));
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // Background work alone isn't a turn to stop; the message goes now.
+      expect(interrupts).toEqual([]);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(sendSpy.mock.calls.map((c) => c[0])).toEqual(["no, don't do that"]);
+    });
+
+    it("ignores a message queued for another conversation", () => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.getState().interruptAndSendQueuedMessage("o_1");
+      expect(interrupts).toEqual([]);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual([
+        "q_1",
+        "o_1",
+        "q_2",
+      ]);
+    });
+  });
+
   it("steerAllQueuedMessages leaves the queue intact without an agent", () => {
     const sendSpy = vi.fn();
     const queuedMessages = [{ queueId: "q_1", text: "keep me", conversationId: "conv_abc" }];

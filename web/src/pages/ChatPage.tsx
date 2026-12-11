@@ -1063,6 +1063,18 @@ export function ChatPage() {
       // routes /side through send; generic /side is intercepted in the composer.
       const opensSideChat =
         usesNativeSideChatFork(chat.sessionHarness) && isSideChatCommand(text.trim());
+      // Interrupt and send: hold the message here until the stop is taken, then it
+      // goes first. Held, it can't be folded into the turn being stopped.
+      if (
+        options?.interrupt === true &&
+        !opensSideChat &&
+        chat.conversationId === effectiveConvId &&
+        (chat.status === "streaming" || chat.sessionStatus === "running")
+      ) {
+        const queueId = chat.enqueueMessage(text, files, replyDraft, effectiveConvId);
+        if (queueId !== null) useChatStore.getState().interruptAndSendQueuedMessage(queueId);
+        return;
+      }
       if (
         shouldQueueSend(
           chat.conversationId,
@@ -2810,7 +2822,10 @@ function ComposerImpl(
   const dequeueMessage = useChatStore((s) => s.dequeueMessage);
   const steerMessage = useChatStore((s) => s.steerMessage);
   const steerAllQueuedMessages = useChatStore((s) => s.steerAllQueuedMessages);
+  const interruptAndSendQueuedMessage = useChatStore((s) => s.interruptAndSendQueuedMessage);
   const reorderQueuedMessage = useChatStore((s) => s.reorderQueuedMessage);
+  // A turn is running that Interrupt and send would stop (background work alone isn't one).
+  const turnRunning = status === "streaming" || sessionStatus === "running";
   // Drain the queue whenever idle with a waiting head — level-triggered so a
   // message queued right after the turn ended (or after an SSE reconnect that
   // carries no fresh idle transition) still sends instead of stranding. Hold
@@ -4570,6 +4585,7 @@ function ComposerImpl(
   const submit = ({
     resetNativeInputSession = false,
     queue = false,
+    interrupt = false,
     command,
   }: {
     resetNativeInputSession?: boolean;
@@ -4779,7 +4795,9 @@ function ComposerImpl(
     // interrupts.
     if (trimmed) appendEntry(fullText, storedReplyDraft);
     const sendFiles = files.length > 0 ? files : undefined;
-    if (queue) {
+    if (interrupt) {
+      onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue: false, interrupt });
+    } else if (queue) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft, { queue });
     } else if (draft.quotes.length > 0) {
       onSend(outgoing.text, sendFiles, outgoing.replyDraft);
@@ -4908,6 +4926,7 @@ function ComposerImpl(
       shouldSubmitFromKeyboard,
       shouldPreferSendOverCompletion,
       shouldSteerAllFromKeyboard,
+      shouldInterruptAndSendFromKeyboard,
     }: ComposerKeyIntent,
   ) => {
     // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
@@ -4930,6 +4949,12 @@ function ComposerImpl(
       if (!mentionListingPending) submit();
       // While unreachable or blocked from sending, the queue waits, so nothing is steered.
       if (!unreachable && sendBlockedReason === null) steerAllQueuedMessages(conversationId);
+      return;
+    }
+    // Mod+Alt+Enter stops the running turn and sends the draft first; idle, it just sends.
+    if (conversationId !== null && !hasPendingElicitation && shouldInterruptAndSendFromKeyboard) {
+      e.preventDefault();
+      if (!mentionListingPending) submit({ interrupt: true });
       return;
     }
     // "@"-mention menu navigation (shared useMentionBrowser) — mutually
@@ -5251,6 +5276,10 @@ function ComposerImpl(
             loadIntoComposer(target.text, target.files ?? [], { replyDraft: target.replyDraft });
           }}
           onSteer={(queueId) => steerMessage(queueId)}
+          onInterruptAndSend={
+            turnRunning && !isReadOnly ? interruptAndSendQueuedMessage : undefined
+          }
+          interruptPending={stopRequested}
           onReorder={reorderQueuedMessage}
           widthClassName="mx-3 w-auto"
         />

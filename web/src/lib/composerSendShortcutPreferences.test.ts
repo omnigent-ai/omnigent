@@ -3,6 +3,7 @@ import {
   COMPOSER_SEND_SHORTCUT_STORAGE_KEY,
   DEFAULT_SUBMIT_WITH_MOD_ENTER,
   isComposerAltNewlineKey,
+  isComposerInterruptSendKey,
   isComposerSendKey,
   isComposerSteerAllKey,
   parseSubmitWithModEnter,
@@ -111,5 +112,41 @@ describe("isComposerSteerAllKey", () => {
       false,
     );
     expect(isComposerSteerAllKey({ key: "Enter", metaKey: true }, false, true)).toBe(false);
+  });
+});
+
+describe("isComposerInterruptSendKey", () => {
+  it("is Command/Ctrl+Alt+Enter in either send mode", () => {
+    expect(isComposerInterruptSendKey({ key: "Enter", metaKey: true, altKey: true }, false)).toBe(
+      true,
+    );
+    expect(isComposerInterruptSendKey({ key: "Enter", ctrlKey: true, altKey: true }, false)).toBe(
+      true,
+    );
+  });
+
+  it("leaves the send, steer-all and newline chords alone", () => {
+    expect(isComposerInterruptSendKey({ key: "Enter" }, false)).toBe(false);
+    expect(isComposerInterruptSendKey({ key: "Enter", metaKey: true }, false)).toBe(false);
+    expect(isComposerInterruptSendKey({ key: "Enter", altKey: true }, false)).toBe(false);
+    expect(
+      isComposerInterruptSendKey(
+        { key: "Enter", metaKey: true, altKey: true, shiftKey: true },
+        false,
+      ),
+    ).toBe(false);
+    expect(isComposerAltNewlineKey({ key: "Enter", metaKey: true, altKey: true })).toBe(false);
+  });
+
+  it("never fires from composition or on mobile", () => {
+    expect(
+      isComposerInterruptSendKey(
+        { key: "Enter", metaKey: true, altKey: true, isComposing: true },
+        false,
+      ),
+    ).toBe(false);
+    expect(isComposerInterruptSendKey({ key: "Enter", metaKey: true, altKey: true }, true)).toBe(
+      false,
+    );
   });
 });

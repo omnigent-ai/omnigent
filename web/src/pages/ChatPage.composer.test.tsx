@@ -1363,6 +1363,33 @@ describe("Composer send shortcut", () => {
     },
   );
 
+  it.each([
+    [false, "metaKey"],
+    [true, "ctrlKey"],
+  ] as const)(
+    "asks to interrupt and send with Mod+Alt+Enter (alternate send: %s, modifier: %s)",
+    (alternate, modifier) => {
+      localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, String(alternate));
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer {...composerProps({ isWorking: true, onSend, status: "streaming" })} />,
+      );
+      fireEvent.change(textarea(), { target: { value: "stop, do this instead" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", [modifier]: true, altKey: true });
+
+      expect(onSend).toHaveBeenCalledExactlyOnceWith(
+        "stop, do this instead",
+        undefined,
+        undefined,
+        {
+          queue: false,
+          interrupt: true,
+        },
+      );
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
   it("leaves the queue alone with Mod+Enter while the session's agent resolves", () => {
     writeAlwaysSteer(false);
     const error = vi.spyOn(toast, "error");
