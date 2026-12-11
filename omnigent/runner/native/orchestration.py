@@ -9329,6 +9329,7 @@ def _ensure_orchestrator_skills_in_bundle(
     agent_spec: object,
     *,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
 ) -> None:
     """
     Link Omnigent's own skills into a bundle's ``skills/`` dir.
@@ -9355,6 +9356,7 @@ def _ensure_orchestrator_skills_in_bundle(
     sources = {"build-omnigent": onboarding_skills / "build-omnigent"}
     from omnigent.spec.skill_sources import (
         FRAMEWORK_SKILLS_DIR,
+        SESSION_TRIGGER_FRAMEWORK_SKILLS,
         WORKFLOW_FRAMEWORK_SKILLS,
         framework_skill_names,
     )
@@ -9369,6 +9371,8 @@ def _ensure_orchestrator_skills_in_bundle(
         enabled.update(framework_skill_names(spec))
     if not workflows_enabled:
         enabled.difference_update(WORKFLOW_FRAMEWORK_SKILLS)
+    if not session_triggers_enabled:
+        enabled.difference_update(SESSION_TRIGGER_FRAMEWORK_SKILLS)
     for name, source in sources.items():
         target_dir = bundle_dir / "skills" / name
         try:
@@ -10447,7 +10451,10 @@ async def _auto_create_claude_terminal(
         router_started=subagent_router_dir is not None,
     )
     if bundle_dir is None:
-        from omnigent.runner.journal_tools import server_workflows_enabled
+        from omnigent.runner.journal_tools import (
+            server_session_triggers_enabled,
+            server_workflows_enabled,
+        )
 
         # Reuse the bridge's owned directory across retries and terminal transfers.
         # Its dead-owner cleanup also reclaims these generated skill links.
@@ -10460,6 +10467,11 @@ async def _auto_create_claude_terminal(
                 isinstance(spec, AgentSpec)
                 and spec.tool_groups.journal
                 and await server_workflows_enabled(server_client)
+            ),
+            session_triggers_enabled=(
+                isinstance(spec, AgentSpec)
+                and spec.tool_groups.scheduled_tasks
+                and await server_session_triggers_enabled(server_client)
             ),
         )
     claude_auto_memory_env = await _claude_auto_memory_env(agent_spec, server_client)

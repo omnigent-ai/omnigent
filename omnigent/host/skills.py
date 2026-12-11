@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 
+from omnigent.automations_availability import AUTOMATIONS_HEADER, without_scheduled_task_tools
 from omnigent.host.frames import HostSkillsFrame
 from omnigent.memory_availability import MEMORY_HEADER, without_memory_tools
 from omnigent.spec import load
@@ -71,6 +72,7 @@ class HostSkillDiscovery:
             frame.agent_version,
             frame.sub_agent_name,
             frame.workflows_enabled,
+            frame.session_triggers_enabled,
             tuple(frame.skills_filter)
             if isinstance(frame.skills_filter, list)
             else frame.skills_filter,
@@ -108,9 +110,12 @@ class HostSkillDiscovery:
                         expand_env=response.headers.get("X-Agent-Session-Scoped") == "false",
                         prune_invalid_sub_agents=True,
                     )
-                    # Same rule as the runner: a missing header means no memory.
+                    # Same rule as the runner: a missing header means no memory, and
+                    # X-Omnigent-Automations: 0 turns off scheduled-task tools & skills.
                     if response.headers.get(MEMORY_HEADER) != "1":
                         spec = without_memory_tools(spec)
+                    if response.headers.get(AUTOMATIONS_HEADER) == "0":
+                        spec = without_scheduled_task_tools(spec)
                     if frame.sub_agent_name:
                         spec, directory = _subagent_bundle(spec, directory, frame.sub_agent_name)
                     skills = resolve_session_skills(
@@ -119,6 +124,7 @@ class HostSkillDiscovery:
                         directory,
                         warnings=problems,
                         workflows_enabled=frame.workflows_enabled,
+                        session_triggers_enabled=frame.session_triggers_enabled,
                     )
             result = [
                 {"name": skill.name, "description": skill.description}

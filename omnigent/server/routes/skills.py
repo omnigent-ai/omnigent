@@ -146,9 +146,15 @@ def create_skills_router(
             if host is not None:
                 raise host_absent_error(host)
             raise HTTPException(status_code=503, detail="session host is offline")
-        workflows_enabled = CAP_WORKFLOWS in conn.hello.capabilities and getattr(
-            request.app.state, "feature_flags", FeatureFlags()
-        ).enabled(Feature.WORKFLOWS)
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        workflows_enabled = CAP_WORKFLOWS in conn.hello.capabilities and flags.enabled(
+            Feature.WORKFLOWS
+        )
+        session_triggers_enabled = bool(
+            getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
+            and flags.enabled(Feature.AUTOMATIONS)
+            and flags.enabled(Feature.SESSION_TRIGGERS)
+        )
         result = await request_host_skills(
             host_registry=host_registry,
             host_conn=conn,
@@ -160,6 +166,7 @@ def create_skills_router(
             sub_agent_name=sub_agent_name,
             skills_filter=spec.skills_filter if spec is not None else "all",
             workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
         )
         if result.status != "ok":
             raise HTTPException(
@@ -201,7 +208,11 @@ def create_skills_router(
             listed = reserved | {skill.name for skill in skills}
             skills += [
                 SkillSummary(name=skill.name, description=skill.description)
-                for skill in framework_skills(framework_spec, workflows_enabled=workflows_enabled)
+                for skill in framework_skills(
+                    framework_spec,
+                    workflows_enabled=workflows_enabled,
+                    session_triggers_enabled=session_triggers_enabled,
+                )
                 if skill.user_invocable and skill.name not in listed
             ]
         return SkillsResponse(skills=skills, warnings=result.warnings)
@@ -221,6 +232,7 @@ async def request_host_skills(
     sub_agent_name: str | None = None,
     skills_filter: str | list[str] = "all",
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
 ) -> HostSkillsResultFrame:
     """Request skill metadata over the host tunnel, with bounded waiting and cleanup."""
     request_id = secrets.token_hex(8)
@@ -240,6 +252,7 @@ async def request_host_skills(
                     sub_agent_name=sub_agent_name,
                     skills_filter=skills_filter,
                     workflows_enabled=workflows_enabled,
+                    session_triggers_enabled=session_triggers_enabled,
                 )
             ),
         )

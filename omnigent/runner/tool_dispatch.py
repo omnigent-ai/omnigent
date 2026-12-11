@@ -82,6 +82,7 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
@@ -9100,6 +9101,7 @@ async def execute_tool(
                 agent_spec=agent_spec,
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
+                session_triggers_enabled=await server_session_triggers_enabled(server_client),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -11555,6 +11557,7 @@ def _execute_skill_tool(
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11592,7 +11595,11 @@ def _execute_skill_tool(
         agent_root=runner_workspace,
         skills_filter=skills_filter,
         fallback_skills=(
-            framework_skills(agent_spec, workflows_enabled=workflows_enabled)
+            framework_skills(
+                agent_spec,
+                workflows_enabled=workflows_enabled,
+                session_triggers_enabled=session_triggers_enabled,
+            )
             if isinstance(agent_spec, AgentSpec)
             else []
         ),

@@ -67,6 +67,7 @@ _logger = logging.getLogger(__name__)
 @dataclass
 class _ServerWorkflowFlag:
     enabled: bool
+    session_triggers_enabled: bool = False
     stale: bool = False
 
 
@@ -81,25 +82,37 @@ def invalidate_server_workflow_flag(server_client: httpx.AsyncClient | None) -> 
         cached.stale = True
 
 
-async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
-    """Cache the server's startup flag until reconnect without discarding known state."""
+async def _fetch_server_flags(server_client: httpx.AsyncClient | None) -> _ServerWorkflowFlag:
+    """Cache the server's workflow and session-trigger capabilities until reconnect."""
     if server_client is None:
-        return False
+        return _ServerWorkflowFlag(False, False)
     cached = _server_workflow_flags.get(server_client)
     if cached is not None and not cached.stale:
-        return cached.enabled
+        return cached
     try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
         response = await server_client.get("/v1/info", timeout=5.0)
         if response.status_code != 200:
-            return cached.enabled if cached is not None else False
+            return cached if cached is not None else _ServerWorkflowFlag(False, False)
         info = response.json()
     except (httpx.HTTPError, ValueError):
-        return cached.enabled if cached is not None else False
+        return cached if cached is not None else _ServerWorkflowFlag(False, False)
     features = info.get("features") if isinstance(info, dict) else None
-    enabled = isinstance(features, dict) and features.get("workflows") is True
-    _server_workflow_flags[server_client] = _ServerWorkflowFlag(enabled)
-    return enabled
+    workflows_on = isinstance(features, dict) and features.get("workflows") is True
+    triggers_on = isinstance(info, dict) and info.get("scheduled_task_session_triggers") is True
+    flag = _ServerWorkflowFlag(workflows_on, triggers_on)
+    _server_workflow_flags[server_client] = flag
+    return flag
+
+
+async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Cache the server's startup flag until reconnect without discarding known state."""
+    return (await _fetch_server_flags(server_client)).enabled
+
+
+async def server_session_triggers_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server advertises ``scheduled_task_session_triggers``."""
+    return (await _fetch_server_flags(server_client)).session_triggers_enabled
 
 
 # A read returns the newest entries whose lines fit this budget.

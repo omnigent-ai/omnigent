@@ -121,6 +121,7 @@ from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
     invalidate_server_workflow_flag,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.launch_failure import (
@@ -1645,7 +1646,7 @@ def create_runner_app(
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
     _session_reasoning_effort: dict[str, str] = {}
-    _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool]] = {}
+    _session_skills_cache: dict[str, tuple[float, list[SkillSpec], bool, bool]] = {}
     _session_workspace_cache: dict[str, str | None] = {}  # session_id → workspace path
     _session_cursor_model_names: dict[str, dict[str, str]] = {}
     _session_claude_launch_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
@@ -3770,6 +3771,9 @@ def create_runner_app(
                             bundle_dir,
                             spec,
                             workflows_enabled=await server_workflows_enabled(server_client),
+                            session_triggers_enabled=await server_session_triggers_enabled(
+                                server_client
+                            ),
                         )
                     return dataclasses.replace(
                         ctx,
@@ -3835,6 +3839,9 @@ def create_runner_app(
                             bundle_dir,
                             spec,
                             workflows_enabled=await server_workflows_enabled(server_client),
+                            session_triggers_enabled=await server_session_triggers_enabled(
+                                server_client
+                            ),
                         )
                     # Preserve the inline arm's use of the outer spec_entry (not the
                     # locally-resolved spec) as agent_spec.
@@ -9575,10 +9582,15 @@ def create_runner_app(
 
     async def _resolve_session_skills(session_id: str) -> list[SkillSpec]:
         workflows_enabled = await server_workflows_enabled(server_client)
+        session_triggers_enabled = await server_session_triggers_enabled(server_client)
         cached = _session_skills_cache.get(session_id)
         if cached is not None:
-            expires_at, cached_skills, cached_workflows_enabled = cached
-            if time.monotonic() < expires_at and cached_workflows_enabled == workflows_enabled:
+            expires_at, cached_skills, cached_workflows_enabled, cached_triggers_enabled = cached
+            if (
+                time.monotonic() < expires_at
+                and cached_workflows_enabled == workflows_enabled
+                and cached_triggers_enabled == session_triggers_enabled
+            ):
                 return cached_skills
         entry = await _resolve_session_spec_entry(session_id)
         spec = _unwrap_resolved_spec(entry) if entry is not None else None
@@ -9607,11 +9619,13 @@ def create_runner_app(
             tuple(roots),
             _resolved_spec_workdir(entry),
             workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
         )
         _session_skills_cache[session_id] = (
             time.monotonic() + _SESSION_SKILLS_CACHE_TTL_SECONDS,
             skills,
             workflows_enabled,
+            session_triggers_enabled,
         )
         return skills
 

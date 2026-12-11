@@ -158,6 +158,41 @@ def test_session_catalog_offers_the_memory_skill_only_when_the_server_has_memory
     assert [skill["name"] for skill in catalog] == expected
 
 
+@pytest.mark.parametrize(
+    ("triggers_on", "automations_header", "expected"),
+    [
+        (False, "1", ["bundled"]),
+        (True, "0", ["bundled"]),
+        (True, "1", ["bundled", "orchestrator"]),
+        (True, None, ["bundled", "orchestrator"]),
+    ],
+)
+def test_session_catalog_gates_orchestrator_skill_on_session_triggers_and_automations(
+    tmp_path: Path, triggers_on: bool, automations_header: str | None, expected: list[str]
+) -> None:
+    from omnigent.automations_availability import AUTOMATIONS_HEADER
+
+    bundle = _bundle(
+        {"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={"journal": False}
+    )
+    response = _response(bundle)
+    if automations_header is not None:
+        response.headers[AUTOMATIONS_HEADER] = automations_header
+    frame = HostSkillsFrame(
+        "request",
+        "session",
+        str(tmp_path),
+        "session",
+        "agent",
+        "1",
+        session_triggers_enabled=triggers_on,
+    )
+
+    catalog = HostSkillDiscovery(lambda _: response).discover(frame, tmp_path)
+
+    assert [skill["name"] for skill in catalog] == expected
+
+
 @pytest.mark.parametrize("remove_link", [True, False], ids=["removed", "permission-denied"])
 def test_session_catalog_handles_host_skill_symlink_race(
     tmp_path: Path,
