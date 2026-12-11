@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
+from typing import Any
 
 from fastapi import (
     APIRouter,
@@ -16,6 +17,7 @@ from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
@@ -83,6 +85,13 @@ _MAX_DESCENDANT_DEPTH = 10
 _SPAWN_TREE_READ_CAP = SPAWN_TREE_READ_CAP
 # The item types ``GET /sessions/{id}/items`` can filter by.
 _ITEM_TYPE_PATTERN = f"^({'|'.join(ITEM_TYPE_TO_DATA_CLS)})$"
+
+
+def _bound_runner_request(request: Request, conv: Any) -> bool:
+    """Whether the request comes from the runner bound to this session."""
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    runner_id = getattr(conv, "runner_id", None)
+    return bool(token) and isinstance(runner_id, str) and token_bound_runner_id(token) == runner_id
 
 
 def _is_settle_candidate(conv: Conversation) -> bool:
@@ -240,8 +249,9 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        # A page with no recorded author has no sender note, so its harness is never read.
-        names_authors = any(
+        # Only the session's own runner feeds the model; ordinary reads never need the agent.
+        runner_reads = _bound_runner_request(request, conv)
+        names_authors = runner_reads and any(
             item.get("type") == "message" and item.get("role") == "user" and item.get("created_by")
             for item in data
         )

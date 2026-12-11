@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -39,6 +40,14 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
+
+
+def _runner_read(store: Any, conversation_id: str) -> dict[str, str]:
+    """Headers of the runner bound to this session, the only reader that gets agent notes."""
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+
+    store.set_runner_id(conversation_id, token_bound_runner_id("runner-token"))
+    return {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
 
 
 def with_notice(content: list[dict[str, Any]], sender: str) -> list[dict[str, Any]]:
@@ -162,7 +171,8 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         transport=httpx.ASGITransport(app=app), base_url="http://server"
     ) as client:
         response = await client.get(
-            f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+            f"/v1/sessions/{conv.id}/items",
+            headers={"X-Forwarded-Email": ALICE, **_runner_read(store, conv.id)},
         )
     assert response.status_code == 200, response.text
     [replayed] = response.json()["data"]
@@ -326,7 +336,8 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
             )
             with recorded_statements(db_uri) as statements:
                 response = await client.get(
-                    f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+                    f"/v1/sessions/{conv.id}/items",
+                    headers={"X-Forwarded-Email": ALICE, **_runner_read(store, conv.id)},
                 )
             assert response.status_code == 200
             assert all(
@@ -350,7 +361,8 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
             ],
         )
         response = await client.get(
-            f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+            f"/v1/sessions/{conv.id}/items",
+            headers={"X-Forwarded-Email": ALICE, **_runner_read(store, conv.id)},
         )
         assert "agent_content" not in response.json()["data"][-1]
         # A runner's wake notice keeps its shape; a person typing the same prefix is named.
@@ -373,7 +385,8 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
             ],
         )
         response = await client.get(
-            f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+            f"/v1/sessions/{conv.id}/items",
+            headers={"X-Forwarded-Email": ALICE, **_runner_read(store, conv.id)},
         )
         wake, typed = response.json()["data"][-2:]
         # A stored author is always named, even on a runtime-stamped wake.
@@ -424,7 +437,8 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
             ],
         )
         response = await client.get(
-            f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+            f"/v1/sessions/{conv.id}/items",
+            headers={"X-Forwarded-Email": ALICE, **_runner_read(store, conv.id)},
         )
         for replayed, (_rid, author, origin, content) in zip(
             response.json()["data"][-4:], forged, strict=True
@@ -450,7 +464,8 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
             ],
         )
         response = await client.get(
-            f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+            f"/v1/sessions/{conv.id}/items",
+            headers={"X-Forwarded-Email": ALICE, **_runner_read(store, conv.id)},
         )
         assert "agent_content" not in response.json()["data"][-1]
 
@@ -742,7 +757,9 @@ async def test_runtime_origin_is_stamped_reserved_and_retry_safe(
         # Factory back on: history names every stored author, the off-flag claim included.
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
         store.update_conversation(session, harness_override="openai-agents")
-        history = (await client.get(f"/v1/sessions/{session}/items")).json()["data"]
+        history = (
+            await client.get(f"/v1/sessions/{session}/items", headers=_runner_read(store, session))
+        ).json()["data"]
     replayed = [row for row in history if row.get("role") == "user" and row.get("created_by")]
     assert replayed
     assert all(
@@ -1077,3 +1094,56 @@ async def test_parent_message_to_child_names_the_parent_session(
         else sender_notice(RUNNER_SENDER)
     )
     assert framework_notices(sent[-1]["content"]) == [expected]
+
+
+# An ordinary page read loads no agent, with Factory on or off, while the bound runner's read
+# still names the authored sender. Fails on main, where every page with an author loaded the agent.
+@pytest.mark.parametrize("features", ["factory", "-factory"])
+async def test_ui_items_read_loads_no_agent_and_the_runner_read_names_senders(
+    sender_session: Any, db_uri: str, features: str
+) -> None:
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    app, store, _conv, _runner, _sent = sender_session
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+    agent_id = "a" * 32
+    SqlAlchemyAgentStore(db_uri).create(
+        agent_id=agent_id, name="reader-agent", bundle_location=f"{agent_id}/bundle"
+    )
+    bound = store.create_conversation(agent_id=agent_id, title="Bound")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant(ALICE, bound.id, LEVEL_OWNER)
+    store.append(
+        bound.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="turn",
+                created_by=BOB,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
+            )
+        ],
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        with recorded_statements(db_uri) as ui_read:
+            ui = await client.get(
+                f"/v1/sessions/{bound.id}/items", headers={"X-Forwarded-Email": ALICE}
+            )
+        assert ui.status_code == 200, ui.text
+        assert [s for s in ui_read if re.match(r"\s*SELECT", s, re.I) and "agents" in s] == []
+        assert "agent_content" not in ui.json()["data"][0]
+
+        # The runner's read of the same page names the author; the session runs openai-agents.
+        store.update_conversation(bound.id, harness_override="openai-agents")
+        runner_read = await client.get(
+            f"/v1/sessions/{bound.id}/items",
+            headers={"X-Forwarded-Email": ALICE, **_runner_read(store, bound.id)},
+        )
+    assert runner_read.status_code == 200, runner_read.text
+    assert framework_notices(runner_read.json()["data"][0]["agent_content"]) == [
+        sender_notice(BOB)
+    ]
