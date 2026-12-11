@@ -33,6 +33,7 @@ from omnigent.runner import create_runner_app
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -1838,6 +1839,27 @@ async def test_patch_rejects_client_supplied_side_chat_thread_id_label(
     conv = conv_store.get_conversation(session_id)
     assert conv is not None
     assert "omnigent.codex_native.subagent_thread_id" not in conv.labels
+
+
+async def test_patch_rejects_client_supplied_startup_send_time_label(
+    client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+) -> None:
+    """``omnigent.startup.sent`` records when a saved input was last sent, and the drain
+    holds later inputs behind it. A client seed could hold a session's queue, so the
+    label must be rejected and nothing persisted."""
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {SENT_AT_LABEL: "item:1797028163"}},
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400
+    conv = conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert SENT_AT_LABEL not in conv.labels
 
 
 async def test_patch_rejects_client_supplied_archived_at_label(
