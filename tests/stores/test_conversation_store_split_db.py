@@ -155,6 +155,27 @@ def test_list_conversations_kind_filter_crosses_dbs(store: SqlAlchemyConversatio
     assert all(c.kind == "sub_agent" for c in subs.data)
 
 
+@pytest.mark.parametrize(
+    ("case", "archives"),
+    [("idle", True), ("active_since", False), ("already_archived", False)],
+)
+def test_an_idle_archive_skips_a_session_active_since_or_already_archived(
+    store: SqlAlchemyConversationStore, case: str, archives: bool
+) -> None:
+    conv = store.create_conversation(title="worker")
+    if case == "already_archived":
+        store.update_conversation(conv.id, archived=True)
+    seen = store.get_conversation(conv.id)
+    idle_before = seen.updated_at - 1 if case == "active_since" else seen.updated_at
+
+    archived = store.archive_conversation_if_runner(
+        conv.id, expected_runner=seen, idle_before=idle_before
+    )
+
+    assert (archived is not None) is archives
+    assert store.get_conversation(conv.id).archived is (case != "active_since")
+
+
 @pytest.mark.parametrize("conditional", [False, True])
 def test_list_conversations_archived_filter(
     store: SqlAlchemyConversationStore, conditional: bool

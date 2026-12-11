@@ -891,6 +891,35 @@ async def test_active_creates_session_grant_and_run(
     assert any("last_run_conversation_id" in u for u in store.updates)
 
 
+@pytest.mark.parametrize("idle_archive_minutes", [None, 30])
+async def test_a_run_archives_idle_launched_sessions_before_it_starts_its_own(
+    monkeypatch: pytest.MonkeyPatch, idle_archive_minutes: int | None
+) -> None:
+    conv_store = FakeConversationStore()
+    task = _task(idle_archive_minutes=idle_archive_minutes)
+    store = FakeScheduledTaskStore(rows={"task_1": task})
+    app_state = SimpleNamespace()
+    sessions_at_archive: list[int] = []
+
+    async def archive(archiving: ScheduledTask, **kwargs: Any) -> int:
+        assert kwargs["app_state"] is app_state and kwargs["conversation_store"] is conv_store
+        sessions_at_archive.append(len(conv_store.created))
+        return 0
+
+    async def _launch(conv: Any, task: Any) -> None:
+        pass
+
+    monkeypatch.setattr(fire_mod, "archive_idle_launched_sessions", archive)
+    on_fire = build_on_fire(
+        _deps(store, conversation_store=conv_store, app_state=app_state), launch_dispatch=_launch
+    )
+    await on_fire(0, "task_1")
+    await _drain()
+
+    assert sessions_at_archive == ([] if idle_archive_minutes is None else [0])
+    assert len(conv_store.created) == 1
+
+
 @pytest.mark.parametrize("user_id", [None, "alice@example.com"])
 @pytest.mark.parametrize("notifications", [True, False])
 def test_notifications_off_mutes_each_new_session_for_its_owner(

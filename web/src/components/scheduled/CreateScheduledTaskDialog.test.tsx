@@ -5698,6 +5698,20 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     await submittedPrompt();
     expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
   });
+
+  it("creates a trigger that archives its idle workers", async () => {
+    renderTrigger("github", { scheduled_task_idle_archive: true });
+    // A trigger starts the per-item workers this setting is for, so unlike retries it shows.
+    const trigger = screen.getByTestId("task-idle-archive-trigger");
+    expect(trigger).toHaveTextContent("Off");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    fireEvent.click(screen.getByTestId("task-idle-archive-60"));
+    expect(trigger).toHaveTextContent("After 1 hour idle");
+    type("task-trigger-scope", "acme/app");
+    type("task-trigger-instructions", "Fix it.");
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].idleArchiveMinutes).toBe(60);
+  });
 });
 
 describe("editing template prompts", () => {
@@ -8854,6 +8868,66 @@ describe("CreateScheduledTaskDialog retries", () => {
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ maxRetries: 2 });
+  });
+});
+
+describe("CreateScheduledTaskDialog idle archive", () => {
+  it.each([false, true])(
+    "offers idle archiving only on a server that has it=%s",
+    async (supported) => {
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ idleArchiveMinutes: 30 })}
+        />,
+        { info: { scheduled_task_idle_archive: supported } },
+      );
+      expect(screen.queryByTestId("task-idle-archive-trigger") !== null).toBe(supported);
+
+      // An unrelated edit leaves the saved setting alone, shown or not.
+      fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      const input = updateMutateAsync.mock.calls[0][0].input;
+      expect(input).toMatchObject({ name: "Renamed" });
+      expect(input).not.toHaveProperty("idleArchiveMinutes");
+    },
+  );
+
+  it("keeps a time set through the API selectable and turns it off on an edit", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ idleArchiveMinutes: 45 })}
+      />,
+      { info: { scheduled_task_idle_archive: true } },
+    );
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-idle-archive-trigger");
+    expect(trigger).toHaveTextContent("After 45 minutes idle");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    expect(screen.getByTestId("task-idle-archive-45")).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByTestId("task-idle-archive-off"));
+    expect(trigger).toHaveTextContent("Off");
+
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ idleArchiveMinutes: null });
+  });
+
+  it("leaves the setting out of a create that keeps it off", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_idle_archive: true },
+    });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("idleArchiveMinutes");
   });
 });
 

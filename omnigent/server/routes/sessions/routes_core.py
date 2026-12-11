@@ -4507,6 +4507,7 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -4515,6 +4516,8 @@ def register_core_routes(
                 if expected_identity is not None
                 else {}
             )
+            if idle_before is not None:
+                archive_options["idle_before"] = idle_before
             updated = await asyncio.to_thread(
                 conversation_store.archive_conversation_if_runner,
                 session_id,
@@ -4568,8 +4571,13 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
     ) -> bool:
-        """Archive a session for a verified owner through the normal lifecycle path."""
+        """Archive a session for a verified owner through the normal lifecycle path.
+
+        With *idle_before*, which needs *expected_runner*, archive only a session that is
+        not yet archived and has had no activity since that epoch second.
+        """
         await _require_access(
             user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
         )
@@ -4581,6 +4589,7 @@ def register_core_routes(
             expected_runner=expected_runner,
             expected_identity=expected_identity,
             stopped_by=stopped_by,
+            idle_before=idle_before,
         ):
             return False
         await asyncio.to_thread(

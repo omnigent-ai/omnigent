@@ -142,12 +142,18 @@ describe("getScheduledTask", () => {
   it("reads the retry count and overlap mode, defaulting to none on older servers", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
     fetchMock.mockResolvedValueOnce(
-      mockResponse({ ...TASK_WIRE, max_retries: 2, overlap_mode: "skip" }),
+      mockResponse({
+        ...TASK_WIRE,
+        max_retries: 2,
+        overlap_mode: "skip",
+        idle_archive_minutes: 30,
+      }),
     );
     const older = await getScheduledTask("st_1");
     const current = await getScheduledTask("st_1");
     expect([older.maxRetries, current.maxRetries]).toEqual([0, 2]);
     expect([older.overlapMode, current.overlapMode]).toEqual(["allow", "skip"]);
+    expect([older.idleArchiveMinutes, current.idleArchiveMinutes]).toEqual([null, 30]);
   });
 
   it("GETs /v1/scheduled-tasks/{id} and encodes the id", async () => {
@@ -374,6 +380,17 @@ describe("createScheduledTask", () => {
     expect(skip.overlap_mode).toBe("skip");
   });
 
+  it("sends an idle archive time only when one is set", async () => {
+    const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await createScheduledTask({ ...base, idleArchiveMinutes: null });
+    await createScheduledTask({ ...base, idleArchiveMinutes: 60 });
+    const [off, on] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    // A server without idle archiving would refuse the field.
+    expect(off).not.toHaveProperty("idle_archive_minutes");
+    expect(on.idle_archive_minutes).toBe(60);
+  });
+
   it("POSTs required fields and omits unset optionals", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
     await createScheduledTask({
@@ -573,6 +590,11 @@ describe("updateScheduledTask", () => {
       "sends an explicit allow to stop skipping",
       { overlapMode: "allow" as const },
       { overlap_mode: "allow" },
+    ],
+    [
+      "sends an explicit null to turn idle archiving off",
+      { idleArchiveMinutes: null },
+      { idle_archive_minutes: null },
     ],
   ])("%s", async (_, input, body) => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));

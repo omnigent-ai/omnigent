@@ -422,6 +422,7 @@ _SCHEDULED_TASK_SETTINGS = (
     "max_cost_usd",
     "max_retries",
     "overlap_mode",
+    "idle_archive_minutes",
     "model_override",
     "reasoning_effort",
     "workflow_id",

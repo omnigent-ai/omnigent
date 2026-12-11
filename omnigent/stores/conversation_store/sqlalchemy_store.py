@@ -5925,6 +5925,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
     ) -> Conversation | None:
         """Commit archive under the runner lock, returning only Factory lifecycle labels."""
         now = now_epoch()
@@ -5957,7 +5958,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     (current_workspace_id(), conversation_id),
                     with_for_update=True,
                 )
-                if row is None:
+                if row is None or (
+                    idle_before is not None and (row.archived or row.updated_at > idle_before)
+                ):
                     return None
                 identity = session.scalar(
                     select(SqlConversationLabel.value)

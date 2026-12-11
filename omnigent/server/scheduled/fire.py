@@ -139,6 +139,7 @@ from omnigent.server.scheduled.harness_settings import (
     scheduled_agent_harness,
     validate_scheduled_permission_mode,
 )
+from omnigent.server.scheduled.idle_archive import archive_idle_launched_sessions
 from omnigent.server.scheduled.rrule import is_one_time_rule
 from omnigent.server.scheduled.run_sharing import (
     delete_task_grants,
@@ -1031,6 +1032,15 @@ async def _run_fire_for_task(
         )
         return
 
+    if task.idle_archive_minutes is not None:
+        # Before launching, so the sessions it archives free room for the ones this run starts.
+        start_fire_stage("idle_archive")
+        await archive_idle_launched_sessions(
+            task,
+            app_state=deps.app_state,
+            scheduled_task_store=deps.scheduled_task_store,
+            conversation_store=deps.conversation_store,
+        )
     if (
         task.continues_session
         and not is_one_time_rule(task.rrule)

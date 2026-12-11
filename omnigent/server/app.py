@@ -554,6 +554,10 @@ class ServerInfoResponse(BaseModel):
     # The ``overlap_mode`` values scheduled tasks accept; more than ``allow`` needs the
     # ``automation_overlap_mode`` release feature. Empty on older servers.
     scheduled_task_overlap_modes: list[str] = Field(default_factory=list)
+    # Scheduled tasks accept ``idle_archive_minutes``, which archives the sessions an
+    # automation's runs started once they are idle. Needs the ``automation_idle_archive``
+    # release feature; absent on older servers.
+    scheduled_task_idle_archive: bool = False
     # Session PATCH and project create check the agent tool's calling session;
     # absent on older servers, where moves must not run.
     session_move_source_checks: bool = False
@@ -4881,6 +4885,8 @@ def create_app(
                     )
                     if enabled and (automations_enabled or mode == "allow")
                 ],
+                "scheduled_task_idle_archive": automations_enabled
+                and app.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE),
                 "session_timers": bool(app.state.session_timers_enabled),
                 "session_loops": scheduled_task_store is not None,
                 "session_loop_creation": bool(app.state.session_timers_enabled)

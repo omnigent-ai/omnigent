@@ -5651,6 +5651,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "max_cost_usd",
     "max_retries",
     "overlap_mode",
+    "idle_archive_minutes",
     "mcp_services",
     "session_mode",
     "session_id",
@@ -5675,6 +5676,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "max_cost_usd",
     "max_retries",
     "overlap_mode",
+    "idle_archive_minutes",
     "session_mode",
     "session_id",
     "workspace",
@@ -5691,6 +5693,10 @@ _SCHEDULED_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _RETRIES_TURNED_OFF = (
     "has automatic retries turned off; omit max_retries, or send 0, which on an update "
     "clears the number the task has saved"
+)
+_IDLE_ARCHIVE_TURNED_OFF = (
+    "has idle archiving turned off; omit idle_archive_minutes, or send null, which on an "
+    "update turns off the setting the task has saved"
 )
 # Optional fields an older server forbids, the ``/v1/info`` flag that admits
 # them, and how to retry without them.
@@ -5718,6 +5724,12 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "scheduled_task_retries",
         "does not support max_retries; omit it: a new task then runs without automatic "
         "retries, and an update keeps the number the task has",
+    ),
+    (
+        ("idle_archive_minutes",),
+        "scheduled_task_idle_archive",
+        "does not support idle_archive_minutes; omit it: the automation's sessions then "
+        "stay until archived by hand",
     ),
 )
 
@@ -5761,6 +5773,11 @@ async def _scheduled_task_session_fields_refusal(
             if type(payload.get("max_retries")) is int and payload["max_retries"] == 0:
                 continue
             reason = _RETRIES_TURNED_OFF
+        if capability == "scheduled_task_idle_archive" and advertised.get(capability) is False:
+            # The server knows the field with the feature off: null still clears the setting.
+            if payload.get("idle_archive_minutes") is None:
+                continue
+            reason = _IDLE_ARCHIVE_TURNED_OFF
         return json.dumps({"error": f"{tool_name}: this Omnigent server {reason}"})
     for field, capability in gated_values:
         accepted = advertised.get(capability)

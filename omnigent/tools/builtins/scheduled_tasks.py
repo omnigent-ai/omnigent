@@ -25,7 +25,9 @@ from typing import Any
 from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
     DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_IDLE_ARCHIVE_MINUTES,
     MAX_SCHEDULED_TASK_RETRIES,
+    MIN_IDLE_ARCHIVE_MINUTES,
 )
 from omnigent.tools.base import Tool
 
@@ -79,6 +81,20 @@ _OVERLAP_MODE_PROPERTY: dict[str, Any] = {
         "'skip' records it as skipped, 'queue' starts it once the previous run finishes, "
         "keeping at most one queued (later runs are skipped meanwhile). Run now always "
         "starts."
+    ),
+}
+_IDLE_ARCHIVE_MINUTES_PROPERTY: dict[str, Any] = {
+    "type": ["integer", "null"],
+    "minimum": MIN_IDLE_ARCHIVE_MINUTES,
+    "maximum": MAX_IDLE_ARCHIVE_MINUTES,
+    "description": (
+        "Optional. Archive the sessions this automation's runs start, such as the workers a "
+        "trigger or sys_session_create launches, once they have had no activity for this "
+        f"many minutes ({MIN_IDLE_ARCHIVE_MINUTES}-{MAX_IDLE_ARCHIVE_MINUTES}). Checked "
+        "each time the automation runs; busy and pinned sessions are kept, and archived "
+        "ones can be restored. Use it when the automation starts many sessions, so they "
+        "don't fill the session family. Omit to leave it off on a new automation, or "
+        "unchanged on an update; JSON null turns it off."
     ),
 }
 _RRULE_DESC = (
@@ -203,6 +219,7 @@ class SysScheduledTaskCreateTool(Tool):
                         },
                         "max_retries": _MAX_RETRIES_PROPERTY,
                         "overlap_mode": _OVERLAP_MODE_PROPERTY,
+                        "idle_archive_minutes": _IDLE_ARCHIVE_MINUTES_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -420,6 +437,7 @@ class SysScheduledTaskUpdateTool(Tool):
                         },
                         "max_retries": _MAX_RETRIES_PROPERTY,
                         "overlap_mode": _OVERLAP_MODE_PROPERTY,
+                        "idle_archive_minutes": _IDLE_ARCHIVE_MINUTES_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],

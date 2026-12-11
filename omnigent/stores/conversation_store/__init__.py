@@ -1486,12 +1486,15 @@ class ConversationStore(ABC):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
     ) -> Conversation | None:
         """Archive only while the observed runner/host binding still matches.
 
         The comparison and archive commit share the runner-binding lock. Return
         None on a changed or missing session; callers must not schedule teardown
-        then. A matching already archived session is an idempotent success.
+        then. A matching already archived session is an idempotent success,
+        unless *idle_before* is given: then only a session not yet archived whose
+        ``updated_at`` is at or before that epoch second is archived.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
         """
