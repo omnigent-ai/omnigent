@@ -73,6 +73,18 @@ def _ticket(board: _Board, project, role=None, **kwargs):
     return ticket
 
 
+def _assign_person_with_agent(board: _Board, project, ticket, record: str | None, session=None):
+    """Assign a person, recording their agent by an `agent` label, a linked session or neither."""
+    labels = [{"key": "assignee", "value": "someone@example.com"}]
+    if record == "label":
+        labels.append({"key": "agent", "value": "their-own-agent"})
+    tickets.update_ticket(board.factory, board.person(project), ticket["id"], add_labels=labels)
+    if record == "link":
+        board.factory.tickets.link_session(project.id, ticket["id"], session)
+    for event in board.factory.tickets.list_events(project.id, ticket["id"]).items:
+        board.factory.tickets.set_notification_state(event, NOTIFICATION_QUEUED)
+
+
 def _reminders(board: _Board, project, ticket):
     return [
         event
@@ -471,14 +483,18 @@ async def test_finished_wait_cursor_rotates_without_adding_another_write_budget(
 
 
 @pytest.mark.asyncio
-async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(scan_board):
+@pytest.mark.parametrize("owner", ["role", "label", "link"])
+async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(scan_board, owner):
     # Durable generations prevent duplicate wakes while genuine activity starts a new clock.
     board, clock = scan_board
     project = board.project()
     lead, inputs, deliver = _lead_delivery(board, project)
     board.worker = _worker(board, clock, deliver=deliver)
     role = board.role(project, "Engineer")
-    ticket = _ticket(board, project, role)
+    ticket = _ticket(board, project, role if owner == "role" else None)
+    if owner != "role":
+        # A person's ticket worked by their own agent, recorded at handoff.
+        _assign_person_with_agent(board, project, ticket, owner, role.active_session_id)
     try:
         clock.now += 1801
         await board.worker._run_owned_pass()
@@ -493,6 +509,9 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
         pending = board.conversations.list_pending_inputs(lead)
         assert len(pending) == 1
         assert "stalled" in str(pending[0].data)
+        if owner != "role":
+            reason = "agent: their-own-agent" if owner == "label" else "a linked agent session"
+            assert f"Assignee: someone@example.com ({reason})" in str(pending[0].data)
         board.worker = _worker(board, clock, deliver=deliver)
         for _ in range(2):
             await board.worker._board_scan.maybe_scan(leased=False)
@@ -521,7 +540,20 @@ async def test_stall_delivery_survives_repeated_pass_restart_and_new_activity(sc
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "excluded",
-    ["needs-human", "person-stage", "person", "inactive", "completed", "disabled", "threshold"],
+    [
+        "needs-human",
+        "person-stage",
+        "person",
+        "label-needs-human",
+        "label-waiting",
+        "link-needs-human",
+        "link-waiting",
+        "legacy-name-link",
+        "inactive",
+        "completed",
+        "disabled",
+        "threshold",
+    ],
 )
 async def test_stall_exclusion_grid(scan_board, excluded):
     # Explicit waits and human ownership must never produce automatic stall work.
@@ -529,6 +561,30 @@ async def test_stall_exclusion_grid(scan_board, excluded):
     project = board.project()
     role = board.role(project, "Engineer")
     ticket = _ticket(board, project, role, stage_id="done" if excluded == "completed" else "open")
+    if excluded == "legacy-name-link":
+        # A role stored by name before the identity encoding isn't a person.
+        with get_or_create_engine(board.db_uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.workspace_id == current_workspace_id(),
+                    SqlProjectTicket.project_id == project.id,
+                    SqlProjectTicket.id == ticket["id"],
+                )
+                .values(labels=[{"key": "assignee", "value": "Engineer"}])
+            )
+        board.factory.tickets.link_session(project.id, ticket["id"], role.active_session_id)
+    if excluded.startswith(("label-", "link-")):
+        record = excluded.split("-")[0]
+        _assign_person_with_agent(board, project, ticket, record, role.active_session_id)
+        later = datetime.fromtimestamp(clock() + 86_400, UTC).isoformat()
+        label = ("needs-human", "question") if excluded.endswith("human") else ("waiting", later)
+        tickets.update_ticket(
+            board.factory,
+            board.person(project),
+            ticket["id"],
+            add_labels=[{"key": label[0], "value": label[1]}],
+        )
     if excluded in ("needs-human", "person"):
         label = {
             "needs-human": ("needs-human", "question"),
@@ -555,6 +611,28 @@ async def test_stall_exclusion_grid(scan_board, excluded):
     clock.now += 1801
     await board.worker._board_scan.maybe_scan(leased=False)
     assert _reminders(board, project, ticket) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("people", "link_reads"), [(None, 0), ("label", 0), ("unlabelled", 1)])
+async def test_person_tickets_add_at_most_one_batched_link_read_per_page(
+    scan_board, people, link_reads
+):
+    # A per-ticket link read would grow with the board; labels cost nothing to check.
+    board, clock = scan_board
+    project = board.project()
+    role = board.role(project, "Engineer")
+    _ticket(board, project, role)
+    for index in range(3 if people else 0):
+        record = "label" if people == "label" else ("link" if index % 2 else None)
+        _assign_person_with_agent(
+            board, project, _ticket(board, project), record, role.active_session_id
+        )
+    clock.now += 1801
+    await _flush_usage(board)
+    with recorded_statements(board.db_uri) as statements:
+        await _worker(board, clock)._board_scan.maybe_scan(leased=False)
+    assert sum("project_ticket_sessions" in sql for sql in statements) == link_reads
 
 
 @pytest.mark.asyncio

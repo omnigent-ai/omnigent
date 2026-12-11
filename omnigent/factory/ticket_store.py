@@ -2969,6 +2969,34 @@ class SqlAlchemyProjectTicketStore:
                 )
             )
 
+    def scan_linked_tickets(self, project_id: str, ticket_ids: Sequence[str]) -> set[str]:
+        """Return which of up to a hundred tickets have at least one linked session."""
+        if len(ticket_ids) > 100:
+            raise TicketStoreError("linked-ticket scan takes at most a hundred tickets")
+        project = parse_id(project_id)
+        keys = {parse_id(ticket_id): ticket_id for ticket_id in ticket_ids}
+        if project is None or not keys or None in keys:
+            return set()
+        link = SqlProjectTicketSession
+        # One primary-key probe per ticket, each stopping at its first link.
+        ranges = [
+            select(
+                select(link.ticket_id)
+                .with_hint(link, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(
+                    link.workspace_id == current_workspace_id(),
+                    link.project_id == project,
+                    link.ticket_id == ticket,
+                )
+                .limit(1)
+                .subquery()
+            )
+            for ticket in keys
+        ]
+        stmt = union_all(*ranges) if len(ranges) > 1 else ranges[0]
+        with self._session("scan_linked_tickets") as session:
+            return {keys[found] for found in session.scalars(stmt) if found in keys}
+
     # ── Deletes ─────────────────────────────────────────────────────────────
 
     def delete_ticket(self, project_id: str, ticket_id: str) -> bool:

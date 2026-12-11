@@ -16,7 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Conversation, Project
-from omnigent.factory.assignees import assigned_identity, project_roles
+from omnigent.factory.assignees import assigned_identity, assigned_person, project_roles
 from omnigent.factory.background import background_scope
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -234,6 +234,19 @@ class BoardScan:
                     and parse_wait(ticket) is None
                     for ticket in page.items
                 )
+                # Without an `agent` label, a person's ticket needs a linked agent session.
+                link_ids = (
+                    []
+                    if finished
+                    else [ticket.id for ticket in page.items if self._needs_link(ticket, stages)]
+                )
+                linked = (
+                    await asyncio.to_thread(
+                        self._runtime.tickets.scan_linked_tickets, project_id, link_ids
+                    )
+                    if link_ids
+                    else set()
+                )
                 candidates = [
                     ticket
                     for ticket in page.items
@@ -241,6 +254,7 @@ class BoardScan:
                         not finished
                         and (
                             self._eligible(ticket, stages, roles.names)
+                            or ticket.id in linked
                             or self._triage_candidate(ticket, initial.id if initial else None)
                         )
                     )
@@ -379,7 +393,7 @@ class BoardScan:
                         if triage
                         else (
                             f'"{ticket.title[:80]}" has stalled for {int(age // 60)} minutes. '
-                            f"Assignee: {roles.names[self._role(ticket)]}; "
+                            f"Assignee: {self._assignee_name(ticket, roles.names)}; "
                             f"stage: {stages[ticket.stage_id]}. "
                             "Please check the work and decide the next step."
                         )
@@ -478,6 +492,45 @@ class BoardScan:
     def _eligible(cls, ticket: Ticket, stages: dict[str, str], roles: Mapping[str, str]) -> bool:
         return (
             ticket.stage_id in stages
-            and cls._role(ticket) in roles
+            and (cls._role(ticket) in roles or cls._agent_handled(ticket))
             and not any(label.get("key") in ("waiting", "needs-human") for label in ticket.labels)
         )
+
+    @staticmethod
+    def _person(ticket: Ticket) -> str:
+        """The email of a person assignee, or empty for a role, a legacy name or none."""
+        value = next(
+            (label.get("value") for label in ticket.labels if label.get("key") == "assignee"), ""
+        )
+        return assigned_person(value) or ""
+
+    @staticmethod
+    def _agent_label(ticket: Ticket) -> str:
+        value = next(
+            (label.get("value") for label in ticket.labels if label.get("key") == "agent"), ""
+        )
+        return value if isinstance(value, str) else ""
+
+    @classmethod
+    def _agent_handled(cls, ticket: Ticket) -> bool:
+        """A person's ticket whose `agent` label records that their own agent works it."""
+        return bool(cls._person(ticket)) and bool(cls._agent_label(ticket))
+
+    @classmethod
+    def _needs_link(cls, ticket: Ticket, stages: dict[str, str]) -> bool:
+        """A person's unlabelled ticket that qualifies only with a linked agent session."""
+        return (
+            ticket.stage_id in stages
+            and bool(cls._person(ticket))
+            and not cls._agent_label(ticket)
+            and not any(label.get("key") in ("waiting", "needs-human") for label in ticket.labels)
+        )
+
+    @classmethod
+    def _assignee_name(cls, ticket: Ticket, roles: Mapping[str, str]) -> str:
+        role = roles.get(cls._role(ticket))
+        if role is not None:
+            return role
+        agent = cls._agent_label(ticket)
+        reason = f"agent: {agent[:80]}" if agent else "a linked agent session"
+        return f"{cls._person(ticket)} ({reason})"
