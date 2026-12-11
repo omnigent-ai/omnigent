@@ -549,7 +549,8 @@ async def test_generated_watcher_mutations_belong_to_settings(
             mode == "missing-binding" and operation == "run"
         )
         if mode == "scoped-agent":
-            assert (response.status_code, len(reads)) == (403, 0), response.text
+            # The watcher's continuation is unfiled, so a project agent sees it as missing.
+            assert (response.status_code, len(reads)) == (404, 0), response.text
             assert tasks.get(task.id) == task
         elif guarded:
             assert response.status_code == 409, response.text

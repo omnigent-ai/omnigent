@@ -379,6 +379,43 @@ async def test_with_factory_on_an_agent_is_refused_its_owners_unfiled_sessions(
     assert own in _listed(await client.get(_LIST, headers=agent))
 
 
+_SCOPE_ORIGIN_CASES = [
+    pytest.param(("filed", "unfiled"), "filed", 200, id="started-by-filed-origin"),
+    pytest.param(("filed", "unfiled"), "unfiled", 404, id="started-by-unfiled-origin-only"),
+    pytest.param(("filed", "other"), "filed", 404, id="other-filed-origin-did-not-start"),
+]
+
+
+@pytest.mark.parametrize("origins,starter,expected", _SCOPE_ORIGIN_CASES)
+async def test_with_factory_on_a_token_call_needs_every_filed_origin_to_start_an_unfiled_session(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    origins: tuple[str, ...],
+    starter: str,
+    expected: int,
+) -> None:
+    """A token-only call sees several origins; an unfiled session is its own only when every
+    filed origin started it, so one unfiled origin can't grant access alone."""
+    _set_factory(multi_user_app, True)
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    projects = {
+        "filed": await _project_id(client, "Own"),
+        "other": await _project_id(client, "Other"),
+        "unfiled": None,
+    }
+    origin_ids: dict[str, str] = {}
+    for role in origins:
+        origin_ids[role] = _session(db_uri, agent_id, project_id=projects[role])
+        runner_headers = _bind_runner(db_uri, origin_ids[role])
+    target = _session(db_uri, agent_id, labels={CREATED_BY_SESSION_LABEL_KEY: origin_ids[starter]})
+    response = await client.get(
+        f"/v1/sessions/{target}", headers={**_as_user(ALICE), **runner_headers}
+    )
+    assert response.status_code == expected, response.text
+
+
 def _token_only(headers: dict[str, str]) -> dict[str, str]:
     return {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
 
