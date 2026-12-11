@@ -151,17 +151,11 @@ function panelProps(overrides: Partial<WorkspaceTabsPanelProps> = {}): Workspace
 }
 
 function renderPanel(overrides: Partial<WorkspaceTabsPanelProps> = {}) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
   const props = panelProps(overrides);
-  const view = renderWithSpaces(<WorkspaceTabsPanel {...props} />, {
-    queryClient,
-    path: `/c/${SESSION}`,
-  });
+  const view = renderWithSpaces(<WorkspaceTabsPanel {...props} />, { path: `/c/${SESSION}` });
   return {
     props,
-    queryClient,
+    queryClient: view.queryClient,
     rerender: (next: Partial<WorkspaceTabsPanelProps>) =>
       view.rerender(<WorkspaceTabsPanel {...props} {...next} />),
   };
@@ -185,10 +179,9 @@ function FullScreenPanel(props: WorkspaceTabsPanelProps) {
 }
 
 function renderFullScreen() {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  const { queryClient } = renderWithSpaces(<FullScreenPanel {...panelProps()} />, {
+    path: `/c/${SESSION}`,
   });
-  renderWithSpaces(<FullScreenPanel {...panelProps()} />, { queryClient, path: `/c/${SESSION}` });
   return { queryClient };
 }
 
@@ -474,7 +467,8 @@ describe("space tabs in the tabs sidebar", () => {
       );
     }
     const { queryClient, rerender } = renderPanel();
-    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    // Read the store: a role query over the full strip of 200 tabs is slow enough to time out.
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
     // Report is shown too, but the strip is full: its tab can't open, and a request for it waits.
     shown = [BOARD, REPORT];
     await act(() => queryClient.invalidateQueries());
