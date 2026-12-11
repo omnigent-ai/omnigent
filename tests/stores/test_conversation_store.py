@@ -1052,9 +1052,10 @@ def test_latest_message_reads_each_conversations_newest_index_range(
     conversation_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Each conversation reads only its newest N entries of the covering
-    ``(workspace_id, conversation_id, type, position)`` index, with no window
-    over its whole history, and long id lists split into bounded statements."""
+    """Each conversation reads only its newest N entries of the
+    ``(workspace_id, conversation_id, type, position)`` index, loads payloads by
+    full primary key, and long id lists split into bounded statements, so the
+    work stays the same however long the history grows."""
     engine = conversation_store._conv_engine
     chatty = conversation_store.create_conversation(title="chatty")
     quiet = conversation_store.create_conversation(title="quiet")
@@ -1096,9 +1097,39 @@ def test_latest_message_reads_each_conversations_newest_index_range(
                     f"EXPLAIN QUERY PLAN {statement}", parameters
                 )
             ]
-        assert any(
-            "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
-        ), plan
+        item_reads = [step for step in plan if "conversation_items" in step]
+        assert item_reads, plan
+        # Keys come from the conversation's own type/position range; payloads by full key.
+        for step in item_reads:
+            assert (
+                "ix_conversation_items_conv_type_position (workspace_id=? AND "
+                "conversation_id=? AND type=?)"
+                in step
+                or "(workspace_id=? AND conversation_id=? AND id=? AND created_at=?)" in step
+            ), plan
+
+    def vm_steps(statement: str, parameters: Any) -> int:
+        raw = engine.raw_connection()
+        try:
+            steps = 0
+
+            def count() -> int:
+                nonlocal steps
+                steps += 1
+                return 0
+
+            raw.driver_connection.set_progress_handler(count, 1)  # type: ignore[union-attr]
+            raw.cursor().execute(statement, parameters).fetchall()
+            return steps
+        finally:
+            raw.close()
+
+    chatty_statement, chatty_parameters = executed[0]
+    short_history = vm_steps(chatty_statement, chatty_parameters)
+    conversation_store.append(chatty.id, [_message(f"n {index}") for index in range(300)])
+    conversation_store.create_conversation(title="unrelated")
+    long_history = vm_steps(chatty_statement, chatty_parameters)
+    assert long_history <= short_history * 1.2, (short_history, long_history)
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:

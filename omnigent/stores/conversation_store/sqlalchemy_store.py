@@ -1396,10 +1396,9 @@ def _latest_message_items_query(
     Each conversation reads its own ``ORDER BY position DESC LIMIT n`` range of
     ``ix_conversation_items_conv_type_position``, so rows examined stay O(n) per
     conversation however long its history is, and the key scan never touches
-    item payloads. It then joins the top-N keys back on
-    ``(workspace_id, conversation_id, position)`` to load the projected columns
-    for just those rows. The heavy ``search_text`` column is omitted because the
-    message-preview caller never reads it.
+    item payloads. Those keys then drive a full-primary-key lookup of the
+    projected columns for just those rows. The heavy ``search_text`` column is
+    omitted because the message-preview caller never reads it.
 
     :param conversation_ids: Conversation ids to fetch messages for,
         e.g. ``["conv_child1", "conv_child2"]``.
@@ -1409,43 +1408,44 @@ def _latest_message_items_query(
     """
     workspace_id = current_workspace_id()
     message_type = encode_item_type("message")
-    newest_positions = _union_arms(
+    item = SqlConversationItem
+    newest_keys = _union_arms(
         [
-            select(SqlConversationItem.conversation_id, SqlConversationItem.position)
+            select(item.workspace_id, item.conversation_id, item.id, item.created_at)
             .where(
-                SqlConversationItem.workspace_id == workspace_id,
-                SqlConversationItem.conversation_id == conversation_id,
-                SqlConversationItem.type == message_type,
+                item.workspace_id == workspace_id,
+                item.conversation_id == conversation_id,
+                item.type == message_type,
             )
-            .order_by(desc(SqlConversationItem.position))
+            .order_by(desc(item.position))
             .limit(per_conversation_limit)
             for conversation_id in conversation_ids
         ]
-    ).subquery("newest_positions")
+    ).subquery("newest_keys")
+    # Join from the keys so every payload read is a primary-key lookup.
     return (
         select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.id,
-            SqlConversationItem.response_id,
-            SqlConversationItem.created_at,
-            SqlConversationItem.status,
-            SqlConversationItem.position,
-            SqlConversationItem.type,
-            SqlConversationItem.data,
-            SqlConversationItem.created_by,
+            item.conversation_id,
+            item.id,
+            item.response_id,
+            item.created_at,
+            item.status,
+            item.position,
+            item.type,
+            item.data,
+            item.created_by,
         )
-        .join(
-            newest_positions,
+        .join_from(
+            newest_keys,
+            item,
             and_(
-                SqlConversationItem.conversation_id == newest_positions.c.conversation_id,
-                SqlConversationItem.position == newest_positions.c.position,
+                item.workspace_id == newest_keys.c.workspace_id,
+                item.conversation_id == newest_keys.c.conversation_id,
+                item.id == newest_keys.c.id,
+                item.created_at == newest_keys.c.created_at,
             ),
         )
-        .where(
-            SqlConversationItem.workspace_id == workspace_id,
-            SqlConversationItem.type == message_type,
-        )
-        .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
+        .order_by(item.conversation_id, item.position.desc())
     )
 
 

@@ -6592,7 +6592,9 @@ def create_app(
                 return runner_account_store.with_runner_authority(runner_id, lambda owner: owner)
             except OmnigentError:
                 return None
-        for conv in conversation_store.list_all_conversations_by_runner_id(runner_id):
+        for conv in conversation_store.list_all_conversations_by_runner_id(
+            runner_id, label_keys=()
+        ):
             owner = conversation_store.get_session_owner(conv.id)
             if owner is not None:
                 return owner

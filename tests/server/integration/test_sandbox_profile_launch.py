@@ -1570,11 +1570,15 @@ class TestProviderManagedProfiles:
         if revoked:
             env.recording.allowed_users.clear()
         notify.reset_mock()
-        monkeypatch.setattr(
-            env.conversations,
+        for full_runner_lookup in (
             "list_conversations_by_runner_id",
-            Mock(side_effect=AssertionError("Unbounded runner lookup")),
-        )
+            "list_all_conversations_by_runner_id",
+        ):
+            monkeypatch.setattr(
+                env.conversations,
+                full_runner_lookup,
+                Mock(side_effect=AssertionError("Unbounded runner lookup")),
+            )
         response = await env.client.patch(f"/v1/sessions/{source_id}", json={"runner_id": ""})
         assert response.status_code == 400, response.text
         assert env.conversations.get_conversation(source_id).runner_id == "profile-runner"
