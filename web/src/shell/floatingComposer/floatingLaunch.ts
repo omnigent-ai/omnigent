@@ -169,8 +169,8 @@ export async function acceptLaunchOffer({
 }
 
 /**
- * Whether this page's URL names the session. The shell routes the page before it offers, and the
- * URL moves at once while the router renders the route as a transition, before ChatPage mounts.
+ * Whether this page's URL names the session, for an offer whose route wasn't held: an older shell
+ * routes before it offers, and the URL moves at once, before ChatPage mounts.
  */
 function routedTo(sessionId: string): boolean {
   // The desktop shell hosts the standalone app, whose routes aren't rebased.
