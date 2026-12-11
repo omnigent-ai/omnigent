@@ -1,30 +1,4 @@
-"""E2E: a sub-agent create waits at most its 10 s runner-notify deadline.
-
-When an agent creates a sub-agent session (``sys_session_create`` with the default
-placement), the server stores it and then notifies the parent's runner, which sets the
-child up: it resolves the spec and starts the harness. The server gives that notify 10
-seconds. When the runner takes longer, the server logs "Failed to notify runner" and
-returns the created session, and the runner finishes the setup on its own.
-
-A runner connected through the server's tunnel ignored that deadline: its transport never
-applied the httpx timeout, so the create waited for the runner's whole setup. In
-production, sub-agent setup takes p50/p90/p99 2.3/7.8/21.1 s, with Codex-native children
-the slowest.
-
-The server, host, runner and ``openai-agents`` harness are real processes; only the model is
-scripted. Environment precondition: the test gives the host (and so its runners, which
-inherit ``PYTHONPATH``) a ``sitecustomize`` that makes the runner's own session-setup
-route (``POST /v1/sessions`` on the runner) wait ``_SLOW_SETUP_S`` before it runs. That
-recreates a production-slow sub-agent setup on the runner side. It is identical on every
-branch, and it changes nothing in the server, whose deadline is what this test checks.
-
-The lead agent then creates a sub-agent with a first task:
-
-- the server's own time for that create (its access log's duration) stays within the deadline
-  plus a margin;
-- the create still waited for the runner up to the deadline (so the slow setup did run);
-- the sub-agent answers its first task exactly once.
-"""
+"""E2E: a sub-agent create returns by its runner-notify deadline when runner setup is slow."""
 
 from __future__ import annotations
 
@@ -54,6 +28,8 @@ _MAX_CREATE_S = 12.0
 _ACCESS_LINE = re.compile(
     r'"POST /v1/sessions HTTP/1\.1" (\d{3}) [^"]*?([0-9.]+)ms rid=\S+ ua="omnigent-runner/'
 )
+# Test environment only: the host's runners load this, so their session-setup route waits
+# _SLOW_SETUP_S before it runs and then logs whether it succeeded.
 _SLOW_SETUP_SITECUSTOMIZE = textwrap.dedent(
     """
     import os
@@ -63,9 +39,9 @@ _SLOW_SETUP_SITECUSTOMIZE = textwrap.dedent(
     _LOG = os.environ["E2E_RUNNER_SETUP_LOG"]
 
 
-    def _note(event):
+    def _note(event, session_id):
         with open(_LOG, "a") as log:
-            log.write(event + "\\n")
+            log.write(f"{event} {session_id}\\n")
 
 
     def _patch(routing):
@@ -79,13 +55,39 @@ _SLOW_SETUP_SITECUSTOMIZE = textwrap.dedent(
                 and "omnigent.runner.app" in sys.modules
             ):
                 import asyncio
+                import json
 
-                _note("start")
+                body = b""
+                while True:
+                    message = await receive()
+                    body += message.get("body", b"")
+                    if not message.get("more_body"):
+                        break
+                session_id = json.loads(body or b"{}").get("session_id")
+                statuses = []
+                replayed = []
+
+                async def replay():
+                    if replayed:
+                        return await receive()
+                    replayed.append(True)
+                    return {"type": "http.request", "body": body, "more_body": False}
+
+                async def record(message):
+                    if message["type"] == "http.response.start":
+                        statuses.append(message["status"])
+                    await send(message)
+
+                _note("start", session_id)
+                await asyncio.sleep(_DELAY_S)
                 try:
-                    await asyncio.sleep(_DELAY_S)
-                    return await handle(self, scope, receive, send)
-                finally:
-                    _note("done")
+                    result = await handle(self, scope, replay, record)
+                except BaseException:
+                    _note("err", session_id)
+                    raise
+                ok = len(statuses) == 1 and 200 <= statuses[0] < 300
+                _note("ok" if ok else "err", session_id)
+                return result
             return await handle(self, scope, receive, send)
 
         routing.Route.handle = slow_setup
@@ -125,9 +127,14 @@ def test_sub_agent_create_returns_by_its_runner_notify_deadline(
     setup_log = tmp_path / "runner-setups.log"
     setup_log.touch()
 
-    def setups() -> tuple[int, int]:
-        events = setup_log.read_text().split()
-        return events.count("start"), events.count("done")
+    def setups() -> list[tuple[str, str]]:
+        """Each runner setup event: ("start" | "ok" | "err", session id)."""
+        return [tuple(line.split()) for line in setup_log.read_text().splitlines()]
+
+    def setups_finished() -> bool:
+        events = setups()
+        starts = [sid for event, sid in events if event == "start"]
+        return len(starts) >= 2 and len(events) == 2 * len(starts)
 
     run = uuid.uuid4().hex[:8]
     with server_runner(
@@ -224,7 +231,9 @@ def test_sub_agent_create_returns_by_its_runner_notify_deadline(
             answered_with = len(turn_requests())
             # Every runner setup that started has finished, the sub-agent's late one included,
             # and the sub-agent is idle: a first turn the late setup re-ran would show now.
-            poll_until(lambda: setups()[0] >= 2 and setups()[0] == setups()[1], timeout_s=120)
+            poll_until(setups_finished, timeout_s=120)
+            assert ("ok", child) in setups(), setups()
+            assert not [event for event in setups() if event[0] == "err"], setups()
             poll_until(
                 lambda: client.get(f"/v1/sessions/{child}").json().get("status") == "idle",
                 timeout_s=60,
