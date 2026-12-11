@@ -490,9 +490,7 @@ def _prompt_wait_expired_failure(body: Mapping[str, Any]) -> _JsonObject:
     )
     payload["input_only"] = True
     cast(_JsonObject, payload["response"])["id"] = f"resp_{uuid.uuid4().hex}"
-    # A server that sent a sender envelope also sends what the person typed.
-    original = body.get("original_content")
-    content = original if isinstance(original, list) and original else body.get("content")
+    content = body.get("content")
     if isinstance(content, list) and content:
         try:
             # UTF-8 bytes, as the server's request limit counts them.

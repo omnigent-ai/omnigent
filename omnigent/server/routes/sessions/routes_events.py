@@ -2961,11 +2961,6 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 on_input_receipt=_input_receipt if receipt_enabled else None,
-                sender_context=(
-                    (lambda: session_sender_context(request.app, conv))
-                    if conv is not None
-                    else None
-                ),
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -4503,7 +4498,9 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
-            sender_context=await session_sender_context(request.app, conv),
+            # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
+            sender_context=not _has_runner_created_by_authority(request, conv)
+            and await session_sender_context(request.app, conv),
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

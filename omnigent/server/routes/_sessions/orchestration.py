@@ -79,6 +79,7 @@ from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
@@ -137,7 +138,6 @@ from omnigent.runtime.policies.builder import (
     load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
-from omnigent.runtime.prompt import may_be_sender_envelope, message_text_from_sender_envelope
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import session_live_state, shutdown_state
@@ -3550,7 +3550,6 @@ async def _persist_external_conversation_item(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
-    sender_context: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3577,7 +3576,6 @@ async def _persist_external_conversation_item(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
-            sender_context=sender_context,
         )
     )
     try:
@@ -3617,7 +3615,6 @@ async def _persist_external_conversation_item_serialized(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
-    sender_context: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3635,7 +3632,6 @@ async def _persist_external_conversation_item_serialized(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
-            sender_context=sender_context,
         )
 
 
@@ -3649,7 +3645,6 @@ async def _persist_external_conversation_item_unlocked(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
-    sender_context: Callable[[], Awaitable[bool]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3673,9 +3668,6 @@ async def _persist_external_conversation_item_unlocked(
         directly in the native terminal (no pending-input entry exists
         for those). ``None`` in single-user / unauthenticated mode —
         no label is stamped in that case.
-    :param sender_context: Resolves whether this session's messages are sent with a
-        sender envelope. Read only for an envelope-shaped echo no queued entry
-        accounts for; ``None`` never decodes one.
     :returns: Store-assigned conversation item id.
     """
     item = _new_external_conversation_item(session_id, body)
@@ -3759,54 +3751,16 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if (
-            drained is None
-            and match_method != "ambiguous_sender_context"
-            and not agent_message_candidate
-            and not _is_kiro_native_session(conv)
-        ):
+        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
                 # The mirror's true owner may be any entry still queued, so none
                 # of them can be declared undelivered later.
                 pending_inputs.mark_uncertain(session_id)
-        # A terminal echo of the model-only sender envelope stores the user's text,
-        # never the envelope; its sender line is not evidence of authorship. Decode
-        # only what this server sent as an envelope, so typed envelope text survives.
-        sent_envelope = (
-            drained.delivered_content is not None
-            if drained is not None
-            else sender_context is not None
-            and may_be_sender_envelope(text)
-            and await sender_context()
-        )
-        echoed_text = message_text_from_sender_envelope(text) if sent_envelope else None
-        if echoed_text is not None:
-            item = item.model_copy(
-                update={
-                    "data": item.data.model_copy(
-                        update={
-                            "content": [
-                                *(
-                                    block
-                                    for block in item.data.content
-                                    if block.get("type") not in {"input_text", "text"}
-                                ),
-                                {"type": "input_text", "text": echoed_text},
-                            ]
-                        }
-                    )
-                }
-            )
         if drained is not None:
             cleared_pending_id = drained.pending_id
-            if drained.delivered_content is not None and match_method != "fifo_fallback":
-                item = item.model_copy(
-                    update={"data": item.data.model_copy(update={"content": drained.content})}
-                )
-            else:
-                item = _merge_pending_file_blocks(item, drained.content)
+            item = _merge_pending_file_blocks(item, drained.content)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
             if (
@@ -3830,12 +3784,7 @@ async def _persist_external_conversation_item_unlocked(
             # source_id from the forwarder takes precedence when both are set.
             if drained.stable_id is not None and item.stable_id is None:
                 item = item.model_copy(update={"stable_id": drained.stable_id})
-        elif (
-            match_method != "ambiguous_sender_context"
-            and echoed_text is None
-            and item.created_by is None
-            and created_by is not None
-        ):
+        elif item.created_by is None and created_by is not None:
             # No pending entry — direct terminal input. Fall back to the
             # identity authenticated on the forwarder's own request.
             item = item.model_copy(update={"created_by": created_by})
@@ -4171,6 +4120,10 @@ def _undelivered_input_content(event: Mapping[str, Any]) -> list[dict[str, Any]]
     """
     raw = event.get("input_content")
     if not isinstance(raw, list) or not raw or not all(isinstance(b, dict) for b in raw):
+        return None
+    # Framework notices travel beside the message for this turn only; store what was typed.
+    raw = [block for block in raw if block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE]
+    if not raw:
         return None
     try:
         # UTF-8 bytes, as the session event request limit counts them.
@@ -8130,7 +8083,8 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
-    original_content: list[dict[str, Any]] | None = None,
+    name_sender: bool = False,
+    sender: str | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8157,6 +8111,8 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param name_sender: Add the sender beside the typed text, for Claude Code only.
+    :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8171,10 +8127,11 @@ async def _forward_native_terminal_message(
     )
     if factory_capped_input:
         event["factory_capped_input"] = True
-    if original_content is not None:
-        # What the person typed, for the runner to return if delivery fails, so a
-        # settled message never stores the model-only sender envelope.
-        event["original_content"] = original_content
+    if name_sender and isinstance(event.get("content"), list):
+        from omnigent.server.message_sender import claude_native_content_with_sender
+
+        # Claude Code types the content as sent; the sender rides beside it for one turn.
+        event["content"] = claude_native_content_with_sender(event["content"], sender)
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -9286,9 +9243,9 @@ async def _forward_event_to_runner(
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
     if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
-        from omnigent.server.message_sender import model_message_content
+        from omnigent.server.message_sender import runner_message_content
 
-        runner_body["content"] = model_message_content(
+        runner_body["content"] = runner_message_content(
             runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
         )
     try:
@@ -9649,9 +9606,6 @@ async def _forward_codex_side_chat_turn(
     conv: Conversation,
     body: SessionEventInput,
     runner_client: httpx.AsyncClient,
-    *,
-    created_by: str | None = None,
-    sender_context: bool = False,
 ) -> _SessionEventDispatchResult | None:
     """
     Forward a Codex ``/side`` child's user turn to the PARENT runner.
@@ -9679,42 +9633,23 @@ async def _forward_codex_side_chat_turn(
     child_thread_id = (conv.labels or {}).get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY)
     if not parent_id or not child_thread_id:
         return None
-    pending_id = None
-    content = body.data.get("content")
-    if sender_context and isinstance(content, list):
-        from omnigent.server.message_sender import model_message_content
-
-        delivered = model_message_content(content, created_by, "codex-native")
-        pending_id = pending_inputs.record(
-            conv.id, content, created_by=created_by, delivered_content=delivered
-        )
-        content = delivered
-    try:
-        resp = await runner_client.post(
-            f"/v1/sessions/{url_component(parent_id)}/events",
-            json={
-                "type": "message",
-                "content": content,
-                "codex_side_thread_id": child_thread_id,
-                **(
-                    {"model_override": conv.model_override}
-                    if conv.model_override is not None
-                    else {}
-                ),
-                **(
-                    {"reasoning_effort": conv.reasoning_effort}
-                    if conv.reasoning_effort is not None
-                    or conv.labels.get(EFFORT_RESET_LABEL) == "true"
-                    else {}
-                ),
-            },
-        )
-        if resp.status_code >= 400:
-            raise _codex_side_chat_runner_error(resp)
-    except BaseException:
-        if pending_id is not None:
-            pending_inputs.resolve(conv.id, pending_id)
-        raise
+    resp = await runner_client.post(
+        f"/v1/sessions/{url_component(parent_id)}/events",
+        json={
+            "type": "message",
+            "content": body.data.get("content"),
+            "codex_side_thread_id": child_thread_id,
+            **({"model_override": conv.model_override} if conv.model_override is not None else {}),
+            **(
+                {"reasoning_effort": conv.reasoning_effort}
+                if conv.reasoning_effort is not None
+                or conv.labels.get(EFFORT_RESET_LABEL) == "true"
+                else {}
+            ),
+        },
+    )
+    if resp.status_code >= 400:
+        raise _codex_side_chat_runner_error(resp)
     return _SessionEventDispatchResult(item_id=None, pending_id=None)
 
 
@@ -9863,9 +9798,7 @@ async def _dispatch_session_event_to_runner_impl(
         # Codex /side follow-up: drive the child on its own Codex thread via the
         # parent's runner/bridge; do not persist AP-side (the forwarder mirrors
         # the child thread echo, staying the single writer).
-        side_result = await _forward_codex_side_chat_turn(
-            conv, body, runner_client, created_by=created_by, sender_context=sender_context
-        )
+        side_result = await _forward_codex_side_chat_turn(conv, body, runner_client)
         if side_result is not None:
             return side_result
     if native_terminal is None:
@@ -9987,13 +9920,6 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
-        delivered_content = None
-        if sender_context and isinstance(content, list):
-            from omnigent.server.message_sender import model_message_content
-
-            delivered_content = model_message_content(content, created_by, native_harness)
-            if delivered_content == content:
-                delivered_content = None
         pending_id: str | None = (
             pending_inputs.record(
                 session_id,
@@ -10002,7 +9928,6 @@ async def _dispatch_session_event_to_runner_impl(
                 stable_id=web_stable_id,
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
-                delivered_content=delivered_content,
             )
             if queues_message
             else None
@@ -10157,9 +10082,7 @@ async def _dispatch_session_event_to_runner_impl(
                 runner_client,
                 session_id,
                 conv,
-                body.model_copy(update={"data": {**body.data, "content": delivered_content}})
-                if delivered_content is not None
-                else body,
+                body,
                 file_store=file_store,
                 artifact_store=artifact_store,
                 # The executor speaks the pane's own vocabulary, so it takes the
@@ -10169,9 +10092,8 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
-                original_content=body.data.get("content")
-                if delivered_content is not None
-                else None,
+                name_sender=sender_context and native_harness == "claude-native",
+                sender=created_by,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None

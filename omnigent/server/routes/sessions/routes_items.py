@@ -16,7 +16,7 @@ from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.runtime.prompt import message_with_sender
+from omnigent.runtime.prompt import message_with_sender, names_sender
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -237,7 +237,11 @@ def register_items_routes(
         data = [m.to_api_dict() for m in page.data]
         if await session_sender_context(request.app, conv):
             for item in data:
-                if item.get("type") == "message" and item.get("role") == "user":
+                if (
+                    item.get("type") == "message"
+                    and item.get("role") == "user"
+                    and names_sender(item.get("content", []), item.get("created_by"))
+                ):
                     item["agent_content"] = message_with_sender(
                         item.get("content", []), item.get("created_by")
                     )

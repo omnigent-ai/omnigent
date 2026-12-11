@@ -27,7 +27,6 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapp
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from omnigent.runtime.prompt import agent_message_content
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
     without_claude_session_id_arg,
@@ -2604,7 +2603,7 @@ def _render_opencode_transcript_text(items: list[object]) -> str:
         if not isinstance(item, dict) or item.get("type") != "message":
             continue
         role = item.get("role")
-        content = agent_message_content(item)
+        content = item.get("content")
         if role not in ("user", "assistant") or not isinstance(content, list):
             continue
         texts = [
@@ -8483,7 +8482,7 @@ def _cursor_fork_history_preamble(items: list[_JsonObject]) -> str:
         role = item.get("role")
         if role not in _CURSOR_FORK_ROLE_LABELS:
             continue
-        text = _cursor_message_item_text(agent_message_content(item))
+        text = _cursor_message_item_text(item.get("content"))
         if text:
             turns.append(f"{_CURSOR_FORK_ROLE_LABELS[role]}: {text}")
     return "\n\n".join(turns)
