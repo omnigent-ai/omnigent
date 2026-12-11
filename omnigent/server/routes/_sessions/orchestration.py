@@ -14872,13 +14872,19 @@ async def _create_session_from_existing_agent(
 
     async def deliver_initial_items(target: Conversation, items: list[Any]) -> None:
         """Send *items* to *target*'s runner, or seed its history when it has none."""
-        # Seeded items come from the client, which can't claim runner provenance.
-        items = [
-            item.model_copy(update={"data": without_runtime_origin(item.data)})
-            if getattr(item, "type", None) == "message"
-            else item
+        # Seeded items come from the client, which can't claim runner provenance
+        # where sender context is on.
+        if any(
+            getattr(item, "type", None) == "message"
+            and without_runtime_origin(item.data) is not item.data
             for item in items
-        ]
+        ) and await session_sender_context(request.app, target):
+            items = [
+                item.model_copy(update={"data": without_runtime_origin(item.data)})
+                if getattr(item, "type", None) == "message"
+                else item
+                for item in items
+            ]
         runner_client = await _get_runner_client(
             target.id,
             runner_router,

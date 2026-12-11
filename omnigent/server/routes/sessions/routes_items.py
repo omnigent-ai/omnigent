@@ -15,8 +15,10 @@ from fastapi import (
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
+from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.runtime.prompt import message_with_sender, names_sender
+from omnigent.runtime.prompt import names_sender
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -35,7 +37,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.message_sender import session_sender_context
+from omnigent.server.message_sender import model_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -55,7 +57,7 @@ from omnigent.server.routes._sessions.common import (
     get_server_runner_router,
     set_server_runner_router,
 )
-from omnigent.server.routes._sessions.helpers import SessionLiveness
+from omnigent.server.routes._sessions.helpers import SessionLiveness, _resolve_harness
 from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _child_session_summaries_from_conversations,
@@ -107,6 +109,7 @@ def register_items_routes(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    agent_cache: AgentCache | None = None,
 ) -> None:
     """Register the items routes on router."""
 
@@ -236,17 +239,24 @@ def register_items_routes(
         )
         data = [m.to_api_dict() for m in page.data]
         if await session_sender_context(request.app, conv):
-            for item in data:
-                if (
-                    item.get("type") == "message"
-                    and item.get("role") == "user"
-                    and names_sender(
-                        item.get("content", []), item.get("created_by"), item.get("origin")
-                    )
-                ):
-                    item["agent_content"] = message_with_sender(
-                        item.get("content", []), item.get("created_by")
-                    )
+            harness = canonicalize_harness(
+                await asyncio.to_thread(
+                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                )
+            )
+            # Only SDK replay reads this; native transcripts replay what was typed.
+            if harness not in {None, "auto"} and not is_native_harness(harness):
+                for item in data:
+                    content = item.get("content", [])
+                    if (
+                        item.get("type") == "message"
+                        and item.get("role") == "user"
+                        and names_sender(content, item.get("created_by"), item.get("origin"))
+                    ):
+                        # The live renderer, so commands like /compact keep their shape.
+                        rendered = model_message_content(content, item.get("created_by"), harness)
+                        if rendered != content:
+                            item["agent_content"] = rendered
         return PaginatedList(
             data=data,
             first_id=page.first_id,

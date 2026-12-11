@@ -61,6 +61,7 @@ from omnigent.entities import (
 )
 from omnigent.entities.conversation import (
     ITEM_TYPE_TO_DATA_CLS,
+    RUNTIME_MESSAGE_ORIGIN,
     humanize_mention_markers,
     parse_item_data,
 )
@@ -8980,6 +8981,14 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    # A server stamps the runtime origin and an older or newer one may not, so a
+    # retry must not read as a different body over that stamp alone.
+    if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
+        None,
+        RUNTIME_MESSAGE_ORIGIN,
+    }:
+        persisted_payload.pop("origin", None)
+        request_payload.pop("origin", None)
     return persisted.type == item.type and persisted_payload == request_payload
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -106,6 +107,7 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
     if not in_project:
         _set_opt_in(db_uri, conv.project_id, enabled=False)
     conv.harness_override = harness
+    store.update_conversation(conv.id, harness_override=harness)
     typed = [{"type": "input_text", "text": text}]
     body = SessionEventInput(type="message", data={"role": "user", "content": typed})
     with recorded_statements(db_uri) as statements:
@@ -165,8 +167,9 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
     assert response.status_code == 200, response.text
     [replayed] = response.json()["data"]
     assert replayed["content"] == typed
+    # Only SDK replay reads the sender line; native transcripts replay what was typed.
     assert replayed.get("agent_content") == (
-        message_with_sender(typed, expected) if expected else None
+        message_with_sender(typed, expected) if expected and harness == "openai-agents" else None
     )
     # Native transcripts replay what was typed, so a resumed terminal never shows the line.
     records = _claude_transcript_records_from_session_items(
@@ -282,6 +285,7 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
     sender_session: Any, db_uri: str
 ) -> None:
     app, store, conv, _runner, _sent = sender_session
+    store.update_conversation(conv.id, harness_override="openai-agents")
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://server"
@@ -374,6 +378,24 @@ async def test_history_gate_adds_zero_statements_while_off_and_no_per_message_qu
         wake, typed = response.json()["data"][-2:]
         assert "agent_content" not in wake
         assert typed["agent_content"] == message_with_sender(notice, BOB)
+        # Replay keeps the Claude SDK /compact boundary that live delivery keeps.
+        store.update_conversation(conv.id, harness_override="claude-sdk")
+        compact = [{"type": "input_text", "text": "/compact"}]
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="compact",
+                    created_by=BOB,
+                    data=MessageData(role="user", content=compact),
+                )
+            ],
+        )
+        response = await client.get(
+            f"/v1/sessions/{conv.id}/items", headers={"X-Forwarded-Email": ALICE}
+        )
+        assert "agent_content" not in response.json()["data"][-1]
 
 
 # A Claude Code message the runner hands back undelivered stores what was typed,
@@ -461,3 +483,105 @@ async def test_claude_native_names_the_sender_only_on_idle_turns(
     assert typed_text == ["ship it", "ship it"]
     assert contexts == [None, sender_notice(BOB)]
     assert (tmp_path / "pending_framework_context.prompt").read_text() == "ship it"
+
+
+# Runner provenance: stamped only with sender context on, reserved there, and a retry
+# across a stamping change (upgrade, or Factory turned off) still dedupes.
+async def test_runtime_origin_is_stamped_reserved_and_retry_safe(
+    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.helpers import create_test_session
+
+    app, store, conv, runner, sent = sender_session
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    notice = [{"type": "input_text", "text": "[System: sub-agent done]"}]
+
+    def wake(stable_id: str, author: str = BOB) -> dict[str, Any]:
+        data = {"role": "user", "content": notice, "stable_id": stable_id}
+        return {"type": "message", "created_by": author, "data": data}
+
+    def stored(stable_id: str, origin: str | None) -> str:
+        # As an earlier send of this wake would have stored it, apart from the stamp.
+        data = MessageData(role="user", content=notice, origin=origin, user_authored=True)
+        item = NewConversationItem(
+            type="message", response_id="old", created_by=BOB, stable_id=stable_id, data=data
+        )
+        return store.append(session, [item])[0].id
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        headers={"X-Forwarded-Email": ALICE},
+    ) as client:
+        session = (await create_test_session(client))["id"]
+        store.set_conversation_project(session, conv.project_id)
+        SqlAlchemyPermissionStore(db_uri).grant(BOB, session, LEVEL_EDIT)
+        assert store.set_runner_id(session, token_bound_runner_id("runner-token"))
+        as_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
+        posts = f"/v1/sessions/{session}/events"
+        upgrade, rollback = stored("a" * 32, None), stored("b" * 32, RUNTIME_MESSAGE_ORIGIN)
+        claimed = {
+            "type": "message",
+            "data": {"role": "user", "content": notice, "origin": RUNTIME_MESSAGE_ORIGIN},
+        }
+
+        assert (await client.post(posts, json=wake("a" * 32), headers=as_runner)).is_success
+        assert (await client.post(posts, json=wake("c" * 32), headers=as_runner)).is_success
+        assert (await client.post(posts, json=claimed)).status_code == 403
+        # A transcript item from anyone but the runner loses the claimed origin.
+        mirrored = await client.post(
+            posts,
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": {
+                        **claimed["data"],
+                        "content": [{"type": "input_text", "text": "m"}],
+                    },
+                    "response_id": "mirror",
+                    "source_id": "claude:mirror:0",
+                },
+            },
+        )
+        assert mirrored.is_success, mirrored.text
+        # Another author reusing a stable id is still refused.
+        clash = await client.post(posts, json=wake("a" * 32, ALICE), headers=as_runner)
+        assert clash.status_code == 409, clash.text
+        # The retry is forwarded under the original item, so the runner dedupes it too.
+        assert [event["persisted_item_id"] for event in sent][:1] == [upgrade]
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+        assert (await client.post(posts, json=wake("b" * 32), headers=as_runner)).is_success
+        assert (await client.post(posts, json=wake("d" * 32), headers=as_runner)).is_success
+        assert (await client.post(posts, json=claimed)).is_success
+    messages = {m.id: m for m in store.list_items(session, type="message").data}
+    by_stable = [m for m in messages.values() if m.data.content == notice]
+    # Retries kept their original items; only the fresh wakes and the off-flag claim are new.
+    [mirror] = [
+        m for m in messages.values() if m.data.content == [{"type": "input_text", "text": "m"}]
+    ]
+    assert mirror.data.origin is None
+    assert messages[upgrade].data.origin is None
+    assert messages[rollback].data.origin == RUNTIME_MESSAGE_ORIGIN
+    assert Counter((m.created_by, m.data.origin) for m in by_stable) == Counter(
+        [
+            (BOB, None),  # upgrade: stored unstamped, the stamped retry deduped
+            (BOB, RUNTIME_MESSAGE_ORIGIN),  # rollback: stored stamped, the plain retry deduped
+            (BOB, RUNTIME_MESSAGE_ORIGIN),  # fresh wake with Factory on
+            (BOB, None),  # fresh wake with Factory off, stored as on main
+            (ALICE, RUNTIME_MESSAGE_ORIGIN),  # Factory off: a client claim behaves as on main
+        ]
+    )

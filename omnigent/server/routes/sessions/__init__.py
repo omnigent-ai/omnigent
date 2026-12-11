@@ -965,6 +965,7 @@ def create_sessions_router(
         auth_provider=auth_provider,
         permission_store=permission_store,
         liveness_lookup=liveness_lookup,
+        agent_cache=agent_cache,
     )
 
     register_resources_routes(

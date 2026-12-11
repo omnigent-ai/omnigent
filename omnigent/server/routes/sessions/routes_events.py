@@ -1183,13 +1183,17 @@ def register_events_routes(
             return True
         return _has_bound_runner_authority(request, conv)
 
-    def _without_claimed_runtime_origin(
+    async def _without_claimed_runtime_origin(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any, body: Any
     ) -> Any:
-        """A transcript item from anyone but the bound runner can't keep the runtime origin."""
+        """Where sender context is on, only the bound runner's transcript keeps the runtime origin."""
         item_data = body.data.get("item_data")
         cleaned = without_runtime_origin(item_data)
-        if cleaned is item_data or _has_runner_created_by_authority(request, conv):
+        if (
+            cleaned is item_data
+            or _has_runner_created_by_authority(request, conv)
+            or not await session_sender_context(request.app, conv)
+        ):
             return body
         return body.model_copy(update={"data": {**body.data, "item_data": cleaned}})
 
@@ -1363,7 +1367,7 @@ def register_events_routes(
                     item_ids = await _persist_external_conversation_items(
                         session_id,
                         [
-                            _without_claimed_runtime_origin(request, run_conv, event)
+                            await _without_claimed_runtime_origin(request, run_conv, event)
                             for event in run
                         ],
                         conversation_store,
@@ -1858,23 +1862,27 @@ def register_events_routes(
             else:
                 created_by = body_created_by
         if body.type == "message":
-            # The runtime origin is server-set provenance: stamped on what a runner
-            # posts, refused from anyone else, so history can trust it.
+            # The runtime origin is server-set provenance, used only where sender
+            # context is on: stamped on what a runner posts, refused from anyone else.
             runner_post = _has_runner_created_by_authority(request, conv)
             origin = body.data.get("origin")
             # A saved input replays from the server itself, after this check let it be saved.
             replayed = isinstance(request, StartupInputContext)
-            if origin == RUNTIME_MESSAGE_ORIGIN and not runner_post and not replayed:
-                raise OmnigentError(
-                    f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated messages",
-                    code=ErrorCode.FORBIDDEN,
-                )
-            if runner_post and origin is None and body.data.get("role", "user") == "user":
+            claims = origin == RUNTIME_MESSAGE_ORIGIN and not runner_post and not replayed
+            stamps = runner_post and origin is None and body.data.get("role", "user") == "user"
+            # The gate is read only for a post that would be stamped or refused.
+            if (claims or stamps) and await session_sender_context(request.app, conv):
+                if claims:
+                    raise OmnigentError(
+                        f"origin {RUNTIME_MESSAGE_ORIGIN!r} is reserved for runner-originated "
+                        "messages",
+                        code=ErrorCode.FORBIDDEN,
+                    )
                 body = body.model_copy(
                     update={"data": {**body.data, "origin": RUNTIME_MESSAGE_ORIGIN}}
                 )
         elif body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
-            body = _without_claimed_runtime_origin(request, conv, body)
+            body = await _without_claimed_runtime_origin(request, conv, body)
         # Validate event type at the route boundary. Anything not in
         # ``_ALLOWED_EVENT_TYPES`` is a client mistake — failing here
         # is far better than silently persisting an item the agent
