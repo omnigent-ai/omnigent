@@ -1760,7 +1760,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).scalars()
             )
         matches = sorted(
-            self.get_conversations(ids).values(),
+            (c for c in (self.get_conversation(cid) for cid in ids) if c is not None),
             key=lambda c: (c.created_at, c.id),
         )
         return matches[0] if matches else None
