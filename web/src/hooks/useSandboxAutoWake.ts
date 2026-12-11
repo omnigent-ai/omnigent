@@ -91,9 +91,9 @@ export function useSandboxAutoWake(
 export const SANDBOX_PREWARM_PROMPT_CHARS = 5;
 
 /**
- * Wake the session's asleep sandbox once per draft when the composer's own edit passes
- * {@link SANDBOX_PREWARM_PROMPT_CHARS}; a restored draft, recalled prompt or slash command
- * doesn't. Emptying `draftText` (as a send does) lets the next draft ask again.
+ * Wake the session's asleep sandbox once per draft and mounted composer when its own edit
+ * passes {@link SANDBOX_PREWARM_PROMPT_CHARS}; a restored or recalled draft or slash command
+ * doesn't. A refused request, or emptying `draftText` as a send does, lets an edit ask again.
  */
 export function useSandboxPrewarmOnTyping(
   sessionId: string | null,
