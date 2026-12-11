@@ -183,7 +183,10 @@ async def test_close_still_signals_codex_when_the_prestop_is_cancelled(
 ) -> None:
     terminated: list[int] = []
 
+    entered = asyncio.Event()
+
     async def _hangs(_pid: int, _listen: str) -> None:
+        entered.set()
         await asyncio.Event().wait()
 
     monkeypatch.setattr(app_server, "_stop_codex_mcp_servers", _hangs)
@@ -205,7 +208,7 @@ async def test_close_still_signals_codex_when_the_prestop_is_cancelled(
     server.proc = proc
     server.stop_mcp_servers_on_close = True
     closing = asyncio.create_task(server.close())
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(entered.wait(), timeout=5)
     closing.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await closing
