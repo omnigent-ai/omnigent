@@ -200,6 +200,23 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   the old session able to take capped requests and `/clear` again. States:
   loading, error/retry, unavailable while disconnected, and an incomplete
   catalog.
+- `model-argument-menu`: behind `chat_composer_codemirror`, once the CodeMirror
+  message draft reads `/model ` (the command menu completes it with its space),
+  an inline list of the session's models opens above the input. Rows are the
+  catalog ids the typed command would apply faithfully — ids with whitespace,
+  the reset keywords and Fusion pairings are left out — plus a **Default** row
+  where the session can go back to the agent's model. The current model is
+  checked (not while Smart Routing is on). Typing filters, with an exact id or
+  name first, then prefixes, then substrings. Nothing is highlighted until an
+  exact match or an arrow (or Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
+  row runs `/model <id>` exactly as typing it would; with nothing highlighted it
+  submits the typed text. Tab fills the draft without submitting, and Esc hides
+  the list until the draft changes. There are three ways in: typing `/model `
+  (the command menu adds the space), a bare `/model` sent with Enter — from the
+  key or the Send button — which opens the list instead of the settings dialog.
+  A draft carrying message context (reply quotes, attachments, @-mentions or
+  review comments) gets neither the list nor that intercept; it sends as today.
+  The standard textarea keeps today's behaviour.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -533,8 +550,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   it to the new selection and adds a quote card. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's. Its host, permission and harness controls show in the Open
-  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
-  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  session menu (in the sheet itself on a phone); `/permissions` and
+  Ctrl+Shift+M open that menu with the picker, and so does `/model` on the
+  textarea — behind `chat_composer_codemirror`, the CodeMirror input lists the
+  models inline instead (see `model-argument-menu`), unless the draft carries
+  reply quotes or other message context. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
   N quotes` badge on the Open session button (in the space's header on a
@@ -581,6 +601,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   shows **Provisioning sandbox…**: it lists the provider's default catalog, the
   rows the new-session picker offered, until the session's host or its own
   catalog can answer. A pick is saved for the launch.
+- With `chat_composer_codemirror` on, in a session with a model picker, type
+  `/model ` (the command menu adds the space) or submit a bare `/model` with
+  Enter or Send to list the session's models inline (see `model-argument-menu`).
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort; keep typing while
   the temporary menu shows the selected choice.
 - For a Codex session, open the Terminal view and change effort there, then
@@ -868,6 +891,12 @@ picker is hidden or the catalog is empty. Host and sandbox runners must support
 managed MCP services. Use a fictional local OAuth provider for live sign-in
 checks and allow popups; the browser tests below stub the catalog and callbacks.
 Other connection providers alone do not enable the managed MCP picker.
+
+For the inline `/model` list, turn `chat_composer_codemirror` on in ⌘K and open
+a session with a model catalog; component coverage lives in
+`web/src/pages/ChatPage.composer.test.tsx` under "Composer /model list in the
+CodeMirror editor" (list, filtering, Enter/Tab/Esc, the bare-`/model`
+intercept, and the blocked-submit gates).
 
 - **`touch-targets`, new-session and in-session composers:**
   `tests/browser_ui/chat/test_composer_geometry_contract.py::test_landing_and_live_cards_share_the_geometry_contract`
