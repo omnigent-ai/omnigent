@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -129,6 +130,24 @@ async def test_a_lookup_that_takes_too_long_is_refused(monkeypatch: pytest.Monke
     assert (
         error == 'navigation blocked: host "slow.example.com" does not resolve to a public address'
     )
+
+
+async def test_names_are_looked_up_on_the_runners_slow_io_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    threads: list[str] = []
+
+    def getaddrinfo(host: str, port: object) -> list[tuple[Any, ...]]:
+        threads.append(threading.current_thread().name)
+        return [(None, None, None, "", ("8.8.8.8", 0))]
+
+    monkeypatch.setattr(agent_navigation_policy.socket, "getaddrinfo", getaddrinfo)
+
+    assert await agent_navigation_policy.resolve_host_addresses("public.example.com") == [
+        "8.8.8.8"
+    ]
+    # Not the default executor, which carries the runner's latency-critical work.
+    assert len(threads) == 1 and threads[0].startswith("runner-slow-io")
 
 
 async def test_a_name_the_resolver_cannot_encode_is_refused() -> None:

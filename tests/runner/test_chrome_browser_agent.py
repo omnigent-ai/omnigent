@@ -118,6 +118,8 @@ class _AgentChrome:
         # watch's verdict, commits only once released, and the watch hears it after the
         # action does (``watch_latency`` later), connected to ``addresses[host]``.
         self.realistic = False
+        # Held requests whose Fetch.failRequest Chrome refuses.
+        self.refuse_failing: set[str] = set()
         self.watch_latency = 0.1
         self.addresses: dict[str, str] = {}
         self._navigations: dict[str, tuple[_Connection, dict[str, Any]]] = {}
@@ -286,6 +288,10 @@ class _Connection:
             )
             return
         reply: dict[str, Any] = {"id": command["id"]}
+        if method == "Fetch.failRequest" and held in chrome.refuse_failing:
+            reply["error"] = {"message": "Invalid InterceptionId."}
+            self._outbox.put_nowait(json.dumps(reply))
+            return
         in_child = str(command.get("sessionId", "")).startswith("child")
         if in_child and method in chrome.fail_in_children:
             reply["error"] = {"message": "Not supported for this target"}
@@ -1125,8 +1131,11 @@ async def test_in_chromes_order_a_navigation_the_watch_refuses_never_commits(
         chrome, "browser_navigate", {"url": "https://flip.example.com/"}, tmp_path / "s"
     )
 
-    assert navigated["ok"] is False
-    assert "flip.example.com" in navigated["error"]
+    assert navigated == {
+        "ok": False,
+        "error": "the page redirected to a blocked address: navigation blocked: "
+        'host "flip.example.com" does not resolve to a public address',
+    }
     assert chrome.sent("Fetch.continueRequest", watch=True) == []
     assert len(chrome.sent("Fetch.failRequest", watch=True)) == 1
     assert chrome.frame_url != "https://flip.example.com/"
@@ -2045,6 +2054,72 @@ async def test_a_tab_whose_watch_closes_is_sent_to_a_blank_page(
     assert blanked == [{"url": "about:blank"}]
     assert first_watch.closed
     assert "page-1" not in chrome_browser_agent_watch._watches
+
+
+async def _watch_holding(
+    monkeypatch: pytest.MonkeyPatch, chrome: _AgentChrome, tmp_path: Path, held: list[str]
+) -> chrome_browser_agent_watch.TabWatch:
+    """A watched tab whose requests *held* are still waiting on a lookup."""
+    never = asyncio.Event()
+
+    async def stalled(hostname: str) -> list[str]:
+        await never.wait()
+        return ["8.8.8.8"]
+
+    monkeypatch.setattr(agent_navigation_policy, "resolve_host_addresses", stalled)
+    assert (await _run(chrome, "browser_screenshot", {}, tmp_path / "s"))["ok"] is True
+    watch = chrome_browser_agent_watch._watches["page-1"]
+    for request_id in held:
+        paused = {"requestId": request_id, "resourceType": "Image", "frameId": "main-frame"}
+        chrome.network(
+            "Fetch.requestPaused", {**paused, "request": {"url": "https://a.example.com/"}}
+        )
+    await poll_until_async(lambda: set(held) <= set(watch._paused), timeout_s=5)
+    return watch
+
+
+def _watch_commands(chrome: _AgentChrome) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (command["method"], command.get("params", {}))
+        for connection, command in chrome.log
+        if connection.is_watch() and command["method"] in {"Fetch.failRequest", "Page.navigate"}
+    ]
+
+
+async def test_a_hung_blank_page_doesnt_let_held_requests_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(chrome_browser_agent_watch, "_RELEASE_TIMEOUT_S", 0.05)
+    chrome = _AgentChrome()
+    await _watch_holding(monkeypatch, chrome, tmp_path, ["held-1"])
+    # The page's beforeunload never lets the blank page load.
+    chrome.slow["Page.navigate"] = 5
+
+    await asyncio.wait_for(chrome_browser_agent_watch.close_tab_watches(), timeout=2)
+
+    # Refused first, then the page ended; the guard went once the navigate timed out.
+    assert _watch_commands(chrome) == [
+        ("Fetch.failRequest", {"requestId": "held-1", "errorReason": "BlockedByClient"}),
+        ("Page.navigate", {"url": "about:blank"}),
+    ]
+    assert all(c.closed for c in chrome.connections if c.is_watch())
+
+
+async def test_one_held_request_chrome_wont_refuse_doesnt_release_the_others(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    chrome = _AgentChrome()
+    await _watch_holding(monkeypatch, chrome, tmp_path, ["held-1", "held-2"])
+    chrome.refuse_failing = {"held-1"}
+
+    await chrome_browser_agent_watch.close_tab_watches()
+
+    assert _watch_commands(chrome) == [
+        ("Fetch.failRequest", {"requestId": "held-1", "errorReason": "BlockedByClient"}),
+        ("Fetch.failRequest", {"requestId": "held-2", "errorReason": "BlockedByClient"}),
+        ("Page.navigate", {"url": "about:blank"}),
+    ]
+    assert chrome.sent("Fetch.continueRequest", watch=True) == []
 
 
 async def test_a_navigation_waiting_on_dns_never_starts_once_its_guard_is_gone(

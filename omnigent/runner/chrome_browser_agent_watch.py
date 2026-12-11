@@ -6,7 +6,7 @@ never resumed, and a document it didn't see Chrome fetch from a permitted
 address (or that opened a WebSocket to one that isn't) is withheld from the
 agent. Once a watch ends, everything it approved is withheld, and while an
 action is using a watch it is neither evicted nor closed; closing one sends its
-tab to ``about:blank``. A network-level egress proxy (issue #17133) would make
+tab to ``about:blank``. A network-level egress proxy for host Chrome would make
 the request holds, connected-address taint and WebSocket checks unnecessary.
 """
 
@@ -45,8 +45,14 @@ _RETIRE_POLL_S: Final[float] = 0.05
 # How long a check waits for the watch to hear about a document just loaded.
 _RECORD_WAIT_S: Final[float] = 0.5
 _RETIRED_REQUEST_ERROR: Final[str] = "navigation blocked: the runner stopped guarding this tab"
-# How long closing a watch may spend refusing what it holds before letting the tab go.
+# How long each step of closing a watch (refusing a held request, blanking the tab) may take.
 _RELEASE_TIMEOUT_S: Final[float] = 2.0
+_RELEASE_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    CdpCommandError,
+    ConnectionError,
+    TimeoutError,
+    websockets.exceptions.ConnectionClosed,
+)
 _ENDED_ERROR: Final[str] = (
     "the runner stopped watching this tab (it closed, or its connection dropped); try again"
 )
@@ -168,9 +174,9 @@ class TabWatch:
         """
         Stop watching and let the tab go, ending first what the guard still holds.
 
-        :param blank: Send the tab to ``about:blank`` first, so no page an agent used
-            keeps running without the guard; ``False`` only for a watch that never
-            started guarding.
+        :param blank: Send the tab to ``about:blank`` first, so the page an agent used
+            doesn't keep running without the guard; ``False`` only for a watch that
+            never started guarding.
         """
         self._end()
         for task in (*self._checks, *self._websocket_checks):
@@ -178,23 +184,21 @@ class TabWatch:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
-        # Chrome lets held requests go once nothing intercepts them, so refuse them, and
-        # end the page, before the guard goes.
-        with contextlib.suppress(
-            CdpCommandError,
-            ConnectionError,
-            TimeoutError,
-            websockets.exceptions.ConnectionClosed,
-        ):
-            async with asyncio.timeout(_RELEASE_TIMEOUT_S):
-                if blank:
-                    await self._command("Page.navigate", {"url": "about:blank"})
-                for request_id, session_id in list(self._paused.items()):
+        # Chrome lets held requests go once nothing intercepts them, so each is refused
+        # first, on its own, then the page is ended; neither can stall the other.
+        for request_id, session_id in list(self._paused.items()):
+            with contextlib.suppress(*_RELEASE_ERRORS):
+                async with asyncio.timeout(_RELEASE_TIMEOUT_S):
                     await self._cdp.command(
                         "Fetch.failRequest",
                         {"requestId": request_id, "errorReason": "BlockedByClient"},
                         session_id=session_id,
                     )
+        if blank:
+            # A page's beforeunload can hold this; it is bounded and the guard still goes.
+            with contextlib.suppress(*_RELEASE_ERRORS):
+                async with asyncio.timeout(_RELEASE_TIMEOUT_S):
+                    await self._command("Page.navigate", {"url": "about:blank"})
         if self._pump is not None and self._pump is not asyncio.current_task():
             self._pump.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

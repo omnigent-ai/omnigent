@@ -19,6 +19,8 @@ from collections.abc import Awaitable, Callable
 from typing import Final
 from urllib.parse import urlsplit
 
+from omnigent.runner.slow_io import run_slow_io
+
 _ALLOWED_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
 # How long a name's lookup may take before the address counts as not public.
 _RESOLVE_TIMEOUT_S: Final[float] = 5.0
@@ -167,8 +169,9 @@ def agent_navigation_error(url: object, *, allow_localhost: bool) -> str | None:
 
 
 async def resolve_host_addresses(hostname: str) -> list[str]:
-    """The addresses the OS resolver gives *hostname*."""
-    records = await asyncio.to_thread(socket.getaddrinfo, hostname, None)
+    """The addresses the OS resolver gives *hostname*, looked up on the runner's slow-I/O pool."""
+    # A stalled lookup's thread outlives its timeout; it must not hold a default-pool worker.
+    records = await run_slow_io(socket.getaddrinfo, hostname, None)
     return [str(record[4][0]) for record in records]
 
 

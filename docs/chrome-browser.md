@@ -147,8 +147,13 @@ origin, each lookup bounded at 5 seconds (a slower one counts as not public).
   for as long as the runner watches the tab. When it stops watching while the
   tab stays open (the feature turned off, the runner stopped, or, past 64
   watched tabs, the least recently used idle one let go), it sends the tab to
-  `about:blank` first, so no page keeps running without the guard. So a
-  redirect or a link to a private, link-local or metadata address is refused. This holds for your own browsing in that tab as
+  `about:blank` first, so the page doesn't keep running without the guard. It
+  can't when the runner is killed (a forced stop, out of memory), when the
+  watch's own DevTools connection drops, or when the watch fails: then the
+  page stays loaded with its requests no longer held, until it navigates or the
+  tab closes, though the agent is still refused it (its next action there
+  doesn't see the page load). So a redirect or a link to a private,
+  link-local or metadata address is refused. This holds for your own browsing in that tab as
   well: a private or intranet page you open there is refused too. Use a tab the
   agent hasn't used for those. Not held, until the egress proxy: a service or
   shared worker's own requests (it runs outside the tab), and a pop-up's
