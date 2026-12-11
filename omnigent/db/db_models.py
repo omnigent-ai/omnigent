@@ -1803,8 +1803,8 @@ class SqlPolicy(OmnigentBase):
         keys on ``name_cksum`` rather than this column.
     :param name_cksum: sha256 digest of ``name`` (32 bytes). The
         store's name-uniqueness checks key on this compact digest
-        instead of the wide ``VARCHAR(256)`` name, backed by
-        ``ix_policies_name_cksum``. Stamped on INSERT by a column
+        instead of the wide ``VARCHAR(256)`` name; MySQL is pinned to
+        ``ix_policies_scope_session`` for them. Stamped on INSERT by a column
         default; recomputed by the store on rename.
     :param session_id: FK to ``conversations.id``. ``None`` for
         server-wide default policies. ``ON DELETE CASCADE`` so
@@ -1893,8 +1893,9 @@ class SqlPolicy(OmnigentBase):
         # policies must be unique only within their session — a "unique within
         # a subset" rule that can't be a partial unique index (MySQL has none).
         # The store's create/update checks (session) and create_default/
-        # update_default (default) key on name_cksum; this plain index backs
-        # those lookups.
+        # update_default (default) key on name_cksum. On MySQL they force
+        # ix_policies_scope_session: this index would walk every same-named
+        # copy across sessions.
         Index("ix_policies_name_cksum", "workspace_id", "name_cksum", "id"),
     )
 

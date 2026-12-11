@@ -6,9 +6,16 @@ and ``delete`` methods against a real SQLite database.
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -50,6 +57,62 @@ def other_session_id(db_uri: str) -> str:
     """
     conv_store = SqlAlchemyConversationStore(db_uri)
     return conv_store.create_conversation().id
+
+
+@contextmanager
+def _name_checks(db_uri: str) -> Iterator[list[tuple[str, str]]]:
+    """Record each policy-id SELECT as (MySQL SQL, SQLite query plan)."""
+    engine = get_or_create_engine(db_uri)
+    checks: list[tuple[str, str]] = []
+
+    def record(connection, _cursor, statement, parameters, context, _many) -> None:
+        query = context.compiled.statement if context.compiled is not None else None
+        if not isinstance(query, sa.Select) or "SELECT policies.id \nFROM" not in statement:
+            return
+        plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+        checks.append((str(query.compile(dialect=mysql.dialect())), str(plan)))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield checks
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+
+def test_name_checks_seek_scope_index_past_same_named_copies(
+    db_uri: str,
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """Name checks pin ix_policies_scope_session, so other sessions' copies cost nothing."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    for _ in range(20):
+        other = conversations.create_conversation().id
+        store.create(uuid.uuid4().hex, other, "guard", "python", "mod.f")
+        store.create(uuid.uuid4().hex, other, "audit", "python", "mod.f")
+    store.create_default(uuid.uuid4().hex, "shared", "python", "mod.f")
+    local_default = store.create_default(uuid.uuid4().hex, "local", "python", "mod.f")
+
+    with _name_checks(db_uri) as checks:
+        store.create("a" * 32, session_id, "guard", "python", "mod.f")
+        with pytest.raises(IntegrityError):
+            store.create("b" * 32, session_id, "guard", "python", "mod.f")
+        store.create("c" * 32, session_id, "other", "python", "mod.f")
+        assert store.update("c" * 32, session_id, name="audit") is not None
+        with pytest.raises(IntegrityError):
+            store.update("c" * 32, session_id, name="guard")
+        store.create_default("d" * 32, "guard", "python", "mod.f")
+        with pytest.raises(IntegrityError):
+            store.create_default("e" * 32, "shared", "python", "mod.f")
+        assert store.update_default(local_default.id, name="audit") is not None
+        with pytest.raises(IntegrityError):
+            store.update_default(local_default.id, name="shared")
+
+    assert len(checks) == 9
+    for mysql_sql, sqlite_plan in checks:
+        assert "FROM policies FORCE INDEX (ix_policies_scope_session)" in mysql_sql
+        assert "policies.scope = %s" in mysql_sql and "LIMIT %s" in mysql_sql
+        assert "USING INDEX ix_policies_scope_session (workspace_id=? AND scope=?" in sqlite_plan
 
 
 # ── create_session_policy ───────────────────────────────────────────────────
