@@ -12,10 +12,10 @@ policy evaluation. A root session carries a session cost budget that its
 sub-agents inherit, so every check of a sub-agent loads the tree. The test times
 a sub-agent's checks, serially and with four concurrent callers, first in a
 2-member tree and then after growing it to about 3,000 members, past one page of
-the tree read. The extra members are seeded through the server's store, which
-takes seconds; creating them through the API took main over ten minutes. Both
-sizes are measured on the same server in the same run, so box load cancels: the
-large tree's median check must stay within a fixed multiple of the small tree's.
+the tree read. The extra members are seeded through the server's store, so the
+setup takes seconds. Both sizes are measured on the same server in the same run,
+so box load cancels: neither serial nor concurrent checks may let a large tree
+amplify the check's latency beyond a fixed multiple of the small tree's.
 """
 
 from __future__ import annotations
@@ -47,9 +47,9 @@ LARGE_TREE_CHILDREN = 3000
 SERIAL_CHECKS = 15
 CONCURRENT_CALLERS = 4
 CONCURRENT_CHECKS_EACH = 6
-# Pre-registered from 3 main and 3 head runs at 3,002 members: main measured
-# 14-22x serially and 8.7-22x with four callers, this change 2.3-4.1x and 1.6-3.3x.
-# 6x leaves at least 45% headroom on both sides of both ratios.
+# How much slower a check in the large tree may be than in the small one, serially
+# and with four concurrent callers. Hydrating every member of a 3,002-member tree
+# makes it about 9-22x; reading full rows for only the session and its root, 2-4x.
 MAX_LATENCY_RATIO = 6.0
 
 
