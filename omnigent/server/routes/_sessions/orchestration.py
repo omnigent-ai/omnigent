@@ -8901,6 +8901,27 @@ async def _record_turn_actor(
         )
 
 
+def _pins_queued_turns(
+    conv: Conversation,
+    factory: FactoryRuntime | None,
+    runner_router: RunnerRouter | None,
+) -> bool:
+    """Whether a queued turn's sender is pinned by its runner rather than at forward time.
+
+    Only when Factory may be enabled and the session's bound runner advertised the pin
+    capability on its hello. Both checks are in-memory, with no query.
+    """
+    from omnigent.runner.transports.ws_tunnel.frames import TURN_INPUT_PIN_CAPABILITY
+
+    return (
+        factory is not None
+        and factory.may_be_enabled()
+        and runner_router is not None
+        and conv.runner_id is not None
+        and runner_router.runner_has_capability(conv.runner_id, TURN_INPUT_PIN_CAPABILITY)
+    )
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -8916,6 +8937,7 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     sender_context: bool = False,
+    pin_turns: bool = False,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9081,9 +9103,17 @@ async def _forward_event_to_runner(
     runner_body.pop("turn_input_id", None)
     runner_body.pop("turn_input_unattributed_id", None)
     queued_input_field: str | None = None
-    if _session_status_from_cache(conv.id, conv.live_status) != "running":
-        # Idle: this forward starts the turn, so it records the sender now.
+    # Without a pinning runner, record the sender on every forward with one, as main does.
+    # With one, idle forwards record or clear it, and mid-turn forwards name their stored
+    # input so the runner pins it when its turn starts.
+    if not pin_turns:
         await _record_turn_actor(conversation_store, session_id, created_by)
+    elif _session_status_from_cache(conv.id, conv.live_status) != "running":
+        if created_by is not None:
+            await _record_turn_actor(conversation_store, session_id, created_by)
+        else:
+            # Idle sender-less turn: clear, so it doesn't run as the previous turn's sender.
+            await asyncio.to_thread(conversation_store.delete_label, session_id, _TURN_ACTOR_LABEL)
     else:
         # Mid-turn: the runner queues it and names this input when its turn starts. A
         # sender-less input is named separately, so it clears only a turn of its own.
@@ -10367,6 +10397,7 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
+        pin_turns=_pins_queued_turns(conv, factory, runner_router),
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

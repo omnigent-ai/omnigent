@@ -595,10 +595,19 @@ async def test_the_runner_pin_is_one_label_write(
         )
     assert started.status_code == 200, started.text
     assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    # Our statements are one runner-binding read and one upsert from the input; the
+    # request's own loads and each connection's pragmas are the rest of the total.
+    upserts = [x for x in statements if "INSERT INTO conversation_labels" in str(x)]
+    item_reads = [
+        x
+        for x in statements
+        if str(x).lstrip().startswith("SELECT") and "conversation_items" in str(x)
+    ]
+    assert len(upserts) == 1
+    assert item_reads == []
     assert sum(is_write_statement(statement) for statement in statements) == 1
-    # The generic session update reads the access set, snapshot and usage: about 89
-    # statements here. The pin is a few point lookups plus one write, about 25.
-    assert len(statements) <= 40
+    # SQLite on this harness: 13 request loads and 7 of ours, 2 of them data statements.
+    assert len(statements) == 20
 
 
 async def test_a_queued_input_without_a_sender_clears_the_turn_actor(
@@ -635,6 +644,77 @@ async def test_a_queued_input_without_a_sender_clears_the_turn_actor(
         json={"labels": {_TURN_ACTOR_LABEL: unattributed.id}},
     )
     assert started.status_code == 200, started.text
+    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
+
+
+async def test_an_old_runner_still_credits_the_queued_turn_to_its_sender(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """A runner that never pins keeps main's forward-time write, so the queued turn is B's."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True, pinning_runner=False
+    )
+    store = client._transport.app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    first = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("First"),
+    )
+    assert first.status_code == 202, first.text
+    store.set_session_live_status(lead_id, "running")
+    queued = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Queued"),
+    )
+    assert queued.status_code == 202, queued.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    assert "turn_input_id" not in captured["body"]
+    assert "turn_input_unattributed_id" not in captured["body"]
+
+
+async def test_an_idle_sender_less_forward_clears_the_turn_actor(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """An idle turn with no sender runs with none, not as the previous turn's sender."""
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.schemas import SessionEventInput
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    captured = _stub_late_runner_bind(monkeypatch)
+    runner = await sessions_mod._get_runner_client(lead_id, None)
+    await sessions_mod._dispatch_session_event_to_runner(
+        lead_id,
+        store.get_conversation(lead_id),
+        SessionEventInput(**_message("Scheduled check")),
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        native_terminal_ready=True,
+        factory=app.state.factory,
+        runner_router=app.state.runner_router,
+    )
+    assert "turn_input_id" not in captured["body"]
     assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
 
 
@@ -1060,12 +1140,35 @@ async def test_shared_factory_project_messages_keep_private_boundaries(
     assert store.list_pending_inputs(target_id) == []
 
 
+class _RunnerSocket:
+    """Socket fake for a registered runner; the hello, not the socket, is what routing reads."""
+
+    async def send_text(self, _text: str) -> None:
+        return None
+
+
+def _register_runner(app, runner_id: str, capabilities: list[str]) -> None:
+    """Register a runner on the app's real tunnel registry with the given hello capabilities."""
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+    app.state.tunnel_registry.register(
+        runner_id,
+        _RunnerSocket(),
+        HelloFrame(
+            runner_version="0.0.0",
+            frame_protocol_version=1,
+            capabilities=capabilities,
+        ),
+    )
+
+
 async def _factory_message_peers(
     factory_client_for,  # noqa: F811
     db_uri,
     *,
     direction="lead-to-role",
     shared=True,
+    pinning_runner: bool = True,
 ):
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from tests.server.routes.test_factory_identity_sessions import (
@@ -1115,6 +1218,16 @@ async def _factory_message_peers(
         **_bind_runner(db_uri, source_id),
         ORCHESTRATION_SOURCE_HEADER: source_id,
     }
+    if pinning_runner:
+        from omnigent.runner.identity import token_bound_runner_id
+        from omnigent.runner.transports.ws_tunnel.frames import TURN_INPUT_PIN_CAPABILITY
+        from tests.server.integration.test_sessions_attribution import _RUNNER_BINDING_TOKEN
+
+        _register_runner(
+            app,
+            token_bound_runner_id(_RUNNER_BINDING_TOKEN),
+            [TURN_INPUT_PIN_CAPABILITY],
+        )
     return client, source_id, target_id, headers
 
 

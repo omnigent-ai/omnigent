@@ -215,6 +215,8 @@ class WSCloseFrame:
 # Additive extension of the runner tunnel, negotiated after hello. These are
 # not tunneled HTTP responses or terminal WebSocket channel frames.
 EVENT_INGEST_CAPABILITY = "session-event-ingest-v1"
+# Advertised on hello by a runner that pins a queued turn's sender when the turn starts.
+TURN_INPUT_PIN_CAPABILITY = "turn-input-pin-v1"
 
 # Close reason (with code 1000) a runner sends when its idle watchdog found no
 # active work, so the server settles the runner's sessions instead of failing them.

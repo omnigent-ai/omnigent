@@ -4494,28 +4494,20 @@ def register_core_routes(
             generic PATCH refuses it; otherwise the response, with the label set only
             when the input exists in this session and has a sender.
         """
-        from omnigent.server.mcp_identity import runner_authorized
+        from omnigent.server.mcp_identity import runner_authorized_for_runner
         from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
-        from omnigent.util.uuid import parse_uuid
 
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if conv is None or not runner_authorized(request, conv):
+        # One light read of the session's bound runner, not a full conversation load.
+        runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, [session_id])
+        if session_id not in runner_ids or not runner_authorized_for_runner(
+            request, runner_ids[session_id]
+        ):
             return None
-        input_key = parse_uuid(input_id)
-        stored = (
-            await asyncio.to_thread(conversation_store.get_item, session_id, input_key)
-            if input_key is not None
-            else None
+        sender_written = await asyncio.to_thread(
+            conversation_store.set_label_from_input, session_id, _TURN_ACTOR_LABEL, input_id
         )
-        if stored is not None and stored.created_by:
-            await asyncio.to_thread(
-                conversation_store.set_labels,
-                session_id,
-                {_TURN_ACTOR_LABEL: stored.created_by},
-            )
-        else:
+        if not sender_written:
             # No sender on record: the turn runs with none rather than the previous sender.
-            await asyncio.to_thread(conversation_store.delete_label, session_id, _TURN_ACTOR_LABEL)
             _logger.info(
                 "Cleared turn actor for session=%s: queued input has no recorded sender",
                 session_id,
