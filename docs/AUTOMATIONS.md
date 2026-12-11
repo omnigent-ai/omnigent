@@ -245,7 +245,9 @@ The transcript hides only the exact tagged unattended-run note appended by the s
 
 ## Running on Omnigent events
 
-An automation can run when something happens in Omnigent instead of on a schedule. Send `trigger_config` in place of `rrule` to `POST /v1/scheduled-tasks`. This needs the database scheduler (`automations_v2`) and the `session_triggers` feature (off by default), and the server advertises `scheduled_task_session_triggers` in `/v1/info` when it accepts the field. The server gives the automation a weekly `rrule` of its own: a server or client without event triggers sees an ordinary weekly automation and runs it on that rule, while a server with them skips the rule. To switch an automation back to a schedule, `PATCH` it with `trigger_config: null` and an `rrule`.
+An automation can run when something happens in Omnigent instead of on a schedule. Send `trigger_config` in place of `rrule` to `POST /v1/scheduled-tasks`. This needs the database scheduler (`automations_v2`) and the `session_triggers` feature (off by default), and the server advertises `scheduled_task_session_triggers` in `/v1/info` when it accepts the field. The server gives the automation a weekly `rrule` of its own, which a server with event triggers skips, and keeps the trigger as a hidden first line of the stored prompt; responses return the prompt without it and the trigger as `trigger_config`. To switch an automation back to a schedule, `PATCH` it with `trigger_config: null` and an `rrule`.
+
+A server or client without event triggers sees an ordinary weekly automation whose prompt starts with that line: it runs the prompt on the rule, and it can pick up an event's waiting run and send the prompt without the event. Turn `session_triggers` on only once every server on the database runs a release with it, and before rolling a server back, turn the feature off and pause or delete the event-triggered automations.
 
 ```json
 {"provider": "omnigent",

@@ -2705,7 +2705,8 @@ def create_app(
     automations_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS)
     automations_v2_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS_V2)
     # Only the database scheduler claims event runs. A server without this code runs an
-    # event-triggered task on its placeholder rule instead, and reports no events.
+    # event-triggered task on its placeholder rule and can claim its event runs, so the
+    # flag goes on only once every server on the database has this code.
     session_triggers_enabled = (
         automations_enabled
         and automations_v2_enabled

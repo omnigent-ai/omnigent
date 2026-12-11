@@ -323,7 +323,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.SESSION_TRIGGERS,
         description=(
-            "Automations that run on Omnigent session and project events; needs automations_v2"
+            "Automations that run on Omnigent session and project events; needs "
+            "automations_v2. Turn it on only once every server on the database runs a "
+            "release with it, and off, with the event automations paused, before a rollback"
         ),
         owner="server",
         review_by_release="0.26.0",

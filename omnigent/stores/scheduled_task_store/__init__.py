@@ -496,14 +496,14 @@ class ScheduledTaskStore(ABC):
 
     def list_event_triggered_tasks(
         self, *, provider: str, after: str | None = None, limit: int = 500
-    ) -> builtins.list[ScheduledTask]:
-        """One page of the current workspace's active tasks for one trigger provider, by id.
+    ) -> tuple[builtins.list[ScheduledTask], str | None]:
+        """The active tasks for one trigger provider among a page of the workspace's tasks.
 
-        Pass the last task's id as ``after`` for the next page. Stores without
-        event triggers return an empty list, so no event fires.
+        Pass the returned cursor as ``after`` for the next page; ``None`` means the last
+        page was read. Stores without event triggers return no tasks, so no event fires.
         """
         del provider, after, limit
-        return []
+        return [], None
 
     def record_event_run(
         self,

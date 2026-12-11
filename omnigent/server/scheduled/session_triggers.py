@@ -135,7 +135,7 @@ _OCCURRENCE_ID_FIELDS: dict[str, str] = {
 MAX_EVENT_RUNS_PER_MINUTE = 10
 # Times an event is matched again against a task that changed since it was listed.
 _STALE_TASK_RETRIES = 2
-# Tasks read per query while listing a workspace's omnigent-triggered tasks.
+# Tasks of any kind read per query while finding a workspace's omnigent-triggered tasks.
 _TASK_PAGE_SIZE = 500
 # Longer occurrence IDs are hashed so the occurrence key fits its column.
 _MAX_OCCURRENCE_CHARS = 128
@@ -569,13 +569,12 @@ def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
         if not enabled():
             # Turned off mid-refill: read no more pages, and cache nothing.
             return []
-        page = wiring.scheduled_task_store.list_event_triggered_tasks(
+        page, after = wiring.scheduled_task_store.list_event_triggered_tasks(
             provider=SESSION_TRIGGER_PROVIDER, after=after, limit=_TASK_PAGE_SIZE
         )
         tasks.extend(page)
-        if len(page) < _TASK_PAGE_SIZE:
+        if after is None:
             break
-        after = page[-1].id
     _task_lists[_TASK_LIST_KEY] = (now, tasks)
     return tasks
 
