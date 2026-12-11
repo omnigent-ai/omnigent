@@ -818,7 +818,8 @@ async def test_resize_notice_uses_hidden_hook_context(
         pass
 
     assert sent[0]["content"] == "inspect this"
-    assert (tmp_path / "pending_framework_context.txt").read_text() == resize_notice(dimensions)
+    pending = json.loads((tmp_path / "pending_framework_context.json").read_text())
+    assert pending == [{"prompt": "inspect this", "notice": resize_notice(dimensions)}]
 
 
 @pytest.mark.asyncio
@@ -831,7 +832,7 @@ async def test_failed_injection_clears_framework_context(
     from omnigent.inner.native_attachments import framework_notice_block
 
     def fail_inject(*args: Any, **kwargs: Any) -> None:
-        assert (tmp_path / "pending_framework_context.txt").exists()
+        assert (tmp_path / "pending_framework_context.json").exists()
         raise error
 
     monkeypatch.setattr(claude_native_executor, "inject_user_message", fail_inject)
@@ -854,7 +855,7 @@ async def test_failed_injection_clears_framework_context(
         )
     ]
     assert isinstance(events[0], ExecutorError)
-    assert not (tmp_path / "pending_framework_context.txt").exists()
+    assert not (tmp_path / "pending_framework_context.json").exists()
     assert not await executor.enqueue_session_message(
         "session-key",
         [
@@ -862,7 +863,7 @@ async def test_failed_injection_clears_framework_context(
             framework_notice_block({"width": 6000, "height": 4000}),
         ],
     )
-    assert not (tmp_path / "pending_framework_context.txt").exists()
+    assert not (tmp_path / "pending_framework_context.json").exists()
 
 
 @pytest.mark.asyncio
@@ -1180,13 +1181,15 @@ async def test_enqueue_session_message_materializes_image(
     assert "steering_img.png" in injected
     assert "look at this" in injected
     assert "downscaled" not in injected
-    assert (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text() == resize_notice(dimensions)
+    pending = json.loads((tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text())
+    assert pending == [{"prompt": injected, "notice": resize_notice(dimensions)}]
     # File was written to the bridge directory.
     written = list((attachment_cache_dir(tmp_path)).iterdir())
     assert len(written) == 1
     assert written[0].name == "steering_img.png"
     assert await executor.enqueue_session_message("session-key", "follow-up")
-    assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
+    # The follow-up has no context of its own, and the queued prompt keeps its entry.
+    assert json.loads((tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text()) == pending
 
 
 @pytest.mark.asyncio

@@ -494,8 +494,8 @@ def test_queued_prompt_never_takes_another_prompts_context(
 ) -> None:
     from omnigent.harnesses.claude_native import hook
 
-    (tmp_path / "pending_framework_context.prompt").write_text("from bob", encoding="utf-8")
-    (tmp_path / "pending_framework_context.txt").write_text(sender_notice(BOB), encoding="utf-8")
+    pending = [{"prompt": "from bob", "notice": sender_notice(BOB)}]
+    (tmp_path / "pending_framework_context.json").write_text(json.dumps(pending), encoding="utf-8")
     for prompt, expected in [("from alice", None), ("  from   bob ", sender_notice(BOB))]:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
         assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
@@ -503,13 +503,55 @@ def test_queued_prompt_never_takes_another_prompts_context(
         assert (
             json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
         ) == expected
-    assert not (tmp_path / "pending_framework_context.txt").exists()
-    assert not (tmp_path / "pending_framework_context.prompt").exists()
+    assert not (tmp_path / "pending_framework_context.json").exists()
 
 
-# A live message mid-turn is queued by Claude and hooked later, so it must carry no
-# sender; an idle turn submits at once and gets its own sender beside the typed text.
-async def test_claude_native_names_the_sender_only_on_idle_turns(
+async def _steer_through_adapter(executor: Any, message_content: list[dict[str, Any]]) -> None:
+    """Deliver one mid-turn message the way the adapter's steering watcher does."""
+    import asyncio
+    import contextlib
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import CreateResponseRequest
+    from tests.runtime.harnesses.test_executor_adapter import _OneInjectionCtx
+
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="session-key")
+    injection_input = [{"type": "message", "role": "user", "content": message_content}]
+    ctx = _OneInjectionCtx(
+        CreateResponseRequest(model="m", input=injection_input, injection_id="inj_mid_turn")
+    )
+    task = asyncio.create_task(adapter._watch_injections(ctx, executor))  # type: ignore[arg-type]
+    try:
+        for _ in range(200):
+            if ctx.pulls >= 2:
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def _prompt_hook_context(
+    tmp_path: Path, prompt: str, monkeypatch: pytest.MonkeyPatch
+) -> str | None:
+    """What Claude's UserPromptSubmit hook adds for *prompt*, or ``None``."""
+    import io
+    import sys
+
+    from omnigent.harnesses.claude_native import hook
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": prompt})))
+    capture = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", capture)
+    assert hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
+    out = capture.getvalue()
+    return json.loads(out)["hookSpecificOutput"]["additionalContext"] if out else None
+
+
+# A second person's message typed while Claude is mid-turn reaches Claude with its own
+# sender. The adapter used to flatten it to text first, which dropped the notice.
+async def test_mid_turn_claude_native_message_reaches_the_agent_with_its_sender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.inner import claude_native_executor
@@ -517,29 +559,64 @@ async def test_claude_native_names_the_sender_only_on_idle_turns(
     from omnigent.server.message_sender import claude_native_content_with_sender
 
     typed_text: list[str] = []
-    contexts: list[str | None] = []
-
-    def type_into_terminal(_bridge_dir: Path, *, content: str, **_kwargs: Any) -> None:
-        typed_text.append(content)
-        context = tmp_path / "pending_framework_context.txt"
-        contexts.append(context.read_text(encoding="utf-8") if context.exists() else None)
-
-    monkeypatch.setattr(claude_native_executor, "inject_user_message", type_into_terminal)
-    from omnigent.runtime.harnesses._executor_adapter import (
-        _join_text_blocks,
-        _normalize_message_content,
+    monkeypatch.setattr(
+        claude_native_executor,
+        "inject_user_message",
+        lambda _bridge_dir, *, content, **_kwargs: typed_text.append(content),
     )
-
-    content = claude_native_content_with_sender([{"type": "input_text", "text": "ship it"}], BOB)
     executor = ClaudeNativeExecutor(tmp_path)
-    # The adapter flattens live text; the notice must not be typed (here or on older hosts).
-    assert await executor.enqueue_session_message("session-key", _join_text_blocks(content))
-    turn = _normalize_message_content(content)
-    async for _ in executor.run_turn([{"role": "user", "content": turn}], [], ""):
-        pass
-    assert typed_text == ["ship it", "ship it"]
-    assert contexts == [None, sender_notice(BOB)]
-    assert (tmp_path / "pending_framework_context.prompt").read_text() == "ship it"
+    content = claude_native_content_with_sender([{"type": "input_text", "text": "ship it"}], BOB)
+
+    await _steer_through_adapter(executor, content)
+
+    assert typed_text == ["ship it"]
+    assert _prompt_hook_context(tmp_path, "ship it", monkeypatch) == sender_notice(BOB)
+    assert not (tmp_path / "pending_framework_context.json").exists()
+
+
+# Mid-turn text is typed exactly as before: attachments and other blocks are still
+# flattened away, and a message with no recorded sender gets no note.
+@pytest.mark.parametrize(
+    "blocks,author,typed",
+    [
+        (
+            [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ],
+            BOB,
+            "look",
+        ),
+        ([{"type": "input_text", "text": "a"}, {"type": "input_text", "text": "b"}], BOB, "a\nb"),
+        ([{"type": "input_text", "text": "solo"}], None, "solo"),
+    ],
+    ids=["attachment", "two-blocks", "no-sender"],
+)
+async def test_mid_turn_claude_native_text_is_typed_exactly_as_before(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    blocks: list[dict[str, Any]],
+    author: str | None,
+    typed: str,
+) -> None:
+    from omnigent.inner import claude_native_executor
+    from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
+    from omnigent.server.message_sender import claude_native_content_with_sender
+
+    typed_text: list[str] = []
+    monkeypatch.setattr(
+        claude_native_executor,
+        "inject_user_message",
+        lambda _bridge_dir, *, content, **_kwargs: typed_text.append(content),
+    )
+    executor = ClaudeNativeExecutor(tmp_path)
+    content = claude_native_content_with_sender(blocks, author)
+
+    await _steer_through_adapter(executor, content)
+
+    assert typed_text == [typed]
+    expected_context = sender_notice(author) if author is not None else None
+    assert _prompt_hook_context(tmp_path, typed, monkeypatch) == expected_context
 
 
 # Runner provenance: stamped only with sender context on, reserved there, and a retry

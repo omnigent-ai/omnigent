@@ -123,11 +123,80 @@ from omnigent.inner.terminal_lifecycle import (
 from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
-CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
-# The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
-CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
+# One-shot framework context, as a JSON list of {"prompt", "notice"}: a prompt Claude
+# queued mid-turn takes only its own entry when its hook runs.
+CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.json"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
+
+
+def _normalized_prompt(prompt: str) -> str:
+    """Compare prompts the way Claude does: whitespace runs count as one space."""
+    return " ".join(prompt.split())
+
+
+def _read_pending_framework_context(bridge_dir: Path) -> list[dict[str, str]]:
+    """Return the pending {"prompt", "notice"} entries, or none when unreadable."""
+    try:
+        data = json.loads((bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [
+        entry
+        for entry in data
+        if isinstance(entry, dict)
+        and isinstance(entry.get("prompt"), str)
+        and isinstance(entry.get("notice"), str)
+    ]
+
+
+def _write_pending_framework_context(bridge_dir: Path, entries: list[dict[str, str]]) -> None:
+    """Replace the pending entries atomically, removing the file when none are left."""
+    path = bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
+    if not entries:
+        path.unlink(missing_ok=True)
+        return
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(entries), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def add_pending_framework_context(bridge_dir: Path, prompt: str, notice: str) -> None:
+    """Queue *notice* for the next submission of *prompt*, replacing an older one for it."""
+    entries = [
+        entry
+        for entry in _read_pending_framework_context(bridge_dir)
+        if _normalized_prompt(entry["prompt"]) != _normalized_prompt(prompt)
+    ]
+    entries.append({"prompt": prompt, "notice": notice})
+    _write_pending_framework_context(bridge_dir, entries)
+
+
+def remove_pending_framework_context(bridge_dir: Path, prompt: str) -> None:
+    """Drop the pending entry for *prompt*, e.g. when its injection failed."""
+    entries = _read_pending_framework_context(bridge_dir)
+    kept = [
+        entry
+        for entry in entries
+        if _normalized_prompt(entry["prompt"]) != _normalized_prompt(prompt)
+    ]
+    if len(kept) != len(entries):
+        _write_pending_framework_context(bridge_dir, kept)
+
+
+def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str | None:
+    """Return and remove the notice queued for *prompt*; ``None`` when none is pending."""
+    if prompt is None:
+        return None
+    entries = _read_pending_framework_context(bridge_dir)
+    for index, entry in enumerate(entries):
+        if _normalized_prompt(entry["prompt"]) == _normalized_prompt(prompt):
+            _write_pending_framework_context(bridge_dir, entries[:index] + entries[index + 1 :])
+            return entry["notice"]
+    return None
+
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(

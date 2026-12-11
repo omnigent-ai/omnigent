@@ -15,8 +15,6 @@ from pathlib import Path
 
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
-    CLAUDE_FRAMEWORK_CONTEXT_FILE,
-    CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
@@ -29,6 +27,7 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeTerminalExited,
     ClaudeUserPromptPending,
     TmuxSessionNotAdvertised,
+    add_pending_framework_context,
     cancellable_injection,
     claude_pane_ready,
     has_pending_user_prompt,
@@ -43,6 +42,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_model_env,
     read_model_picker_values,
     read_transcript_path,
+    remove_pending_framework_context,
     terminal_dialog_pending,
 )
 from omnigent.host.identity_env import in_managed_sandbox
@@ -155,6 +155,10 @@ class ClaudeNativeExecutor(Executor):
         """:returns: ``True`` because messages can be injected mid-turn."""
         return True
 
+    def preserves_framework_notices(self) -> bool:
+        """:returns: ``True``: a mid-turn message keeps its sender notice for its prompt hook."""
+        return True
+
     async def enqueue_session_message(self, session_key: str, content: EnqueuedContent) -> bool:
         """
         Inject a live steering message into the Claude terminal.
@@ -184,9 +188,7 @@ class ClaudeNativeExecutor(Executor):
             return False
         try:
             async with self._inject_lock:
-                # Claude queues a live message mid-turn and runs its prompt hook later,
-                # after other messages, so a sender named now could attach to another.
-                await self._inject_prompt(text, framework_notices(content, written=False))
+                await self._inject_prompt(text, framework_notices(content))
         except RuntimeError:
             return False
         return True
@@ -201,8 +203,6 @@ class ClaudeNativeExecutor(Executor):
         """Apply a routed ``/model`` switch, then inject the message, in one lock hold."""
         async with self._inject_lock:
             self._require_active_session()
-            context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
-            context_path.unlink(missing_ok=True)
             if wanted_model_arg is not None:
                 # Accepted trade-off: ``/model <id>`` also saves the
                 # pick as the person's global default for new Claude
@@ -352,21 +352,16 @@ class ClaudeNativeExecutor(Executor):
         )
 
     async def _inject_prompt(self, text: str, notices: list[str]) -> None:
-        """Inject user text with one-shot context while holding the injection lock."""
+        """Inject user text with its one-shot context, held under the injection lock."""
         self._require_active_session()
-        context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
-        prompt_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
-        context_path.unlink(missing_ok=True)
-        prompt_path.unlink(missing_ok=True)
         if notices:
-            # Written first: the hook only starts once the context file exists.
-            prompt_path.write_text(text, encoding="utf-8")
-            context_path.write_text("\n\n".join(notices), encoding="utf-8")
+            # Queued before typing: the hook only runs once Claude takes the prompt.
+            add_pending_framework_context(self._bridge_dir, text, "\n\n".join(notices))
         try:
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
-            context_path.unlink(missing_ok=True)
-            prompt_path.unlink(missing_ok=True)
+            if notices:
+                remove_pending_framework_context(self._bridge_dir, text)
             raise
 
     def _require_active_session(self) -> None:
