@@ -6210,38 +6210,6 @@ async def _execute_scheduled_task_tool(
                     }
                 )
             task_id = args.get("scheduled_task_id")
-            if not task_id:
-                listed = await server_client.get(
-                    "/v1/scheduled-tasks",
-                    params={"kind": "all", "event_triggers": "1"},
-                    timeout=30.0,
-                )
-                if listed.status_code >= 400:
-                    return json.dumps(
-                        {
-                            "error": f"server returned {listed.status_code}",
-                            "details": listed.text[:1000],
-                        }
-                    )
-                matches = [
-                    task["id"]
-                    for task in (listed.json().get("scheduled_tasks") or [])
-                    if isinstance(task, dict)
-                    and task.get("session_mode") == "continue"
-                    and task.get("session_id") == conversation_id
-                    and isinstance(task.get("trigger_config"), dict)
-                    and task["trigger_config"].get("provider") == "omnigent"
-                    and task.get("state") == "active"
-                ]
-                if len(matches) != 1:
-                    return json.dumps(
-                        {
-                            "error": f"{tool_name}: expected 1 active omnigent trigger "
-                            f"continuing this session, found {len(matches)}; pass "
-                            "scheduled_task_id explicitly"
-                        }
-                    )
-                task_id = matches[0]
             task_url = _scheduled_task_url(task_id)
             if task_url is None:
                 return json.dumps(

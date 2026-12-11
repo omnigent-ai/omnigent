@@ -17582,7 +17582,6 @@
                     "session.renamed",
                     "session.archived",
                     "session.unarchived",
-                    "session.deleted",
                     "turn.completed",
                     "turn.failed",
                     "input.requested",

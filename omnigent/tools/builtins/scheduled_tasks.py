@@ -147,7 +147,7 @@ class SysScheduledTaskCreateTool(Tool):
                                 "session_ids, created_by_session_id, labels, title_contains, "
                                 "muted_session_ids, include_own_sessions. Events: "
                                 "session.created, session.renamed, session.archived, "
-                                "session.unarchived, session.deleted, turn.completed, "
+                                "session.unarchived, turn.completed, "
                                 "turn.failed, input.requested, input.resolved, comment.created, "
                                 "ticket.created, ticket.updated, ticket.ask, ticket.comment."
                             ),
@@ -741,8 +741,8 @@ class SysTriggerSubscriptionUpdateTool(Tool):
             "that continues this session (for example, mute a noisy polling session or "
             "unmute it later). Cannot change the automation's prompt, permission mode, "
             "schedule, or any other automation. Safety events (input.requested, "
-            "turn.failed, ticket.ask) are never muted. Omit scheduled_task_id to target "
-            "the active omnigent trigger continuing this session automatically."
+            "turn.failed, ticket.ask) are never muted. Pass the scheduled_task_id of that "
+            "trigger, as sys_scheduled_task_create returned it."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -758,8 +758,8 @@ class SysTriggerSubscriptionUpdateTool(Tool):
                         "scheduled_task_id": {
                             "type": "string",
                             "description": (
-                                "Optional ID of the omnigent event trigger continuing this "
-                                "session. Omit when only one omnigent trigger continues it."
+                                "ID of the omnigent event trigger continuing this session, "
+                                "as sys_scheduled_task_create returned it."
                             ),
                         },
                         "mute_session_ids": {
@@ -822,6 +822,7 @@ class SysTriggerSubscriptionUpdateTool(Tool):
                             "description": "Case-insensitive title substring filter; null clears.",
                         },
                     },
+                    "required": ["scheduled_task_id"],
                     "additionalProperties": False,
                 },
             },

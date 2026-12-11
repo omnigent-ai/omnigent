@@ -1166,7 +1166,7 @@ async def test_create_forwards_trigger_config_and_refuses_when_server_lacks_capa
 
 
 @pytest.mark.asyncio
-async def test_trigger_subscription_update_bypasses_approval_and_auto_discovers_task() -> None:
+async def test_trigger_subscription_update_bypasses_approval_and_names_its_task() -> None:
     from omnigent.policies.builtins.safety import (
         ask_on_scheduled_task_change,
         check_scheduled_task_change,
@@ -1174,7 +1174,10 @@ async def test_trigger_subscription_update_bypasses_approval_and_auto_discovers_
     from omnigent.tools.builtins.scheduled_tasks import SysTriggerSubscriptionUpdateTool
 
     schema = SysTriggerSubscriptionUpdateTool().get_schema()["function"]["parameters"]
-    jsonschema.validate({"mute_session_ids": ["s_noisy"]}, schema)
+    jsonschema.validate({"scheduled_task_id": "t", "mute_session_ids": ["s_noisy"]}, schema)
+    # The task is named: finding it would list every automation of the owner.
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"mute_session_ids": ["s_noisy"]}, schema)
 
     # Scoped self-subscription updates do not prompt for user approval.
     policy_event = {
@@ -1231,47 +1234,18 @@ async def test_trigger_subscription_update_bypasses_approval_and_auto_discovers_
     )
     assert explicit.headers[-1] == {"X-Omnigent-Orchestration-Source": orch_id}
 
-    # Omitting scheduled_task_id auto-discovers the single active omnigent trigger continuing it.
-    class _DiscoverClient(_RecordingClient):
-        async def get(self, url: str, **kwargs: object) -> _Resp:
-            if url == "/v1/scheduled-tasks":
-                self.calls.append(("GET", url, kwargs.get("params")))
-                return _Resp(
-                    body={
-                        "scheduled_tasks": [
-                            {
-                                "id": task_id,
-                                "state": "active",
-                                "session_mode": "continue",
-                                "session_id": orch_id,
-                                "trigger_config": {
-                                    "provider": "omnigent",
-                                    "events": ["turn.completed"],
-                                },
-                            }
-                        ]
-                    }
-                )
-            return await super().get(url, **kwargs)
-
-    auto_client = _DiscoverClient(
-        _Resp(body={"id": task_id, "trigger_config": {"provider": "omnigent"}}),
-        info=_Resp(body={"scheduled_task_session_triggers": True}),
-    )
-    auto_out = json.loads(
+    # Without a task ID the tool refuses before any request.
+    unnamed = _RecordingClient(info=_Resp(body={"scheduled_task_session_triggers": True}))
+    refused = json.loads(
         await _execute_scheduled_task_tool(
             "sys_trigger_subscription_update",
             json.dumps({"unmute_session_ids": ["s_noisy"]}),
-            server_client=auto_client,
+            server_client=unnamed,
             conversation_id=orch_id,
         )
     )
-    assert auto_out["id"] == task_id
-    assert auto_client.calls[-1] == (
-        "PATCH",
-        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
-        {"unmute_session_ids": ["s_noisy"]},
-    )
+    assert "scheduled_task_id" in refused["error"]
+    assert not [call for call in unnamed.calls if call[0] != "GET" or "/v1/info" not in call[1]]
 
 
 def test_current_create_schema_accepts_legacy_omission_and_local_opt_in() -> None:
