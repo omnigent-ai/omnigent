@@ -7357,8 +7357,9 @@ async def _post_terminal_status_to_runner_without_parent_inbox(
     *,
     parent_runner_id: str | None,
     db_uri: str,
+    reason: str = "missing_parent_inbox",
 ) -> tuple[dict[str, Any], httpx.Response]:
-    """Post a child's terminal status while its runner holds no inbox for the parent."""
+    """Post a child's terminal status while its runner can't confirm delivery for *reason*."""
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path == "/v1/sessions":
@@ -7367,10 +7368,7 @@ async def _post_terminal_status_to_runner_without_parent_inbox(
         assert request.url.path.endswith("/events")
         return httpx.Response(
             503,
-            json={
-                "error": "subagent_delivery_not_confirmed",
-                "reason": "missing_parent_inbox",
-            },
+            json={"error": "subagent_delivery_not_confirmed", "reason": reason},
         )
 
     async with httpx.AsyncClient(
@@ -7421,6 +7419,20 @@ async def test_post_external_session_status_accepts_a_parent_without_a_runner(
     snapshot = await client.get(f"/v1/sessions/{child['id']}")
     assert snapshot.status_code == 200, snapshot.text
     assert snapshot.json()["status"] == "idle"
+
+
+async def test_post_external_session_status_keeps_other_delivery_failures_without_a_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """Only a missing parent inbox is excused; a runner missing the child's work still fails."""
+    _child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client, monkeypatch, parent_runner_id=None, db_uri=db_uri, reason="missing_work_entry"
+    )
+
+    assert status_resp.status_code == 503, status_resp.text
+    assert "missing_work_entry" in status_resp.json()["error"]["message"]
 
 
 async def test_post_external_session_status_propagates_runner_delivery_failure(
