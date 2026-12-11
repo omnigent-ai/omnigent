@@ -1,4 +1,6 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
+
+import { isSlashCommandText } from "@/components/SlashCommandMenu";
 
 const wakeRequests = new Set<(sessionId: string) => void>();
 
@@ -76,4 +78,34 @@ export function useSandboxAutoWake(
     pendingSessionId.current = null;
     if (canWake) latest.current.wake();
   }, [sessionId, canWake]);
+}
+
+/** A typed prompt longer than this many characters warms its session's asleep sandbox. */
+export const SANDBOX_PREWARM_PROMPT_CHARS = 5;
+
+/**
+ * Wake the session's asleep sandbox once per draft when the composer's own edit passes
+ * {@link SANDBOX_PREWARM_PROMPT_CHARS}; a restored draft, recalled prompt or slash command
+ * doesn't. Emptying `draftText` (as a send does) lets the next draft ask again.
+ */
+export function useSandboxPrewarmOnTyping(
+  sessionId: string | null,
+  draftText: string,
+): (typedText: string) => void {
+  // The session the current draft has already asked to warm.
+  const requestedFor = useRef<string | null>(null);
+  const draftEmpty = draftText.trim() === "";
+  useEffect(() => {
+    if (draftEmpty) requestedFor.current = null;
+  }, [draftEmpty]);
+  return useCallback(
+    (typedText: string) => {
+      if (!sessionId || requestedFor.current === sessionId) return;
+      const trimmed = typedText.trim();
+      if (trimmed.length <= SANDBOX_PREWARM_PROMPT_CHARS || isSlashCommandText(trimmed)) return;
+      requestedFor.current = sessionId;
+      requestSandboxWake(sessionId);
+    },
+    [sessionId],
+  );
 }

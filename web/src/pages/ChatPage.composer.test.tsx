@@ -73,6 +73,7 @@ import {
   setSessionDraft,
 } from "@/lib/sessionDrafts";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -931,6 +932,62 @@ describe("Composer session drafts", () => {
     // ...and switching back re-arms the saved attachment as a chip.
     act(() => useChatStore.setState({ conversationId: "conv_draft" }));
     await waitFor(() => expect(screen.getByText("notes.txt")).toBeTruthy());
+  });
+});
+
+describe("Composer sandbox prewarm", () => {
+  /** The open session's auto-wake listener, as ChatPage mounts it for an asleep, wakeable sandbox. */
+  function WakeListener({ sessionId, wake }: { sessionId: string; wake: () => void }) {
+    useSandboxAutoWake(sessionId, true, wake);
+    return null;
+  }
+
+  function renderComposerWithWake() {
+    const wake = vi.fn();
+    render(
+      <>
+        <WakeListener sessionId="conv_prewarm" wake={wake} />
+        <Composer {...composerProps()} />
+      </>,
+    );
+    return wake;
+  }
+
+  beforeEach(() => {
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+    useChatStore.setState({ conversationId: "conv_prewarm" });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+    localStorage.removeItem("omnigent:prompt-history:conv_prewarm");
+  });
+
+  it("wakes the sandbox once the typed prompt passes five characters", () => {
+    const wake = renderComposerWithWake();
+    fireEvent.change(textarea(), { target: { value: "Hello" } });
+    expect(wake).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea(), { target: { value: "Hello!" } });
+    fireEvent.change(textarea(), { target: { value: "Hello! Pick up the" } });
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the sandbox asleep while an old prompt or saved draft is only viewed", async () => {
+    setSessionDraft("conv_prewarm", { text: "A saved draft from yesterday", files: [] });
+    localStorage.setItem(
+      "omnigent:prompt-history:conv_prewarm",
+      JSON.stringify(["An older prompt in this session"]),
+    );
+    const wake = renderComposerWithWake();
+    await waitFor(() => expect(textarea()).toHaveValue("A saved draft from yesterday"));
+
+    fireEvent.change(textarea(), { target: { value: "" } });
+    fireEvent.keyDown(textarea(), { key: "ArrowUp" });
+    expect(textarea()).toHaveValue("An older prompt in this session");
+    expect(wake).not.toHaveBeenCalled();
   });
 });
 
