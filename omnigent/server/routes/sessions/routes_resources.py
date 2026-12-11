@@ -121,10 +121,12 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _persist_resource_event,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
     _publish_and_persist_resource_event_off_loop,
     _publish_changed_files_invalidated,
+    _publish_resource_event,
     _raise_if_runner_session_agent_missing,
     _raise_if_session_agent_missing_payload,
     _read_upload_capped,
@@ -1908,7 +1910,7 @@ def register_resources_routes(
                 error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
                 code=error.get("code", ErrorCode.INTERNAL_ERROR),
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -2129,21 +2131,26 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.deleted",
-            resource_id=terminal_id,
-            resource_type="terminal",
-            conversation_store=conversation_store,
+        # Announce both sides back to back on the loop, as the synchronous calls
+        # did, so no other request's event can land between them. Then append both
+        # in one joined worker call: a request cancelled during the appends still
+        # records the transfer on both sessions.
+        source_item = _publish_resource_event(
+            session_id, "session.resource.deleted", terminal_id, "terminal", None
         )
-        _publish_and_persist_resource_event(
+        target_item = _publish_resource_event(
             target_session_id,
             "session.resource.created",
-            resource_id=payload.get("id", ""),
-            resource_type="terminal",
-            conversation_store=conversation_store,
-            resource=payload,
+            payload.get("id", ""),
+            "terminal",
+            payload,
         )
+
+        def _persist_transfer() -> None:
+            _persist_resource_event(session_id, source_item, conversation_store)
+            _persist_resource_event(target_session_id, target_item, conversation_store)
+
+        await to_thread_joined(_persist_transfer)
         return payload
 
     @router.delete(
@@ -2185,7 +2192,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner terminal delete failed",
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
@@ -2609,7 +2616,7 @@ def register_resources_routes(
         # 404 after the source deletes its copy.
         if await asyncio.to_thread(file_store.is_blob_key_orphaned, blob_key):
             await asyncio.to_thread(artifact_store.delete, blob_key)
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=file_id,
@@ -2673,9 +2680,8 @@ def register_resources_routes(
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
         await require_session_scope(request, body.source_session_id, "read")
-        if body.source_session_id not in set(
-            _ancestor_session_ids(conversation_store, session_id)
-        ):
+        ancestors = await asyncio.to_thread(_ancestor_session_ids, conversation_store, session_id)
+        if body.source_session_id not in set(ancestors):
             raise OmnigentError(
                 "Source session is not an ancestor of this session",
                 code=ErrorCode.FORBIDDEN,
