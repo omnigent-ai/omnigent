@@ -26,8 +26,9 @@ checks are skipped with a notice, unless ``DB_SCHEMA_REQUIRE_BASE=1`` (set in CI
 pre-commit job) makes that a failure.
 
 An intentional case carries ``# custom-lint: disable=<sub-rule> -- <reason>`` on
-the first line of the column, index, or migration call (``db-schema`` disables
-every sub-rule there). A suppression without a ``-- <reason>`` is reported.
+the first line of the column or index definition, or of the migration statement
+the finding names (``db-schema`` disables every sub-rule there). A suppression
+without a ``-- <reason>`` is reported.
 """
 
 from __future__ import annotations
@@ -49,9 +50,10 @@ RULE_NAME = "db-schema"
 HINT = (
     "Fix the schema or migration as each message says; the guide is\n"
     "docs/DATABASE_BEST_PRACTICES.md. If a case is intentional, add\n"
-    "`# custom-lint: disable=<sub-rule> -- <reason>` on the first line of the column,\n"
-    "index or migration call, and explain it in the PR. After fixing a grandfathered\n"
-    "case, remove it from dev/lint/db_schema_baseline.json. Never add entries to it."
+    "`# custom-lint: disable=<sub-rule> -- <reason>` on the line the finding names (the\n"
+    "first line of the definition or statement), and explain it in the PR. After fixing\n"
+    "a grandfathered case, remove it from dev/lint/db_schema_baseline.json. Never add\n"
+    "entries to it."
 )
 BASELINE = Path(__file__).with_name("db_schema_baseline.json")
 MIGRATIONS_DIR = Path("omnigent/db/migrations/versions")
@@ -83,6 +85,7 @@ _JSON_TYPES = frozenset({"JSON", "JSONB"})
 _TIMESTAMP_TYPES = frozenset({"TIMESTAMP", "DATETIME"})
 _CURRENT_TIMESTAMP = re.compile(r"^\s*(CURRENT_TIMESTAMP|now)\s*(\(\s*\d*\s*\))?\s*$", re.I)
 _ZERO_DATE = re.compile(r"0000-00-00")
+_TEXT_KEY_PART = re.compile(r'^\s*[`"]?(\w+)[`"]?(?:\s+(ASC|DESC))?\s*$', re.IGNORECASE)
 _STORED_ROUTINE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?"
     r"(PROCEDURE|FUNCTION|TRIGGER|EVENT)\b",
@@ -265,7 +268,7 @@ def _index_entries(table: Any, dialect: Any) -> list[_Index]:
     """The table's keys that ``dialect`` creates: primary key, unique constraints, indexes."""
     from sqlalchemy import Column, UniqueConstraint
     from sqlalchemy.sql import operators
-    from sqlalchemy.sql.elements import UnaryExpression
+    from sqlalchemy.sql.elements import TextClause, UnaryExpression
 
     entries: list[_Index] = []
     if table.primary_key.columns:
@@ -301,9 +304,18 @@ def _index_entries(table: Any, dialect: Any) -> list[_Index]:
         prefixes: list[int | None] = []
         descending = expression = False
         for part in index.expressions:
-            if isinstance(part, UnaryExpression) and part.modifier is operators.desc_op:
-                descending = True
+            if isinstance(part, UnaryExpression) and part.modifier in (
+                operators.desc_op,
+                operators.asc_op,
+            ):
+                descending = descending or part.modifier is operators.desc_op
                 part = part.element
+            if isinstance(part, TextClause):
+                # ``text("created_at DESC")``: a column with a direction, as the models write.
+                match = _TEXT_KEY_PART.match(part.text)
+                if match and match.group(1) in table.c:
+                    descending = descending or (match.group(2) or "").upper() == "DESC"
+                    part = table.c[match.group(1)]
             if isinstance(part, Column):
                 columns.append(part.name)
                 if isinstance(lengths, dict):
@@ -312,12 +324,15 @@ def _index_entries(table: Any, dialect: Any) -> list[_Index]:
                     prefixes.append(lengths if isinstance(lengths, int) else None)
             else:
                 expression = True
-        using = str(kwargs.get("postgresql_using") or "btree").lower()
-        prefix_kind = str(kwargs.get("mysql_prefix") or "").upper()
-        ordered = using == "btree" and prefix_kind not in ("FULLTEXT", "SPATIAL")
-        where = kwargs.get("postgresql_where")
-        if where is None:
-            where = kwargs.get("sqlite_where")
+        # Each dialect reads only its own options: `postgresql_using="gin"` still
+        # creates an ordinary B-tree on MySQL, and MySQL has no partial indexes.
+        if dialect.name == "postgresql":
+            ordered = str(kwargs.get("postgresql_using") or "btree").lower() == "btree"
+            where = kwargs.get("postgresql_where")
+        else:
+            prefix_kind = str(kwargs.get("mysql_prefix") or "").upper()
+            ordered = prefix_kind not in ("FULLTEXT", "SPATIAL")
+            where = None
         entries.append(
             _Index(
                 _name(index),
@@ -347,6 +362,8 @@ def table_violations(table: Any, *, new_table: bool) -> list[Violation]:
     :param new_table: Whether the table postdates the baseline, so rules the guide
         limits to new tables apply.
     """
+    from sqlalchemy import Computed, Identity
+
     mysql_dialect, postgresql_dialect = _dialects()
     found: list[Violation] = []
 
@@ -371,11 +388,14 @@ def table_violations(table: Any, *, new_table: bool) -> list[Violation]:
                 f"keys ({GUIDE} > Primary keys).",
             )
         found.extend(_column_violations(table, column, mysql_dialect, postgresql_dialect))
-        if new_table and column.server_default is not None:
+        # `Computed` and `Identity` set server_default to themselves; the generated-column
+        # and auto-increment rules already report them.
+        default = column.server_default
+        if isinstance(default, Computed | Identity):
+            default = None
+        if new_table and default is not None:
             found.extend(_default_violations(table, column, mysql_dialect))
-        elif column.server_default is not None and _ZERO_DATE.search(
-            _default_text(column.server_default)
-        ):
+        elif default is not None and _ZERO_DATE.search(_default_text(default)):
             add(
                 "db-no-zero-timestamp",
                 column.name,
@@ -390,7 +410,7 @@ def table_violations(table: Any, *, new_table: bool) -> list[Violation]:
             "constraint and keep the relationship in bounded application operations "
             f"({GUIDE} > Types and constraints).",
         )
-    found.extend(_index_violations(table, mysql_dialect))
+    found.extend(_index_violations(table, (mysql_dialect, postgresql_dialect)))
     found.extend(_mysql_limit_violations(table, mysql_dialect))
     return found
 
@@ -518,8 +538,17 @@ def _default_violations(table: Any, column: Any, mysql_dialect: Any) -> Iterator
     )
 
 
-def _index_violations(table: Any, mysql_dialect: Any) -> Iterator[Violation]:
-    entries = _index_entries(table, mysql_dialect)
+def _index_violations(table: Any, dialects: Sequence[Any]) -> list[Violation]:
+    """Index findings on every dialect that creates the index, each reported once."""
+    found: dict[tuple[str, str], Violation] = {}
+    for dialect in dialects:
+        for violation in _dialect_index_violations(table, dialect):
+            found.setdefault((violation.rule, violation.item), violation)
+    return list(found.values())
+
+
+def _dialect_index_violations(table: Any, dialect: Any) -> Iterator[Violation]:
+    entries = _index_entries(table, dialect)
     primary = next((entry for entry in entries if entry.primary), None)
     primary_columns = primary.columns if primary else ()
     for entry in entries:
@@ -685,36 +714,17 @@ def _module_strings(tree: ast.Module) -> dict[str, str]:
     return strings
 
 
-def _upgrade_functions(tree: ast.Module) -> list[ast.FunctionDef]:
-    """``upgrade()`` and the module-level functions it reaches, never ``downgrade()``."""
-    functions = {
-        node.name: node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
-    reached: list[Any] = []
-    pending = ["upgrade"]
-    while pending:
-        name = pending.pop()
-        function = functions.get(name)
-        if function is None or function in reached or name == "downgrade":
-            continue
-        reached.append(function)
-        pending.extend(
-            node.func.id
-            for node in ast.walk(function)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-        )
-    return reached
-
-
 def _string(node: ast.AST | None, strings: dict[str, str]) -> str | None:
+    """A string literal, a module constant, ``op.f("...")``, or a ``+`` of those."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.Name):
         return strings.get(node.id)
     if isinstance(node, ast.Call) and _call_name(node) == "f" and node.args:
         return _string(node.args[0], strings)  # op.f("ix_name")
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _string(node.left, strings), _string(node.right, strings)
+        return None if left is None or right is None else left + right
     return None
 
 
@@ -741,26 +751,74 @@ _TABLE_ARGUMENT = {
     "drop_constraint": (1, "table_name"),
     "create_foreign_key": (1, "source_table"),
 }
+# Calls whose first argument is SQL that runs.
+_SQL_CALLS = frozenset({"execute", "exec_driver_sql"})
+_SQL_NOISE = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 
 @dataclass(frozen=True)
 class _Op:
-    """One Alembic operation in an ``upgrade()`` path."""
+    """One call on a migration's ``upgrade()`` path, in source order.
+
+    :param name: The called attribute or function name, such as ``drop_column``.
+    :param call: The call node.
+    :param table: The table it targets, ``"?"`` when the name isn't a literal.
+    :param batch: Whether it runs on a ``batch_alter_table`` receiver.
+    :param line: First line of the statement that makes the call, where a
+        suppression comment goes.
+    """
 
     name: str
     call: ast.Call
-    table: str | None
+    table: str
     batch: bool
+    line: int
 
 
-def _operations(migration: _Migration) -> Iterator[_Op]:
+def _operations(migration: _Migration) -> list[_Op]:
+    """Every call that ``upgrade()`` makes, in source order.
+
+    A call to a module-level function, or to a function defined in the calling
+    function, is followed into its body at the call site. A function that nothing
+    on the path calls, and ``downgrade()``, are not.
+    """
     strings = _module_strings(migration.tree)
-    for function in _upgrade_functions(migration.tree):
-        batch_tables: dict[str, str | None] = {}
-        for node in ast.walk(function):
-            if not isinstance(node, ast.With | ast.AsyncWith):
-                continue
+    module_functions = {
+        node.name: node
+        for node in migration.tree.body
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    }
+    found: list[_Op] = []
+
+    def run(function: ast.FunctionDef | ast.AsyncFunctionDef, stack: tuple[str, ...]) -> None:
+        scope = dict(module_functions)
+        batches: dict[str, str] = {}
+        body(function.body, scope, batches, stack)
+
+    def body(
+        statements: list[ast.stmt],
+        scope: dict[str, Any],
+        batches: dict[str, str],
+        stack: tuple[str, ...],
+    ) -> None:
+        for statement in statements:
+            visit(statement, statement, scope, batches, stack)
+
+    def visit(
+        node: ast.AST,
+        statement: ast.stmt,
+        scope: dict[str, Any],
+        batches: dict[str, str],
+        stack: tuple[str, ...],
+    ) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            scope[node.name] = node  # Defined here; followed only when called.
+            return
+        if isinstance(node, ast.ClassDef | ast.Lambda):
+            return
+        if isinstance(node, ast.With | ast.AsyncWith):
             for item in node.items:
+                visit(item.context_expr, node, scope, batches, stack)
                 call = item.context_expr
                 if (
                     isinstance(call, ast.Call)
@@ -768,18 +826,35 @@ def _operations(migration: _Migration) -> Iterator[_Op]:
                     and isinstance(item.optional_vars, ast.Name)
                 ):
                     table = _string(_argument(call, 0, "table_name"), strings)
-                    batch_tables[item.optional_vars.id] = table
-        for node in ast.walk(function):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            receiver = node.func.value
-            receiver_name = receiver.id if isinstance(receiver, ast.Name) else ""
-            if receiver_name in batch_tables:
-                yield _Op(node.func.attr, node, batch_tables[receiver_name], True)
-            else:
-                position, keyword = _TABLE_ARGUMENT.get(node.func.attr, (0, "table_name"))
-                table = _string(_argument(node, position, keyword), strings)
-                yield _Op(node.func.attr, node, table, False)
+                    batches[item.optional_vars.id] = table or "?"
+            body(node.body, scope, batches, stack)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(
+                child, child if isinstance(child, ast.stmt) else statement, scope, batches, stack
+            )
+        if not isinstance(node, ast.Call):
+            return
+        name = _call_name(node)
+        if name is None:
+            return
+        receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
+        receiver_name = receiver.id if isinstance(receiver, ast.Name) else ""
+        if receiver_name in batches:
+            found.append(_Op(name, node, batches[receiver_name], True, statement.lineno))
+        else:
+            position, keyword = _TABLE_ARGUMENT.get(name, (0, "table_name"))
+            table = _string(_argument(node, position, keyword), strings) or "?"
+            found.append(_Op(name, node, table, False, statement.lineno))
+        if isinstance(node.func, ast.Name) and name not in stack and name != "downgrade":
+            callee = scope.get(name)
+            if callee is not None:
+                run(callee, (*stack, name))
+
+    upgrade = module_functions.get("upgrade")
+    if upgrade is not None:
+        run(upgrade, ("upgrade",))
+    return found
 
 
 def _sorted_migrations(migrations: list[_Migration]) -> list[_Migration]:
@@ -802,110 +877,150 @@ def _sorted_migrations(migrations: list[_Migration]) -> list[_Migration]:
     return ordered
 
 
+@dataclass(frozen=True)
+class _Lifetime:
+    """When the table or column now under a name came to have it.
+
+    :param created_in: The migration that created it, ``""`` if before the history.
+    :param renamed_in: The migration that last renamed it to this name, if any.
+    """
+
+    created_in: str = ""
+    renamed_in: str = ""
+
+    def retired_before(self, migration: str) -> bool:
+        """Whether an earlier migration renamed it, so dropping it now is staged."""
+        return bool(self.renamed_in) and self.renamed_in != migration
+
+
+def _column_name(call: ast.Call, strings: dict[str, str]) -> str | None:
+    """The name of an ``sa.Column("name", ...)`` call, if it is one."""
+    if _call_name(call) != "Column" or not call.args:
+        return None
+    return _string(call.args[0], strings)
+
+
+def _added_column(op: _Op, strings: dict[str, str]) -> str | None:
+    column = _argument(op.call, 0 if op.batch else 1, "column")
+    if not isinstance(column, ast.Call):
+        return None
+    return _column_name(column, strings) or "?"
+
+
+def _renamed_column(op: _Op, strings: dict[str, str]) -> tuple[str, str] | None:
+    """``(old, new)`` for an ``alter_column`` that renames, else None."""
+    new_node = next(
+        (item.value for item in op.call.keywords if item.arg == "new_column_name"), None
+    )
+    if new_node is None:
+        return None
+    old = _string(_argument(op.call, 0 if op.batch else 1, "column_name"), strings)
+    return old or "?", _string(new_node, strings) or "?"
+
+
+def _swap_targets(operations: list[_Op], strings: dict[str, str]) -> set[tuple[str, str]]:
+    """Columns that a copy added in this migration is renamed to: a type-change swap.
+
+    ``add_column(tmp)``, copy, ``drop_column(col)``, then ``alter_column(tmp,
+    new_column_name=col)`` keeps ``col``'s data, so that drop is not a destructive one.
+    A rename of a column the migration did not add does not make a drop safe.
+    """
+    added: set[tuple[str, str]] = set()
+    targets: set[tuple[str, str]] = set()
+    for op in operations:
+        if op.name == "add_column":
+            column = _added_column(op, strings)
+            if column is not None:
+                added.add((op.table, column))
+        elif op.name == "alter_column":
+            renamed = _renamed_column(op, strings)
+            if renamed is not None and (op.table, renamed[0]) in added:
+                targets.add((op.table, renamed[1]))
+    return targets
+
+
+def _sql_text(node: ast.AST | None, strings: dict[str, str]) -> str | None:
+    """The SQL text a call runs: a string, a ``text("...")`` call, or an f-string."""
+    if isinstance(node, ast.Call) and _call_name(node) == "text" and node.args:
+        node = node.args[0]
+    if isinstance(node, ast.JoinedStr):
+        parts = [
+            value.value if isinstance(value, ast.Constant) else " ? " for value in node.values
+        ]
+        return "".join(str(part) for part in parts)
+    return _string(node, strings)
+
+
 def migration_violations(sources: dict[str, str], checked: Iterable[str]) -> list[Violation]:
     """Change-safety findings in the ``upgrade()`` path of the ``checked`` migrations.
 
-    :param sources: Every migration's source, by path. Renames and index definitions in
-        all of them count as history for the checked ones.
+    Every migration is replayed in revision order and each ``upgrade()`` in source
+    order, tracking when each table and column got its current name. A drop is
+    staged only if that object was renamed by an earlier migration, or lived only
+    within this one; creating or renaming another object under the name later does
+    not count.
+
+    :param sources: Every migration's source, by path. All of them are history for
+        the checked ones.
     :param checked: Paths of the migrations to report on.
     """
     migrations = _sorted_migrations(
         [_parse_migration(name, source) for name, source in sources.items()]
     )
     checked = set(checked)
-    renamed_tables: dict[str, str] = {}
-    renamed_columns: dict[tuple[str, str], str] = {}
+    tables: dict[str, _Lifetime] = {}
+    columns: dict[tuple[str, str], _Lifetime] = {}
     index_columns: dict[str, tuple[str, ...]] = {}
     found: list[Violation] = []
     for migration in migrations:
-        strings = _module_strings(migration.tree)
-        operations = list(_operations(migration))
-        created_tables = {
-            _string(_argument(op.call, 0, "table_name"), strings)
-            for op in operations
-            if op.name == "create_table"
-        }
-        dropped_indexes = {
-            name
-            for op in operations
-            if op.name == "drop_index"
-            and (name := _string(_argument(op.call, 0, "index_name"), strings))
-        }
-        if migration.name in checked:
-            found.extend(
-                _checked_migration_violations(
-                    migration,
-                    operations,
-                    strings,
-                    created_tables,
-                    renamed_tables,
-                    renamed_columns,
-                    index_columns,
-                    dropped_indexes,
-                )
-            )
-        for op in operations:
-            table = op.table
-            if op.name == "rename_table":
-                new = _string(_argument(op.call, 1, "new_table_name"), strings)
-                if new:
-                    renamed_tables[new] = migration.name
-            elif op.name == "alter_column":
-                new_name = next(
-                    (item.value for item in op.call.keywords if item.arg == "new_column_name"),
-                    None,
-                )
-                new = _string(new_name, strings)
-                if new and table:
-                    renamed_columns[(table, new)] = migration.name
-            elif op.name == "create_index":
-                name = _string(_argument(op.call, 0, "index_name"), strings)
-                columns_node = _argument(op.call, 1 if op.batch else 2, "columns")
-                columns = _string_list(columns_node, strings)
-                if name and columns is not None:
-                    index_columns[name] = columns
+        found.extend(_replay(migration, migration.name in checked, tables, columns, index_columns))
     return found
 
 
-def _string_list(node: ast.AST | None, strings: dict[str, str]) -> tuple[str, ...] | None:
-    if not isinstance(node, ast.List | ast.Tuple):
-        return None
-    values = [_string(element, strings) for element in node.elts]
-    if any(value is None for value in values):
-        return None
-    return tuple(value for value in values if value is not None)
-
-
-def _checked_migration_violations(
+def _replay(
     migration: _Migration,
-    operations: list[_Op],
-    strings: dict[str, str],
-    created_tables: set[str | None],
-    renamed_tables: dict[str, str],
-    renamed_columns: dict[tuple[str, str], str],
+    report: bool,
+    tables: dict[str, _Lifetime],
+    columns: dict[tuple[str, str], _Lifetime],
     index_columns: dict[str, tuple[str, ...]],
-    dropped_indexes: set[str],
 ) -> Iterator[Violation]:
-    def violation(rule: str, op: _Op | ast.AST, table: str, item: str, message: str) -> Violation:
-        node = op.call if isinstance(op, _Op) else op
-        return Violation(rule, table, item, message, migration.name, getattr(node, "lineno", 0))
-
-    # A column this migration renames another column to: dropping the old one swaps a
-    # copy into place (a type change), so its data survives.
-    replaced = {
-        (op.table, _string(item.value, strings))
-        for op in operations
-        if op.name == "alter_column"
-        for item in op.call.keywords
-        if item.arg == "new_column_name"
-    }
+    """Apply one migration's operations to the history, yielding findings if ``report``."""
+    strings = _module_strings(migration.tree)
+    operations = _operations(migration)
+    swaps = _swap_targets(operations, strings)
+    dropped_indexes: set[str] = set()
     primary_key_tables: set[str] = set()
+    here = migration.name
+
+    def violation(rule: str, op: _Op, table: str, item: str, message: str) -> Violation:
+        return Violation(rule, table, item, message, migration.name, op.line)
+
+    def created_here(table: str) -> bool:
+        return tables.get(table, _Lifetime()).created_in == here
+
+    def move_columns(old: str, new: str | None) -> None:
+        for key in [key for key in columns if key[0] == old]:
+            lifetime = columns.pop(key)
+            if new is not None:
+                columns[(new, key[1])] = lifetime
+
     for op in operations:
-        table = op.table or "?"
-        if op.name == "drop_table" and not op.batch:
-            if table in created_tables:
-                continue
-            if renamed_tables.get(table, migration.name) == migration.name:
+        table = op.table
+        if op.name == "create_table":
+            move_columns(table, None)
+            tables[table] = _Lifetime(created_in=here)
+            for argument in op.call.args[1:]:
+                if isinstance(argument, ast.Call) and (name := _column_name(argument, strings)):
+                    columns[(table, name)] = _Lifetime(created_in=here)
+        elif op.name == "rename_table":
+            new = _string(_argument(op.call, 1, "new_table_name"), strings) or "?"
+            lifetime = tables.pop(table, _Lifetime())
+            tables[new] = replace(lifetime, renamed_in=here)
+            move_columns(table, new)
+        elif op.name == "drop_table" and not op.batch:
+            lifetime = tables.pop(table, _Lifetime())
+            move_columns(table, None)
+            if report and lifetime.created_in != here and not lifetime.retired_before(here):
                 yield violation(
                     "db-rename-before-drop",
                     op,
@@ -915,50 +1030,63 @@ def _checked_migration_violations(
                     "Rename it first, observe the deployment, then drop it in a later "
                     f"migration ({GUIDE} > Deployment practices).",
                 )
+        elif op.name == "add_column":
+            column = _added_column(op, strings)
+            if column is not None:
+                columns[(table, column)] = _Lifetime(created_in=here)
+        elif op.name == "alter_column":
+            renamed = _renamed_column(op, strings)
+            if renamed is not None:
+                lifetime = columns.pop((table, renamed[0]), _Lifetime())
+                columns[(table, renamed[1])] = replace(lifetime, renamed_in=here)
         elif op.name == "drop_column":
-            column = _string(_argument(op.call, 0 if op.batch else 1, "column_name"), strings)
-            column = column or "?"
-            if table in created_tables or (table, column) in replaced:
-                continue
-            if renamed_columns.get((table, column), migration.name) == migration.name:
+            name = _string(_argument(op.call, 0 if op.batch else 1, "column_name"), strings) or "?"
+            lifetime = columns.pop((table, name), _Lifetime())
+            staged = (
+                created_here(table)
+                or lifetime.created_in == here
+                or lifetime.retired_before(here)
+                or (table, name) in swaps
+            )
+            if report and not staged:
                 yield violation(
                     "db-rename-before-drop",
                     op,
                     table,
-                    column,
+                    name,
                     "drops a column that no earlier migration renamed to a deprecated name. "
                     "Rename it first, observe the deployment, then drop it in a later "
                     f"migration ({GUIDE} > Deployment practices).",
                 )
+        elif op.name == "drop_index":
+            name = _string(_argument(op.call, 0, "index_name"), strings)
+            if name:
+                dropped_indexes.add(name)
         elif op.name == "create_index":
             name = _string(_argument(op.call, 0, "index_name"), strings)
-            columns = _string_list(_argument(op.call, 1 if op.batch else 2, "columns"), strings)
+            new_columns = _string_list(
+                _argument(op.call, 1 if op.batch else 2, "columns"), strings
+            )
             before = index_columns.get(name or "")
             if (
-                name in dropped_indexes
+                report
+                and name in dropped_indexes
                 and before is not None
-                and columns is not None
-                and columns[: len(before)] != before
+                and new_columns is not None
+                and new_columns[: len(before)] != before
             ):
                 yield violation(
                     "db-index-changed-in-place",
                     op,
                     table,
                     name or "",
-                    f"recreates the index with columns ({', '.join(columns)}) instead of "
+                    f"recreates the index with columns ({', '.join(new_columns)}) instead of "
                     f"({', '.join(before)}). Add a new index under a new name and retire the "
                     f"old one through the staged process ({GUIDE} > Deployment practices).",
                 )
-        elif (op.name == "create_primary_key" and table not in created_tables) or (
-            op.name == "drop_constraint"
-            and any(
-                item.arg == "type_"
-                and isinstance(item.value, ast.Constant)
-                and item.value.value == "primary"
-                for item in op.call.keywords
-            )
-            and table not in created_tables
-        ):
+            if name and new_columns is not None:
+                index_columns[name] = new_columns
+        elif report and _changes_primary_key(op) and not created_here(table):
             if table in primary_key_tables:
                 continue  # One finding per table: the drop and the create are one change.
             primary_key_tables.add(table)
@@ -971,7 +1099,7 @@ def _checked_migration_violations(
                 "index; keep a secondary index that leads with the old key columns and "
                 f"explain the rollout in the PR ({GUIDE} > Primary keys).",
             )
-        elif op.name == "create_foreign_key":
+        elif report and op.name == "create_foreign_key":
             yield violation(
                 "db-no-foreign-keys",
                 op,
@@ -980,31 +1108,47 @@ def _checked_migration_violations(
                 "adds a foreign key. Keep the relationship in bounded application operations "
                 f"({GUIDE} > Types and constraints).",
             )
-    for function in _upgrade_functions(migration.tree):
-        for node in ast.walk(function):
-            if isinstance(node, ast.Call) and _call_name(node) in (
-                "ForeignKey",
-                "ForeignKeyConstraint",
-            ):
-                yield violation(
-                    "db-no-foreign-keys",
-                    node,
-                    "?",
-                    "",
-                    "declares a foreign key. Keep the relationship in bounded application "
-                    f"operations ({GUIDE} > Types and constraints).",
-                )
-            text = _string(node, strings) if isinstance(node, ast.Constant | ast.Name) else None
-            match = _STORED_ROUTINE.search(text) if text else None
+        elif report and op.name in ("ForeignKey", "ForeignKeyConstraint"):
+            yield violation(
+                "db-no-foreign-keys",
+                op,
+                "?",
+                "",
+                "declares a foreign key. Keep the relationship in bounded application "
+                f"operations ({GUIDE} > Types and constraints).",
+            )
+        elif report and op.name in _SQL_CALLS:
+            sql = _sql_text(_argument(op.call, 0, "statement"), strings)
+            match = _STORED_ROUTINE.search(_SQL_NOISE.sub(" ", sql)) if sql else None
             if match:
                 yield violation(
                     "db-no-stored-procedures",
-                    node,
+                    op,
                     "?",
                     "",
                     f"creates a stored {match.group(1).lower()}. Keep the logic in the "
                     f"application data-access layer ({GUIDE} > Stored procedures).",
                 )
+
+
+def _changes_primary_key(op: _Op) -> bool:
+    if op.name == "create_primary_key":
+        return True
+    return op.name == "drop_constraint" and any(
+        item.arg == "type_"
+        and isinstance(item.value, ast.Constant)
+        and item.value.value == "primary"
+        for item in op.call.keywords
+    )
+
+
+def _string_list(node: ast.AST | None, strings: dict[str, str]) -> tuple[str, ...] | None:
+    if not isinstance(node, ast.List | ast.Tuple):
+        return None
+    values = [_string(element, strings) for element in node.elts]
+    if any(value is None for value in values):
+        return None
+    return tuple(value for value in values if value is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -1220,8 +1364,6 @@ def _model_violations(existing_tables: set[str]) -> tuple[list[Violation], list[
 
 def check() -> list[str]:
     """Check the models and the migrations newer than the baseline."""
-    from dev.lint._framework import disabled_rules_by_line
-
     baseline = json.loads(BASELINE.read_text())
     found, tables = _model_violations(set(baseline.get("existing_tables", [])))
     output = subprocess.check_output(["git", "ls-files", "-z", MIGRATIONS_DIR.as_posix()])
@@ -1234,14 +1376,26 @@ def check() -> list[str]:
     growth, edited = _base_checks(baseline, sources, existing)
     found.extend(edited)
     files = {path: Path(path).read_text() for path in {item.path for item in found if item.path}}
-    disabled = {path: disabled_rules_by_line(source) for path, source in files.items()}
+    kept, unexplained = apply_suppressions(found, files)
+    return compare_with_baseline(kept, baseline, tables, names) + growth + unexplained
+
+
+def apply_suppressions(
+    found: list[Violation], sources: dict[str, str]
+) -> tuple[list[Violation], list[str]]:
+    """Drop findings suppressed on their line, and report suppressions with no reason.
+
+    :param found: Findings, each carrying the path and line its suppression goes on.
+    :param sources: The source of every path a finding names.
+    :returns: The findings that remain, and one message per suppression with no
+        ``-- <reason>``.
+    """
+    from dev.lint._framework import disabled_rules_by_line
+
+    disabled = {path: disabled_rules_by_line(source) for path, source in sources.items()}
     suppressed = [violation for violation in found if _suppressed(violation, disabled)]
-    found = [violation for violation in found if not _suppressed(violation, disabled)]
-    return (
-        compare_with_baseline(found, baseline, tables, names)
-        + growth
-        + unexplained_suppressions(suppressed, files)
-    )
+    kept = [violation for violation in found if not _suppressed(violation, disabled)]
+    return kept, unexplained_suppressions(suppressed, sources)
 
 
 if __name__ == "__main__":
