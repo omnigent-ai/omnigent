@@ -65,7 +65,7 @@ import {
 } from "@/hooks/useFileContent";
 import { useCanEdit } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
-import { withBasePath } from "@/lib/basePath";
+import { WorkspaceFileLink } from "@/components/blocks/ChatMarkdown";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
 import { isWorkspaceRelativeSrc, resolveWorkspacePath } from "./TipTapWorkspaceImage";
 import {
@@ -590,15 +590,15 @@ function ProjectMarkdownLink({
 }: ComponentPropsWithoutRef<"a"> & { node?: unknown; "data-omnigent-file"?: string }) {
   const project = useContext(ProjectFileScopeContext);
   const target = props["data-omnigent-file"] ?? href;
-  if (!target || !/^(https?:|mailto:|#|\/[^?#]*v1\/projects\/)/i.test(target))
+  if (!target || (props["data-omnigent-file"] && !/^\/[^?#]*v1\/projects\//i.test(target)))
     return <span>{children}</span>;
   return (
-    <ExternalPreviewLink
+    <WorkspaceFileLink
       {...props}
-      href={withBasePath(target)}
-      target="_blank"
-      rel="noopener noreferrer"
+      data-omnigent-file={undefined}
+      href={target}
       onClick={(event) => {
+        if (event.defaultPrevented) return;
         if (
           project?.onOpenLink?.(
             target,
@@ -611,7 +611,7 @@ function ProjectMarkdownLink({
       }}
     >
       {children}
-    </ExternalPreviewLink>
+    </WorkspaceFileLink>
   );
 }
 

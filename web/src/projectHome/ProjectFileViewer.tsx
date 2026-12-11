@@ -838,6 +838,7 @@ export function ProjectFileViewerHost({
   const client = useQueryClient();
   const owner = useWorkspaceDraftOwner();
   const factoryAvailable = useFactoryFeature();
+  const rebasePath = useRebasePath();
   const hostAccessLost = !projectId || level === null;
   const [readRefusal, setReadRefusal] = useState<{
     projectId: string;
@@ -991,7 +992,7 @@ export function ProjectFileViewerHost({
   );
   const onOpenLink = useCallback(
     (href: string, newTab = false) => {
-      if (!projectId || level === null) return false;
+      if (!projectId || level === null || href.startsWith("#")) return false;
       let url: URL;
       try {
         url = new URL(href, window.location.href);
@@ -1000,22 +1001,33 @@ export function ProjectFileViewerHost({
       }
       const prefix = `/v1/projects/${encodeURIComponent(projectId)}/files/`;
       const pathname = stripBasePath(url.pathname);
-      if (url.origin !== window.location.origin || !pathname.startsWith(prefix)) return false;
-      const match = /^([^/]+)\/content$/.exec(pathname.slice(prefix.length));
-      if (!match) return false;
-      let fileId: string;
+      if (url.origin !== window.location.origin) return false;
+      const homePrefix = stripBasePath(rebasePath("/projects/"));
+      const hosted =
+        pathname.startsWith(homePrefix) &&
+        /^[^/]+$/.test(pathname.slice(homePrefix.length)) &&
+        url.searchParams.get("projectId") === projectId;
+      const match = pathname.startsWith(prefix)
+        ? /^([^/]+)\/content$/.exec(pathname.slice(prefix.length))
+        : null;
+      let fileId: string | null;
       try {
-        fileId = decodeURIComponent(match[1]);
+        fileId = hosted
+          ? url.searchParams.get("artifact")
+          : match
+            ? decodeURIComponent(match[1])
+            : null;
       } catch {
         return false;
       }
+      if (!fileId) return false;
       if (newTab || url.searchParams.has("download")) {
         url.pathname = withBasePath(url.pathname);
         window.open(url.href, "_blank", "noopener,noreferrer");
       } else void open(fileId, null, url.searchParams.get("comment"));
       return true;
     },
-    [projectId, level, open],
+    [projectId, level, open, rebasePath],
   );
   useLayoutEffect(() => {
     if (!projectId || level === null) return;
@@ -1036,12 +1048,7 @@ export function ProjectFileViewerHost({
       )
         return;
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
-      if (
-        !anchor ||
-        anchor.closest('[contenteditable="true"]') ||
-        anchor.hasAttribute("download") ||
-        anchor.getAttribute("target") === "_blank"
-      )
+      if (!anchor || anchor.closest('[contenteditable="true"]') || anchor.hasAttribute("download"))
         return;
       const href = anchor.getAttribute("href")!;
       try {
