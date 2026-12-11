@@ -149,6 +149,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   default or the user's Codex config), Ask for approval, Approve for me, Full
   Access, Read Only, and Bypass approvals & sandbox; a running session offers
   Ask for approval, Approve for me, and Full Access.
+  With the account's automatic approval setting on, New Chat starts each harness
+  in its automatic-review mode unless a non-default mode is remembered. The
+  server applies that mode, and it isn't remembered as the user's pick. Send
+  waits for the setting; keeping Manual sends an explicit opt-out.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't

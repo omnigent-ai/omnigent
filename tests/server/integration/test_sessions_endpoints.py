@@ -12936,6 +12936,116 @@ async def test_session_snapshot_reports_its_permission_mode(
     assert snapshot.json()["permission_mode"] == expected
 
 
+_CLAUDE_AUTO = PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+
+
+@pytest.mark.parametrize(
+    ("enabled", "config", "extra", "expected"),
+    [
+        pytest.param(False, {"harness": "claude-native"}, {}, None, id="setting-off"),
+        pytest.param(True, {"harness": "claude-native"}, {}, _CLAUDE_AUTO, id="claude"),
+        pytest.param(True, {"harness": "codex-native"}, {}, _APPROVE_FOR_ME, id="codex"),
+        pytest.param(True, {"harness": "cursor-native"}, {}, ["--auto-review"], id="cursor"),
+        pytest.param(
+            True, {"harness": "devin-native"}, {}, ["--permission-mode", "smart"], id="devin"
+        ),
+        pytest.param(True, {"harness": "claude-sdk"}, {}, None, id="harness-without-modes"),
+        pytest.param(
+            True,
+            {"harness": "claude-native"},
+            {"automatic_approval": False},
+            None,
+            id="opt-out",
+        ),
+        pytest.param(
+            False,
+            {"harness": "claude-native"},
+            {"automatic_approval": True},
+            _CLAUDE_AUTO,
+            id="opt-in",
+        ),
+        pytest.param(
+            True,
+            {"harness": "claude-native"},
+            {"terminal_launch_args": ["--model", "opus"]},
+            ["--model", "opus"],
+            id="explicit-args",
+        ),
+        pytest.param(
+            True,
+            {"harness": "claude-native"},
+            {"permission_mode": "default"},
+            ["--permission-mode", "default"],
+            id="explicit-mode",
+        ),
+        pytest.param(
+            True,
+            {"harness": "codex-native", "permission_mode": "default"},
+            {},
+            None,
+            id="spec-mode",
+        ),
+        pytest.param(
+            True,
+            {"harness": "codex-native"},
+            {"labels": {"omnigent.codex_native.bypass_sandbox": "1"}},
+            None,
+            id="codex-bypass",
+        ),
+        pytest.param(
+            True,
+            {"harness": "codex-native"},
+            {"labels": {"omnigent.codex_native.bridge_id": "conv_cleared"}},
+            None,
+            id="codex-clear-replacement",
+        ),
+        pytest.param(
+            True,
+            {"harness": "claude-native"},
+            {"labels": {"omnigent.claude_native.bridge_id": "conv_cleared"}},
+            None,
+            id="claude-clear-replacement",
+        ),
+    ],
+)
+async def test_create_applies_automatic_approval_default(
+    client: httpx.AsyncClient,
+    enabled: bool,
+    config: dict[str, str],
+    extra: dict[str, Any],
+    expected: list[str] | None,
+) -> None:
+    """A top-level create with no chosen mode starts in the account's automatic mode."""
+    saved = await client.put("/v1/settings/automatic-approval", json={"enabled": enabled})
+    assert saved.status_code == 200, saved.text
+    agent = await create_test_agent(client, executor={"type": "omnigent", "config": config})
+
+    created = await client.post("/v1/sessions", json={"agent_id": agent["id"], **extra})
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] == expected
+
+
+async def test_automatic_approval_default_skips_child_sessions(
+    client: httpx.AsyncClient,
+) -> None:
+    """A nested session keeps inheriting its parent rather than the account default."""
+    saved = await client.put("/v1/settings/automatic-approval", json={"enabled": True})
+    assert saved.status_code == 200, saved.text
+    parent_agent = await create_test_agent(client)
+    child_agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": child_agent["id"], "parent_session_id": parent_agent["_session_id"]},
+    )
+
+    assert created.status_code == 201, created.text
+    assert created.json()["terminal_launch_args"] is None
+
+
 @pytest.mark.parametrize("runner_status", [None, 503], ids=["no_runner", "runner_rejects"])
 async def test_patch_approval_mode_requires_live_runner_before_persisting(
     client: httpx.AsyncClient,

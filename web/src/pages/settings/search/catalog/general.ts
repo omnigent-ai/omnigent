@@ -56,6 +56,26 @@ export const SESSION_TITLE_INSTRUCTIONS_ENTRY = settingsEntry({
   },
 });
 
+export const AUTOMATIC_APPROVAL_DEFAULT_ENTRY = settingsEntry({
+  id: "automatic-approval-default",
+  section: "general",
+  available: (availability) => availability.automaticApprovalDefault,
+  label: "Automatic approval for new sessions",
+  description:
+    "Start new sessions in automatic review: Auto in Claude Code, Approve for me in Codex, Auto-review in Cursor and Smart in Devin. A reviewer still checks risky actions, and you can pick another mode for any session.",
+  keywords: [
+    "permission mode",
+    "approval mode",
+    "auto mode",
+    "approve for me",
+    "auto-review",
+    "default mode",
+    "new sessions",
+  ],
+  parts: { retry: "Retry loading automatic approval" },
+  presence: { retry: { states: ["load failed"] } },
+});
+
 export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   id: "open-subagents-in-panel",
   section: "general",
@@ -316,6 +336,7 @@ export const GENERAL_SETTINGS = [
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
+  AUTOMATIC_APPROVAL_DEFAULT_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,

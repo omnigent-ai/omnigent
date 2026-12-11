@@ -18,6 +18,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.helpers import create_test_agent
 
 ROUTE = "/v1/settings/session-title-instructions"
 ALICE = "alice@example.com"
@@ -110,3 +111,49 @@ async def test_settings_are_private_to_each_user(multi_user_client: httpx.AsyncC
 async def test_requires_authenticated_user(multi_user_client: httpx.AsyncClient) -> None:
     assert (await multi_user_client.get(ROUTE)).status_code == 401
     assert (await multi_user_client.put(ROUTE, json={"instructions": "x"})).status_code == 401
+
+
+AUTOMATIC_APPROVAL_ROUTE = "/v1/settings/automatic-approval"
+_CLAUDE_NATIVE = {"type": "omnigent", "config": {"harness": "claude-native"}}
+
+
+async def test_automatic_approval_default_round_trip(client: httpx.AsyncClient) -> None:
+    assert (await client.get(AUTOMATIC_APPROVAL_ROUTE)).json() == {"enabled": False}
+
+    saved = await client.put(AUTOMATIC_APPROVAL_ROUTE, json={"enabled": True})
+
+    assert saved.status_code == 200
+    assert saved.json() == {"enabled": True}
+    assert (await client.get(AUTOMATIC_APPROVAL_ROUTE)).json() == {"enabled": True}
+    await client.put(AUTOMATIC_APPROVAL_ROUTE, json={"enabled": False})
+    assert (await client.get(AUTOMATIC_APPROVAL_ROUTE)).json() == {"enabled": False}
+    assert (await client.get("/v1/info")).json()["automatic_approval_default"] is True
+
+
+async def test_automatic_approval_requires_a_boolean(client: httpx.AsyncClient) -> None:
+    saved = await client.put(AUTOMATIC_APPROVAL_ROUTE, json={"enabled": "yes"})
+
+    assert saved.status_code == 422
+    assert (await client.get(AUTOMATIC_APPROVAL_ROUTE)).json() == {"enabled": False}
+
+
+async def test_automatic_approval_default_is_private_to_each_user(
+    multi_user_client: httpx.AsyncClient,
+) -> None:
+    assert (await multi_user_client.get(AUTOMATIC_APPROVAL_ROUTE)).status_code == 401
+    await multi_user_client.put(
+        AUTOMATIC_APPROVAL_ROUTE, json={"enabled": True}, headers=_as_user(ALICE)
+    )
+
+    launch_args: dict[str, object] = {}
+    for user in (ALICE, BOB):
+        enabled = await multi_user_client.get(AUTOMATIC_APPROVAL_ROUTE, headers=_as_user(user))
+        assert enabled.json() == {"enabled": user == ALICE}
+        agent = await create_test_agent(multi_user_client, executor=_CLAUDE_NATIVE, user=user)
+        created = await multi_user_client.post(
+            "/v1/sessions", json={"agent_id": agent["id"]}, headers=_as_user(user)
+        )
+        assert created.status_code == 201, created.text
+        launch_args[user] = created.json()["terminal_launch_args"]
+
+    assert launch_args == {ALICE: ["--permission-mode", "auto"], BOB: None}

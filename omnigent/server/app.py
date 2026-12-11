@@ -524,6 +524,9 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    # GET/PUT /v1/settings/automatic-approval and the create field
+    # ``automatic_approval``; absent on older servers, which ignore that field.
+    automatic_approval_default: bool = False
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
@@ -4979,6 +4982,7 @@ def create_app(
                     )
                 ),
                 "session_title_instructions": user_settings_store is not None,
+                "automatic_approval_default": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
                     "extensions": sorted(filesystem_attachment_policy.extensions),

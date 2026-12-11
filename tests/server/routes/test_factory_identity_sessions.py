@@ -2738,6 +2738,11 @@ async def test_the_lead_starts_without_a_bypass_mode_or_launch_args_and_override
     SqlAlchemyProjectStore(db_uri).update(
         project_id, user_id=ALICE, config={"agent_id": NATIVE_AGENT_ID}
     )
+    # The owner's automatic approval default is for their own sessions, not a role's.
+    automatic = await client.put(
+        "/v1/settings/automatic-approval", json={"enabled": True}, headers=HEADERS
+    )
+    assert automatic.status_code == 200, automatic.text
     started = await _start(client, project_id, str(uuid.UUID(LEAD_IDENTITY_UUID)))
     assert started.status_code == 200, started.text
     assert started.json()["identity_id"] == "orchestrator"

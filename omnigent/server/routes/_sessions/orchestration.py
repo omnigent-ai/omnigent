@@ -480,6 +480,7 @@ from omnigent.spec.types import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
@@ -13663,6 +13664,65 @@ def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     return not any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS)
 
 
+async def _automatic_approval_launch_args(
+    body: SessionCreateInput,
+    *,
+    agent: Agent,
+    selected_harness: str | None,
+    spec: AgentSpec | None,
+    conversation_store: ConversationStore,
+    user_id: str | None,
+) -> list[str] | None:
+    """
+    Launch args that start a top-level session in its harness's automatic-review mode.
+
+    Applied once the harness is resolved. A Smart Routing create has rebound *agent*
+    to the routed native wrapper, whose own harness wins over a shared bundle's spec.
+
+    :param body: The create request; ``automatic_approval`` overrides the saved default.
+    :param agent: The bound agent, after any Smart Routing rebind.
+    :param selected_harness: The harness the create resolved from the request and spec.
+    :param spec: The agent's own spec, when it loaded.
+    :param conversation_store: Locates the settings beside the session metadata.
+    :param user_id: The caller, or ``None`` in single-user mode.
+    :returns: The CLI args, or ``None`` to keep the harness default.
+    """
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.harnesses.claude_native.bridge import BRIDGE_ID_LABEL_KEY
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+    from omnigent.native.permission_modes import automatic_review_launch_args
+    from omnigent.stores.user_settings_store import open_user_settings_store
+
+    if body.automatic_approval is False:
+        return None
+    # Codex's full bypass rides a label rather than launch args.
+    if body.labels.get(CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1":
+        return None
+    # A bridged terminal (a CLI-wrapped session or a native /clear replacement)
+    # already runs in the mode it was launched with.
+    if BRIDGE_ID_LABEL_KEY in body.labels or CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.labels:
+        return None
+    native_agent = native_coding_agent_for_agent_name(agent.name)
+    harness = (
+        native_agent.harness
+        if native_agent is not None
+        else canonicalize_harness(selected_harness) or selected_harness
+    )
+    launch_args = automatic_review_launch_args(harness)
+    if launch_args is None:
+        return None
+    if spec is not None and canonicalize_harness(_spec_harness(spec)) == harness:
+        if any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS):
+            return None
+    if body.automatic_approval is None:
+        store = open_user_settings_store(conversation_store)
+        if store is None or not await asyncio.to_thread(
+            store.get_automatic_approval_default, user_id=user_id
+        ):
+            return None
+    return launch_args
+
+
 def _creator_permission_launch_options(
     creator: Conversation,
     body: SessionCreateInput,
@@ -14584,6 +14644,28 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+
+    # A person's own top-level session uses their automatic approval default when
+    # nothing above chose a mode. Nested, worker, automation and role sessions keep
+    # the rules above.
+    if (
+        needs_launch_args_from_spec
+        and validated_launch_args is None
+        and body.parent_session_id is None
+        and created_by is None
+        and created_by_scheduled_task_id is None
+        and continuation is None
+        and role_session is None
+        and not approval_required
+    ):
+        validated_launch_args = await _automatic_approval_launch_args(
+            body,
+            agent=agent,
+            selected_harness=selected_harness,
+            spec=own_spec,
+            conversation_store=conversation_store,
+            user_id=user_id,
+        )
 
     # No Factory role's session, the Lead's included, runs in a mode that skips
     # approval, even when the owner asks for it in person. Auto is as hands-off as a

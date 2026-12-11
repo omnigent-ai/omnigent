@@ -283,6 +283,35 @@ export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> =
   "codex-native": "approve-for-me",
 };
 
+/**
+ * The automatic-review mode each harness starts in when the account's automatic
+ * approval default is on. Mirrors omnigent/native/permission_modes.py.
+ */
+export const AUTOMATIC_REVIEW_MODE_BY_HARNESS: Readonly<Record<string, string>> = {
+  "claude-native": "auto",
+  "codex-native": "approve-for-me",
+  "cursor-native": "auto-review",
+  "devin-native": "smart",
+};
+
+/**
+ * The mode the account's automatic approval default seeds for *harness*, or null.
+ * A remembered mode the harness offers, other than its default, wins: the user chose it.
+ */
+export function automaticApprovalSeedMode(
+  harness: string | null | undefined,
+  rememberedMode: string | null | undefined,
+): string | null {
+  if (typeof harness !== "string" || !Object.hasOwn(AUTOMATIC_REVIEW_MODE_BY_HARNESS, harness))
+    return null;
+  const offered = nativePermissionOptions(harness).some(
+    (option) => option.value === rememberedMode,
+  );
+  return offered && rememberedMode !== nativeDefaultPermissionMode(harness)
+    ? null
+    : AUTOMATIC_REVIEW_MODE_BY_HARNESS[harness];
+}
+
 /** Create-time permission choices shared by New Chat and automations. */
 export function nativePermissionOptions(harness: string | null | undefined) {
   switch (harness) {

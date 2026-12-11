@@ -8,6 +8,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    automatic_review_launch_args,
     created_session_launch_args,
     inherited_permission_mode,
 )
@@ -99,3 +100,28 @@ def test_a_mode_that_skips_approval_is_not_inherited(
     harness: str, mode: str, child_harness: str
 ) -> None:
     assert inherited_permission_mode(harness, mode, child_harness) is None
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"),
+    [
+        ("claude-native", ["--permission-mode", "auto"]),
+        (
+            "codex-native",
+            [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="auto_review"',
+            ],
+        ),
+        ("cursor-native", ["--auto-review"]),
+        ("devin-native", ["--permission-mode", "smart"]),
+        # Antigravity's only other mode skips approval, so it keeps its default.
+        ("antigravity-native", None),
+    ],
+)
+def test_automatic_review_launch_args(harness: str, expected: list[str] | None) -> None:
+    assert automatic_review_launch_args(harness) == expected

@@ -2,6 +2,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  APPROVAL_SKIPPING_PERMISSION_MODES,
+  AUTOMATIC_REVIEW_MODE_BY_HARNESS,
+  automaticApprovalSeedMode,
   canonicalNativeHarness,
   harnessAccountKey,
   nativeDefaultPermissionMode,
@@ -71,5 +74,29 @@ describe("permissionModeConcept", () => {
   it("falls back safely for missing or future values", () => {
     expect(permissionModeConcept(null, "default")).toBe("default");
     expect(permissionModeConcept("codex-native", "future-mode")).toBe("default");
+  });
+});
+
+describe("automaticApprovalSeedMode", () => {
+  it.each([
+    ["claude-native", undefined, "auto"],
+    ["claude-native", "default", "auto"],
+    ["claude-native", "plan", null],
+    ["codex-native", "default", "approve-for-me"],
+    ["codex-native", "bypass", null],
+    ["cursor-native", undefined, "auto-review"],
+    ["devin-native", "normal", "smart"],
+    ["claude-native", "retired-mode", "auto"],
+    ["antigravity-native", undefined, null],
+    ["constructor", undefined, null],
+  ])("seeds %s (remembered %s) with %s", (harness, remembered, expected) => {
+    expect(automaticApprovalSeedMode(harness, remembered)).toBe(expected);
+  });
+
+  it("offers only modes the harness lists and that keep approval", () => {
+    for (const [harness, mode] of Object.entries(AUTOMATIC_REVIEW_MODE_BY_HARNESS)) {
+      expect(APPROVAL_SKIPPING_PERMISSION_MODES.has(mode)).toBe(false);
+      expect(nativePermissionOptions(harness).map((option) => option.value)).toContain(mode);
+    }
   });
 });

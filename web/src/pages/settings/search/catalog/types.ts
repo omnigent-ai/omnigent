@@ -194,6 +194,8 @@ export interface SettingsAvailability {
   projectKanban: boolean;
   /** The server lets people write their own session title instructions. */
   sessionTitleInstructions: boolean;
+  /** The server stores each user's automatic approval default for new sessions. */
+  automaticApprovalDefault: boolean;
   /** Floating panes can show here: sidebar v2 or `floating_panes` on, and no touch. */
   floatingPanes: boolean;
   /** The server offers the proactive agent. */

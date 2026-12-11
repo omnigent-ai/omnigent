@@ -50,6 +50,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const databricks = providers.includes("databricks");
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
+  const automaticApprovalDefault = loaded?.automatic_approval_default === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const floatingPanes = usePaneCorners().available;
   const pullRequestsV2 = usePullRequestsV2();
@@ -68,6 +69,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       integrationProviders: { github, databricks },
       projectKanban,
       sessionTitleInstructions,
+      automaticApprovalDefault,
       proactiveAgent,
       floatingPanes,
       pullRequestsV2,
@@ -87,6 +89,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       databricks,
       projectKanban,
       sessionTitleInstructions,
+      automaticApprovalDefault,
       proactiveAgent,
       floatingPanes,
       pullRequestsV2,

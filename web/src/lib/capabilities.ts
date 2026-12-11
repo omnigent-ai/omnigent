@@ -456,6 +456,11 @@ export interface ServerInfo {
    */
   session_title_instructions?: boolean;
   /**
+   * True when the server stores each user's automatic approval default
+   * (``/v1/settings/automatic-approval``); absent on older servers (off).
+   */
+  automatic_approval_default?: boolean;
+  /**
    * Which uploads Claude Code and Codex sessions receive as files. Null on
    * older servers, whose policy is the default extension list.
    */
@@ -981,6 +986,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         space_drafts: data.space_drafts === true,
         space_shared_list: data.space_shared_list === true,
         session_title_instructions: data.session_title_instructions === true,
+        automatic_approval_default: data.automatic_approval_default === true,
         admin_view: data.admin_view === true,
         comment_anchor_metadata: data.comment_anchor_metadata === true,
         filesystem_attachments: parseFilesystemAttachments(data.filesystem_attachments),
