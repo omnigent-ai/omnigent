@@ -143,6 +143,31 @@ def test_edge_documents_match_the_pure_python_value_or_error(
     )
 
 
+# Malformed constructs libyaml accepts and PyYAML's scanner rejects. Since
+# PyYAML rejects them, they can't change the value of a document it accepts.
+_LIBYAML_ONLY_DOCUMENTS = [">#\n", "{-ab?}\n"]
+
+
+@requires_libyaml
+@pytest.mark.parametrize("loader", _LOADERS, ids=_LOADER_IDS)
+def test_every_document_pyyaml_accepts_parses_to_the_same_value(
+    loader: type[yaml.SafeLoader],
+) -> None:
+    corpus = [*_EDGE_DOCUMENTS, *_LIBYAML_ONLY_DOCUMENTS, *(text for _, text in _EXAMPLES)]
+    accepted = 0
+    for text in corpus:
+        try:
+            expected = repr(yaml.load(text, Loader=loader))
+        except yaml.YAMLError:
+            continue
+        accepted += 1
+        assert repr(yaml_load.load(text, loader)) == expected, text
+    assert accepted >= len(_EXAMPLES)
+    for text in _LIBYAML_ONLY_DOCUMENTS:
+        with pytest.raises(yaml.YAMLError):
+            yaml.load(text, Loader=loader)
+
+
 @requires_libyaml
 def test_a_deeply_nested_document_is_rejected_without_crashing() -> None:
     # Composing natively, libyaml overflowed its stack on this and killed the process.
