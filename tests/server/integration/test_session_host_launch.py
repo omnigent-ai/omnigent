@@ -3284,7 +3284,9 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     )
     resolve_calls = {"n": 0}
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Simulate the pinned runner becoming routable during grace.
 
         :param sid: Session id being routed, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
@@ -3495,7 +3497,9 @@ async def test_relaunch_posts_session_init_before_forwarding_message(
         base_url="http://runner",
     )
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, **_kwargs: object
+    ) -> httpx.AsyncClient | None:
         """Resolve an already-connected native runner, or drive relaunch.
 
         :param sid: Session id being routed (unused; one session here).
