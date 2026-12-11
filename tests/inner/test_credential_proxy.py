@@ -14,7 +14,9 @@ import base64
 import json
 import os
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -563,6 +565,50 @@ def test_cached_profile_token_reuses_until_its_bounded_expiry() -> None:
     clock["now"] = 1_091.0 + 269.0
     assert cached() == "opaque-token"
     assert len(minted) == 2
+
+
+def test_cached_profile_token_recovers_after_a_failed_refresh() -> None:
+    clock = {"now": 1_000.0}
+    outcomes: list[str | Exception] = ["first-token", RuntimeError("helper failed"), "next-token"]
+
+    def mint() -> str:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    cached = _CachedProfileToken(mint, clock=lambda: clock["now"])
+    assert cached() == "first-token"
+    # Past the opaque-token reuse deadline, a failed mint is not papered over.
+    clock["now"] = 1_000.0 + 271.0
+    with pytest.raises(RuntimeError, match="helper failed"):
+        cached()
+    assert cached() == "next-token"
+    assert outcomes == []
+
+
+def test_cached_profile_token_coalesces_concurrent_refresh() -> None:
+    started = threading.Event()
+    release = threading.Event()
+    minted: list[str] = []
+
+    def slow_mint() -> str:
+        started.set()
+        assert release.wait(timeout=5)
+        minted.append("shared-token")
+        return "shared-token"
+
+    cached = _CachedProfileToken(slow_mint, clock=lambda: 1_000.0)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first = pool.submit(cached)
+        assert started.wait(timeout=5)
+        # Later callers wait on the in-flight mint instead of starting their own.
+        waiters = [pool.submit(cached) for _ in range(3)]
+        release.set()
+        results = [first.result(timeout=5), *(waiter.result(timeout=5) for waiter in waiters)]
+
+    assert results == ["shared-token"] * 4
+    assert minted == ["shared-token"]
 
 
 def test_cached_profile_token_rejects_a_token_that_expires_while_minting() -> None:
