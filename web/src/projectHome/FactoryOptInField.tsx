@@ -15,6 +15,8 @@ import {
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
+import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { hasReviewWorkflow } from "./useFactoryProject";
 
 const ENABLE_RUNTIME_GUIDANCE: Record<FactoryRuntimeConfigIssue["code"], string> = {
   host: "Choose and save a host in project settings before turning on Factory.",
@@ -153,6 +155,15 @@ function OwnerFactorySwitch({
         disabled={disabled || settings.isPending || settings.isError || toggle.isPending}
         onCheckedChange={changeEnabled}
       />
+      {settings.data?.enabled === true && (
+        <FactoryReviewerStatus
+          projectId={projectId}
+          owner
+          repair
+          reviewWorkflow={hasReviewWorkflow(settings.data.review_stage)}
+          label="Reviewer setup"
+        />
+      )}
       {settings.isError && (
         <Button type="button" size="sm" variant="outline" onClick={() => void settings.refetch()}>
           Try again

@@ -10,7 +10,7 @@ import type {
   FileDiffMetadata,
   SelectedLineRange,
 } from "@pierre/diffs";
-import { ChevronDownIcon, ChevronUpIcon, MessageSquareIcon, SearchIcon } from "lucide-react";
+import { ChevronDownIcon, ChevronUpIcon, MessageSquareIcon } from "lucide-react";
 import {
   DiffReview,
   type DiffReviewHoveredLine,
@@ -46,7 +46,6 @@ import {
   NewConversationComposer,
   SELECTION_OUTSIDE_ONE_HUNK,
 } from "./PullRequestNewConversation";
-import { FIND_IN_CHANGES_LABEL } from "@/components/diff-review/diffReviewCommands";
 import { PULL_REQUEST_FIND_HIGHLIGHTS } from "@/components/diff-review/findHighlight";
 import { IconButton } from "./PullRequestPanelControls";
 import {
@@ -433,32 +432,21 @@ export function PullRequestChangesReview({
   ) : (
     <DiffReviewToolbarProgress label="Loading review threads" active={loadingThreads} />
   );
-  const toolbar: ReactNode = (
+  const toolbar: ReactNode = unresolvedCount > 0 && (
     <>
-      {unresolvedCount > 0 && (
-        <>
-          <IconButton
-            label="Previous unresolved conversation"
-            onClick={() => onNavigateUnresolved(-1)}
-            className="size-7 text-muted-foreground"
-          >
-            <ChevronUpIcon className="size-4" />
-          </IconButton>
-          <IconButton
-            label="Next unresolved conversation"
-            onClick={() => onNavigateUnresolved(1)}
-            className="size-7 text-muted-foreground"
-          >
-            <ChevronDownIcon className="size-4" />
-          </IconButton>
-        </>
-      )}
       <IconButton
-        label={FIND_IN_CHANGES_LABEL}
-        onClick={openFind}
+        label="Previous unresolved conversation"
+        onClick={() => onNavigateUnresolved(-1)}
         className="size-7 text-muted-foreground"
       >
-        <SearchIcon className="size-4" />
+        <ChevronUpIcon className="size-4" />
+      </IconButton>
+      <IconButton
+        label="Next unresolved conversation"
+        onClick={() => onNavigateUnresolved(1)}
+        className="size-7 text-muted-foreground"
+      >
+        <ChevronDownIcon className="size-4" />
       </IconButton>
     </>
   );

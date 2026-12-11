@@ -2998,6 +2998,8 @@ def build_hook_settings(
     # before reading them. Deny/ask rules and Omnigent policy hooks still apply.
     attachment_read_rule = _claude_read_rule(attachment_cache_dir(bridge_dir))
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
+    # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
+    allow_rules.append("mcp__omnigent__sys_session_compact")
     # Omnigent reviews the full change and requires human approval server-side.
     # Don't let a second native prompt or classifier prevent that review.
     allow_rules.extend(
@@ -3315,6 +3317,32 @@ def augment_claude_args(
     from omnigent.harnesses.claude_native.diagnostics import augment_claude_debug_args
 
     return augment_claude_debug_args(args, bridge_dir)
+
+
+def apply_claude_launch_shell_settings(
+    bridge_dir: Path,
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    claude_args: Sequence[str],
+) -> None:
+    """Select the static shell through Claude settings without changing the terminal env."""
+    from omnigent.harnesses.claude_native.shell_stdin import (
+        claude_empty_stdin_env,
+        claude_shell_launch_env,
+    )
+
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    shell_env = claude_empty_stdin_env(
+        claude_shell_launch_env(
+            env, cwd=cwd, claude_args=claude_args, flag_env=settings.get("env", {})
+        ),
+        cwd=cwd,
+    )
+    if shell_env:
+        settings["env"] = {**settings.get("env", {}), **shell_env}
+        _write_json_file(settings_path, settings)
 
 
 def apply_claude_launch_mcp_policy(

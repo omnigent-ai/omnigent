@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
@@ -292,32 +292,39 @@ class _FakeSandbox:
 @dataclass
 class _CreateParams:
     """
-    Recorded ``CreateSandboxFromImageParams`` construction.
+    Options shared by image and snapshot creation.
 
     Field-for-field mirror of the kwargs the launcher passes — the
     real class is a Pydantic model, but the launcher only constructs
     and forwards it, so a recording dataclass keeps every value
     observable.
 
-    :param image: Registry image reference.
     :param env_vars: Injected workload env, or ``None``.
     :param labels: Sandbox labels.
     :param auto_stop_interval: Idle auto-stop minutes (0 = disabled).
     :param auto_delete_interval: Minutes a stopped sandbox lingers
         before Daytona deletes it (``None`` = provider default: never).
-    :param resources: The ``Resources`` instance passed.
     :param outbound_proxy_url: Sandbox HTTP(S) proxy URL, or ``None``.
     :param secrets: Sandbox environment variable names mapped to Daytona secret names, or ``None``.
     """
 
-    image: str
     env_vars: dict[str, str] | None
     labels: dict[str, str]
     auto_stop_interval: int
     auto_delete_interval: int | None
-    resources: _FakeResources
     outbound_proxy_url: str | None
-    secrets: dict[str, str] | None = None
+    secrets: dict[str, str] | None
+
+
+@dataclass
+class _ImageParams(_CreateParams):
+    image: str
+    resources: _FakeResources
+
+
+@dataclass
+class _SnapshotParams(_CreateParams):
+    snapshot: str
 
 
 @dataclass
@@ -351,6 +358,64 @@ class _CreateCall:
     has_log_callback: bool
 
 
+class _FakeSnapshotState(Enum):
+    """Stands in for the Daytona snapshot states the launcher reads."""
+
+    PENDING = "pending"
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+    ERROR = "error"
+    BUILD_FAILED = "build_failed"
+    REMOVING = "removing"
+
+
+@dataclass
+class _FakeSnapshot:
+    """
+    Stands in for a Daytona ``Snapshot``.
+
+    :param state: The snapshot's state.
+    :param error_reason: Daytona's failure reason, or ``None``.
+    """
+
+    state: _FakeSnapshotState
+    error_reason: str | None = None
+    name: str = "host-release"
+
+
+@dataclass
+class _FakeSnapshots:
+    """
+    Fake ``Daytona.snapshot`` service.
+
+    :param states: States successive ``get`` calls return, front-first;
+        the last one repeats.
+    :param error_reason: Failure reason every returned snapshot carries.
+    :param activate_calls: Snapshot names passed to ``activate``.
+    :param activate_raises: Exception ``activate`` raises (models a
+        refused activation), or ``None`` to start activating.
+    """
+
+    states: list[_FakeSnapshotState] = field(default_factory=lambda: [_FakeSnapshotState.ACTIVE])
+    error_reason: str | None = None
+    activate_calls: list[str] = field(default_factory=list)
+    activate_raises: Exception | None = None
+    get_count: int = 0
+
+    def get(self, name: str) -> _FakeSnapshot:
+        """Return the next recorded state for the snapshot."""
+        self.get_count += 1
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        return _FakeSnapshot(state, self.error_reason, name)
+
+    def activate(self, snapshot: _FakeSnapshot) -> _FakeSnapshot:
+        """Record the activation request, or raise the canned refusal."""
+        self.activate_calls.append(snapshot.name)
+        if self.activate_raises is not None:
+            raise self.activate_raises
+        return _FakeSnapshot(_FakeSnapshotState.PENDING)
+
+
 @dataclass
 class _FakeDaytonaState:
     """
@@ -370,6 +435,7 @@ class _FakeDaytonaState:
     :param delete_raises: Exceptions successive ``delete`` calls raise
         before succeeding (popped front-first) — models the live
         "Sandbox state change in progress" conflict window.
+    :param snapshots: The client's ``snapshot`` service.
     """
 
     create_calls: list[_CreateCall] = field(default_factory=list)
@@ -379,12 +445,13 @@ class _FakeDaytonaState:
     create_raises: Exception | None = None
     get_raises: Exception | None = None
     delete_raises: list[Exception] = field(default_factory=list)
+    snapshots: _FakeSnapshots = field(default_factory=_FakeSnapshots)
 
 
 def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
     """
-    Inject a fake ``daytona`` module into ``sys.modules`` and return
-    its recorder state.
+    Inject fake ``daytona`` and ``daytona.v0`` modules into ``sys.modules``
+    and return their recorder state.
 
     :param monkeypatch: pytest monkeypatch (restores sys.modules after
         the test).
@@ -395,10 +462,11 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
     state = _FakeDaytonaState()
 
     class _Client:
-        """Fake ``daytona.Daytona`` API client."""
+        """Fake ``Daytona().v0`` API client."""
 
         def __init__(self) -> None:
             state.client_count += 1
+            self.snapshot = state.snapshots
 
         def create(
             self,
@@ -438,15 +506,26 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
             state.deleted.append(sandbox.id)
             state.sandboxes.pop(sandbox.id, None)
 
+    class _RootClient:
+        """Fake SDK 2.x ``daytona.Daytona``, whose ``v0`` is the v0-platform client."""
+
+        def __init__(self) -> None:
+            self.v0 = _Client()
+
+    fake_v0 = types.ModuleType("daytona.v0")
+    fake_v0.Sandbox = _FakeSandbox  # type: ignore[attr-defined]
+    fake_v0.CreateSandboxFromImageParams = _ImageParams  # type: ignore[attr-defined]
+    fake_v0.CreateSandboxFromSnapshotParams = _SnapshotParams  # type: ignore[attr-defined]
+    fake_v0.Resources = _FakeResources  # type: ignore[attr-defined]
+    fake_v0.DaytonaError = _FakeDaytonaError  # type: ignore[attr-defined]
+    fake_v0.DaytonaNotFoundError = _FakeNotFoundError  # type: ignore[attr-defined]
+    fake_v0.DaytonaConflictError = _FakeConflictError  # type: ignore[attr-defined]
+    fake_v0.SandboxState = _FakeSandboxState  # type: ignore[attr-defined]
     fake = types.ModuleType("daytona")
-    fake.Daytona = _Client  # type: ignore[attr-defined]
-    fake.CreateSandboxFromImageParams = _CreateParams  # type: ignore[attr-defined]
-    fake.Resources = _FakeResources  # type: ignore[attr-defined]
-    fake.DaytonaError = _FakeDaytonaError  # type: ignore[attr-defined]
-    fake.DaytonaNotFoundError = _FakeNotFoundError  # type: ignore[attr-defined]
-    fake.DaytonaConflictError = _FakeConflictError  # type: ignore[attr-defined]
-    fake.SandboxState = _FakeSandboxState  # type: ignore[attr-defined]
+    fake.Daytona = _RootClient  # type: ignore[attr-defined]
+    fake.v0 = fake_v0  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "daytona", fake)
+    monkeypatch.setitem(sys.modules, "daytona.v0", fake_v0)
     return state
 
 
@@ -503,6 +582,7 @@ def test_provision_defaults_official_image_and_disables_autostop(
 
     assert sandbox_id == "dt-new-1"
     [create] = fake_daytona.create_calls
+    assert isinstance(create.params, _ImageParams)
     assert create.params.image == DEFAULT_HOST_IMAGE
     # 0 = disabled; any other value re-enables the idle reaper that
     # would stop the session host mid-conversation.
@@ -534,6 +614,7 @@ def test_provision_applies_configured_sizing_and_auto_delete(
     )
 
     [create] = fake_daytona.create_calls
+    assert isinstance(create.params, _ImageParams)
     assert create.params.resources == _FakeResources(cpu=4, memory=8, disk=20)
     assert create.params.auto_delete_interval == 60
 
@@ -543,6 +624,7 @@ def test_provision_partial_sizing_keeps_defaults(fake_daytona: _FakeDaytonaState
     DaytonaSandboxLauncher(memory=16).provision("managed-ram")
 
     [create] = fake_daytona.create_calls
+    assert isinstance(create.params, _ImageParams)
     assert create.params.resources == _FakeResources(cpu=2, memory=16, disk=None)
 
 
@@ -560,8 +642,196 @@ def test_provision_image_resolution_order(
     DaytonaSandboxLauncher().provision("b")
 
     first, second = fake_daytona.create_calls
+    assert isinstance(first.params, _ImageParams) and isinstance(second.params, _ImageParams)
     assert first.params.image == "docker.io/explicit/img:2"
     assert second.params.image == "docker.io/env/override:1"
+
+
+def test_provision_from_managed_snapshot(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A snapshot launch keeps an image launch's env, proxy, secrets and lifecycle settings."""
+    from omnigent.server.managed_hosts import parse_sandbox_config
+
+    monkeypatch.setenv(HOST_IMAGE_ENV_VAR, "example.com/host:other")
+    monkeypatch.setenv("HOST_SETTING", "test-value")
+    monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, "https://proxy.example.com")
+    config = parse_sandbox_config(
+        {
+            "provider": "daytona",
+            "server_url": "https://server.example.com",
+            "daytona": {
+                "snapshot": " host-release ",
+                "env": ["HOST_SETTING"],
+                "auto_stop_minutes": 60,
+                "auto_delete_interval": 0,
+                "secrets": {"MY_API_KEY": "my-secret-name"},
+            },
+        }
+    )
+    assert config is not None
+    assert config.default.launcher_factory().provision("managed") == "dt-new-1"
+    [create] = fake_daytona.create_calls
+    assert create.params == _SnapshotParams(
+        snapshot="host-release",
+        env_vars={
+            "HOST_SETTING": "test-value",
+            "OMNIGENT_RUNNER_ENV_PASSTHROUGH": (
+                "HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy,"
+                "SSL_CERT_FILE,NODE_EXTRA_CA_CERTS,REQUESTS_CA_BUNDLE,CURL_CA_BUNDLE,GIT_SSL_CAINFO"
+            ),
+        },
+        outbound_proxy_url="https://proxy.example.com",
+        secrets={"MY_API_KEY": "my-secret-name"},
+        labels={"omnigent-name": "managed"},
+        auto_stop_interval=60,
+        auto_delete_interval=0,
+    )
+    assert not create.has_log_callback
+    assert fake_daytona.snapshots.activate_calls == []
+    assert fake_daytona.snapshots.get_count == 0
+
+
+@pytest.mark.parametrize(
+    "activate_raises",
+    [None, RuntimeError("already activating")],
+    ids=["activated", "activated-concurrently"],
+)
+def test_provision_activates_an_inactive_snapshot_first(
+    fake_daytona: _FakeDaytonaState,
+    monkeypatch: pytest.MonkeyPatch,
+    activate_raises: Exception | None,
+) -> None:
+    """
+    Daytona deactivates a snapshot after two weeks unused and refuses to
+    create from it; provision activates it (or finds that a concurrent
+    launch did) and creates once it is active.
+    """
+    ticks = iter([0.0])
+    monkeypatch.setattr(
+        "omnigent.onboarding.sandboxes.daytona.time.monotonic", lambda: next(ticks, 840.0)
+    )
+    monkeypatch.setattr("omnigent.onboarding.sandboxes.daytona.time.sleep", lambda _s: None)
+    fake_daytona.snapshots.states = [
+        _FakeSnapshotState.INACTIVE,
+        _FakeSnapshotState.PENDING,
+        _FakeSnapshotState.ACTIVE,
+    ]
+    fake_daytona.snapshots.activate_raises = activate_raises
+
+    launcher = DaytonaSandboxLauncher(snapshot="host-release")
+    launcher.bind_snapshot_reactivation(lambda: True)
+    launcher.provision("managed")
+
+    assert fake_daytona.snapshots.activate_calls == ["host-release"]
+    [create] = fake_daytona.create_calls
+    assert isinstance(create.params, _SnapshotParams)
+    assert create.params.snapshot == "host-release"
+    assert create.timeout == 60.0
+
+
+class _FakeApiError(Exception):
+    """Stands in for the raw API error ``Snapshot.activate`` raises, JSON body included."""
+
+    def __init__(self, body: str) -> None:
+        super().__init__("(400) Bad Request")
+        self.body = body
+
+
+@pytest.mark.parametrize(
+    ("states", "activate_raises", "expected"),
+    [
+        (
+            [_FakeSnapshotState.INACTIVE],
+            _FakeApiError('{"statusCode": 400, "message": "Deactivation is still in progress."}'),
+            "Could not activate Daytona snapshot 'host-release': "
+            "Deactivation is still in progress.$",
+        ),
+        (
+            [_FakeSnapshotState.INACTIVE],
+            RuntimeError("connection reset"),
+            "Could not activate Daytona snapshot 'host-release': connection reset",
+        ),
+        ([_FakeSnapshotState.ERROR], None, "is in state 'error': image pull failed"),
+        ([_FakeSnapshotState.BUILD_FAILED], None, "is in state 'build_failed': image pull failed"),
+        ([_FakeSnapshotState.REMOVING], None, "is in state 'removing': image pull failed"),
+        ([_FakeSnapshotState.PENDING], None, "Timed out waiting for Daytona snapshot"),
+        ([_FakeSnapshotState.ACTIVE], None, "Timed out waiting for Daytona snapshot"),
+    ],
+    ids=[
+        "activation-refused",
+        "activation-failed",
+        "failed-state",
+        "build-failed",
+        "removing",
+        "never-active",
+        "active-too-late",
+    ],
+)
+def test_provision_fails_loud_on_an_unusable_snapshot(
+    fake_daytona: _FakeDaytonaState,
+    monkeypatch: pytest.MonkeyPatch,
+    states: list[_FakeSnapshotState],
+    activate_raises: Exception | None,
+    expected: str,
+) -> None:
+    """A snapshot that cannot become active fails the launch with its reason, before any create."""
+    now = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal now
+        assert seconds == 0.5
+        now += seconds
+
+    ticks = iter([0.0, 0.0])
+    if states == [_FakeSnapshotState.PENDING]:
+        now = 899.5
+    elif states == [_FakeSnapshotState.ACTIVE]:
+        now = 900.0
+    monkeypatch.setattr(
+        "omnigent.onboarding.sandboxes.daytona.time.monotonic", lambda: next(ticks, now)
+    )
+    monkeypatch.setattr("omnigent.onboarding.sandboxes.daytona.time.sleep", sleep)
+    fake_daytona.snapshots.states = states
+    fake_daytona.snapshots.error_reason = "image pull failed"
+    fake_daytona.snapshots.activate_raises = activate_raises
+
+    launcher = DaytonaSandboxLauncher(snapshot="host-release")
+    launcher.bind_snapshot_reactivation(lambda: True)
+    with pytest.raises(click.ClickException, match=expected):
+        launcher.provision("managed")
+    assert fake_daytona.snapshots.get_count == (2 if activate_raises else 1)
+    assert fake_daytona.create_calls == []
+
+
+def test_live_disable_stops_snapshot_polling(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.managed_hosts import build_owner_launcher, parse_sandbox_config
+
+    config = parse_sandbox_config(
+        {
+            "provider": "daytona",
+            "server_url": "https://example.com",
+            "daytona": {"snapshot": "host-release"},
+        }
+    )
+    assert config is not None
+    enabled = True
+
+    def disable(_seconds: float) -> None:
+        nonlocal enabled
+        enabled = False
+
+    config = replace(config, daytona_snapshot_reactivation=lambda: enabled)
+    launcher = build_owner_launcher(config.default, config, "owner")
+    fake_daytona.snapshots.states = [_FakeSnapshotState.PENDING, _FakeSnapshotState.ACTIVE]
+    monkeypatch.setattr("omnigent.onboarding.sandboxes.daytona.time.sleep", disable)
+    with pytest.raises(click.ClickException, match="Reactivation disabled"):
+        launcher.provision("managed")
+    assert fake_daytona.snapshots.get_count == 1
+    assert not fake_daytona.snapshots.activate_calls
+    assert not fake_daytona.create_calls
 
 
 def test_provision_outbound_proxy_url_from_server_env(
@@ -752,6 +1022,73 @@ def test_launcher_reuses_one_client(fake_daytona: _FakeDaytonaState) -> None:
     launcher.provision("a")
     launcher.provision("b")
     assert fake_daytona.client_count == 1
+
+
+@pytest.mark.parametrize(
+    ("api_url", "legacy_url", "refused"),
+    [
+        ("https://daytona.example.com/api", "https://app.daytona.io/api", True),
+        ("https://app.daytona.io/api/", "https://daytona.example.com/api", False),
+        (None, "https://daytona.example.com/api", True),
+        ("", "https://daytona.example.com/api", True),
+        (None, "https://app.daytona.io/api/", False),
+        (None, None, False),
+    ],
+    ids=[
+        "primary-self-hosted",
+        "primary-cloud",
+        "legacy-self-hosted",
+        "empty-primary",
+        "legacy-cloud",
+        "unset",
+    ],
+)
+def test_self_hosted_api_url_is_refused(
+    fake_daytona: _FakeDaytonaState,
+    monkeypatch: pytest.MonkeyPatch,
+    api_url: str | None,
+    legacy_url: str | None,
+    refused: bool,
+) -> None:
+    """SDK 2.x would send the API key to Daytona Cloud, so a self-hosted URL stops the launch."""
+    for name, value in (("DAYTONA_API_URL", api_url), ("DAYTONA_SERVER_URL", legacy_url)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    launcher = DaytonaSandboxLauncher()
+
+    if refused:
+        with pytest.raises(click.ClickException, match=r"Omnigent 0\.25"):
+            launcher.provision("a")
+        assert fake_daytona.client_count == 0
+    else:
+        assert launcher.provision("a") == "dt-new-1"
+
+
+@pytest.mark.parametrize(
+    "v0_installed", [False, True], ids=["sdk-0.x", "sdk-2.x-without-v0-extra"]
+)
+def test_missing_v0_namespace_gives_install_hint(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, v0_installed: bool
+) -> None:
+    """SDK 0.x has no ``daytona.v0``; SDK 2.x without the extra fails on first use."""
+    import types
+
+    if v0_installed:
+        unusable = types.ModuleType("daytona.v0")
+
+        def _missing_extra(name: str) -> object:
+            raise ImportError(f'The v0 namespace needs the "v0-sdk" extra ({name})')
+
+        unusable.__getattr__ = _missing_extra  # type: ignore[method-assign]
+        monkeypatch.setitem(sys.modules, "daytona.v0", unusable)
+    else:
+        monkeypatch.setitem(sys.modules, "daytona.v0", None)
+
+    with pytest.raises(click.ClickException, match=r"omnigent\[daytona\]"):
+        DaytonaSandboxLauncher().provision("a")
+    assert fake_daytona.create_calls == []
 
 
 # ── run ─────────────────────────────────────────────────────

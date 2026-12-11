@@ -69,6 +69,7 @@ from omnigent.models.codex_model_vocabulary import (
     EXTENDED_MODEL_DEFAULT_EFFORT,
     EXTENDED_MODEL_EFFORTS,
     EXTENDED_MODEL_INPUT_MODALITIES,
+    comparable_model_id,
 )
 from omnigent.models.model_fallbacks import CODEX_CATALOG_CLONE_SOURCE_SLUG
 from omnigent.models.model_override import is_databricks_model_id
@@ -1919,6 +1920,7 @@ _CODEX_OMNIGENT_LAUNCH_ENV_VARS: tuple[str, ...] = (
 # Catalog file written into the private codex-home, naming the models the
 # session's ``spawn_agent`` may target. See :func:`extended_model_catalog`.
 _CODEX_MODEL_CATALOG_FILENAME = "model_catalog.json"
+_CODEX_LAUNCH_MODEL_CATALOG_FILENAME = "launch_model_catalog.json"
 _BROKERED_MODEL_CATALOG_MAX_BYTES = 4 * 1024 * 1024
 _BROKERED_MODEL_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 _BROKERED_DISABLED_FEATURES = (
@@ -1996,6 +1998,49 @@ def extended_model_catalog(
     if not added:
         return None
     return {**catalog, "models": [*models, *added]}
+
+
+_UNITY_CATALOG_MODEL_RE = re.compile(r"[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([^.\s]+)")
+
+
+def model_catalog_with_alias(catalog: dict[str, Any], model: str) -> dict[str, Any] | None:
+    """
+    Give a Unity Catalog model id the entry codex lists for that model under another name.
+
+    Codex matches catalog slugs literally, so ``system.ai.gpt-6-1-sol`` gets its
+    generic fallback metadata (a 272k window) when the catalog lists the model
+    only as ``<catalog>.<schema>.gpt-6-1-sol``. The copy is hidden, so the
+    picker still shows one row for the model.
+
+    :param catalog: ``codex debug models`` output.
+    :param model: The model the session launches with.
+    :returns: A new catalog including the alias, or ``None`` when *model* is
+        not a Unity Catalog id, is already listed, or matches no listed entry.
+    """
+    match = _UNITY_CATALOG_MODEL_RE.fullmatch(model)
+    models = catalog.get("models")
+    if match is None or not isinstance(models, list):
+        return None
+    wanted = comparable_model_id(match.group(1))
+    source: dict[str, Any] | None = None
+    for entry in models:
+        slug = entry.get("slug") if isinstance(entry, dict) else None
+        if not isinstance(slug, str):
+            continue
+        if slug == model:
+            return None
+        listed = _UNITY_CATALOG_MODEL_RE.fullmatch(slug)
+        if (
+            source is None
+            and listed is not None
+            and comparable_model_id(listed.group(1)) == wanted
+        ):
+            source = entry
+    if source is None:
+        return None
+    alias = copy.deepcopy(source)
+    alias.update({"slug": model, "visibility": "hide", "availability_nux": None, "upgrade": None})
+    return {**catalog, "models": [*models, alias]}
 
 
 # Cached ``codex debug models`` result, keyed by (binary, CODEX_HOME). The
@@ -2123,14 +2168,29 @@ def _probe_codex_model_catalog(
     timeout: float,
 ) -> dict[str, Any] | None:
     """Run ``codex debug models``, returning ``None`` on any failure."""
+    return _run_codex_debug_models(
+        [codex_path, "debug", "models"],
+        env={**os.environ, "CODEX_HOME": str(source_home)},
+        timeout=timeout,
+    )
+
+
+def _run_codex_debug_models(
+    argv: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+    cwd: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run a ``codex debug models`` command, returning a valid catalog or ``None``."""
     try:
-        completed = subprocess.run(
-            [codex_path, "debug", "models"],
+        completed = _proc.run_isolated(
+            list(argv),
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={**os.environ, "CODEX_HOME": str(source_home)},
-            check=False,
+            env=dict(env),
+            cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("could not read the codex model catalog (%s)", exc)
@@ -2187,6 +2247,51 @@ def write_codex_model_catalog(
     path = target_dir / _CODEX_MODEL_CATALOG_FILENAME
     try:
         path.write_text(json.dumps(extended), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not write %s (%s)", path, exc)
+        return None
+    return path
+
+
+def write_launch_model_catalog(
+    codex_home: Path,
+    model: str,
+    *,
+    command: Sequence[str],
+    env: Mapping[str, str],
+    cwd: Path,
+    timeout: float = 10.0,
+) -> Path | None:
+    """
+    Write a catalog for one launch in which *model* has the metadata codex lists for it.
+
+    Reads the catalog codex would use for this launch, provider-listed models
+    included, then adds the alias from :func:`model_catalog_with_alias`. Every
+    failure returns ``None`` and leaves codex on its own catalog.
+
+    :param codex_home: The session's private ``CODEX_HOME``.
+    :param model: The model the session launches with.
+    :param command: The codex invocation before its subcommand: the binary or
+        wrapper, its arguments and the launch's ``-c`` overrides.
+    :param env: The launch environment.
+    :param cwd: The launch working directory.
+    :param timeout: Seconds to wait for codex.
+    :returns: The written catalog path, or ``None`` when nothing was written.
+    """
+    if _UNITY_CATALOG_MODEL_RE.fullmatch(model) is None:
+        return None
+    catalog = _run_codex_debug_models(
+        [*command, "debug", "models"],
+        env={**env, "CODEX_HOME": str(codex_home)},
+        timeout=timeout,
+        cwd=cwd,
+    )
+    aliased = model_catalog_with_alias(catalog, model) if catalog is not None else None
+    if aliased is None:
+        return None
+    path = codex_home / _CODEX_LAUNCH_MODEL_CATALOG_FILENAME
+    try:
+        path.write_text(json.dumps(aliased), encoding="utf-8")
     except OSError as exc:
         logger.warning("could not write %s (%s)", path, exc)
         return None
@@ -2482,7 +2587,6 @@ def _databricks_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Databricks",'
@@ -2568,7 +2672,6 @@ def _brokered_codex_config_overrides(
     return [
         f"model={json.dumps(model)}",
         f'model_provider="{provider_name}"',
-        "model_supports_reasoning_summaries=true",
         (
             f"model_providers.{provider_name}="
             '{name="Omnigent Brokered",'

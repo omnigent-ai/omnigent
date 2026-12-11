@@ -21,6 +21,10 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_since,
     record_hook_event,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import (
+    compaction_summary_boundary,
+    read_transcript_records,
+)
 from omnigent.harnesses.claude_native.forwarder import (
     _CompactionSnapshotError,
     _forward_available_status_events,
@@ -31,6 +35,7 @@ from omnigent.harnesses.claude_native.forwarder import (
 from omnigent.harnesses.claude_native.main import (
     _claude_transcript_records_from_session_items,
 )
+from tests._helpers.claude_compaction import claude_record, retained_compaction_transcript
 
 _EXTERNAL_SESSION_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -89,60 +94,9 @@ def test_structured_user_message_is_not_promoted_to_summary() -> None:
 
 
 def _transcript(*, segment_only: bool = False) -> list[dict[str, Any]]:
-    metadata: dict[str, Any] = {
-        "trigger": "manual",
-        "preservedSegment": {
-            "headUuid": "request",
-            "tailUuid": "result",
-            "anchorUuid": "summary",
-        },
-    }
-    if not segment_only:
-        metadata["preservedMessages"] = {
-            "anchorUuid": "summary",
-            "uuids": ["request", "call", "result"],
-        }
-    return [
-        _claude_record("user", "old", None, "older context already summarized"),
-        _claude_record("user", "request", "old", "continue the retained request"),
-        _claude_record(
-            "assistant",
-            "call",
-            "request",
-            [
-                {
-                    "type": "tool_use",
-                    "id": "call-1",
-                    "name": "Read",
-                    "input": {"file_path": "test.txt"},
-                }
-            ],
-        ),
-        _claude_record(
-            "user",
-            "result",
-            "call",
-            [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": "call-1",
-                    "content": "retained tool result",
-                }
-            ],
-        ),
-        {
-            "type": "system",
-            "subtype": "compact_boundary",
-            "uuid": "boundary",
-            "parentUuid": None,
-            "compactMetadata": metadata,
-        },
-        {
-            **_claude_record("user", "summary", "boundary", "summary of older context"),
-            "isCompactSummary": True,
-            "isVisibleInTranscriptOnly": True,
-        },
-    ]
+    return retained_compaction_transcript(
+        session_id=_EXTERNAL_SESSION_ID, segment_only=segment_only
+    )
 
 
 def _second_compaction() -> list[dict[str, Any]]:
@@ -328,6 +282,21 @@ def test_attachment_chain_preserves_compaction_snapshot(
     assert all(record["parentUuid"] == parent["uuid"] for parent, record in pairwise(resumed))
 
 
+def test_transcript_records_reject_a_line_that_is_not_utf8_unless_skipped(tmp_path: Path) -> None:
+    """The live reader fails on an undecodable line, as before; the importer can skip it."""
+    entries = _transcript()
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_bytes(
+        b"\xff not utf-8\n" + "".join(f"{json.dumps(entry)}\n" for entry in entries).encode()
+    )
+
+    with pytest.raises(UnicodeDecodeError):
+        read_transcript_records(transcript)
+    records = read_transcript_records(transcript, skip_undecodable=True)
+
+    assert list(records) == [entry["uuid"] for entry in entries]
+
+
 @pytest.mark.parametrize(
     "invalid_ancestor",
     [
@@ -347,7 +316,7 @@ def test_summary_boundary_rejects_invalid_attachment_chain(
     if invalid_ancestor is not None:
         records["attachment"] = {"uuid": "attachment", **invalid_ancestor}
 
-    assert forwarder._compaction_summary_boundary(records, records["summary"]) is None
+    assert compaction_summary_boundary(records, records["summary"]) is None
 
 
 def test_hook_snapshot_rejects_attachment_chain_to_an_older_boundary(
@@ -1178,16 +1147,9 @@ _ADVISOR_RESULT = {"type": "advisor_result", "content": [{"type": "text", "text"
 def _claude_record(
     kind: str, uid: str, parent: str | None, content: Any, message_id: str | None = None
 ) -> dict[str, Any]:
-    message: dict[str, Any] = {"role": kind, "content": content}
-    if message_id is not None:
-        message["id"] = message_id
-    return {
-        "type": kind,
-        "uuid": uid,
-        "parentUuid": parent,
-        "sessionId": _EXTERNAL_SESSION_ID,
-        "message": message,
-    }
+    return claude_record(
+        kind, uid, parent, content, session_id=_EXTERNAL_SESSION_ID, message_id=message_id
+    )
 
 
 def test_snapshot_keeps_claude_message_ids_for_resume(

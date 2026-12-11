@@ -549,7 +549,8 @@ def test_a_sandbox_merges_only_as_its_own_account(
     calls: list[GhCall] = []
     monkeypatch.setattr(github, "_gh", _account_gh(calls))
     signed_in = [{"login": "work", "active": True, "host": "github.com"}] if active else []
-    monkeypatch.setattr(github, "_list_accounts", lambda _root: (bool(active), signed_in))
+    # The guard reads gh's active account now, never from the cache.
+    monkeypatch.setattr(github, "_listed_accounts", lambda _root: signed_in)
 
     if error:
         with pytest.raises(ValueError, match=error):

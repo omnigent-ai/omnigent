@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1487,11 +1488,19 @@ async def _auto_create_claude_terminal_for_test(
     )
 
 
-@pytest.mark.parametrize("command", ["claude", "/opt/tools/claude-pinned"])
+@pytest.mark.parametrize(
+    ("command", "stdin_enabled"),
+    [
+        pytest.param("claude", True, id="claude"),
+        pytest.param("claude", False, id="default-off"),
+        pytest.param("/opt/tools/claude-pinned", True, id="/opt/tools/claude-pinned"),
+    ],
+)
 async def test_auto_launch_prepares_configured_caller_settings(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
+    stdin_enabled: bool,
 ) -> None:
     from unittest.mock import AsyncMock, Mock
 
@@ -1499,6 +1508,16 @@ async def test_auto_launch_prepares_configured_caller_settings(
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.resource_registry import SessionResourceRegistry
 
+    # A distinct caller shell catches baseline selection overriding composed settings.
+    caller_env = {"CALLER_VALUE": "configured"}
+    real_shell = shutil.which("bash") if os.name == "posix" else None
+    caller_shell = bridge_dir / "caller" / "bash"
+    if real_shell is not None:
+        caller_shell.parent.mkdir()
+        caller_shell.write_text(f'#!/bin/sh\nexec {shlex.quote(real_shell)} "$@"\n')
+        caller_shell.chmod(0o700)
+        caller_env["CLAUDE_CODE_SHELL"] = str(caller_shell)
+        monkeypatch.setenv("SHELL", real_shell)
     registry = Mock(spec=SessionResourceRegistry)
     validator = AsyncMock()
     monkeypatch.setattr(settings_validation, "validate_caller_settings", validator)
@@ -1506,7 +1525,7 @@ async def test_auto_launch_prepares_configured_caller_settings(
         "omnigent.harness_startup_config.resolve_harness_args",
         lambda _harness, args, cfg=None: [
             "--settings",
-            '{"env":{"CALLER_VALUE":"configured"}}',
+            json.dumps({"env": caller_env}),
             *args,
         ],
     )
@@ -1516,7 +1535,9 @@ async def test_auto_launch_prepares_configured_caller_settings(
     observed = []
 
     async def launch(*, spec, prepare_terminal, **kwargs):
-        private = bridge_dir / "terminal-private"
+        assert "OMNIGENT_CLAUDE_REAL_SHELL" not in spec.env
+        assert "CLAUDE_CODE_SHELL" not in spec.env
+        private = bridge_dir / f"terminal-private-{len(observed)}"
         private.mkdir(mode=0o700)
         instance = TerminalInstance(
             name="claude",
@@ -1531,19 +1552,44 @@ async def test_auto_launch_prepares_configured_caller_settings(
         )
         try:
             await prepare_terminal(instance)
-            observed.append(json.loads((private / "claude-caller-settings.json").read_text()))
+            settings = json.loads((private / "claude-caller-settings.json").read_text())
+            observed.append(settings)
+            if not stdin_enabled:
+                assert settings["env"] == caller_env
+            if real_shell is not None:
+                if command == "claude" and stdin_enabled:
+                    assert settings["env"]["OMNIGENT_CLAUDE_REAL_SHELL"] == str(caller_shell)
+                    completed = subprocess.run(
+                        [settings["env"]["CLAUDE_CODE_SHELL"], "-c", 'printf "%s" "$SHELL"'],
+                        env={**os.environ, **settings["env"]},
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=True,
+                    )
+                    assert completed.stdout == str(caller_shell)
+                else:
+                    assert "OMNIGENT_CLAUDE_REAL_SHELL" not in settings["env"]
+                    assert settings["env"]["CLAUDE_CODE_SHELL"] == str(caller_shell)
         finally:
             await instance.close()
         raise RuntimeError("stop after composition")
 
     registry.launch_required_terminal.side_effect = launch
-    with pytest.raises(RuntimeError, match="stop after composition"):
-        await _auto_create_claude_terminal_for_test(
-            monkeypatch,
-            session_id="conv_caller_settings",
-            workspace=bridge_dir,
-            registry=registry,
-        )
+    # Reusing the registry across off/on/off launches catches stale startup snapshots.
+    states = (True,) if stdin_enabled else (False, True, False)
+    for stdin_enabled in states:
+        if stdin_enabled:
+            monkeypatch.setenv("OMNIGENT_FEATURES", "claude_empty_stdin_shell")
+        else:
+            monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+        with pytest.raises(RuntimeError, match="stop after composition"):
+            await _auto_create_claude_terminal_for_test(
+                monkeypatch,
+                session_id="conv_caller_settings",
+                workspace=bridge_dir,
+                registry=registry,
+            )
     assert observed[0]["env"]["CALLER_VALUE"] == "configured"
     assert "UserPromptSubmit" in observed[0]["hooks"]
     assert validator.await_args.kwargs["selected_command"] == command
