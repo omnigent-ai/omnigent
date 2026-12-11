@@ -979,15 +979,15 @@ def _served_on_loopback(app: FastAPI) -> Iterator[int]:
 
 @pytest.mark.parametrize(
     ("runner_code", "browser_code"),
-    [(1006, WS_CLOSE_INTERNAL_ERROR), (1005, WS_CLOSE_INTERNAL_ERROR), (4404, 4404)],
+    [(1006, 1011), (1005, 1011), (4404, 4404)],
 )
 async def test_a_runner_close_ends_the_live_attach_with_a_code_it_can_send(
     runner_code: int, browser_code: int, runner_client_reset: None
 ) -> None:
-    """An aborted runner tunnel (1006) still closes the browser's attach, over real uvicorn.
+    """An aborted runner tunnel (1006) closes the attach with 1011, over real uvicorn.
 
     No close frame may carry 1005 or 1006. Before, the route tried to, websockets refused,
-    and the browser sat on a dead attach instead of re-dialling.
+    and the attach stayed open. Browsers and the CLI both reconnect on 1011.
     """
     from websockets.asyncio.client import connect
     from websockets.exceptions import ConnectionClosed

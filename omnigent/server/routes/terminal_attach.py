@@ -106,6 +106,8 @@ _WS_CLOSE_TERMINAL_NOT_FOUND: Final[int] = WS_CLOSE_TERMINAL_NOT_FOUND
 _WS_CLOSE_INTERNAL_ERROR: Final[int] = WS_CLOSE_INTERNAL_ERROR
 _WS_CLOSE_WRONG_REPLICA: Final[int] = WS_CLOSE_WRONG_REPLICA
 _WS_CLOSE_TRY_AGAIN_LATER: Final[int] = 1013
+# A runner tunnel that dropped; browsers and the CLI both reconnect on it.
+_WS_CLOSE_RUNNER_DROPPED: Final[int] = 1011
 # Poll interval while an await_launch attach waits for a waking runner's tunnel.
 _RUNNER_WS_RETRY_S: Final[float] = 0.1
 
@@ -438,16 +440,18 @@ async def _wait_for_runner_ws(ws_factory: Callable[[str], Any], runner_path: str
 
 
 def _browser_close_code(code: int | None) -> int:
-    """The runner's close code when a close frame may carry it, else the internal-error code.
+    """The runner's close code when a close frame may carry it, else 1011 so clients reconnect.
 
-    A runner tunnel that aborts reports 1006, which no close frame may send; sending it
-    fails, and the browser would be left on a dead attach instead of re-dialling.
+    A runner tunnel that aborts reports 1006, which no close frame may send. Sending it
+    fails and leaves the attach open, so a browser or CLI waits on a dead attach.
     """
     from websockets.frames import EXTERNAL_CLOSE_CODES
 
-    if code is not None and (code in EXTERNAL_CLOSE_CODES or 3000 <= code < 5000):
+    if code is None:
+        return _WS_CLOSE_INTERNAL_ERROR
+    if code in EXTERNAL_CLOSE_CODES or 3000 <= code < 5000:
         return code
-    return _WS_CLOSE_INTERNAL_ERROR
+    return _WS_CLOSE_RUNNER_DROPPED
 
 
 class _RunnerWSClosed(Exception):
