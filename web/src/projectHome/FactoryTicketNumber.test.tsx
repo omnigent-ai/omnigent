@@ -20,6 +20,13 @@ afterEach(() => {
   setOmnigentHostConfig({});
 });
 
+class FakeClipboardItem {
+  items: Record<string, Blob>;
+  constructor(items: Record<string, Blob>) {
+    this.items = items;
+  }
+}
+
 describe("FactoryTicketNumber", () => {
   it("formats a number and preserves the existing fallback for a legacy ticket", () => {
     expect(factoryTicketNumberLabel(412)).toBe("T-412");
@@ -48,12 +55,6 @@ describe("FactoryTicketNumber", () => {
     "copies the same link as the link button under deployment base %s",
     async (basePath) => {
       window.__OMNIGENT_BASE_PATH__ = basePath;
-      class FakeClipboardItem {
-        items: Record<string, Blob>;
-        constructor(items: Record<string, Blob>) {
-          this.items = items;
-        }
-      }
       const write = vi.fn().mockResolvedValue(undefined);
       const writeText = vi.fn().mockResolvedValue(undefined);
       vi.stubGlobal("ClipboardItem", FakeClipboardItem);
@@ -84,20 +85,15 @@ describe("FactoryTicketNumber", () => {
   );
 
   // Relative host transforms must still yield absolute links, or pasted links lose their origin.
+  // The legacy relative row starts with stale ticket and chat state, which the copied link drops.
   it.each([
-    ["absolute", 412],
-    ["absolute", null],
-    ["relative", 412],
-    ["relative", null],
+    ["absolute", 412, ""],
+    ["absolute", null, ""],
+    ["relative", 412, ""],
+    ["relative", null, "ticket=old&chat=old&"],
   ] as const)(
     "copies number %s/%s through the embedded prefix and host transform",
-    async (kind, number) => {
-      class FakeClipboardItem {
-        items: Record<string, Blob>;
-        constructor(items: Record<string, Blob>) {
-          this.items = items;
-        }
-      }
+    async (kind, number, staleQuery) => {
       const write = vi.fn().mockResolvedValue(undefined);
       const writeText = vi.fn().mockResolvedValue(undefined);
       vi.stubGlobal("ClipboardItem", FakeClipboardItem);
@@ -110,7 +106,9 @@ describe("FactoryTicketNumber", () => {
       });
       render(
         <RoutingProvider value={basenamedRouting("/mount")}>
-          <MemoryRouter initialEntries={["/mount/projects/Example?projectId=project-1"]}>
+          <MemoryRouter
+            initialEntries={[`/mount/projects/Example?${staleQuery}projectId=project-1`]}
+          >
             <FactoryTicketNumberCopy number={number} ticketId="ticket-1" projectId="project-1" />
             <CopyTicketLinkButton ticketId="ticket-1" projectId="project-1" number={number} />
           </MemoryRouter>

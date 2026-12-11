@@ -44,7 +44,12 @@ Videos also open from the project's Files view using its existing file viewer.
 From the project's Board, select a completed ticket's card to open its panel.
 When the board groups end stages in a folded **Finished** strip, open that strip
 first. Alternatively, open the direct link,
-`/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
+`/projects/<project-name>?ticket=<ticket-id>`, or a ticket's short link,
+`/projects/<project-id>/T-<number>`. A short link finds the ticket by its number in
+that project, then opens the same panel; an unknown number, a ticket you can't read
+or a server without Factory shows a not-found page. **Copy link** copies the short
+link, and the number button copies `T-<number>` as a rich-text link to it; a ticket
+without a number still copies the direct link. Board search results, related-ticket
 links, ticket links in Files and ticket links in Factory chat cards (router
 activity, comments routed to a role or relayed in review, and a ticket handed
 to the Reviewer as **Ready for review**) open the same panel. Chat card links retain the project ID so projects with the same

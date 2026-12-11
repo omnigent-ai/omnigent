@@ -11,11 +11,9 @@ export function useFactoryTicketLink(
   const { pathname, search } = useLocation();
   const rebasePath = useRebasePath();
   if (number != null)
-    // Empty params still make a relative host-transform result absolute.
     return getShareableAppLink(
       `/projects/${encodeURIComponent(projectId)}/T-${number}`,
       rebasePath,
-      new URLSearchParams(),
     );
   const params = new URLSearchParams({ [PROJECT_PANEL_TICKET_PARAM]: ticketId });
   const routeProjectId = new URLSearchParams(search).get(PROJECT_ID_PARAM);
