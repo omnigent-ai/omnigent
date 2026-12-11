@@ -95,6 +95,12 @@ def _restorable(conv: Conversation) -> bool:
     )
 
 
+def _running(conv: Conversation) -> bool:
+    from omnigent.server.routes._sessions.common import _session_status_cache
+
+    return _session_status_cache.get(conv.id, conv.live_status) in {"running", "waiting"}
+
+
 def _interrupted(conv: Conversation) -> bool:
     from omnigent.server.routes._sessions.common import _session_status_cache
     from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
@@ -286,11 +292,14 @@ async def restore_active_children(
                         return_exceptions=True,
                     )
                 mirrored = is_parent_owned_subagent(child)
-                # A child this tunnel set up, and that recovery didn't just move here, is live
-                # there: resuming it would run its turn again.
-                if not mirrored and (
-                    moved or not await initializer.initialized_on(child, generation)
-                ):
+                # A running child this tunnel set up, and that recovery didn't just move here,
+                # has a live turn there: resuming it would run the turn again.
+                live = (
+                    not moved
+                    and _running(child)
+                    and await initializer.initialized_on(child, generation)
+                )
+                if not mirrored and not live:
                     response = await initializer.initialize(
                         child,
                         client,

@@ -1099,12 +1099,13 @@ async def test_restore_leaves_a_child_its_current_tunnel_set_up(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("history", ["reconnected", "moved_away_and_back"])
+@pytest.mark.parametrize("history", ["reconnected", "moved_away_and_back", "failed_to_start"])
 async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
     recovery_tree: Any, history: str
 ) -> None:
-    # The child's runner state is gone: the runner reconnected mid-turn (a new tunnel), or
-    # the child ran on another runner since this tunnel set it up. Its turn resumes.
+    # The child has no live turn on this tunnel: the runner reconnected mid-turn (a new
+    # tunnel), the child ran on another runner since this tunnel set it up, or its turn
+    # failed to start after the setup. Recovery sets it up to resume, as before.
     store, parent, _, relay, _, _ = recovery_tree
     tunnel = SimpleNamespace(generation=1)
     initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
@@ -1121,8 +1122,17 @@ async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
         await initializer.record(row, client, _create_notify(client, row))
         if history == "reconnected":
             tunnel.generation = 2
-        else:
+        elif history == "moved_away_and_back":
             store.replace_runner_id(row.id, "elsewhere")
+        else:
+            store.set_session_live_status(row.id, "failed")
+            store.set_labels(
+                row.id,
+                {
+                    "omnigent.last_task_error_code": "runner_failed_to_start",
+                    "omnigent.last_task_error_message": "The terminal did not start",
+                },
+            )
         await restore_active_children(parent, client, store, initializer)
 
     assert _resumes(bodies) == [False, True]
