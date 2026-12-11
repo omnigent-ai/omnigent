@@ -31,6 +31,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
             Feature.CLAUDE_OSC_STATUS,
             Feature.CODEX_PLAN_AT_LAUNCH,
             Feature.COMPARISON_PATCH_DIFFS,
+            Feature.GITHUB_READ_BUDGET,
             Feature.GRID_SESSIONS_DISPLAY_UI,
             Feature.HOST_SAVED_INPUT_SCAN,
             Feature.PEER_SESSION_MESSAGING,
@@ -87,6 +88,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
+        "github_read_budget": True,
     }
 
 
@@ -101,6 +103,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "harness_install",
         "host_saved_input_scan",
@@ -160,6 +163,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "host_saved_input_scan",
         "peer_session_messaging",
@@ -188,6 +192,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "host_saved_input_scan",
         "peer_session_messaging",
@@ -254,6 +259,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
         "claude_osc_status",
         "codex_plan_at_launch",
         "comparison_patch_diffs",
+        "github_read_budget",
         "grid_sessions_display_ui",
         "host_saved_input_scan",
         "peer_session_messaging",
@@ -635,3 +641,22 @@ def test_space_sharing_is_on_by_default_and_backend_only() -> None:
     disabled = resolve_feature_flags({FEATURES_ENV_VAR: "-space_sharing"})
     assert not disabled.enabled(Feature.SPACE_SHARING)
     assert "space_sharing" not in disabled.frontend_dict()
+
+
+def test_the_read_budget_stamp_follows_the_flag_the_server_serves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    # Outside a server there is nothing to stamp, so a runner or host takes the default.
+    assert feature_flags.github_read_budget_stamp() is None
+    for environ, stamp in [({}, True), ({FEATURES_ENV_VAR: "-github_read_budget"}, False)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.github_read_budget_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.github_read_budget_stamp() is True

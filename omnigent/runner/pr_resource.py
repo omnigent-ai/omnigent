@@ -128,6 +128,9 @@ _PANEL_READ_LOCK = Lock()
 # Only the runner caches; the host serves edits only while it is offline (see drop_panel_reads).
 _panel_read_generation = 0
 
+# The server's ``github_read_budget`` flag for the running request; on when it sent none.
+_GITHUB_READ_BUDGET: ContextVar[bool] = ContextVar("github_read_budget", default=True)
+
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
@@ -332,6 +335,28 @@ def _facet(provider_id: str | None) -> PullRequestFacet | None:
 def _serving_facet(root: str, reference: PullRequestRef | None) -> PullRequestFacet | None:
     """Return the facet for ``reference``, else for the workspace's own provider."""
     return _facet(_resolve(root, reference).provider)
+
+
+@contextmanager
+def github_read_budget_scope(stamp: object) -> Iterator[None]:
+    """Read GitHub in the block as the server's ``github_read_budget`` stamp says.
+
+    :param stamp: The request's ``github_read_budget`` value: ``False`` (``"false"`` or
+        ``"0"`` in a query string) turns it off; anything else, including an older server's
+        missing value, leaves it on.
+    """
+    off = stamp is False or (isinstance(stamp, str) and stamp.strip().lower() in ("false", "0"))
+    token = _GITHUB_READ_BUDGET.set(not off)
+    try:
+        yield
+    finally:
+        _GITHUB_READ_BUDGET.reset(token)
+
+
+def github_read_budget_on() -> bool:
+    """Whether the running request may read GitHub sparingly; see
+    :func:`github_read_budget_scope`."""
+    return _GITHUB_READ_BUDGET.get()
 
 
 @contextmanager

@@ -68,7 +68,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -3906,10 +3906,16 @@ def register_resources_routes(
     # keeps the list and last states so the tab shows them while both are offline.
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Vouch for the PR a GitHub request targets, so the runner or host serves it.
+        """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
+        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
+        vouched = await _vouched_github_params(session_id, params)
+        budget = github_read_budget_stamp()
+        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+
+    async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:
             return params
         try:

@@ -3791,6 +3791,32 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
     assert runner.post_json_calls[-1][1]["action"] == "remove"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "stamp"),
+    [(None, None), ("", True), ("-github_read_budget", False)],
+    ids=["outside-a-server", "default-on", "off"],
+)
+async def test_the_server_stamps_its_read_budget_on_every_github_request(
+    pr_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str | None,
+    stamp: bool | None,
+) -> None:
+    from omnigent.server import feature_flags
+
+    if features is not None:
+        flags = feature_flags.resolve_feature_flags({feature_flags.FEATURES_ENV_VAR: features})
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+
+    for read in (path, f"{path}/changes"):
+        assert (await pr_client.get(read)).status_code == 200
+        assert (runner.get_params[-1] or {}).get("github_read_budget") is stamp
+
+
 def _association_reply(selected: str | None = None) -> dict[str, object]:
     """A newer runner's answer to a link or unlink that asked for only the session's links."""
     first = {**_reported_pr(_FIRST_PR, 42, "attached"), "state": "OPEN", "title": "Ship it"}
