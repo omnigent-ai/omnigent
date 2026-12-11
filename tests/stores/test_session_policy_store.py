@@ -82,7 +82,7 @@ def test_name_checks_select_one_id_by_scope_past_same_named_copies(
     store: SqlAlchemyPolicyStore,
     session_id: str,
 ) -> None:
-    """Every name check names its scope and stops at one id; other sessions' copies never conflict."""
+    """Name checks filter on scope and fetch one id; same names elsewhere never conflict."""
     conversations = SqlAlchemyConversationStore(db_uri)
     for _ in range(20):
         other = conversations.create_conversation().id
