@@ -15469,8 +15469,9 @@ def _runner_mcp_output_json(body: bytes) -> memoryview | None:
         # Plain ASCII with no escape, quote or control byte: already a valid string.
         return memoryview(body)[start:end]
     try:
-        # Exactly one valid JSON string: escapes, control bytes and UTF-8 checked.
-        valid = isinstance(json.loads(body[start:end]), str)
+        # Exactly one valid JSON string. Decode strictly first: json.loads of bytes
+        # passes encoded surrogates, which would reach the client as invalid UTF-8.
+        valid = isinstance(json.loads(body[start:end].decode("utf-8")), str)
     except ValueError:
         return None
     return memoryview(body)[start:end] if valid else None

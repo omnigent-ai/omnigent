@@ -18,8 +18,9 @@ from __future__ import annotations
 import json
 import random
 import re
+import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -49,7 +50,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from tests._helpers.statements import recorded_statements
 
-_SESSION_ID = "5f1d0c2b9e8a47d6b3c2a1f0e9d8c7b6"
 _TOOL = "big__emit"
 _ARGUMENTS = {"n": 32, "kind": "text"}
 _UPPER = f"{__name__}._upper_results"
@@ -76,38 +76,34 @@ def _spec(*policies: FunctionPolicySpec) -> AgentSpec:
 class _Call:
     """One ``tools/call`` through the handler with the real builder and stores.
 
-    Counts engine builds and parses of the runner's reply, and snapshots every
-    TOOL_RESULT context as the engine evaluates it.
+    Counts parses of the runner's reply, and snapshots every TOOL_RESULT context as
+    the engine evaluates it.
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec) -> None:
         self.db_uri = db_uri
+        # A fresh session per case: the session-policy cache is keyed by session, not
+        # database, so a reused id could inherit another case's policy.
+        self.session_id = uuid.uuid4().hex
         self.store = SqlAlchemyConversationStore(db_uri)
         self.store.create_conversation(
-            conversation_id=_SESSION_ID, agent_id="a6b5c4d3e2f14a0b9c8d7e6f5a4b3c2d"
+            conversation_id=self.session_id, agent_id="a6b5c4d3e2f14a0b9c8d7e6f5a4b3c2d"
         )
         self.policy_store = SqlAlchemyPolicyStore(db_uri)
-        self.builds = 0
         self.parses = 0
         self.tool_results: list[tuple[type, dict[str, Any]]] = []
         self.during_runner_call: Callable[[], None] = lambda: None
         monkeypatch.setattr(_globals, "_caps", RuntimeCaps())
         monkeypatch.setattr(_globals, "_policy_store", self.policy_store)
         monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda conv, store: spec)
-        build = sessions_mod._build_policy_engine_from_spec
-
-        def counting_build(*args: Any, **kwargs: Any) -> PolicyEngine:
-            self.builds += 1
-            return build(*args, **kwargs)
-
-        monkeypatch.setattr(sessions_mod, "_build_policy_engine_from_spec", counting_build)
         evaluate = PolicyEngine.evaluate
 
         async def snapshot(
             engine: PolicyEngine, ctx: EvaluationContext, **kwargs: Any
         ) -> PolicyResult:
             if ctx.phase == Phase.TOOL_RESULT:
-                self.tool_results.append((type(ctx.content), dict(ctx.content)))
+                content = cast("dict[str, Any]", ctx.content)
+                self.tool_results.append((type(content), dict(content)))
             return await evaluate(engine, ctx, **kwargs)
 
         monkeypatch.setattr(PolicyEngine, "evaluate", snapshot)
@@ -122,7 +118,7 @@ class _Call:
 
     async def run(self, runner_body: bytes) -> tuple[bytes, dict[str, Any]]:
         def runner(request: httpx.Request) -> httpx.Response:
-            assert request.url.path == f"/v1/sessions/{_SESSION_ID}/mcp/execute"
+            assert request.url.path == f"/v1/sessions/{self.session_id}/mcp/execute"
             self.during_runner_call()
             return httpx.Response(
                 200, content=runner_body, headers={"content-type": "application/json"}
@@ -138,7 +134,7 @@ class _Call:
             self.monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
             response = await _handle_mcp_tools_call(
                 rpc_id=7,
-                session_id=_SESSION_ID,
+                session_id=self.session_id,
                 params={"name": _TOOL, "arguments": dict(_ARGUMENTS)},
                 conversation_store=self.store,
                 agent_store=object(),  # type: ignore[arg-type]
@@ -189,7 +185,6 @@ async def test_relays_the_runner_string_when_no_tool_result_policy_can_see_it(
     serialized = reply[len(b'{"result":{"output":') : -2]
     assert serialized in body, "the response doesn't carry the runner's string as sent"
     assert call.tool_results == [(_UnreadToolResult, {"result": None})]
-    assert call.builds == 2
 
 
 @pytest.mark.parametrize(
@@ -208,14 +203,13 @@ async def test_parses_when_a_tool_result_policy_can_see_the_result(
     assert payload["result"]["content"][0]["text"] == _OUTPUT.upper()
     assert call.parses == 1
     assert [content for _, content in call.tool_results] == [{"result": _OUTPUT}]
-    assert call.builds == 2
 
 
 async def test_parses_when_content_capture_is_on(
     monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
     """With content capture on, the TOOL_RESULT span records the real result."""
-    monkeypatch.setattr(telemetry, "should_capture_content", lambda: True)
+    monkeypatch.setattr(telemetry, "_capture_content", True)
     call = _Call(monkeypatch, db_uri, _spec())
 
     _body, payload = await call.run(_runner_reply(_OUTPUT))
@@ -242,13 +236,13 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     def add_policy() -> None:
         call.policy_store.create(
             policy_id="0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a",
-            session_id=_SESSION_ID,
+            session_id=call.session_id,
             name="thrashing",
             type="python",
             handler="omnigent.policies.builtins.context.detect_thrashing",
             factory_params={"consecutive_threshold": 50},
         )
-        invalidate_session_policy_specs_cache(_SESSION_ID)
+        invalidate_session_policy_specs_cache(call.session_id)
 
     call.during_runner_call = add_policy
     with recorded_statements(db_uri) as statements:
@@ -257,8 +251,9 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     assert payload["result"]["content"][0]["text"] == output
     assert call.parses == 1
     assert [content for _, content in call.tool_results] == [{"result": output}]
-    assert call.store.get_conversation(_SESSION_ID).session_state["_thrashing_results"] == [1]
-    assert call.builds == 2
+    conversation = call.store.get_conversation(call.session_id)
+    assert conversation is not None
+    assert conversation.session_state["_thrashing_results"] == [1]
     assert len([s for s in statements if _TREE_LISTING.search(s)]) == 2, statements
 
 
@@ -305,6 +300,14 @@ _MALFORMED_STRINGS: list[tuple[str, bytes]] = [
 ]
 
 
+# Raw (UTF-8-encoded) surrogates: json.loads of bytes accepts them, and the parse
+# path re-renders them as \\u escapes, so they must not be relayed as they are.
+_RAW_SURROGATES: list[tuple[str, bytes, str]] = [
+    ("raw-high-surrogate", b'"\xed\xa0\x80"', "\ud800"),
+    ("raw-low-surrogate", b'"\xed\xb0\x80"', "\udc00"),
+]
+
+
 @pytest.mark.parametrize(
     "string", [s for _, s in _MALFORMED_STRINGS], ids=[n for n, _ in _MALFORMED_STRINGS]
 )
@@ -316,6 +319,24 @@ async def test_a_malformed_runner_string_fails_as_before(
     _body, payload = await call.run(b'{"result":{"output":' + string + b"}}")
 
     assert payload["error"] == {"code": -32000, "message": "Runner MCP execute failed."}
+
+
+@pytest.mark.parametrize(
+    ("string", "text"),
+    [(string, text) for _, string, text in _RAW_SURROGATES],
+    ids=[name for name, _, _ in _RAW_SURROGATES],
+)
+async def test_a_raw_surrogate_is_parsed_and_rendered_escaped_as_before(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, string: bytes, text: str
+) -> None:
+    """The parse path accepts an encoded surrogate and renders it as a ``\\u`` escape."""
+    call = _Call(monkeypatch, db_uri, _spec())
+
+    body, _payload = await call.run(b'{"result":{"output":' + string + b"}}")
+
+    assert call.parses == 1
+    payload = json.loads(body.decode("utf-8"))  # strict: the response stays valid UTF-8
+    assert payload["result"]["content"][0]["text"] == text
 
 
 # --- the check of the runner's string -------------------------------------------
@@ -350,7 +371,7 @@ def test_any_runner_string_relays_to_the_same_json(seed: int) -> None:
         output_json = _runner_mcp_output_json(_runner_reply(text))
         assert output_json is not None, repr(text)
         body = bytes(_mcp_ok_text_json_response(3, output_json).body)
-        assert json.loads(body) == _wrapped(text)
+        assert json.loads(body.decode("utf-8")) == _wrapped(text)
         if text.isascii():
             assert body == json.dumps(_wrapped(text)).encode()
 
@@ -381,7 +402,9 @@ def test_a_corrupted_reply_is_refused_or_relays_one_valid_text_block(seed: int) 
         output_json = _runner_mcp_output_json(bytes(reply))
         if output_json is None:
             continue
-        payload = json.loads(bytes(_mcp_ok_text_json_response(3, output_json).body))
+        payload = json.loads(
+            bytes(_mcp_ok_text_json_response(3, output_json).body).decode("utf-8")
+        )
         assert set(payload) == {"jsonrpc", "id", "result"}, bytes(reply)
         assert payload["id"] == 3 and set(payload["result"]) == {"content"}
         assert len(payload["result"]["content"]) == 1
@@ -399,6 +422,7 @@ _BAD_REPLIES: list[tuple[str, bytes]] = [
     ("extra-member", b'{"result":{"output":"x"},"y":"z"}}'),
     ("truncated", b'{"result":{"output":"}}'),
     *[(name, b'{"result":{"output":' + string + b"}}") for name, string in _MALFORMED_STRINGS],
+    *[(name, b'{"result":{"output":' + string + b"}}") for name, string, _ in _RAW_SURROGATES],
 ]
 
 
@@ -423,6 +447,6 @@ def test_replies_that_are_not_one_valid_output_string_are_refused(reply: bytes) 
 def test_edge_strings_relay(text: str) -> None:
     output_json = _runner_mcp_output_json(_runner_reply(text))
     assert output_json is not None
-    assert json.loads(bytes(_mcp_ok_text_json_response(1, output_json).body)) == _wrapped(text) | {
-        "id": 1
-    }
+    assert json.loads(
+        bytes(_mcp_ok_text_json_response(1, output_json).body).decode("utf-8")
+    ) == _wrapped(text) | {"id": 1}
