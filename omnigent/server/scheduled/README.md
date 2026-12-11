@@ -160,6 +160,16 @@ is saved.
   schedulers still share the database. Off, such a startup fails
   `launch_failed` and its host isn't asked about the runner; a deferred try
   already waiting still starts.
+- **Throttled dependencies.** With the same feature, a startup that a throttled
+  store or service stopped before its prompt send began is deferred the same
+  way, as `rate_limited`. A throttle is an error, or one it was raised from or
+  while handling, with `dependency_throttled = True`, or one that
+  `app.state.dependency_throttle_classifier(exc)` accepts, for a deployment
+  whose clients raise errors it can't mark. A session the run created is
+  deleted first when its owner grant, or the record of a continue task's first
+  session, was throttled, as for any failure there. Off, these fail as before
+  (`session_create_failed`, `owner_grant_failed`, `session_record_failed`,
+  `launch_failed`).
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt

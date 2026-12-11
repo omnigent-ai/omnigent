@@ -1165,27 +1165,29 @@ async def _run_fire_for_task(
         if exc.error_code == "workflow_missing":
             await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
         return
-    except Exception:
+    except Exception as exc:
         _logger.exception("scheduled fire: failed to create session for task %s", task.id)
-        await recorder.finish(
-            "failed", error="session creation failed", error_code="session_create_failed"
-        )
+        failure = await _throttled_start(deps, exc) or {
+            "error": "session creation failed",
+            "error_code": "session_create_failed",
+        }
+        await recorder.finish("failed", **failure)
         return
     try:
         start_fire_stage("owner_grant", session_id=conv.id)
         await _grant_owner(deps, effective, conv.id)
-    except Exception:
+    except Exception as exc:
         _logger.exception(
             "scheduled fire: owner grant failed for task %s (session %s)",
             task.id,
             conv.id,
         )
         await _discard_session(deps, conv)
-        await recorder.finish(
-            "failed",
-            error="owner grant failed",
-            error_code="owner_grant_failed",
-        )
+        failure = await _throttled_start(deps, exc) or {
+            "error": "owner grant failed",
+            "error_code": "owner_grant_failed",
+        }
+        await recorder.finish("failed", **failure)
         return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
     # Compared as stored: ``effective`` carries this fire's resolved host.
@@ -1207,13 +1209,15 @@ async def _run_fire_for_task(
         return
     except _SessionNotRecorded as exc:
         # Running anyway would put this run's work in a session later runs never see.
+        failure = {
+            "error": "could not record the session this automation continues",
+            "error_code": "session_record_failed",
+        }
         if exc.certain:
             await _discard_session(deps, conv)
-        await recorder.finish(
-            "failed",
-            error="could not record the session this automation continues",
-            error_code="session_record_failed",
-        )
+            # Nothing of this run is left, so a throttled write is deferred like a start.
+            failure = await _throttled_start(deps, exc) or failure
+        await recorder.finish("failed", **failure)
         return
     await recorder.session_created(conv.id)
 
@@ -1257,7 +1261,8 @@ async def _run_fire_for_task(
             task.id,
             conv.id,
         )
-        await recorder.finish("failed", conversation_id=conv.id, **_launch_failure(exc))
+        failure = await _throttled_start(deps, exc) or _launch_failure(exc)
+        await recorder.finish("failed", conversation_id=conv.id, **failure)
         return
 
     if hand_off:
@@ -1584,7 +1589,8 @@ async def _continue_session(
         )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
+        failure = await _throttled_start(deps, exc) or _launch_failure(exc)
+        await recorder.finish("failed", conversation_id=session_id, **failure)
         return
     else:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=True)
@@ -3164,6 +3170,49 @@ async def _stop_unused_runner(
     await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
 
 
+_THROTTLED_START_ERROR = (
+    "a service the run needs was too busy to start it (throttled); "
+    "the run starts again once it can"
+)
+
+
+def _is_dependency_throttle(
+    exc: BaseException, classify: Callable[[BaseException], bool] | None
+) -> bool:
+    """Whether *exc*, or an error it was raised from or while handling, is a throttle.
+
+    A throttle has ``dependency_throttled = True``, or *classify* accepts it.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if getattr(current, "dependency_throttled", False) is True or (
+            classify is not None and classify(current)
+        ):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+async def _throttled_start(deps: FireDeps, exc: BaseException) -> dict[str, str] | None:
+    """The error and code that defer a start a throttled dependency stopped, else ``None``.
+
+    A store marks such an error ``dependency_throttled = True``; a deployment can also set
+    ``app_state.dependency_throttle_classifier`` for errors it can't mark. Never deferred
+    once the prompt send began, nor with ``automation_deferred_starts`` off.
+    """
+    classify = getattr(deps.app_state, "dependency_throttle_classifier", None)
+    if not _is_dependency_throttle(exc, classify):
+        return None
+    progress = _PROMPT_SEND_PROGRESS.get()
+    if progress is not None and (progress.started or progress.retry_would_repeat):
+        return None
+    if not await asyncio.to_thread(_deferred_starts_enabled, deps):
+        return None
+    return {"error": _THROTTLED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
+
+
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, RunnerConnectRateLimited):
@@ -3643,8 +3692,13 @@ class _ClaimedRunRecorder:
             retryable=error_code in RETRYABLE_STARTUP_ERROR_CODES
             and not prompt_may_be_taken
             and (progress is None or not (progress.started or progress.retry_would_repeat)),
+            # A deferred start may have stopped at any step, so it reports the one it reached.
             failure_stage=(
-                (startup_failure_stage(error_code) if error_code != "launch_failed" else None)
+                (
+                    startup_failure_stage(error_code)
+                    if error_code not in ("launch_failed", RATE_LIMITED_STARTUP_ERROR_CODE)
+                    else None
+                )
                 or current_fire_stage()
             )
             if status == "failed"
@@ -4073,13 +4127,29 @@ class ClaimedRunExecutor:
             deps = self._deps
             if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
                 deps = replace(deps, host_reconnect_grace_s=0)
-            await _run_fire_for_task(
-                deps,
-                task,
-                self._fire_dispatch,
-                recorder,
-                authorized_session_id=manual_session_id(lease.run.trigger_key),
-            )
+            try:
+                await _run_fire_for_task(
+                    deps,
+                    task,
+                    self._fire_dispatch,
+                    recorder,
+                    authorized_session_id=manual_session_id(lease.run.trigger_key),
+                )
+            except Exception as exc:
+                # A throttle no step records, such as one reading the session a run continues.
+                throttled = None
+                if lease.run.status == "starting":
+                    throttled = await _throttled_start(deps, exc)
+                if throttled is None:
+                    raise
+                _logger.warning(
+                    "scheduled fire: task %s was throttled before it started",
+                    task.id,
+                    exc_info=True,
+                )
+                await recorder.finish(
+                    "failed", error=throttled["error"], error_code=throttled["error_code"]
+                )
 
     async def _fail_revoked_fire(self, task: ScheduledTask, recorder: _FireRecorder) -> None:
         # A deleted owner's identity is revoked too; disable the task as the
