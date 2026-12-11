@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shlex
+import signal
 import socket
 import sqlite3
 import sys
@@ -30,12 +31,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 
+import psutil  # type: ignore[import-untyped]
 import tomlkit
 import websockets
 from cachetools import TTLCache
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from omnigent._platform import IS_POSIX
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -150,6 +153,9 @@ _EFFORT_REPAIR_WRITE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CONNECT_TIMEOUT_SECONDS = 2.0
 _EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CLOSE_TIMEOUT_SECONDS = 2.0
+# Longest a session close waits for codex to reap the MCP servers it stops first.
+_MCP_PRESTOP_TIMEOUT_SECONDS = 1.0
+_MCP_PRESTOP_POLL_SECONDS = 0.02
 _MODEL_PROVIDER_READ_TIMEOUT_SECONDS = 2.0
 # Model discovery is a best-effort side process whose callers fall back to a
 # cached or bundled catalog, so it keeps a short readiness budget.
@@ -2639,6 +2645,8 @@ class CodexNativeAppServer:
     # First TLS certificate failure the launcher printed; mirrored into the
     # bridge so the forwarder can fail a stuck turn with the cause.
     certificate_failure: CertificateFailure | None = field(default=None, init=False)
+    # Set when the session is closing for good: close() then stops codex's MCP servers first.
+    stop_mcp_servers_on_close: bool = field(default=False, init=False)
     _stderr_diagnostics: CodexStderrDiagnostics | None = field(default=None, init=False)
 
     def _mcp_launch_context(self) -> tuple[Sequence[str], Path]:
@@ -3327,6 +3335,9 @@ class CodexNativeAppServer:
         :returns: None.
         """
         if self.proc is not None and self.proc.returncode is None:
+            if self.stop_mcp_servers_on_close:
+                listen = self.listen_url or f"unix://{self.socket_path}"
+                await _stop_codex_mcp_servers(self.proc.pid, listen)
             _terminate_process_tree(self.proc)
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=5.0)
@@ -6078,6 +6089,96 @@ def _process_group_id(process: asyncio.subprocess.Process) -> int:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             return os.getpgid(process.pid)
     return process.pid
+
+
+def _codex_child_group_leaders(
+    root_pid: int, listen_url: str
+) -> tuple[set[int], list[psutil.Process]] | None:
+    """
+    Find the children codex runs as process-group leaders: its stdio MCP servers.
+
+    The codex processes are the launched process and any descendant still carrying
+    *listen_url* (a wrapper such as the npm shim re-launches the native binary).
+
+    :param root_pid: The launched app-server process id.
+    :param listen_url: The app-server's ``--listen`` argument.
+    :returns: Codex pids and the group leaders they parent, or ``None`` without
+        process groups.
+    """
+    if not IS_POSIX:
+        return None
+    root = psutil.Process(root_pid)
+    descendants = root.children(recursive=True)
+    codex_pids = {root.pid}
+    for process in descendants:
+        with contextlib.suppress(psutil.Error):
+            if listen_url in process.cmdline():
+                codex_pids.add(process.pid)
+    protected = {os.getpgid(root_pid), os.getpgrp(), os.getpgid(os.getppid())}
+    leaders = []
+    for process in descendants:
+        with contextlib.suppress(psutil.Error, OSError):
+            pgid = os.getpgid(process.pid)
+            if (
+                process.pid not in codex_pids
+                and pgid == process.pid
+                and pgid not in protected
+                and process.ppid() in codex_pids
+            ):
+                leaders.append(process)
+    return codex_pids, leaders
+
+
+def _signal_codex_child_group(leader: psutil.Process, codex_pids: set[int]) -> bool:
+    """
+    SIGTERM *leader*'s group if it is still the same process and still codex's child.
+
+    :returns: Whether the signal was sent.
+    """
+    try:
+        if (
+            not leader.is_running()
+            or leader.ppid() not in codex_pids
+            or os.getpgid(leader.pid) != leader.pid
+        ):
+            return False
+        os.killpg(leader.pid, signal.SIGTERM)
+    except (psutil.Error, OSError):
+        return False
+    return True
+
+
+async def _stop_codex_mcp_servers(root_pid: int, listen_url: str) -> None:
+    """
+    Stop codex's stdio MCP servers and wait, bounded, until codex has reaped them.
+
+    Codex's own shutdown signals these groups, then waits out a 2 s grace while the
+    exited child is unreaped. A server that exits first is reaped on codex's normal
+    path, so the SIGTERM that follows ends codex promptly.
+
+    :param root_pid: The launched app-server process id.
+    :param listen_url: The app-server's ``--listen`` argument.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _MCP_PRESTOP_TIMEOUT_SECONDS
+    try:
+        found = await asyncio.to_thread(_codex_child_group_leaders, root_pid, listen_url)
+    except (psutil.Error, OSError):
+        found = None
+    if found is None:
+        _logger.debug("Codex MCP pre-stop skipped: process groups unavailable")
+        return
+    codex_pids, leaders = found
+    stopped = [leader for leader in leaders if _signal_codex_child_group(leader, codex_pids)]
+    while any(leader.is_running() for leader in stopped):
+        if loop.time() >= deadline:
+            _logger.debug(
+                "Codex MCP pre-stop timed out; closing codex without it (%d group(s))",
+                len(stopped),
+            )
+            return
+        await asyncio.sleep(_MCP_PRESTOP_POLL_SECONDS)
+    _logger.debug("Codex MCP pre-stop reaped %d group(s) before SIGTERM", len(stopped))
 
 
 def _kill_process_tree(process: asyncio.subprocess.Process) -> None:

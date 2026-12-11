@@ -310,7 +310,9 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
         )
 
 
-async def teardown_codex_native_app_server(session_id: str) -> None:
+async def teardown_codex_native_app_server(
+    session_id: str, *, stop_mcp_servers_first: bool = False
+) -> None:
     """
     Tear down a host-spawned codex-native session's app-server subprocess.
 
@@ -326,6 +328,9 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
     the remembered launch directory is retired.
 
     :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
+    :param stop_mcp_servers_first: The session is closing for good (delete or
+        runner shutdown), so stop codex's stdio MCP servers before codex itself;
+        its own shutdown would otherwise wait out a 2 s grace on them.
     :returns: None.
     """
     app_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
@@ -333,6 +338,8 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
     if app_server is None:
         _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
         return
+    if stop_mcp_servers_first:
+        app_server.stop_mcp_servers_on_close = True
     await _cancel_auto_forwarder_task(session_id)
     registered_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
     if registered_server is app_server:
@@ -369,7 +376,7 @@ async def teardown_all_codex_native_app_servers() -> None:
     """
     for session_id in list(_AUTO_CODEX_APP_SERVERS):
         with contextlib.suppress(Exception):
-            await teardown_codex_native_app_server(session_id)
+            await teardown_codex_native_app_server(session_id, stop_mcp_servers_first=True)
 
 
 async def teardown_opencode_native_server(session_id: str) -> None:
