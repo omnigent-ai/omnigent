@@ -4540,16 +4540,22 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         ``labels`` holds the conversation's agent-output labels, read under its lock.
         """
-        if not labels.get(RUN_INTERRUPTED_AT_LABEL_KEY):
+        interrupted_at = labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+        if not interrupted_at:
             return
         if not any(_is_agent_output(item) for _, item in fresh_items):
             return
-        _upsert_prepared_labels(
-            session,
-            conversation_id,
-            {RUN_INTERRUPTED_AT_LABEL_KEY: ""},
-            stamp,
-            known_changed=True,
+        # Clear only the marker read above; the read doesn't lock the label row,
+        # so a newer interruption committed since then must survive.
+        session.execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key == RUN_INTERRUPTED_AT_LABEL_KEY,
+                SqlConversationLabel.value == interrupted_at,
+            )
+            .values(value="", updated_at=stamp)
         )
 
     def _fold_latest_activity_error(

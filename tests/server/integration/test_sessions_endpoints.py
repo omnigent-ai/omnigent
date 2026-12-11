@@ -11443,8 +11443,11 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
     fires and addresses the runner's per-session ``/events`` path with
     the right body — a regression that dropped the forward, mangled
     the body, or hit the wrong URL would silently make the web UI's
-    "Stop session" button a no-op.
+    "Stop session" button a no-op. The confirmed stop also ends a run
+    interruption, so the Inbox stops offering to resume it.
     """
+    from omnigent.server import session_live_state
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
 
     forwarded: list[_ForwardedEffort] = []
 
@@ -11466,6 +11469,8 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
                 "omnigent.wrapper": "claude-code-native-ui",
             },
         )
+        store = session_live_state.conversation_store()
+        store.set_labels(session["id"], {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
 
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
@@ -11477,6 +11482,7 @@ async def test_stop_session_forwards_stop_session_event_to_runner(
             f"stop_session is a control event and must return "
             f"{{'queued': False}}; got {resp.json()!r}"
         )
+        assert store.get_conversation(session["id"]).labels[RUN_INTERRUPTED_AT_LABEL_KEY] == ""
 
     # Exactly one POST to the session's /events path, carrying the
     # stop_session type. 0 = the Omnigent branch didn't forward (no-op stop
@@ -11521,8 +11527,11 @@ async def test_stop_session_surfaces_runner_failure_as_error(
     instead, so the frontend mutation lands in its error state and
     can tell the user the stop didn't land. The bare-ConnectionError
     leg pins the WS-tunnel transport error mapping to the same clean
-    RUNNER_UNAVAILABLE 503 rather than leaking a raw 500.
+    RUNNER_UNAVAILABLE 503 rather than leaking a raw 500. The session's run
+    interruption stays, since its run was never stopped.
     """
+    from omnigent.server import session_live_state
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
 
     def _handler(request: httpx.Request) -> httpx.Response:
         """Snapshot GETs pass; the stop POST gets the runner failure."""
@@ -11545,6 +11554,8 @@ async def test_stop_session_surfaces_runner_failure_as_error(
                 "omnigent.wrapper": "claude-code-native-ui",
             },
         )
+        store = session_live_state.conversation_store()
+        store.set_labels(session["id"], {RUN_INTERRUPTED_AT_LABEL_KEY: "1700000000"})
 
         resp = await client.post(
             f"/v1/sessions/{session['id']}/events",
@@ -11565,6 +11576,8 @@ async def test_stop_session_surfaces_runner_failure_as_error(
     assert session["id"] not in _interrupt_fenced_sessions, (
         "a failed stop_session must remove the interrupt fence it installed"
     )
+    interrupted_at = store.get_conversation(session["id"]).labels[RUN_INTERRUPTED_AT_LABEL_KEY]
+    assert interrupted_at == "1700000000"
 
 
 async def test_stop_session_no_runner_lifts_stop_fence(
