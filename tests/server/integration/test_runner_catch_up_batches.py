@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -378,3 +379,63 @@ async def test_an_allow_listed_runner_is_served_by_the_access_check_alone(
             assert all(method == "POST" for method, _path in wire.requests)
             assert _texts_in_order(histories[served.id], r"served-new-(\d+)") == [0, 1]
             assert _texts_in_order(histories[rebound.id], r"rebound-new-(\d+)") == [0, 1]
+
+
+async def test_a_cancelled_read_replays_its_buffered_pages_exactly_once(
+    budget_app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Page 1 is buffered while page 2 is held. Cancelling the read and reconnecting must replay
+    # page 1 from the start, applied once, rather than skipping it.
+    monkeypatch.setattr(runner_app_module, "_CATCH_UP_PAGE_LIMIT", 1)
+    store = budget_app.state.runner_router._conversation_store
+    [session_id] = _seed_sessions(store, 1, 2)
+    reached, never, armed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_second_page(wire: _Wire) -> None:
+        if armed.is_set() and wire.posts == 2:
+            reached.set()
+            await never.wait()
+
+    with _isolated_histories() as histories:
+        async with _runner_on(budget_app, on_post=hold_second_page) as (runner_app, wire):
+            await _seed_history_and_cursors(runner_app, histories, [session_id])
+            store.append(session_id, [_message(f"n-{index}") for index in range(3)])
+            wire.posts = 0
+            armed.set()
+            scan = asyncio.create_task(runner_app.state.catch_up_scan())
+            await asyncio.wait_for(reached.wait(), timeout=10)
+            scan.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scan
+
+            await runner_app.state.catch_up_scan()
+
+            assert _texts_in_order(histories[session_id], r"n-(\d+)") == [0, 1, 2]
+
+
+async def test_a_stale_cursor_skips_only_its_own_session(budget_app: FastAPI) -> None:
+    # One session's cursor names no item of its own. Only that session is skipped; the rest serve.
+    store = budget_app.state.runner_router._conversation_store
+    session_ids = _seed_sessions(store, 3, 2)
+    body = {
+        "sessions": [
+            {"session_id": session_ids[0]},
+            {"session_id": session_ids[1], "after": uuid.uuid4().hex},
+            {"session_id": session_ids[2]},
+        ],
+        "limit": 100,
+    }
+    server_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=budget_app), base_url="http://server"
+    )
+    try:
+        response = await server_client.post(
+            _CATCH_UP_PATH, json=body, headers={RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+        )
+    finally:
+        await server_client.aclose()
+    assert response.status_code == 200, response.text
+    served = {entry["session_id"]: entry["data"] for entry in response.json()["sessions"]}
+    assert response.json()["skipped"] == [session_ids[1]]
+    assert set(served) == {session_ids[0], session_ids[2]}
+    assert all(len(data) == 2 for data in served.values())

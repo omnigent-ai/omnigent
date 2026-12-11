@@ -351,11 +351,22 @@ def register_items_routes(
             except OmnigentError:
                 continue
             served.append(cursor)
-        pages = await asyncio.to_thread(
-            conversation_store.list_items_after_cursors,
-            [(cursor.session_id, cursor.after) for cursor in served],
-            body.limit,
-        )
+        # A stale cursor names one session's item: that session is skipped, and the rest are read.
+        stale: set[str] = set()
+        while True:
+            served = [cursor for cursor in served if cursor.session_id not in stale]
+            try:
+                pages = await asyncio.to_thread(
+                    conversation_store.list_items_after_cursors,
+                    [(cursor.session_id, cursor.after) for cursor in served],
+                    body.limit,
+                )
+                break
+            except StaleCursorError as error:
+                culprits = {c.session_id for c in served if c.after == error.cursor_id}
+                if not culprits:
+                    raise
+                stale |= culprits
         conversations = await asyncio.to_thread(
             conversation_store.get_conversations, list(pages), label_keys=()
         )

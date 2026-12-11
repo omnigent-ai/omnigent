@@ -10284,14 +10284,16 @@ def create_runner_app(
             )
             _background_tasks.add(_turn_task)
 
-    async def _fetch_catch_up_page(pending: list[str]) -> dict[str, _JsonObject] | None:
-        """Read one page for the pending sessions, keyed by session id; None if the batch fails."""
+    async def _fetch_catch_up_page(
+        pending: list[str], paging: dict[str, str | None]
+    ) -> dict[str, _JsonObject] | None:
+        """Read one page for the pending sessions from their paging cursors; None on failure."""
         try:
             resp = await server_client.post(
                 "/v1/session-items/catch-up",
                 json={
                     "sessions": [
-                        {"session_id": session_id, "after": _last_server_item_id.get(session_id)}
+                        {"session_id": session_id, "after": paging[session_id]}
                         for session_id in pending
                     ],
                     "limit": _CATCH_UP_PAGE_LIMIT,
@@ -10312,41 +10314,38 @@ def create_runner_app(
     async def _batched_catch_up(session_ids: list[str]) -> list[str]:
         """Read new items in batches; a session is applied once its own read completes.
 
-        Returns the sessions to read per session. Any session the server did not answer, or
-        answered with more to come but no data, goes there from its original cursor, with
-        nothing of its buffered pages applied.
+        Paging uses a local cursor per session. The shared cursor moves only when a
+        session's complete replay is applied, so a cancelled read replays from the start.
+        Returns the sessions to read per session: any the server did not answer, or
+        answered with more to come but no data.
         """
         fallback: list[str] = []
         for start in range(0, len(session_ids), _CATCH_UP_BATCH_SESSIONS):
             batch = session_ids[start : start + _CATCH_UP_BATCH_SESSIONS]
-            original_cursors = {
+            paging: dict[str, str | None] = {
                 session_id: _last_server_item_id.get(session_id) for session_id in batch
             }
             buffered: dict[str, list[_JsonObject]] = {}
             pending = batch
             while pending:
-                entries = await _fetch_catch_up_page(pending)
+                entries = await _fetch_catch_up_page(pending, paging)
                 still_pending: list[str] = []
                 for session_id in pending:
                     entry = entries.get(session_id) if entries is not None else None
                     if entry is None or (entry.get("has_more") and not entry.get("data")):
                         buffered.pop(session_id, None)
-                        cursor = original_cursors[session_id]
-                        if cursor is None:
-                            _last_server_item_id.pop(session_id, None)
-                        else:
-                            _last_server_item_id[session_id] = cursor
                         fallback.append(session_id)
                         continue
                     page_items = cast(list[_JsonObject], entry.get("data", []))
                     if page_items:
                         buffered.setdefault(session_id, []).extend(page_items)
-                        _last_server_item_id[session_id] = cast(str, page_items[-1]["id"])
+                        paging[session_id] = cast(str, page_items[-1]["id"])
                     if entry.get("has_more"):
                         still_pending.append(session_id)
                     else:
                         items = buffered.pop(session_id, [])
                         if items:
+                            _last_server_item_id[session_id] = cast(str, items[-1]["id"])
                             _apply_catch_up_items(session_id, items)
                 pending = still_pending
         return fallback
