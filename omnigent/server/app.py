@@ -4133,7 +4133,6 @@ def create_app(
             },
         )
 
-    @app.exception_handler(Exception)
     async def _handle_unhandled_exception(
         request: Request,
         exc: Exception,
@@ -4228,6 +4227,23 @@ def create_app(
                 },
             },
         )
+
+    @app.exception_handler(Exception)
+    async def _answer_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        """
+        Answer an unhandled exception and close its connection.
+
+        The framework re-raises the exception after this response and the server
+        then closes the socket, so say so: a keep-alive client or proxy must not
+        send its next request on a connection that is about to close.
+
+        :param request: The incoming request.
+        :param exc: The unhandled exception.
+        :returns: The catch-all's response, marked ``Connection: close``.
+        """
+        response = await _handle_unhandled_exception(request, exc)
+        response.headers["Connection"] = "close"
+        return response
 
     def _host_is_online(host_id: str) -> bool:
         """
