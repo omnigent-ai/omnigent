@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import uuid
 from contextlib import contextmanager
@@ -197,6 +198,16 @@ def _factory_tables(statements: list[str]) -> set[str]:
         for table in tables
         if table.startswith(("beta_factory_", "project_")) or table == "projects"
     }
+
+
+def test_the_saved_manager_prompt_keeps_its_exact_bytes() -> None:
+    """Saved watchers must match every release, so the stored prompt text must not drift."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    prompt = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    assert hashlib.sha256(prompt.encode()).hexdigest() == (
+        "b6ae09f4ff23272691a369381b8a35c3666483b3c8ba95780ff2a27c1530c10c"
+    )
 
 
 def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
@@ -619,7 +630,8 @@ async def test_generated_watcher_mutations_belong_to_settings(
             mode == "missing-binding" and operation == "run"
         )
         if mode == "scoped-agent":
-            assert (response.status_code, len(reads)) == (403, 0), response.text
+            # The watcher's continuation is unfiled, so a project agent sees it as missing.
+            assert (response.status_code, len(reads)) == (404, 0), response.text
             assert tasks.get(task.id) == task
         elif guarded:
             assert response.status_code == 409, response.text
