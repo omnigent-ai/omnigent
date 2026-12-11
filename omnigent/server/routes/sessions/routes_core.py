@@ -2324,6 +2324,7 @@ def register_core_routes(
                         "agent_id": conv.agent_id,
                         "sub_agent_name": conv.sub_agent_name,
                     }
+                    enveloped = False
                     if conv.agent_id is not None:
                         try:
                             # ``initial_items`` are already persisted and forwarded by
@@ -2340,6 +2341,7 @@ def register_core_routes(
                                 ),
                                 conv,
                             )
+                            enveloped = True
                         except Exception:
                             # Must not fail the create, but the degradation loses the
                             # seeded override — surface it instead of silently
@@ -2354,7 +2356,8 @@ def register_core_routes(
                     initializer = getattr(request.app.state, "runner_session_initializer", None)
                     try:
                         send = _rc.post("/v1/sessions", json=init_body, timeout=10.0)
-                        if initializer is None:
+                        if initializer is None or not enveloped:
+                            # An id-only fallback isn't a full setup, so it isn't recorded.
                             await send
                         else:
                             # Recorded for the runner's tunnel, so recovering the parent's tree

@@ -12698,6 +12698,7 @@ async def _notify_runner_of_bundled_child(
         "agent_id": agent_id,
         "sub_agent_name": None,
     }
+    enveloped = False
     if conversation is not None or conversation_store is not None:
         try:
             if conversation is None and conversation_store is not None:
@@ -12719,6 +12720,7 @@ async def _notify_runner_of_bundled_child(
                     conversation,
                     conversations=conversation_store,
                 )
+                enveloped = True
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.
             _logger.warning(
@@ -12729,7 +12731,8 @@ async def _notify_runner_of_bundled_child(
             )
     try:
         send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
-        if initializer is None or conversation is None:
+        if initializer is None or conversation is None or not enveloped:
+            # An id-only fallback isn't a full setup, so it isn't recorded.
             await send
         else:
             await initializer.record(conversation, runner_client, send)
