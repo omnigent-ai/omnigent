@@ -43,9 +43,10 @@ import os
 import re
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import TypeVar, cast
 
 import httpx
 
@@ -55,6 +56,8 @@ from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native._native_post_delivery import post_may_have_been_delivered
 
 _logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 #: Seconds between store polls. Cursor turns run for many seconds/minutes in the
 #: TUI, so a sub-second cadence would add load without improving perceived
@@ -316,19 +319,8 @@ def _fd_exhaustion_errno(exc: BaseException) -> int | None:
 def _get_current_rowid(store_path: Path) -> int:
     """Return the highest rowid currently in *store_path*, or 0 on any error."""
     sql = "SELECT MAX(rowid) FROM blobs"
-    for uri, use_uri in ((f"file:{store_path}?mode=ro", True), (str(store_path), False)):
-        try:
-            con = sqlite3.connect(uri, timeout=5.0, uri=use_uri)
-        except sqlite3.Error:
-            continue
-        try:
-            row = con.execute(sql).fetchone()
-            return int(row[0]) if row and row[0] is not None else 0
-        except sqlite3.Error:
-            continue
-        finally:
-            con.close()
-    return 0
+    row = _query_store(store_path, lambda con: con.execute(sql).fetchone())
+    return int(row[0]) if row and row[0] is not None else 0
 
 
 def preseed_resume_state(
@@ -507,8 +499,8 @@ class _MirrorItem:
     response_id: str
 
 
-def _read_blob_rows(store_path: Path, last_rowid: int) -> list[tuple[int, str, object]]:
-    """Return ``(rowid, id, data)`` for blobs with ``rowid > last_rowid``.
+def _query_store(store_path: Path, query: Callable[[sqlite3.Connection], _T]) -> _T | None:
+    """Run *query* on a read connection to *store_path*, or return ``None`` on error.
 
     A *live* cursor chat keeps almost all of its data in the ``-wal`` sidecar
     (the main ``store.db`` is nearly empty until cursor checkpoints), so the
@@ -517,24 +509,28 @@ def _read_blob_rows(store_path: Path, last_rowid: int) -> list[tuple[int, str, o
     yielding an empty database (``no such table: blobs``). ``mode=ro`` reads the
     WAL via the live ``-shm``; a plain connection is the fallback for the rare
     window where ``-shm`` is momentarily absent. Both are read-only in practice
-    (only SELECTs are issued).
+    (callers issue only SELECTs). A ``sqlite3.Error`` from *query* moves on to
+    the fallback connection, so *query* must be safe to run again.
     """
-    sql = "SELECT rowid, id, data FROM blobs WHERE rowid > ? ORDER BY rowid"
     for uri, use_uri in ((f"file:{store_path}?mode=ro", True), (str(store_path), False)):
         try:
             con = sqlite3.connect(uri, timeout=5.0, uri=use_uri)
         except sqlite3.Error:
             continue
         try:
-            return cast(
-                list[tuple[int, str, object]],
-                con.execute(sql, (last_rowid,)).fetchall(),
-            )
+            return query(con)
         except sqlite3.Error:
             continue
         finally:
             con.close()
-    return []
+    return None
+
+
+def _read_blob_rows(store_path: Path, last_rowid: int) -> list[tuple[int, str, object]]:
+    """Return ``(rowid, id, data)`` for blobs with ``rowid > last_rowid``."""
+    sql = "SELECT rowid, id, data FROM blobs WHERE rowid > ? ORDER BY rowid"
+    rows = _query_store(store_path, lambda con: con.execute(sql, (last_rowid,)).fetchall())
+    return cast(list[tuple[int, str, object]], rows) if rows is not None else []
 
 
 def _read_last_used_model(store_path: Path) -> str | None:
@@ -549,30 +545,18 @@ def _read_last_used_model(store_path: Path) -> str | None:
     is how the web picker learns of a terminal-side switch (the reverse of
     :func:`omnigent.harnesses.cursor_native.bridge.inject_model_command`).
 
-    Opened ``mode=ro`` (with a plain-connection fallback) for the same
-    WAL-reading reason as :func:`_read_blob_rows`; only a SELECT is issued.
+    Opened through :func:`_query_store` for the same WAL-reading reason as
+    :func:`_read_blob_rows`; only a SELECT is issued.
 
     :param store_path: The cursor chat store to read.
     :returns: The ``lastUsedModel`` id, or ``None`` when the meta row is absent,
         not yet written, or malformed.
     """
-    sql = "SELECT value FROM meta"
-    for uri, use_uri in ((f"file:{store_path}?mode=ro", True), (str(store_path), False)):
-        try:
-            con = sqlite3.connect(uri, timeout=5.0, uri=use_uri)
-        except sqlite3.Error:
-            continue
-        try:
-            rows = con.execute(sql).fetchall()
-        except sqlite3.Error:
-            continue
-        finally:
-            con.close()
-        for (value,) in rows:
-            model = _last_used_model_from_meta_value(value)
-            if model is not None:
-                return model
-        return None
+    rows = _query_store(store_path, lambda con: con.execute("SELECT value FROM meta").fetchall())
+    for (value,) in rows or []:
+        model = _last_used_model_from_meta_value(value)
+        if model is not None:
+            return model
     return None
 
 
