@@ -1810,21 +1810,98 @@ async def test_create_terminal_rejected_for_undeclared_name(
     assert fake_runner.calls == []
 
 
+class _DeadCatalogBackend:
+    """A reaped pane's dead app-server: a catalog request waits, then answers 503."""
+
+    def __init__(self) -> None:
+        self.answer = asyncio.Event()
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        await self.answer.wait()
+        return httpx.Response(503, json={"error": "refused"})
+
+
+class _LiveCatalogBackend:
+    """A re-created pane's app-server: a catalog request answers one model."""
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"id": "gpt-5.4", "model": "databricks-gpt-5-4", "displayName": "GPT"}]
+            },
+        )
+
+
+def _codex_conv(session_id: str) -> Conversation:
+    """A codex-native session row, for the snapshot path's catalog fetch."""
+    from omnigent.server.routes import sessions as _mod
+
+    return Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        labels={_mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CODEX_NATIVE_WRAPPER_LABEL_VALUE},
+    )
+
+
+async def _catalog_fetch_on_a_dead_backend(
+    monkeypatch: pytest.MonkeyPatch, session_id: str
+) -> tuple[_DeadCatalogBackend, asyncio.Task[None]]:
+    """
+    A reaped pane's session: an earlier failure's hold has run out, and the snapshot
+    path's next catalog fetch is still waiting on the dead app-server.
+    """
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    now = [1000.0]
+    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: now[0])
+    monkeypatch.setattr(_mod, "_MODEL_OPTIONS_RETRY_DELAYS_S", ())
+    _helpers._model_options_failure_hold.clear()
+    _helpers._model_options_inflight.clear()
+    _helpers._model_options_cache.pop(session_id, None)
+    _helpers._hold_model_options_after_failure(session_id)
+    now[0] += _helpers._MODEL_OPTIONS_FAILURE_HOLD_S
+    dead = _DeadCatalogBackend()
+    await _mod._fetch_model_options(dead, session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    fetch = _helpers._model_options_inflight[session_id]
+    await asyncio.sleep(0)  # its request is now waiting on the dead app-server
+    return dead, fetch
+
+
+async def _assert_the_new_pane_is_asked_at_once(
+    session_id: str, dead: _DeadCatalogBackend, old_fetch: asyncio.Task[None]
+) -> None:
+    """The next fetch asks the new pane at once, and the old fetch's late 503 leaves no hold."""
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    assert not _helpers._model_options_held(session_id)
+    await _mod._fetch_model_options(_LiveCatalogBackend(), session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    new_fetch = _helpers._model_options_inflight[session_id]
+    assert new_fetch is not old_fetch
+    await new_fetch
+    assert [option["id"] for option in _helpers._model_options_cache[session_id]] == ["gpt-5.4"]
+    dead.answer.set()
+    await old_fetch
+    await asyncio.sleep(0)
+    assert not _helpers._model_options_held(session_id)
+    _helpers._model_options_cache.pop(session_id, None)
+
+
 @pytest.mark.asyncio
 async def test_a_recreated_native_pane_clears_the_model_options_hold(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A native pane re-created on the same runner gets its catalog asked for at once.
 
-    A reaped pane's dead app-server left a failure hold. Without clearing it, the
-    picker would wait out up to 2 min before the next fetch.
+    A reaped pane's dead app-server left a failure hold, and a catalog fetch may still be
+    waiting on it. Neither may hold the picker off once the pane is back.
     """
-    from omnigent.server.routes._sessions import helpers as _helpers
-
     session_id = "79b22ebd2309e48fdeb450c65611d51b"
-    _helpers._model_options_failure_hold.clear()
-    _helpers._hold_model_options_after_failure(session_id)
-    assert _helpers._model_options_held(session_id)
+    dead, old_fetch = await _catalog_fetch_on_a_dead_backend(monkeypatch, session_id)
     terminal_resource = {
         "id": "terminal_codex_main",
         "object": "session.resource",
@@ -1841,7 +1918,7 @@ async def test_a_recreated_native_pane_clears_the_model_options_hold(
     )
 
     assert resp.status_code == 200
-    assert not _helpers._model_options_held(session_id)
+    await _assert_the_new_pane_is_asked_at_once(session_id, dead, old_fetch)
 
 
 @pytest.mark.asyncio
@@ -8971,15 +9048,15 @@ async def test_ensure_native_terminal_ready_host_bound_refuses_unwaitable_tunnel
 
 
 @pytest.mark.asyncio
-async def test_ensure_native_terminal_ready_clears_the_model_options_hold() -> None:
+async def test_ensure_native_terminal_ready_clears_the_model_options_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The pre-send ensure that re-creates a reaped pane lets the picker refill at once."""
-    from omnigent.server.routes._sessions import helpers as _helpers
     from omnigent.server.routes.sessions import _ensure_native_terminal_ready
 
     store = _ConversationStore()
     conv = _host_bound_native_conv(store)
-    _helpers._model_options_failure_hold.clear()
-    _helpers._hold_model_options_after_failure(conv.id)
+    dead, old_fetch = await _catalog_fetch_on_a_dead_backend(monkeypatch, conv.id)
     client = _FailingEnsureRunnerClient(f"/v1/sessions/{conv.id}/resources/terminals", [])
 
     outcome = await _ensure_native_terminal_ready(
@@ -8990,7 +9067,7 @@ async def test_ensure_native_terminal_ready_clears_the_model_options_hold() -> N
     )
 
     assert outcome.error is None
-    assert not _helpers._model_options_held(conv.id)
+    await _assert_the_new_pane_is_asked_at_once(conv.id, dead, old_fetch)
 
 
 @pytest.mark.asyncio

@@ -13694,9 +13694,14 @@ def _clear_model_options_hold(session_id: str) -> None:
     """
     Let the next snapshot ask for a session's catalog at once: its native pane is up.
 
+    A fetch still in flight was asking the dead backend. It's let go rather than
+    cancelled, so a routing wait on it isn't cut short, its late failure can't put
+    the hold back, and the next snapshot can ask the new pane at once.
+
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     """
     _model_options_failure_hold.pop(session_id, None)
+    _model_options_inflight.pop(session_id, None)
 
 
 def _model_options_held(session_id: str) -> bool:
@@ -13720,7 +13725,8 @@ async def _load_model_options(
     Background single-flight fetch of a session's native model catalog.
 
     A fetch that ends without a catalog holds off the snapshot path's next one
-    (:func:`_hold_model_options_after_failure`); one that succeeds clears the hold.
+    (:func:`_hold_model_options_after_failure`), unless it was let go first; one
+    that succeeds clears the hold.
 
     :param runner_client: HTTP client pointed at the bound runner.
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
@@ -13781,7 +13787,10 @@ async def _load_model_options(
         _model_options_failure_hold.pop(session_id, None)
         _publish_model_options(session_id)
         return
-    _hold_model_options_after_failure(session_id)
+    # A fetch let go when its pane came back was asking the dead backend; its
+    # failure doesn't hold off the fetch that asks the new one.
+    if _model_options_inflight.get(session_id) is asyncio.current_task():
+        _hold_model_options_after_failure(session_id)
 
 
 #: How many sessions may warm their catalogs at once. A tunnel flap reconnects
