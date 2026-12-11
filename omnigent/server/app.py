@@ -4756,10 +4756,12 @@ def create_app(
         # dictation_available gates the composer mic button's server
         # speech-to-text fallback (designs/server-dictation.md). Checks
         # config presence only (extra installed + models on disk) — no
-        # model is loaded here.
+        # model is loaded here. The probe looks up the extra's module and
+        # stats the model files on every call, so it runs in a worker thread:
+        # a slow disk must not stall the event loop.
         from omnigent.server.dictation import engine_availability
 
-        dictation_available, _ = engine_availability()
+        dictation_available, _ = await asyncio.to_thread(engine_availability)
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
