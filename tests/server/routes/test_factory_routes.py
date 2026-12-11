@@ -1185,3 +1185,25 @@ async def test_a_shared_project_in_the_list_opens_no_factory_settings(
     assert listed.status_code == 200, listed.text
     shared = [item for item in listed.json()["shared_projects"] if item["id"] == project_id]
     assert shared and shared[0]["config"] == {}
+
+
+@pytest.mark.asyncio
+async def test_turn_end_gate_and_usage_record_need_no_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Turn-end and usage work runs with no principal, so it reads only plain flags."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Background gate check.")
+    runtime = app.state.factory
+    clear_opened_settings_cache()
+    key_service.fail_decrypt = True
+    key_service.reset()
+    try:
+        assert runtime.beta_open(project_id) is True
+        runtime.record_usage(
+            "turn.ended", project_id=project_id, user_id=ALICE, props={"status": "completed"}
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert key_service.decrypts == 0
