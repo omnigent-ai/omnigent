@@ -19,7 +19,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
@@ -55,9 +55,14 @@ _logger = logging.getLogger(__name__)
 class _TicketFields(Protocol):
     """The fields of a Factory ticket the trigger matches on."""
 
-    project_id: str
-    title: str
-    labels: list[dict[str, Any]]
+    @property
+    def project_id(self) -> str: ...
+
+    @property
+    def title(self) -> str: ...
+
+    @property
+    def labels(self) -> Sequence[Mapping[str, str]]: ...
 
 
 SESSION_TRIGGER_PROVIDER = "omnigent"
