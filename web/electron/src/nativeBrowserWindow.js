@@ -1,5 +1,6 @@
 // The preview is a user-owned AppKit surface. Only the main process loads the addon.
 const path = require("node:path");
+const fs = require("node:fs");
 
 const output = path.join(__dirname, "../native/owl/.build");
 const host = path.join(output, "host/Build/Products/Debug/Omnigent Web Host.app");
@@ -7,6 +8,24 @@ const host = path.join(output, "host/Build/Products/Debug/Omnigent Web Host.app"
 function nativeBrowserPreviewEnabled({ packaged, platform, systemVersion, requested }) {
   return (
     !packaged && platform === "darwin" && Number.parseInt(systemVersion, 10) >= 26 && requested
+  );
+}
+
+function paneResources(packaged, resourcesPath) {
+  const directory = packaged ? path.join(resourcesPath, "owl-browser") : output;
+  return {
+    addonPath: path.join(directory, "omnigent_browser.node"),
+    hostPath: packaged ? path.join(directory, "Omnigent Web Host.app") : host,
+  };
+}
+
+function nativeBrowserTabsEnabled({ platform, systemVersion, requested, resources }) {
+  return (
+    !!requested &&
+    platform === "darwin" &&
+    Number.parseInt(systemVersion, 10) >= 26 &&
+    fs.existsSync(resources.addonPath) &&
+    fs.existsSync(resources.hostPath)
   );
 }
 
@@ -44,4 +63,10 @@ function openNativeBrowserWindow({ BrowserWindow, dialog, initialUrl = "", loadA
   }
 }
 
-module.exports = { currentBrowserPage, nativeBrowserPreviewEnabled, openNativeBrowserWindow };
+module.exports = {
+  paneResources,
+  nativeBrowserTabsEnabled,
+  currentBrowserPage,
+  nativeBrowserPreviewEnabled,
+  openNativeBrowserWindow,
+};

@@ -94,8 +94,11 @@ const { createReconnectOverlay } = require("./reconnect_overlay");
 const {
   currentBrowserPage,
   nativeBrowserPreviewEnabled,
+  nativeBrowserTabsEnabled,
+  paneResources,
   openNativeBrowserWindow,
 } = require("./nativeBrowserWindow");
+const { createNativePaneBackend } = require("./nativeBrowserPane");
 const { createBrowserViewRegistry } = require("./browserViewRegistry");
 const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
@@ -390,6 +393,13 @@ const nativeBrowserPreview = nativeBrowserPreviewEnabled({
   platform: process.platform,
   systemVersion: process.platform === "darwin" ? process.getSystemVersion() : "",
   requested: app.commandLine.hasSwitch("owl-browser"),
+});
+const owlResources = paneResources(app.isPackaged, process.resourcesPath);
+const nativeBrowserTabs = nativeBrowserTabsEnabled({
+  resources: owlResources,
+  platform: process.platform,
+  systemVersion: process.platform === "darwin" ? process.getSystemVersion() : "",
+  requested: app.commandLine.hasSwitch("owl-browser-tabs"),
 });
 const getUserDefault =
   !app.isPackaged && process.platform === "darwin"
@@ -1251,6 +1261,13 @@ function cancelReconnect(win) {
   clearTimeout(state?.hintTimer);
   reconnects.delete(win);
   reconnectOverlay.hide(win);
+  if (state) setActiveNativePaneAttached(win, true);
+}
+
+function setActiveNativePaneAttached(win, attached) {
+  const registry = windows.get(win)?.browserRegistry;
+  const view = registry?.get(registry.activeConversationId())?.view;
+  if (view?.nativeBrowserPane) view.setAttached(attached);
 }
 
 /** Return to setup with a pre-filled server and an optional error message. */
@@ -1342,6 +1359,7 @@ function scheduleReconnect(
   state.timer = setTimeout(fire, delayMs);
   reconnects.set(win, state);
   const hintDelayMs = blocked ? state.blockedHintAt - now : 0;
+  setActiveNativePaneAttached(win, false);
   reconnectOverlay.show(win, hintDelayMs > 0 ? "" : hint);
   if (hintDelayMs > 0) {
     state.hintTimer = setTimeout(() => {
@@ -4954,7 +4972,11 @@ function createBrowserRegistryForWindow(win) {
     !win.isMinimized() &&
     !registry.isSuppressed() &&
     registry.get(registry.activeConversationId())?.view.webContents === wc;
+  const nativePanes = nativeBrowserTabs
+    ? createNativePaneBackend({ win, session, nativeImage, resources: owlResources })
+    : null;
   const registry = createBrowserViewRegistry({
+    nativePanes,
     WebContentsViewCtor: (opts) => {
       if (BROWSER_VIEW_PRELOAD) opts.webPreferences.preload = BROWSER_VIEW_PRELOAD;
       // Install before construction: Electron otherwise auto-grants requests.
@@ -5014,12 +5036,20 @@ function createBrowserRegistryForWindow(win) {
     },
     createBoundsController: createBrowserViewBoundsController,
     attachToHost: (view) => {
+      if (view.nativeBrowserPane) {
+        view.setAttached(!reconnectOverlay.isShown(win));
+        return;
+      }
       win.contentView.addChildView(view);
       reconnectOverlay.raise(win);
       // A design tool's overlay goes back just above its page (below the reconnect overlay).
       sharedDesignTools().viewAttached(win, view);
     },
     detachFromHost: (view) => {
+      if (view.nativeBrowserPane) {
+        view.setAttached(false);
+        return;
+      }
       win.contentView.removeChildView(view);
       sharedDesignTools().viewDetached(win, view);
     },
@@ -7398,8 +7428,13 @@ async function handleDeepLink(raw) {
 
 // Name drives the macOS app menu title and the notification source name.
 app.setName(isDevBuild ? "Omnigent Dev" : "Omnigent");
+const previewProfile =
+  isDevBuild && nativeBrowserTabs && app.commandLine.getSwitchValue("user-data-dir");
+const isolatedPreview = !!previewProfile && path.isAbsolute(previewProfile);
 if (isDevBuild) {
-  const devData = path.join(app.getPath("appData"), "Omnigent Dev");
+  const devData = isolatedPreview
+    ? previewProfile
+    : path.join(app.getPath("appData"), "Omnigent Dev");
   fs.mkdirSync(devData, { recursive: true });
   app.setPath("userData", devData);
 }
@@ -7487,8 +7522,10 @@ if (!gotLock) {
     // per-install registration that survives reinstalls; this lets dev
     // (`electron .`) clicks route to the running dev instance too. No-op
     // (returns false) when another app is already the default handler.
-    app.setAsDefaultProtocolClient("omnigent");
-    void startDesktopOpenListener();
+    if (!isolatedPreview) {
+      app.setAsDefaultProtocolClient("omnigent");
+      void startDesktopOpenListener();
+    }
     // If a deep link arrived before ready (macOS open-url, or Windows/Linux
     // argv), open it instead of the default launch window; the drain's
     // fallback opens a default window if a consent is cancelled. Otherwise

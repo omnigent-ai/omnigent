@@ -139,6 +139,8 @@ pnpm --dir web/electron dev --owl-browser
 
 The development shell opens an AppKit browser window backed by the SDK's CEF host. Enter an HTTPS address or use **File → Open Current Page in Native Browser** from a user-owned browser pane. Each preview window has its own ephemeral profile. Closing the window shuts down its host. Conversation tabs and agent browsing continue to use Electron. The preview is available only in an unpackaged Mac build.
 
+To use OWL inside the conversation pane, launch the same build with `--owl-browser-tabs`. Open a chat link or ask an agent to open a public HTTPS page. Both use the existing tab controls and share a temporary browser profile within the conversation. Conversations that need local-preview access or a system proxy use Electron when their first tab opens. Chrome cookie import and Design Mode are available in Electron tabs. To package the experimental backend, build the native host first and set `OMNIGENT_BUILD_OWL_TABS=1` when building the macOS Electron app. The launch flag defaults to off.
+
 ## Databricks sign-in and embedded-auth rollback
 
 HTTPS Databricks workspace and account URLs use **system-browser OAuth** by
