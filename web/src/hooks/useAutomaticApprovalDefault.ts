@@ -70,13 +70,17 @@ export function useSetAutomaticApprovalDefault() {
         }),
       ),
     // A GET in flight when the switch flips may carry the old value; drop it so
-    // the accepted setting is what the cache keeps.
-    onMutate: () => queryClient.cancelQueries({ queryKey }),
-    onSuccess: async (data) => {
+    // the accepted setting is what the cache keeps. The key is the save's viewer.
+    onMutate: async () => {
       await queryClient.cancelQueries({ queryKey });
-      queryClient.setQueryData(queryKey, data);
+      return { savedKey: queryKey };
+    },
+    onSuccess: async (data, _enabled, context) => {
+      await queryClient.cancelQueries({ queryKey: context.savedKey });
+      queryClient.setQueryData(context.savedKey, data);
     },
     // The PUT may have committed even though its response failed.
-    onError: () => queryClient.invalidateQueries({ queryKey }),
+    onError: (_error, _enabled, context) =>
+      queryClient.invalidateQueries({ queryKey: context?.savedKey ?? queryKey }),
   });
 }

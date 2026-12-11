@@ -296,17 +296,20 @@ export const AUTOMATIC_REVIEW_MODE_BY_HARNESS: Readonly<Record<string, string>> 
 
 /**
  * The mode the account's automatic approval default seeds for *harness*, or null.
- * A remembered mode other than the harness default wins, since the user chose it.
+ * A remembered mode the harness offers, other than its default, wins: the user chose it.
  */
 export function automaticApprovalSeedMode(
   harness: string | null | undefined,
   rememberedMode: string | null | undefined,
 ): string | null {
-  const mode = AUTOMATIC_REVIEW_MODE_BY_HARNESS[harness ?? ""];
-  if (mode == null) return null;
-  return rememberedMode == null || rememberedMode === nativeDefaultPermissionMode(harness)
-    ? mode
-    : null;
+  if (typeof harness !== "string" || !Object.hasOwn(AUTOMATIC_REVIEW_MODE_BY_HARNESS, harness))
+    return null;
+  const offered = nativePermissionOptions(harness).some(
+    (option) => option.value === rememberedMode,
+  );
+  return offered && rememberedMode !== nativeDefaultPermissionMode(harness)
+    ? null
+    : AUTOMATIC_REVIEW_MODE_BY_HARNESS[harness];
 }
 
 /** Create-time permission choices shared by New Chat and automations. */

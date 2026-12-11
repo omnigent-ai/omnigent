@@ -86,7 +86,9 @@ describe("automaticApprovalSeedMode", () => {
     ["codex-native", "bypass", null],
     ["cursor-native", undefined, "auto-review"],
     ["devin-native", "normal", "smart"],
+    ["claude-native", "retired-mode", "auto"],
     ["antigravity-native", undefined, null],
+    ["constructor", undefined, null],
   ])("seeds %s (remembered %s) with %s", (harness, remembered, expected) => {
     expect(automaticApprovalSeedMode(harness, remembered)).toBe(expected);
   });

@@ -328,6 +328,7 @@ import {
   AGY_NATIVE_SKIP_MODES,
   AGY_NATIVE_SKIP_VALUE,
   AUTO_PERMISSION_MODE,
+  AUTOMATIC_REVIEW_MODE_BY_HARNESS,
   automaticApprovalSeedMode,
   nativePermissionOptions,
   CODEX_NATIVE_APPROVAL_MODES,
@@ -2601,7 +2602,10 @@ function NewChatLandingContent({
     available: automaticApprovalCapable,
     loaded: automaticApprovalLoaded,
     enabled: automaticApprovalDefault,
+    query: automaticApprovalQuery,
   } = useAutomaticApprovalDefaultFor(cacheUser);
+  // A failed read leaves the composer on the harness default, which it then sends as shown.
+  const automaticApprovalSettled = automaticApprovalLoaded || automaticApprovalQuery.isError;
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.
   const {
@@ -6042,6 +6046,14 @@ function NewChatLandingContent({
     if (message.trim().length === 0 && files.length === 0) {
       return { field: "other", message: "Enter a message to get started" };
     }
+    if (
+      automaticApprovalQuery.isLoading &&
+      !smartRoutingHarnessSelected &&
+      selectedNativeHarness != null &&
+      Object.hasOwn(AUTOMATIC_REVIEW_MODE_BY_HARNESS, selectedNativeHarness)
+    ) {
+      return { field: "other", message: "Loading your automatic approval setting…" };
+    }
     if (selectedAgent == null || creating) return { field: "other", message: null };
     return null;
   })();
@@ -6820,7 +6832,9 @@ function NewChatLandingContent({
             agentSupportsDevinPermission &&
             devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
           )
-            return DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)?.args;
+            return (
+              DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)?.args ?? []
+            );
           return undefined;
         };
         const terminalLaunchArgs = modeLaunchArgs();
@@ -6898,10 +6912,10 @@ function NewChatLandingContent({
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
           terminal_launch_args: terminalLaunchArgs,
-          // Keeping the harness default, once the account default is known or the
-          // mode was picked, is a choice it mustn't override. Smart Routing defers.
+          // A harness default shown after the setting settled, or picked, is the user's
+          // choice, so the saved setting mustn't replace it. Smart Routing defers.
           ...(automaticApprovalCapable &&
-          (automaticApprovalLoaded || modePickedThisVisit) &&
+          (automaticApprovalSettled || modePickedThisVisit) &&
           !smartRoutingHarnessSelected &&
           terminalLaunchArgs === undefined &&
           agentShowsModeKnob

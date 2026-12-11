@@ -1907,7 +1907,7 @@ async function submitAndReadBody(
   fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
     target: { value: prompt },
   });
-  expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
+  await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
   fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
   return readCreateBody();
 }
@@ -12790,11 +12790,37 @@ describe("account automatic approval default", () => {
     await expectMode("Manual");
   });
 
-  it("leaves the default to the server until the setting loads", async () => {
+  it("waits for the setting before starting", async () => {
+    let answerRead: (response: Response) => void = () => {};
     authenticatedFetchMock.mockImplementation((url) =>
       url === "/v1/settings/automatic-approval"
-        ? new Promise<Response>(() => {})
+        ? new Promise<Response>((resolve) => {
+            answerRead = resolve;
+          })
         : Promise.resolve({ ok: true, json: async () => ({ id: "conv_new" }) } as Response),
+    );
+    renderLanding(CAPABLE);
+    selectAgent("a1");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "ship it" },
+    });
+    await waitFor(() =>
+      expect(authenticatedFetchMock).toHaveBeenCalledWith("/v1/settings/automatic-approval"),
+    );
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+
+    answerRead(new Response(JSON.stringify({ enabled: true }), { status: 200 }));
+    await expectMode("Auto");
+    const { body } = await submitAndReadBody();
+
+    expect(body.terminal_launch_args).toEqual(["--permission-mode", "auto"]);
+  });
+
+  it("starts the Manual it shows when the setting can't load", async () => {
+    authenticatedFetchMock.mockImplementation(async (url) =>
+      url === "/v1/settings/automatic-approval"
+        ? new Response("{}", { status: 500 })
+        : ({ ok: true, json: async () => ({ id: "conv_new" }) } as unknown as Response),
     );
     renderLanding(CAPABLE);
     selectAgent("a1");
@@ -12803,7 +12829,7 @@ describe("account automatic approval default", () => {
     const { body } = await submitAndReadBody();
 
     expect(body.terminal_launch_args).toBeUndefined();
-    expect(body).not.toHaveProperty("automatic_approval");
+    expect(body.automatic_approval).toBe(false);
   });
 
   it("opts out when Manual is picked", async () => {
