@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.parse
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -1349,6 +1349,51 @@ def _format_sse(event_type: str, data: dict[str, Any]) -> str:
     :returns: A formatted SSE message string ending in two newlines.
     """
     return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+
+
+class _SharedSseEncodings:
+    """The SSE wire form of recently streamed events, shared by their viewers.
+
+    ``session_stream.publish`` hands every subscriber of a session the same
+    event dict, so without this each viewer's stream validated and JSON-encoded
+    the same event again on the event loop: a large item cost milliseconds per
+    megabyte per viewer. Entries are keyed by the event object's identity and
+    keep the event alive, so an id can't be reused while its entry is cached; a
+    published event is never modified. Bounded by entry count and by the size of
+    the cached strings, oldest first; a miss just encodes again. Only the event
+    loop uses it.
+    """
+
+    def __init__(self, *, max_entries: int, max_chars: int) -> None:
+        self._max_entries = max_entries
+        self._max_chars = max_chars
+        self._chars = 0
+        self._entries: OrderedDict[int, tuple[dict[str, Any], str]] = OrderedDict()
+
+    def encode(self, event: dict[str, Any], event_type: str) -> str:
+        """Validate and format *event* once; return the cached string after that.
+
+        :param event: A published session-stream event dict.
+        :param event_type: Its ``type``.
+        :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
+        """
+        key = id(event)
+        entry = self._entries.get(key)
+        if entry is not None and entry[0] is event:
+            return entry[1]
+        validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+        wire = _format_sse(event_type, validated.model_dump())
+        if len(wire) <= self._max_chars:
+            if entry is not None:
+                self._chars -= len(self._entries.pop(key)[1])
+            self._entries[key] = (event, wire)
+            self._chars += len(wire)
+            while len(self._entries) > self._max_entries or self._chars > self._max_chars:
+                self._chars -= len(self._entries.popitem(last=False)[1][1])
+        return wire
+
+
+_shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
 
 
 def _permission_level_from_grants(
@@ -11151,7 +11196,9 @@ async def _stream_live_events(
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
-                validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+                # Validated and encoded once per published event, then shared
+                # by every viewer of the session.
+                wire = _shared_sse_encodings.encode(event, event_type)
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(request, event["child_session_id"], "read")
@@ -11159,7 +11206,7 @@ async def _stream_live_events(
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                yield _format_sse(event_type, validated.model_dump())
+                yield wire
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",

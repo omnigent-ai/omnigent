@@ -128,3 +128,54 @@ async def test_normal_completion_emits_done_and_cleans_up(
             break
         await asyncio.sleep(0.02)
     assert presence.snapshot(SESSION_ID, SESSION_ID)["viewers"] == []
+
+
+async def test_shared_sse_encodings_encode_a_published_event_once_for_all_viewers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Viewers of one published event share its wire string; another event object encodes anew."""
+    from omnigent.server.routes._sessions import helpers
+
+    encoded: list[str] = []
+    real_format_sse = helpers._format_sse
+
+    def counting_format_sse(event_type: str, data: dict[str, Any]) -> str:
+        encoded.append(event_type)
+        return real_format_sse(event_type, data)
+
+    monkeypatch.setattr(helpers, "_format_sse", counting_format_sse)
+    cache = helpers._SharedSseEncodings(max_entries=8, max_chars=1024 * 1024)
+    event = {"type": "response.output_text.delta", "delta": "Hello"}
+
+    first = cache.encode(event, "response.output_text.delta")
+    again = cache.encode(event, "response.output_text.delta")
+    # An equal event published separately is its own object: encoded again.
+    other = cache.encode(dict(event), "response.output_text.delta")
+
+    assert (
+        first
+        == again
+        == other
+        == real_format_sse(
+            "response.output_text.delta",
+            helpers._SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump(),
+        )
+    )
+    assert len(encoded) == 2
+
+
+async def test_shared_sse_encodings_stay_within_their_bounds() -> None:
+    """Oldest entries go first past either bound; an over-size event is encoded but not kept."""
+    from omnigent.server.routes._sessions import helpers
+
+    cache = helpers._SharedSseEncodings(max_entries=2, max_chars=400)
+    events = [{"type": "response.output_text.delta", "delta": f"d{i}"} for i in range(3)]
+    for event in events:
+        cache.encode(event, "response.output_text.delta")
+    assert [entry[0] for entry in cache._entries.values()] == events[1:]
+
+    big = {"type": "response.output_text.delta", "delta": "x" * 1000}
+    wire = cache.encode(big, "response.output_text.delta")
+    assert "x" * 1000 in wire
+    assert all(entry[0] is not big for entry in cache._entries.values())
+    assert cache._chars == sum(len(entry[1]) for entry in cache._entries.values()) <= 400
