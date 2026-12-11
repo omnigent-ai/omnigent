@@ -325,7 +325,9 @@ def _ticket_counter_storage_exists(bind: SchemaBind, *, raise_on_sql_error: bool
         return False
 
 
-def encode_config(config: dict[str, Any] | None, *, seal: bool = True) -> str | None:
+def encode_config(
+    config: dict[str, Any] | None, *, seal: bool = True, enforce_limit: bool = True
+) -> str | None:
     """Pack a project's config dict into a compact JSON blob for storage.
 
     An empty or ``None`` config stores SQL ``NULL`` rather than ``"{}"``, so
@@ -337,20 +339,24 @@ def encode_config(config: dict[str, Any] | None, *, seal: bool = True) -> str | 
 
     :param config: The config object, or ``None``.
     :param seal: Whether a plain Factory part is sealed, if a cipher is registered.
+    :param enforce_limit: Whether the size limits apply. Lifecycle flag writes pass
+        false, so deleting or cleaning up a project works at the limit.
     :returns: Compact JSON object string, or ``None`` when empty.
     :raises OmnigentError: ``INVALID_INPUT`` if the plain or stored form exceeds
         :data:`_CONFIG_MAX_SERIALIZED_LEN`.
     """
     if not config:
         return None
-    _check_config_size(plain_config_length(config))
+    if enforce_limit:
+        _check_config_size(plain_config_length(config))
     factory = config.get(FACTORY_CONFIG_KEY)
     if seal and isinstance(factory, dict):
         stored = stored_factory_settings(factory)
         if stored is not factory:
             config = {**config, FACTORY_CONFIG_KEY: stored}
     blob = json.dumps(config, separators=(",", ":"))
-    _check_config_size(len(blob))
+    if enforce_limit:
+        _check_config_size(len(blob))
     return blob
 
 

@@ -664,7 +664,7 @@ class SqlAlchemyFactorySettingsStore:
             # Flip the plain flag on the stored form, so cleanup needs no key call.
             if factory_enabled(config):
                 config[FACTORY_CONFIG_KEY] = {**config[FACTORY_CONFIG_KEY], "enabled": False}
-                row.config = encode_config(config, seal=False)
+                row.config = encode_config(config, seal=False, enforce_limit=False)
                 row.updated_at = now_epoch()
             return project_entity(row)
 

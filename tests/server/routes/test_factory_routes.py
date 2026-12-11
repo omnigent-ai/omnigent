@@ -21,7 +21,6 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlProject
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.db.utils import get_or_create_engine
-from omnigent.errors import OmnigentError
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -1308,10 +1307,10 @@ async def test_a_plain_edit_beside_a_seal_is_refused_not_dropped(
 
 
 @pytest.mark.asyncio
-async def test_a_cleanup_write_at_the_plain_cap_is_refused(
+async def test_a_project_at_the_plain_cap_still_cleans_up(
     server: Any, db_uri: str, key_service: _CountingKeyService
 ) -> None:
-    """A flag flip that takes a config past the plain limit is refused."""
+    """Ticket cleanup works at the plain limit, since it only flips the Factory flag."""
     client, _provider, app = await server("factory")
     project_id = await _project(client, db_uri)
     url = f"/v1/projects/{project_id}"
@@ -1331,5 +1330,5 @@ async def test_a_cleanup_write_at_the_plain_cap_is_refused(
     )
     assert filled.status_code == 200, filled.text
     assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN
-    with pytest.raises(OmnigentError, match="project config too large"):
-        app.state.factory.settings.disable_for_cleanup(project_id, actor_user_id=ALICE)
+    assert app.state.factory.settings.disable_for_cleanup(project_id, actor_user_id=ALICE)
+    assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN + 1
