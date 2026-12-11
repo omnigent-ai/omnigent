@@ -6,6 +6,7 @@ no database default; existing rows read ``NULL``, and downgrading drops the colu
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -56,6 +57,17 @@ def test_model_declares_a_deferred_bounded_compressed_column() -> None:
     assert SqlConversationMetadata.pull_request_summary.property.deferred
     mysql_type = column.type.load_dialect_impl(mysql.dialect())
     assert mysql_type.compile(dialect=mysql.dialect()) == (
+        f"VARBINARY({PULL_REQUEST_SUMMARY_MAX_STORED_BYTES})"
+    )
+
+
+def test_migration_declares_the_same_bounded_mysql_type() -> None:
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions."
+        "6b0151858a64_add_pull_request_summary_to_conversation_metadata"
+    )
+    mysql_dialect = mysql.dialect()
+    assert migration._COLUMN_TYPE.compile(dialect=mysql_dialect) == (
         f"VARBINARY({PULL_REQUEST_SUMMARY_MAX_STORED_BYTES})"
     )
 

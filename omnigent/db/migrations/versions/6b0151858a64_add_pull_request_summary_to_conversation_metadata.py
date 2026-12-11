@@ -8,12 +8,17 @@ Adds a nullable, compressed ``pull_request_summary`` column to
 first linked pull request and whether its list is synced, so session lists can
 show it without reading the whole ``pull_requests`` document.
 
-This revision adds the column; no store sets or reads it yet. Additive with no
+This revision adds the column; nothing reads it yet, and every pull request
+write clears it, so it never describes an older document. Additive with no
 default or backfill: ``NULL`` means readers use the document, so existing rows
 need no backfill. Apply it before starting a build that includes this revision,
 because the model lists the column in every metadata insert (as ``NULL``).
-Older servers ignore the column. Downgrade discards the summaries, which are
-recomputed from the document on its next write.
+
+Servers already running when it is applied keep working and leave the column
+alone. A binary that predates this revision refuses to start against it: roll
+such a binary back by running downgrade with a build that knows this revision
+first. Downgrade drops the column and its summaries, which are derived from
+``pull_requests``.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ _TABLE = "omnigent_conversation_metadata"
 _COLUMN = "pull_request_summary"
 # Matches PULL_REQUEST_SUMMARY_MAX_STORED_BYTES, frozen at this revision.
 _MAX_STORED_BYTES = 2_048
+_COLUMN_TYPE = sa.LargeBinary().with_variant(VARBINARY(_MAX_STORED_BYTES), "mysql")
 
 
 def _publish_schema_changes() -> None:
@@ -53,11 +59,7 @@ def upgrade() -> None:
     if _COLUMN not in existing:
         op.add_column(
             _TABLE,
-            sa.Column(
-                _COLUMN,
-                sa.LargeBinary().with_variant(VARBINARY(_MAX_STORED_BYTES), "mysql"),
-                nullable=True,
-            ),
+            sa.Column(_COLUMN, _COLUMN_TYPE, nullable=True),
         )
         _publish_schema_changes()
 
