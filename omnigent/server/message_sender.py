@@ -7,32 +7,30 @@ from typing import Any
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.inner.codex_goal_command import goal_objective_from_content
 from omnigent.inner.native_attachments import framework_text_notice_block
-from omnigent.runtime.prompt import (
-    message_with_sender,
-    names_sender,
-    sender_context_enabled,
-    sender_notice,
-)
+from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
 
 
-def model_message_content(
-    content: list[dict[str, Any]], sender: str | None, harness: str | None
-) -> list[dict[str, Any]]:
-    """Keep actual harness commands intact; format everything that reaches the model."""
-    harness = canonicalize_harness(harness)
-    text_only = all(block.get("type") in {"input_text", "text"} for block in content)
+def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> bool:
+    """Whether the harness runs this message itself, so it must arrive exactly as typed.
+
+    Only text-only content can be a command; an attachment makes it a prompt.
+    """
+    if not all(block.get("type") in {"input_text", "text"} for block in content):
+        return False
     text = "\n".join(str(block.get("text", "")) for block in content).strip()
-    if text_only:
-        if harness in {None, "auto", "claude-sdk"} and text == "/compact":
-            return content
-        # A one-line goal stays a command; more lines are quoted like any message.
-        if (
-            harness in {None, "auto", "codex"}
-            and "\n" not in text
-            and goal_objective_from_content(content) is not None
-        ):
-            return content
-    return message_with_sender(content, sender)
+    if harness == "claude-sdk":
+        return text == "/compact"
+    if harness == "codex":
+        return goal_objective_from_content(content) is not None
+    if harness == "claude-native":
+        from omnigent.harnesses.claude_native.bridge import is_passthrough_slash_command
+
+        return (
+            text in {"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
+            or text.startswith("!")
+            or is_passthrough_slash_command(text)
+        )
+    return False
 
 
 def claude_native_content_with_sender(
@@ -43,41 +41,25 @@ def claude_native_content_with_sender(
     Commands the terminal runs itself get no context, so a notice can't linger
     for the next prompt typed directly in the terminal.
     """
-    from omnigent.harnesses.claude_native.bridge import is_passthrough_slash_command
-
-    if not names_sender(content, sender):
-        return content
-    # With an attachment, the executor writes its path line first, so Claude Code
-    # reads an ordinary prompt and the commands below don't apply.
-    if all(block.get("type") in {"input_text", "text"} for block in content):
-        text = "\n".join(str(block.get("text", "")) for block in content).strip()
-        if (
-            text in {"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
-            or text.startswith("!")
-            or is_passthrough_slash_command(text)
-        ):
-            return content
-    return [*content, framework_text_notice_block(sender_notice(sender))]
+    return runner_message_content(content, sender, "claude-native")
 
 
 def runner_message_content(
     content: list[dict[str, Any]], sender: str | None, harness: str | None
 ) -> list[dict[str, Any]]:
-    """Name the sender for the harness that runs this message, or leave it as typed.
+    """Name the sender beside the message for the harness that runs it.
 
-    SDK harnesses get the sender line in the model-only text. Claude Code gets it
-    beside the typed text. Other native terminals get nothing yet: what they're
-    sent is typed into the terminal and comes back as the user's message.
+    The sender travels as a framework notice block, which clients can never author.
+    SDK harnesses read it as system context and Claude Code through its prompt hook,
+    so typed text can't pose as a sender. Other native terminals and an unresolved
+    harness get nothing, and harness commands arrive exactly as typed.
     """
     harness = canonicalize_harness(harness)
-    if not names_sender(content, sender):
+    if not names_sender(content, sender) or _is_harness_command(content, harness):
         return content
-    if harness == "claude-native":
-        return claude_native_content_with_sender(content, sender)
-    if harness in {None, "auto"} or is_native_harness(harness):
-        # An unresolved harness may be a native terminal, which would type the line.
+    if harness in {None, "auto"} or (harness != "claude-native" and is_native_harness(harness)):
         return content
-    return model_message_content(content, sender, harness)
+    return [*content, framework_text_notice_block(sender_notice(sender))]
 
 
 async def session_sender_context(app: Any, conversation: Any) -> bool:

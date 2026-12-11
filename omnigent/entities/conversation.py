@@ -747,6 +747,13 @@ class NativeToolData(BaseModel):
 
     item: dict[str, Any]
 
+    @field_validator("item")
+    @classmethod
+    def reject_framework_blocks(cls, item: dict[str, Any]) -> dict[str, Any]:
+        """Replayed as-is, so it can't carry the notice blocks only the server writes."""
+        reject_authored_framework_notices(item)
+        return item
+
 
 class ResourceEventData(BaseModel):
     """Data payload for a persisted resource lifecycle event.

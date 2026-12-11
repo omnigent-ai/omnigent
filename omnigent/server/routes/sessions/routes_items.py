@@ -18,7 +18,7 @@ from omnigent.errors import StaleCursorError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
-from omnigent.runtime.prompt import has_sender_line, names_sender, unattributed_message_content
+from omnigent.runtime.prompt import names_sender
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -37,7 +37,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.message_sender import model_message_content, session_sender_context
+from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -250,15 +250,12 @@ def register_items_routes(
                     content = item.get("content", [])
                     if item.get("type") != "message" or item.get("role") != "user":
                         continue
-                    if names_sender(content, item.get("created_by"), item.get("origin")):
-                        # The live renderer, so commands like /compact keep their shape.
-                        rendered = model_message_content(content, item.get("created_by"), harness)
-                        if rendered != content:
-                            item["agent_content"] = rendered
-                    elif item.get("origin") == RUNTIME_MESSAGE_ORIGIN or has_sender_line(content):
-                        # A stored origin or unauthored text may come from a client, so
-                        # replay it quoted; plain runtime markers keep their shape.
-                        item["agent_content"] = unattributed_message_content(content)
+                    # The same rendering as live delivery: the sender beside the text.
+                    rendered = runner_message_content(content, item.get("created_by"), harness)
+                    if names_sender(content, item.get("created_by"), item.get("origin")) and (
+                        rendered != content
+                    ):
+                        item["agent_content"] = rendered
         return PaginatedList(
             data=data,
             first_id=page.first_id,

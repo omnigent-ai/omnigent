@@ -175,7 +175,7 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertNotIn("First question", prompt)
 
     def test_resumed_session_compact_is_a_separate_prompt(self):
-        from omnigent.server.message_sender import model_message_content
+        from omnigent.server.message_sender import runner_message_content
 
         executor = self._make_executor()
         for compact_content in (
@@ -184,7 +184,7 @@ class TestPromptExtraction(unittest.TestCase):
             [{"type": "input_text", "text": "/compact"}],
             # What a Factory session sends live and replays: the sender line must not
             # turn the command into an ordinary prompt.
-            model_message_content(
+            runner_message_content(
                 [{"type": "input_text", "text": "/compact"}], "bob@example.com", "claude-sdk"
             ),
         ):
