@@ -33,11 +33,12 @@ import {
 } from "./spaceQueries";
 
 /**
- * The most height the pinned list takes before it scrolls. On the mobile layout, where each row
- * is at least 44px tall, that is four and a half rows: the cut row shows the list goes on. Wider
- * layouts take up to 40% of the window.
+ * The most height the pinned list takes before it scrolls. On the mobile layout, where a row is
+ * 40px tall, that is four and a half rows, or three and a half on a short screen: the cut row
+ * shows the list goes on. Wider layouts, with 28px rows, take up to 30% of the window.
  */
-const PINNED_LIST_MAX_HEIGHT = "max-h-[40dvh] max-md:max-h-[198px]";
+const PINNED_LIST_MAX_HEIGHT =
+  "max-h-[30dvh] max-md:max-h-[180px] max-md:[@media(max-height:740px)]:max-h-[140px]";
 
 /** Scrolls the list just enough to show its current row, when it has one out of view. */
 function useCurrentRowInView(currentId: string | null) {
