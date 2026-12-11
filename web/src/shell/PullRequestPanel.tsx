@@ -144,6 +144,7 @@ import {
   PullRequestTitle,
 } from "./PullRequestDetails";
 import { PullRequestLabels } from "./PullRequestLabels";
+import { PullRequestMilestoneSection, PullRequestProjects } from "./PullRequestPlanning";
 import { mergeButtonState, PullRequestMerge } from "./PullRequestMerge";
 import { PullRequestReviewers } from "./PullRequestReviewers";
 import { PanelMessage, PullRequestChangesTab } from "./PullRequestChangesTab";
@@ -681,12 +682,14 @@ function PullRequestCheckCounts({
   );
 }
 
-/** The Summary tab body: reviewers beside labels (stacked when narrow), then CI checks with the
- *  Merge button, then the PR description, with dividers between. When the token can't read
- *  check runs, the Checks area says so instead of counts. */
+/** The Summary tab body: reviewers beside labels, projects, and milestone (stacked when
+ *  narrow), then CI checks with the Merge button, then the PR description, with dividers
+ *  between. When the token can't read check runs, the Checks area says so instead of counts. */
 function PullRequestSummaryTab({
   reviewers,
   labels,
+  projects,
+  milestone,
   merge,
   checks,
   checksSupported,
@@ -695,6 +698,8 @@ function PullRequestSummaryTab({
 }: {
   reviewers: React.ReactNode;
   labels: React.ReactNode;
+  projects: React.ReactNode;
+  milestone: React.ReactNode;
   merge: React.ReactNode;
   checks: PullRequestChecks;
   checksSupported: boolean;
@@ -703,7 +708,8 @@ function PullRequestSummaryTab({
 }) {
   const showChecks = checks.total > 0 || checks.partial || !checksSupported;
   const showReviewers = !!reviewers;
-  const showPeople = showReviewers || !!labels;
+  const showTriage = !!labels || !!projects || !!milestone;
+  const showPeople = showReviewers || showTriage;
   const showStatus = showChecks || !!merge;
   return (
     // Blocks carry their own padding so the dividers between them span the full width.
@@ -711,14 +717,16 @@ function PullRequestSummaryTab({
       {showPeople && (
         <div className="flex @max-[480px]:flex-col">
           {showReviewers && <div className="min-w-0 flex-1 p-3">{reviewers}</div>}
-          {labels && (
+          {showTriage && (
             <div
               className={cn(
-                "min-w-0 flex-1 p-3",
+                "min-w-0 flex-1 space-y-3 p-3",
                 showReviewers && "border-l @max-[480px]:border-t @max-[480px]:border-l-0",
               )}
             >
               {labels}
+              {projects}
+              {milestone}
             </div>
           )}
         </div>
@@ -2208,6 +2216,10 @@ export function PullRequestPanelDetails({
                   editable={canEdit && !!data.capabilities.label_editing}
                 />
               )
+            }
+            projects={pr.projects !== undefined && <PullRequestProjects projects={pr.projects} />}
+            milestone={
+              pr.milestone !== undefined && <PullRequestMilestoneSection milestone={pr.milestone} />
             }
             merge={
               canEdit &&

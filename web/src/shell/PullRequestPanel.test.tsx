@@ -1186,6 +1186,68 @@ describe("PullRequestPanel", () => {
     });
   });
 
+  describe("projects and milestone", () => {
+    beforeEach(() => {
+      state.info!.data!.selected_pr_url = "https://github.com/acme/app/pull/6000";
+      state.info!.data!.pr!.labels = [];
+    });
+
+    it("lists projects and the milestone below labels, beside reviewers", () => {
+      state.info!.data!.pr!.reviewers = [];
+      state.info!.data!.pr!.projects = [
+        { title: "Roadmap", status: "In progress" },
+        { title: "Triage", status: null },
+      ];
+      state.info!.data!.pr!.milestone = {
+        title: "v1.2",
+        due_on: "2026-12-31T00:00:00Z",
+        url: "https://github.com/acme/app/milestone/3",
+      };
+      renderPanel();
+
+      const projects = screen.getByRole("list", { name: "Projects" });
+      expect(
+        within(projects)
+          .getAllByRole("listitem")
+          .map((item) => item.textContent),
+      ).toEqual(["Roadmap· In progress", "Triage"]);
+      const milestone = screen.getByRole("link", { name: "v1.2" });
+      expect(milestone).toHaveAttribute("href", "https://github.com/acme/app/milestone/3");
+      expect(milestone.parentElement).toHaveTextContent(/Due .*31.*2026|Due .*2026.*31/);
+
+      const labels = screen.getByRole("heading", { name: "Labels" }).closest("section")!;
+      const projectsSection = projects.closest("section")!;
+      const milestoneSection = milestone.closest("section")!;
+      expect(labels.parentElement).toContainElement(projectsSection);
+      expect(labels.parentElement).toContainElement(milestoneSection);
+      expect(
+        labels.compareDocumentPosition(projectsSection) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      expect(
+        projectsSection.compareDocumentPosition(milestoneSection) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      const reviewers = screen.getByRole("heading", { name: "Reviewers" }).closest("section")!;
+      expect(reviewers.parentElement!.parentElement).toContainElement(labels.parentElement);
+    });
+
+    it("says when the PR has no projects or milestone", () => {
+      state.info!.data!.pr!.projects = [];
+      state.info!.data!.pr!.milestone = null;
+      renderPanel();
+
+      expect(screen.getByText("No projects.")).toBeInTheDocument();
+      expect(screen.getByText("No milestone.")).toBeInTheDocument();
+    });
+
+    it("omits both when the host does not report them", () => {
+      renderPanel();
+
+      expect(screen.queryByRole("heading", { name: "Projects" })).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Milestone" })).toBeNull();
+    });
+  });
+
   describe("merge button", () => {
     beforeEach(() => {
       state.info!.data!.selected_pr_url = "https://github.com/acme/app/pull/6000";
