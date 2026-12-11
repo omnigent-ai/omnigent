@@ -7245,9 +7245,28 @@ def register_core_routes(
                             current_identity = await asyncio.to_thread(
                                 factory.identities.get_identity, source.project_id, identity_id
                             )
+                            current_project = await asyncio.to_thread(
+                                factory.project, source.project_id, refresh_gate=False
+                            )
+                            successor = (
+                                await asyncio.to_thread(
+                                    factory.live_identity_session,
+                                    current_project,
+                                    current_identity,
+                                    read_only=True,
+                                )
+                                if current_project is not None and current_identity is not None
+                                else None
+                            )
                             if (
-                                current_identity is None
-                                or current_identity.active_session_id != fork.id
+                                successor is None
+                                or successor.id != fork.id
+                                or (
+                                    host_bound
+                                    and (successor.host_id, successor.workspace)
+                                    != (source.host_id, source.workspace)
+                                )
+                                or (runner_bound and successor.runner_id != source.runner_id)
                             ):
                                 raise OmnigentError(
                                     "Role continuation is no longer active",

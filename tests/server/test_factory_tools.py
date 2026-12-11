@@ -1202,6 +1202,7 @@ async def test_restart_distinguishes_live_human_waits(restart_case, state: str) 
         "host-acknowledged",
         "runner-rebound",
         "binding-lost",
+        "successor-archived",
         "archive",
     ],
 )
@@ -1239,6 +1240,13 @@ async def test_restart_reports_failure_without_partial_successor(
         else:
 
             async def initialize(_request, _body):
+                if failure == "successor-archived":
+                    archived = await case.client.patch(
+                        f"/v1/sessions/{_body['session_id']}",
+                        headers={"X-Forwarded-Email": ALICE},
+                        json={"archived": True},
+                    )
+                    assert archived.status_code == 200, archived.text
                 if failure == "binding-lost":
                     identities = case.app.state.factory.identities
                     current = identities.get_identity(case.project, case.role)
@@ -1283,6 +1291,7 @@ async def test_restart_reports_failure_without_partial_successor(
                 "host-unknown": "no replacement was created",
                 "runner-rebound": "runner changed while stopping",
                 "binding-lost": "Role continuation is no longer active",
+                "successor-archived": "Role continuation is no longer active",
             }
             if failure in expected:
                 assert expected[failure] in result, result
