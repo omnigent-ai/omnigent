@@ -7,6 +7,7 @@ import contextlib
 import logging
 import re
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -857,6 +858,78 @@ def test_request_histogram_resolves_subsecond_latency_targets(
         assert point.sum == pytest.approx(91.3)
     finally:
         provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_route_summary_periodic_logging(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Log once at five minutes, not on earlier OTEL ticks, and repeat."""
+    from omnigent.server import performance_metrics
+
+    inputs = _FakeMetricInputs()
+    metrics = _fake_metrics(inputs)
+    metrics.record_route("GET", "/items/{item_id}", 0.125)
+    ticks = iter((299.0, 300.0, 599.0, 600.0))
+
+    async def tick(delay: float) -> None:
+        assert delay == 10.0
+        assert len(caplog.records) == int(inputs.wall // 300)
+        next_time = next(ticks, None)
+        if next_time is None:
+            raise asyncio.CancelledError
+        inputs.wall = next_time
+
+    monkeypatch.setattr(performance_metrics, "time", SimpleNamespace(monotonic=inputs.clock))
+    monkeypatch.setattr(performance_metrics, "asyncio", SimpleNamespace(sleep=tick))
+    with caplog.at_level(logging.INFO, logger=performance_metrics.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            await publish_server_metrics_periodically(
+                metrics, otel_publisher=ServerMetricsOtelPublisher(meter=_FakeMeter())
+            )
+    expected = (
+        "route_summary scope=cumulative p95=histogram_upper_bound routes=["
+        'route="GET /items/{item_id}" count=1 total_s=0.125 '
+        "mean_s=0.125 p95_s=0.125 max_s=0.125]"
+    )
+    assert [(record.levelname, record.message) for record in caplog.records] == [
+        ("INFO", expected),
+        ("INFO", expected),
+    ]
+
+
+def test_route_summary_ranks_total_time_and_limits_to_ten() -> None:
+    """High-volume routes outrank slower single requests; methods stay separate."""
+    metrics = _fake_metrics(_FakeMetricInputs())
+    assert metrics.route_summary().endswith("routes=[]")
+    for _ in range(20):
+        metrics.record_route("GET", "/items", 1.0)
+    metrics.record_route("POST", "/items", 10.0)
+    for index in range(10):
+        metrics.record_route("GET", f"/route-{index}", 0.1)
+    summary = metrics.route_summary()
+    assert re.findall(r'route="([^"]+)"', summary) == [
+        "GET /items",
+        "POST /items",
+        *(f"GET /route-{index}" for index in range(8)),
+    ]
+    assert "count=20 total_s=20.000 mean_s=1.000 p95_s=1.000 max_s=1.000" in summary
+    counts = metrics.route_counts()
+    assert counts["GET /items"] == 20
+    counts.clear()
+    assert metrics.route_counts()["GET /items"] == 20
+
+
+@pytest.mark.parametrize(
+    "duration, expected_p95", [(0.1, "0.100"), (0.11, "0.250"), (70.0, "100.000")]
+)
+def test_route_summary_histogram_p95(duration: float, expected_p95: str) -> None:
+    """Nearest-rank p95 uses inclusive bucket bounds and finite overflow max."""
+    metrics = _fake_metrics(_FakeMetricInputs())
+    for _ in range(19):
+        metrics.record_route("GET", "/items", duration)
+    metrics.record_route("GET", "/items", 100.0)
+    assert f"p95_s={expected_p95} max_s=100.000" in metrics.route_summary()
 
 
 @pytest.mark.asyncio

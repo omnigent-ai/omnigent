@@ -8,13 +8,14 @@ import logging
 import os
 import sys
 import time
+from bisect import bisect_left
 
 try:
     import resource  # POSIX-only; absent on Windows.
 except ImportError:  # pragma: no cover - exercised only on Windows
     resource = None  # type: ignore[assignment]
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import Protocol
 
@@ -25,6 +26,7 @@ from uvicorn.logging import AccessFormatter
 from omnigent.process_logging import log_record_display_fields
 
 _DEFAULT_WINDOWS_SECONDS = (1.0, 10.0, 30.0)
+_ROUTE_BUCKET_SECONDS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0)
 _BYTES_PER_MIB = 1024 * 1024
 _OTEL_METER_NAME = "omnigent.server.performance"
 _REQUEST_DURATION_CONTEXT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
@@ -511,6 +513,26 @@ class ServerMetricsSnapshot:
         return self.rss_bytes / _BYTES_PER_MIB
 
 
+@dataclass
+class _RouteTiming:
+    """Cumulative timing with fixed buckets and one overflow bucket."""
+
+    count: int = 0
+    total_seconds: float = 0.0
+    max_seconds: float = 0.0
+    buckets: list[int] = field(default_factory=lambda: [0] * (len(_ROUTE_BUCKET_SECONDS) + 1))
+
+    def p95_seconds(self) -> float:
+        """Return the nearest-rank bucket upper bound, capped at observed max."""
+        target = (95 * self.count + 99) // 100
+        cumulative = 0
+        for bound, count in zip(_ROUTE_BUCKET_SECONDS, self.buckets, strict=False):
+            cumulative += count
+            if cumulative >= target:
+                return min(bound, self.max_seconds)
+        return self.max_seconds
+
+
 class ServerPerformanceMetrics:
     """
     Process-local metrics tracker for HTTP server requests.
@@ -565,6 +587,7 @@ class ServerPerformanceMetrics:
         self._total_processing_seconds = 0.0
         self._max_processing_seconds = 0.0
         self._route_counts: dict[str, int] = {}
+        self._route_timings: dict[str, _RouteTiming] = {}
         self._last_snapshot_wall = clock()
         self._last_snapshot_cpu = process_time_fn()
 
@@ -614,22 +637,49 @@ class ServerPerformanceMetrics:
             self._prune_locked(now)
         return duration_seconds
 
-    def record_route(self, method: str, route: str) -> None:
+    def record_route(self, method: str, route: str, duration_seconds: float = 0.0) -> None:
         """
         Increment the per-route request counter for ``"METHOD route"``.
 
         The route is the low-cardinality FastAPI template (e.g.
         ``"/v1/sessions/{session_id}"``), so the key space is bounded by the
-        number of registered routes and the map stays small. Used only for
-        offline analysis (the benchmark harness's per-journey request
-        breakdown); the aggregate counters above drive live metrics.
+        number of registered routes and the map stays small.
 
         :param method: HTTP request method, e.g. ``"GET"``.
         :param route: Matched route template, e.g. ``"/v1/sessions"``.
+        :param duration_seconds: Request duration in seconds; defaults to zero
+            for existing count-only callers.
         """
         key = f"{method} {route}"
         with self._lock:
             self._route_counts[key] = self._route_counts.get(key, 0) + 1
+            timing = self._route_timings.get(key)
+            if timing is None:
+                timing = self._route_timings[key] = _RouteTiming()
+            duration_seconds = max(0.0, duration_seconds)
+            timing.count += 1
+            timing.total_seconds += duration_seconds
+            timing.max_seconds = max(timing.max_seconds, duration_seconds)
+            timing.buckets[bisect_left(_ROUTE_BUCKET_SECONDS, duration_seconds)] += 1
+
+    def route_summary(self) -> str:
+        """Format the cumulative top ten routes by total time, with approximate p95."""
+        with self._lock:
+            ranked = sorted(
+                self._route_timings.items(), key=lambda item: (-item[1].total_seconds, item[0])
+            )[:10]
+            entries = [
+                f'route="{_sanitize_access_log_value(route)}" count={timing.count} '
+                f"total_s={timing.total_seconds:.3f} "
+                f"mean_s={timing.total_seconds / timing.count:.3f} "
+                f"p95_s={timing.p95_seconds():.3f} max_s={timing.max_seconds:.3f}"
+                for route, timing in ranked
+            ]
+        return (
+            "route_summary scope=cumulative p95=histogram_upper_bound routes=["
+            + "; ".join(entries)
+            + "]"
+        )
 
     def route_counts(self) -> dict[str, int]:
         """
@@ -1109,9 +1159,14 @@ async def publish_server_metrics_periodically(
     :param interval_seconds: Delay between OTEL snapshots in seconds,
         e.g. ``10.0``.
     """
+    next_route_summary = time.monotonic() + 300.0
     while True:
         await asyncio.sleep(interval_seconds)
         otel_publisher.publish(metrics.snapshot())
+        now = time.monotonic()
+        if now >= next_route_summary:
+            logging.getLogger(__name__).info("%s", metrics.route_summary())
+            next_route_summary = now + 300.0
 
 
 def _load_average() -> SystemLoadAverage | None:
