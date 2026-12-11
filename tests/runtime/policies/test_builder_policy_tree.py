@@ -25,6 +25,7 @@ from sqlalchemy import event
 
 from omnigent.entities import Conversation
 from omnigent.policies.schema import SESSION_COST_ASK_APPROVED_STATE_KEY
+from omnigent.policies.types import EvaluationContext
 from omnigent.runtime.policies import builder
 from omnigent.runtime.policies.builder import build_policy_engine
 from omnigent.runtime.policies.engine import PolicyEngine
@@ -34,6 +35,8 @@ from omnigent.spec.types import (
     FunctionRef,
     GuardrailsSpec,
     LabelDef,
+    Phase,
+    PolicyAction,
 )
 from omnigent.stores.conversation_store import PagedList, SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -232,6 +235,89 @@ def test_a_store_declining_partway_falls_back_to_the_full_rows(
 
     assert store.pages == 2
     assert light == full
+
+
+def _budget_spec(max_cost_usd: float) -> AgentSpec:
+    """A hard session budget that denies while the session runs an expensive model."""
+    return AgentSpec(
+        spec_version=1,
+        name="budget-agent",
+        guardrails=GuardrailsSpec(
+            policies=[
+                FunctionPolicySpec(
+                    name="session_budget",
+                    on=None,
+                    function=FunctionRef(
+                        path=f"{_COST}.cost_budget",
+                        arguments={
+                            "max_cost_usd": max_cost_usd,
+                            "expensive_models": ["claude-opus-4"],
+                        },
+                    ),
+                ),
+            ],
+        ),
+    )
+
+
+async def test_a_session_recreated_under_another_root_mid_read_is_budgeted_in_its_new_tree(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The full rows are read after the walk; a session moved in between isn't kept.
+
+    The walk finds the child under its old root. Before its full row is read, it
+    is deleted and recreated under a new root, where it spends $20. Kept, the
+    recreated row would be summed from the old root, which no longer reaches it:
+    a $0 seed that lets a $10 hard budget allow the call. Left out, the engine
+    re-resolves the child's tree and seeds the $20 it really spent.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    old_root = store.create_conversation(title="old root")
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=old_root.id, title="child"
+    )
+    new_root = store.create_conversation(title="new root")
+    stale = store.get_conversation(child.id)
+    assert stale is not None
+    read_full_rows = store.get_conversations
+    moved: list[str] = []
+
+    async def recreate_under_the_new_root() -> None:
+        await store.delete_conversation(child.id)
+        store.create_conversation(
+            conversation_id=child.id,
+            kind="sub_agent",
+            parent_conversation_id=new_root.id,
+            title="child",
+            model_override="claude-opus-4",
+        )
+        store.set_session_usage(child.id, {"total_cost_usd": 20.0})
+
+    def move_then_read(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
+        if not moved:
+            moved.append(child.id)
+            asyncio.run(recreate_under_the_new_root())
+        return read_full_rows(conversation_ids, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversations", move_then_read)
+    engine = await asyncio.to_thread(
+        build_policy_engine,
+        spec=_budget_spec(10.0),
+        conversation_id=child.id,
+        conversation_store=store,
+        conversation=stale,
+    )
+
+    assert moved, "the move must land between the walk and the full-row read"
+    assert engine.usage["total_cost_usd"] == pytest.approx(20.0)
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL,
+            content={"name": "Bash", "arguments": {}},
+            tool_name="Bash",
+        )
+    )
+    assert result.action == PolicyAction.DENY
 
 
 # --- a caller-gated store -------------------------------------------------------

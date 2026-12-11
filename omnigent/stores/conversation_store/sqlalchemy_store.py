@@ -5720,9 +5720,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).all()
                 }
         # One bulk read after the walk, so these rows are no older than the
-        # listing they replace.
+        # listing they replace. A row recreated under another root since the
+        # walk is no longer this tree's member: leave it out, so the engine
+        # re-resolves the session's tree rather than summing it from this one.
         full_ids = [public for public, _parent, _stored in tree if public in full_row_ids]
-        full_rows = {conv.id: conv for conv in self.get_conversations(full_ids).values()}
+        full_rows = {
+            conv.id: conv
+            for conv in self.get_conversations(full_ids).values()
+            if conv.root_conversation_id == root_conversation_id
+        }
         rows: list[Conversation | SpawnTreeUsage] = []
         for public, parent, stored in tree:
             if public in full_row_ids:
