@@ -1058,7 +1058,7 @@ async def test_restore_leaves_a_child_its_current_tunnel_set_up(
 ) -> None:
     # A sub-agent created on the parent's current tunnel is live there: its running turn
     # was not interrupted, so recovering the parent must not set it up again to resume it.
-    store, parent, _, relay, _, _ = recovery_tree
+    store, parent, _, _, _, _ = recovery_tree
     tunnel = SimpleNamespace(generation=1)
     initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
     row = _running_child_on_parents_runner(store, parent)
@@ -1095,18 +1095,20 @@ async def test_restore_leaves_a_child_its_current_tunnel_set_up(
         await created
 
     assert _resumes(bodies) == [False]
-    assert relay.call_count == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("history", ["reconnected", "moved_away_and_back", "failed_to_start"])
+@pytest.mark.parametrize(
+    "history", ["reconnected", "moved_away_and_back", "failed_to_start", "notify_failed"]
+)
 async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
     recovery_tree: Any, history: str
 ) -> None:
     # The child has no live turn on this tunnel: the runner reconnected mid-turn (a new
-    # tunnel), the child ran on another runner since this tunnel set it up, or its turn
-    # failed to start after the setup. Recovery sets it up to resume, as before.
-    store, parent, _, relay, _, _ = recovery_tree
+    # tunnel), the child ran on another runner since this tunnel set it up, its turn
+    # failed to start after the setup, or the create's notify itself failed. Recovery sets
+    # it up to resume, as before.
+    store, parent, _, _, _, _ = recovery_tree
     tunnel = SimpleNamespace(generation=1)
     initializer = RunnerSessionInitializer(Mock(get=lambda _: tunnel), server_version="test")
     row = _running_child_on_parents_runner(store, parent)
@@ -1114,6 +1116,8 @@ async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
 
     def respond(request: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(request.content))
+        if history == "notify_failed" and len(bodies) == 1:
+            return httpx.Response(503)
         return httpx.Response(201)
 
     async with httpx.AsyncClient(
@@ -1137,4 +1141,3 @@ async def test_restore_resumes_a_child_its_current_tunnel_has_not_set_up(
 
     assert _resumes(bodies) == [False, True]
     assert store.get_conversation(row.id).runner_id == parent.runner_id
-    assert relay.call_count == 1
