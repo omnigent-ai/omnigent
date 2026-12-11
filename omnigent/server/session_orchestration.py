@@ -31,6 +31,17 @@ from omnigent.tools.builtins.session_message import (
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 
+def _shared_with_editors(session_id: str, user_id: str, permissions: PermissionStore) -> bool:
+    """Whether anyone besides the owner holds a stored grant that can add input."""
+    cursor: str | None = None
+    while True:
+        grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
+        if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
+            return True
+        if cursor is None:
+            return False
+
+
 def _unusable_session_error(
     identifier: str, session: Conversation, unusable: Conversation
 ) -> OmnigentError:
@@ -60,6 +71,7 @@ def require_owned_session(
     conversation_cache: dict[str, Conversation | None] | None = None,
     return_root: bool = False,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
+    owner_private: bool = False,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -117,6 +129,16 @@ def require_owned_session(
         if grant is None or grant.level < min_level:
             break
         if private:
+            # Owner-private data stays closed to editors of a shared session.
+            if owner_private and (
+                _shared_with_editors(current.id, user_id, permissions)
+                or project_shares_input(user_id, current)
+            ):
+                raise OmnigentError(
+                    "Sessions shared with edit access cannot send messages, launch "
+                    "independent sessions or organize other sessions and projects",
+                    code=ErrorCode.FORBIDDEN,
+                )
             # Same-project messages record their author here. Grants still gate access.
             if project_message_check is not None and project_shares_input(user_id, current):
                 project_message_check(current, chain)
@@ -140,6 +162,7 @@ def require_private_bound_source(
     *,
     project_message_check: Callable[[Conversation, Sequence[Conversation]], bool] | None = None,
     conversation_cache: dict[str, Conversation | None] | None = None,
+    owner_private: bool = False,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
     source = require_owned_session(
@@ -150,6 +173,7 @@ def require_private_bound_source(
         private=True,
         project_message_check=project_message_check,
         conversation_cache=conversation_cache,
+        owner_private=owner_private,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
@@ -206,9 +230,14 @@ def require_named_source_private(
     user_id: str | None,
     conversations: ConversationStore,
     permissions: PermissionStore | None,
+    *,
+    owner_private: bool = False,
 ) -> None:
     """
     Verify the named calling session as a private owned session for an agent-tool write.
+
+    With ``owner_private``, a session shared with editors is refused, because the
+    write reaches the owner's private data.
 
     Requests without the orchestration-source header, and servers without
     per-user sharing (no auth or the local user), are left alone.
@@ -217,7 +246,9 @@ def require_named_source_private(
         return
     if user_id is None or user_id == RESERVED_USER_LOCAL or permissions is None:
         return
-    require_private_bound_source(request, user_id, conversations, permissions)
+    require_private_bound_source(
+        request, user_id, conversations, permissions, owner_private=owner_private
+    )
 
 
 def require_orchestration_source(

@@ -157,6 +157,7 @@ def forwarding_destination(
             conversations,
             permissions,
             private=True,
+            owner_private=True,
         )
     elif task.user_id is not None:
         refuse()

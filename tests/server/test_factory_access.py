@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
+from omnigent.errors import OmnigentError
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -396,6 +397,17 @@ async def test_a_session_a_project_shares_for_editing_stays_owned_for_agent_writ
     assert require_owned_session(session_id, ALICE, conversations, permissions, private=True)
     with project_session_access_scope(app.state.factory):
         assert require_owned_session(session_id, ALICE, conversations, permissions, private=True)
+        # Owner-private consumers still refuse a session the project shares for editing.
+        if granted == LEVEL_EDIT:
+            with pytest.raises(OmnigentError, match="shared with edit access"):
+                require_owned_session(
+                    session_id,
+                    ALICE,
+                    conversations,
+                    permissions,
+                    private=True,
+                    owner_private=True,
+                )
 
 
 @pytest.mark.asyncio

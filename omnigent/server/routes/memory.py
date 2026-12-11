@@ -170,7 +170,9 @@ def create_memory_router(
                     "Memory tool calls need session permissions on this server",
                     code=ErrorCode.FORBIDDEN,
                 )
-            require_private_bound_source(request, user_id, conversation_store, permission_store)
+            require_private_bound_source(
+                request, user_id, conversation_store, permission_store, owner_private=True
+            )
         return actor_for_user(user_id)
 
     @router.put("/memory/entry", response_model=MemoryEntryResponse)

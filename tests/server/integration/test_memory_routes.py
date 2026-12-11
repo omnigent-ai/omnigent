@@ -297,7 +297,7 @@ async def test_tool_call_naming_another_users_session_is_refused(
     assert (await _write(auth_client, headers, "/a", "x")).status_code == 403
 
 
-async def test_tool_call_in_a_session_shared_with_editors_is_allowed(
+async def test_tool_call_in_a_session_shared_with_editors_is_refused_but_readers_are_not(
     auth_client: httpx.AsyncClient, db_uri: str
 ):
     session = await _create_session_as(auth_client, "", "alice")
@@ -313,7 +313,8 @@ async def test_tool_call_in_a_session_shared_with_editors_is_allowed(
     assert (await _write(auth_client, headers, "/a", "x")).status_code == 200
 
     permissions.grant("bob", session["id"], LEVEL_EDIT)
-    assert (await _write(auth_client, headers, "/b", "y")).status_code == 200
+    refused = await _write(auth_client, headers, "/b", "y")
+    assert refused.status_code == 403
     # Direct use of the API (no calling session) is the owner's own call and still works.
     assert (await _write(auth_client, ALICE, "/c", "z")).status_code == 200
 
@@ -383,7 +384,7 @@ async def test_memory_list_pages_through_the_real_server(
     assert second["next_page_token"] is None
 
 
-async def test_memory_tools_write_once_the_session_is_shared_with_an_editor(
+async def test_memory_tools_are_refused_once_the_session_is_shared_with_an_editor(
     auth_client: httpx.AsyncClient, db_uri: str
 ):
     session = await _create_session_as(auth_client, "", "alice")
@@ -394,9 +395,8 @@ async def test_memory_tools_write_once_the_session_is_shared_with_an_editor(
 
     result = await _tool(auth_client, session["id"], "memory_write", path="/a", content="x")
 
-    assert "error" not in result, result
-    entries = (await auth_client.get("/v1/memory/entries", headers={**ALICE})).json()["entries"]
-    assert [entry["path"] for entry in entries] == ["/a"]
+    assert result["error"] == "server returned 403"
+    assert (await auth_client.get("/v1/memory/entries", headers={**ALICE})).json()["entries"] == []
 
 
 async def test_bundle_download_tells_the_runner_whether_memory_is_available(

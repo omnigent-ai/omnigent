@@ -459,9 +459,10 @@ def test_private_manager_launch_send_read_and_sharing(
                 )
                 send(manager, "MANAGER_SEND_READ_CREATE_MANAGED_BLOCK")
                 wait_text(manager, "MANAGER_SENT")
-                # The worker is still starting, so the editor's message is queued for it.
+                # The editor's send is accepted: the tool returns an item, queued or delivered.
                 assert any(
                     '"queued": true' in str(entry.get("output"))
+                    or '"item_id"' in str(entry.get("output"))
                     for request in get_mock_requests(mock)
                     for entry in request.get("input", [])
                     if isinstance(entry, dict) and entry.get("type") == "function_call_output"
