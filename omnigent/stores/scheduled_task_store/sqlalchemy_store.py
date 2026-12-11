@@ -2632,16 +2632,19 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 return "duplicate"
             # The task's runs from the last minute, by the scheduled-at index; at most the
             # cap's worth of event runs establishes saturation.
-            recent = session.scalars(
-                select(SqlScheduledTaskRun.id)
+            # The task's newest runs from the last minute, by the scheduled-at index, at most
+            # twice the cap: past that many runs of any kind in a minute is over the cap too.
+            recent_keys = session.scalars(
+                select(SqlScheduledTaskRun.trigger_key)
                 .where(
                     *task_runs,
                     SqlScheduledTaskRun.scheduled_at > now - _EVENT_RATE_WINDOW_SECONDS,
-                    SqlScheduledTaskRun.trigger_key.startswith("event:", autoescape=True),
                 )
-                .limit(max_runs_per_minute)
+                .order_by(SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc())
+                .limit(2 * max_runs_per_minute)
             ).all()
-            if len(recent) >= max_runs_per_minute:
+            event_runs = sum(1 for key in recent_keys if key and key.startswith("event:"))
+            if event_runs >= max_runs_per_minute or len(recent_keys) >= 2 * max_runs_per_minute:
                 # One visible skip per minute, keyed so further drops add no rows.
                 limit_key = f"rate_limited:{now // _EVENT_RATE_WINDOW_SECONDS}"
                 if (

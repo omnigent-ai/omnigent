@@ -688,3 +688,49 @@ def test_factory_ticket_events_fire_matching_tasks_and_respect_project_access(
     finally:
         session_triggers.configure(None)
         assert listeners == []
+
+
+def test_a_local_task_reads_a_project_kept_under_the_local_user(stores: _Stores) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.runtime import TicketActivityChange
+
+    project_id, ticket_id = uuid.uuid4().hex, uuid.uuid4().hex
+    task = stores.task(owner=None, events=["ticket.ask"])
+    ticket = SimpleNamespace(
+        id=ticket_id,
+        project_id=project_id,
+        number=1,
+        title="Local ticket",
+        stage_id="s",
+        labels=[],
+    )
+    ask = SimpleNamespace(
+        kind="ask",
+        position=1,
+        created_at=1,
+        actor=SimpleNamespace(session_id=None),
+        payload={},
+    )
+    project = SimpleNamespace(id=project_id, user_id=RESERVED_USER_LOCAL)
+    factory = SimpleNamespace(
+        on_ticket_events=lambda fn: lambda: None,
+        tickets=SimpleNamespace(
+            list_events=lambda *_, **__: SimpleNamespace(items=[ask]),
+            get_ticket=lambda *_: ticket,
+        ),
+        project=lambda pid: project if pid == project_id else None,
+        # Only the local user's form of the owner owns the project.
+        project_level=lambda proj, uid: 3 if uid == proj.user_id else None,
+    )
+    session_triggers.configure(
+        stores.tasks, stores.conversations, stores.permissions, factory_runtime=factory
+    )
+    future = session_triggers.notify_ticket_change(
+        TicketActivityChange(0, project_id, ticket_id, 1)
+    )
+    assert future is not None
+    future.result(timeout=5)
+    [run] = stores.tasks.list_runs(task.id)[0]
+    rendered = render_event_prompt("Watch.", run.trigger_key, owner_user_id=None)
+    assert '"ticket_title": "Local ticket"' in rendered

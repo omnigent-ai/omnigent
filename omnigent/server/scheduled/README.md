@@ -587,9 +587,10 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
 - By default a task ignores the sessions it created or continues, and their
   sub-agents, so its own turns cannot trigger it again.
 - A task records a run only while it has fewer than 10 event runs from the last
-  minute (read from the task's newest runs through the scheduled-at index); an
-  event past that is dropped, and one `skipped` run (`rate_limited`) per minute
-  records the drop.
+  minute. The check reads at most the task's 20 newest runs of that minute through
+  the scheduled-at index, and 20 runs of any kind in a minute count as over the cap.
+  An event past the cap is dropped, and one `skipped` run (`rate_limited`) per
+  minute records the drop.
 - A task that continues one session sends each event's run into that session
   as it is claimed, also while the session is busy: a native CLI holds the
   message until its turn ends, and other harnesses take it into the running

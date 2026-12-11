@@ -526,6 +526,16 @@ def readers_of(conversation: Conversation, event_type: SessionEventType) -> froz
     return frozenset(owner for owner in owners if _holds_grant(wiring, owner, root_id))
 
 
+def _reads_project(factory: FactoryRuntime, project: Any, user_id: str | None) -> bool:
+    """Whether a task's owner can read *project*; a task without an owner is the local user's.
+
+    A local project may be stored under either form of the local user, so both are tried.
+    """
+    if factory.project_level(project, user_id) is not None:
+        return True
+    return user_id is None and factory.project_level(project, RESERVED_USER_LOCAL) is not None
+
+
 def _effective_owner(task: ScheduledTask) -> str:
     """The principal a task acts as: a task without an owner is the local user's.
 
@@ -757,7 +767,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
                 continue
             # Check project read access for the task's owner.
             if wiring.permission_store is not None and (
-                factory.project_level(project, _effective_owner(task)) is None
+                not _reads_project(factory, project, task.user_id)
             ):
                 continue
             outcome = wiring.scheduled_task_store.record_event_run(
@@ -875,7 +885,7 @@ def _enrich_ticket_entry(
         project = factory.project(project_id)
         if project is None or (
             wiring.permission_store is not None
-            and factory.project_level(project, owner_user_id) is None
+            and not _reads_project(factory, project, owner_user_id)
         ):
             ticket_cache[cache_key] = None
         else:

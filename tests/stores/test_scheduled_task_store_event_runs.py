@@ -144,16 +144,24 @@ def test_the_per_minute_cap_drops_events_and_records_one_skip(
     assert _record(store, task, "later", now=1_061, cap=2) == "recorded"
 
 
-def test_the_cap_counts_accepted_events_not_other_runs(
+def test_the_cap_counts_event_runs_and_reads_a_bounded_window(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     task = _event_task(store)
-    # Skipped runs and Run now requests in the window don't use the event cap.
-    for index in range(30):
-        store.create_run(uuid.uuid4().hex, task.id, "skipped", 1_000, finished_at=1_000)
+    # A few Run now requests in the window don't use the event cap.
+    for index in range(2):
         store.request_manual_run(task, now=1_000, trigger_key=f"manual:{index}", host_id=None)
-    assert _record(store, task, "s1", cap=1) == "recorded"
-    assert _record(store, task, "s2", cap=1) == "rate_limited"
+    assert [_record(store, task, f"s{i}", cap=2) for i in range(3)] == [
+        "recorded",
+        "recorded",
+        "rate_limited",
+    ]
+    # The check reads at most twice the cap's runs; that many runs of any kind in a
+    # minute is over the cap too.
+    other = _event_task(store, "other")
+    for index in range(30):
+        store.request_manual_run(other, now=1_000, trigger_key=f"manual:{index}", host_id=None)
+    assert _record(store, other, "s1", cap=2) == "rate_limited"
 
 
 def test_a_trigger_changed_since_it_was_listed_records_nothing(
