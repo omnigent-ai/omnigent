@@ -12,6 +12,7 @@ import re
 import shlex
 import urllib.error
 import urllib.request
+import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
@@ -93,6 +94,7 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -132,7 +134,7 @@ _SOURCE_ID_MAX_CHARS = 256
 _REPLAY_MAX_RECORDS = 500
 _REPLAY_POST_TIMEOUT_SECONDS = 5.0
 _REPLAY_DEADLINE_SECONDS = 30.0
-_DELTA_FLUSH_INTERVAL_SECONDS = 0.05
+_DELTA_FLUSH_INTERVAL_SECONDS = 0.2
 _DELTA_FLUSH_CHAR_THRESHOLD = 8 * 1024
 # Transient output can be discarded because completed items are persisted
 # separately. Bound queued text so a slow relay cannot create hours of lag.
@@ -1879,7 +1881,7 @@ class _OutputTextDeltaCoalescer:
         :param client: HTTP client for Omnigent event posts.
         :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
         :param flush_interval_seconds: Maximum buffering delay in
-            seconds, e.g. ``0.05``.
+            seconds, e.g. ``0.2``.
         :param flush_char_threshold: Character threshold that triggers
             an immediate flush, e.g. ``8192``.
         """
@@ -3107,6 +3109,8 @@ async def supervise_forwarder(
                 if isinstance(result, BaseException)
                 and not isinstance(result, asyncio.CancelledError)
             ]
+            # A rate limit can't hold up shutdown; undelivered durable events are dead-lettered.
+            _mark_closing(ap_client)
             # Child lanes run first: their queued handlers use the shared tracker.
             for close in (
                 forwarder_state.close_child_streams,
@@ -3995,7 +3999,8 @@ def _resume_turn_status_edge_for_latest_turn(
     :param turns: Raw Codex resume turn list.
     :param replay_from_turn_id: Persisted turn eligible for terminal idle backfill.
     :returns: Status edge when the latest turn has explicit lifecycle state and
-        belongs to the bridge's current thread; otherwise ``None``.
+        belongs to the bridge's current thread, or settles a recovery turn that
+        a later listed turn superseded; otherwise ``None``.
     """
     state = read_bridge_state(bridge_dir)
     if state is None or state.thread_id != thread_id:
@@ -4006,14 +4011,23 @@ def _resume_turn_status_edge_for_latest_turn(
         turn_id = _turn_id_from_payload(turn)
         if turn_id is None:
             return None
+        superseded_turn_id = None
         if state.active_turn_id is not None and state.active_turn_id != turn_id:
-            return None
+            # Codex runs turns in order, so a later listed turn proves the recovery turn ended.
+            if state.active_turn_id != replay_from_turn_id or not any(
+                isinstance(listed, dict) and _turn_id_from_payload(listed) == replay_from_turn_id
+                for listed in turns
+            ):
+                return None
+            superseded_turn_id = replay_from_turn_id
         status = _omnigent_status_from_resume_turn(turn)
         if status is None:
             return None
         # Fresh resume snapshots can report a just-started turn as terminal.
         # Only the matching recovery turn can settle through idle backfill.
-        if status == "idle" and turn_id != replay_from_turn_id:
+        if status == "idle" and superseded_turn_id is not None:
+            turn_id = superseded_turn_id
+        elif status == "idle" and turn_id != replay_from_turn_id:
             return None
         update_active_turn_id(bridge_dir, turn_id if status == "running" else None)
         # Parity with the live path — surface ``turn.error`` (if any) that
@@ -9713,7 +9727,7 @@ async def _post_turn_status_edge(
         elif output == _CODEX_OUTPUT_LIMIT_ERROR:
             output = f"{output}\n\n{_CODEX_OUTPUT_LIMIT_HINT}"
     with _turn_status_publication_scope(session_id, edge, phase="status_post"):
-        return await _post_status(
+        posted = await _post_status(
             client,
             session_id,
             edge.status,
@@ -9723,6 +9737,11 @@ async def _post_turn_status_edge(
             compaction_model=edge.compaction_model,
             selected_model=edge.selected_model,
         )
+    if posted and edge.source.split(":", 1)[0] in {"turn/completed", "turn/failed"}:
+        from omnigent.native.input_completion import observe
+
+        observe(session_id, "codex_end", {"status": edge.status, "response_id": response_id})
+    return posted
 
 
 @contextlib.contextmanager
@@ -10752,8 +10771,17 @@ async def _post_session_event_inner(
             reason,
         )
         return _PostResult(response=None, rejection_reason=reason)
+    rate_limit = _rate_limit_gate(client)
     attempt = 0
     while max_attempts is None or attempt < max_attempts:
+        # A rate limit holds back every post on this client, not just the one it hit; check
+        # again after each wait, since another post's 429 can extend it meanwhile.
+        while (rate_limit_wait := rate_limit.remaining_s()) > 0:
+            if not _waits_out_rate_limits(client, max_attempts):
+                # A one-shot post (a streaming delta, a replay) or a shutdown flush doesn't
+                # wait; an undelivered durable event goes to the dead letters.
+                return _PostResult(response=None)
+            await _wait_at_gate(client, rate_limit_wait)
         attempt += 1
         try:
             if timeout is None:
@@ -10793,11 +10821,79 @@ async def _post_session_event_inner(
         # connection could have an old failure misattributed to a later,
         # unrelated idle-watchdog stall.
         note_native_post_success()
+        if response.status_code < 400:
+            rate_limit.reset()
+        elif response.status_code == 429 and _waits_out_rate_limits(client, max_attempts):
+            # The server didn't take the event: it waits at the gate without using
+            # up an attempt, so a bounded event isn't dropped during a rate limit.
+            wait = rate_limit.record_rate_limit(response)
+            _logger.warning(
+                "Codex session event rate limited; session=%s type=%s next_retry_s=%.3f",
+                session_id,
+                event_type,
+                wait,
+            )
+            attempt -= 1
+            continue
+        elif response.status_code == 429:
+            # A one-shot post or a shutdown flush doesn't wait out the limit it just hit.
+            rate_limit.record_rate_limit(response)
+            return _PostResult(response=response)
         if _post_response_is_final(response, attempt, max_attempts):
             return _PostResult(response=response)
         _log_unbounded_post_retry(event_type, session_id, attempt, response=response)
-        await _sleep(_post_retry_delay(attempt))
+        await _sleep(_post_retry_delay(attempt, response))
     return _PostResult(response=None)
+
+
+# One gate per Omnigent client: every post a forwarder makes shares the server's rate limit.
+_RATE_LIMIT_GATES: weakref.WeakKeyDictionary[httpx.AsyncClient, RateLimitGate] = (
+    weakref.WeakKeyDictionary()
+)
+# Set once a client's forwarder is shutting down: its posts no longer wait out a rate limit.
+_CLOSING_CLIENTS: weakref.WeakKeyDictionary[httpx.AsyncClient, asyncio.Event] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _closing_event(client: httpx.AsyncClient) -> asyncio.Event:
+    """Return the event set when *client*'s forwarder starts shutting down."""
+    closing = _CLOSING_CLIENTS.get(client)
+    if closing is None:
+        closing = _CLOSING_CLIENTS[client] = asyncio.Event()
+    return closing
+
+
+def _mark_closing(client: httpx.AsyncClient) -> None:
+    """Stop *client*'s posts waiting out a rate limit, waking any that are waiting now."""
+    _closing_event(client).set()
+
+
+def _waits_out_rate_limits(client: httpx.AsyncClient, max_attempts: int | None) -> bool:
+    """Whether a post waits at the rate-limit gate rather than giving up while it is closed."""
+    closing = _CLOSING_CLIENTS.get(client)
+    return max_attempts != 1 and (closing is None or not closing.is_set())
+
+
+async def _wait_at_gate(client: httpx.AsyncClient, seconds: float) -> None:
+    """Wait out a rate limit, returning early when the forwarder starts shutting down."""
+    waits = [
+        asyncio.ensure_future(_sleep(seconds)),
+        asyncio.ensure_future(_closing_event(client).wait()),
+    ]
+    try:
+        await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for wait in waits:
+            wait.cancel()
+
+
+def _rate_limit_gate(client: httpx.AsyncClient) -> RateLimitGate:
+    """Return the rate-limit gate shared by every session-event post on *client*."""
+    gate = _RATE_LIMIT_GATES.get(client)
+    if gate is None:
+        gate = _RATE_LIMIT_GATES[client] = RateLimitGate()
+    return gate
 
 
 def _post_response_is_final(
@@ -10923,15 +11019,20 @@ def _should_retry_post_status(status_code: int) -> bool:
     return status_code in _POST_RETRY_STATUS_CODES
 
 
-def _post_retry_delay(attempt: int) -> float:
+def _post_retry_delay(attempt: int, response: httpx.Response | None = None) -> float:
     """
     Return the retry delay for a failed Omnigent event POST attempt.
 
+    A rate limit's ``Retry-After`` is a floor; every wait is jittered so
+    sessions limited together don't retry together.
+
     :param attempt: One-based failed attempt number, e.g. ``1``.
+    :param response: The retryable response, or ``None`` for a transport failure.
     :returns: Delay in seconds before the next attempt.
     """
     exponent = min(max(0, attempt - 1), 32)
-    return min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    backoff = min(_POST_RETRY_DELAY_SECONDS * (2**exponent), _POST_RETRY_MAX_DELAY_SECONDS)
+    return retry_wait_seconds(response, backoff=backoff)
 
 
 def _turn_id_from_payload(payload: object) -> str | None:

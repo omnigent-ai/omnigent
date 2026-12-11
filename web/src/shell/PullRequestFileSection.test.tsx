@@ -16,6 +16,8 @@ vi.mock("@/hooks/usePullRequests", async (importOriginal) => ({
     cancel: vi.fn(),
   }),
 }));
+// The annotations each diff render got; @pierre/diffs rebuilds its rows when their identity changes.
+const renderedAnnotations = vi.hoisted(() => [] as unknown[]);
 // Like @pierre/diffs: rows live in an open shadow root and are rebuilt on every
 // render, then onPostRender runs. "Select lines" commits a reader selection.
 vi.mock("@pierre/diffs/react", async () => {
@@ -24,13 +26,16 @@ vi.mock("@pierre/diffs/react", async () => {
     FileDiff: ({
       options,
       selectedLines,
+      lineAnnotations,
     }: {
       options: {
         onPostRender?: (node: HTMLElement, instance: unknown, phase: string) => unknown;
         onLineSelectionEnd?: (range: unknown) => unknown;
       };
       selectedLines: unknown;
+      lineAnnotations: unknown;
     }) => {
+      renderedAnnotations.push(lineAnnotations);
       const host = useRef<HTMLElement>(null);
       useEffect(() => {
         const node = host.current!;
@@ -310,5 +315,13 @@ describe("PullRequestFileSection overrides", () => {
 
     expect(screen.getByRole("button", { name: "Viewed control" })).toBeInTheDocument();
     expect(screen.getByTitle("1 conversation")).toBeInTheDocument();
+  });
+
+  it("keeps the diff's annotations when a parent re-renders with the same conversations", () => {
+    renderedAnnotations.length = 0;
+    const { rerender } = renderSection({ forceMount: true, threads: [THREAD], localComments: [] });
+    rerender({ forceMount: true, threads: [THREAD], localComments: [] });
+    expect(renderedAnnotations.length).toBeGreaterThan(1);
+    expect(new Set(renderedAnnotations).size).toBe(1);
   });
 });

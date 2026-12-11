@@ -585,6 +585,13 @@ def parse_write_paths(raw: object) -> list[str | WritePathSpec] | None:
     return result
 
 
+def parse_docker_build(value: object) -> bool:
+    """Keep build requests strictly boolean across YAML and JSON transports."""
+    if not isinstance(value, bool):
+        raise ValueError("os_env.sandbox.docker_build must be a boolean")
+    return value
+
+
 @dataclass
 class OSEnvSandboxSpec:
     """Sandbox configuration for an OS environment."""
@@ -600,6 +607,7 @@ class OSEnvSandboxSpec:
     # which picks ``linux_bwrap`` on Linux (with ``bwrap`` on PATH)
     # and ``darwin_seatbelt`` on macOS.
     type: str = "linux_bwrap"
+    docker_build: bool = field(default=False, kw_only=True)
     # Read-only filesystem grants. Each entry is a path string the
     # backend resolves (``~`` is expanded; ``$VAR`` is intentionally
     # NOT expanded — see ``_resolve_root`` for the rationale).

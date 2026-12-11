@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -66,6 +67,23 @@ async def test_paths_below_the_directory_answer_like_its_own_entries(tmp_path: P
 
     # src/gen holds a tracked file, so only its untracked folder is ignored.
     assert ignored == {"src/gen/out"}
+
+
+async def test_finding_tracked_files_reads_no_other_folders_ignore_rules(
+    tmp_path: Path,
+) -> None:
+    """Matching every tracked file against every folder's rules outran the deadline in a
+    checkout with two million files, so the listing showed what Git ignores."""
+    root = _ignoring_repository(tmp_path / "repo")
+    (root / "other").mkdir()
+    (root / "other" / "a.txt").write_text("x")
+    _git(root, "add", "other/a.txt")
+    # Reading this folder's rules never finishes: it stands in for a huge checkout's many folders.
+    os.mkfifo(root / "other" / ".gitignore")
+    ignores = await DirectoryIgnores.for_directory(root, Deadline(10))
+    assert ignores is not None
+
+    assert await ignores.ignored(["build", "vendor"], Deadline(3)) == {"build"}
 
 
 async def test_escaped_and_negated_patterns_match_the_real_names(tmp_path: Path) -> None:

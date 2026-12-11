@@ -65,15 +65,22 @@ export function IconButton({
   label,
   onClick,
   disabled,
+  unavailableReason,
   className,
   children,
 }: {
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  /**
+   * Why it can't run now: it stays focusable and hoverable, marked unavailable, and its tooltip
+   * says why, where a disabled button would say nothing and drop the keyboard's focus.
+   */
+  unavailableReason?: string | null;
   className?: string;
   children: ReactNode;
 }) {
+  const unavailable = unavailableReason != null;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -81,14 +88,15 @@ export function IconButton({
           variant="ghost"
           size="icon-xs"
           aria-label={label}
-          onClick={onClick}
+          aria-disabled={unavailable || undefined}
+          onClick={unavailable ? undefined : onClick}
           disabled={disabled}
-          className={cn("shrink-0", className)}
+          className={cn("shrink-0", unavailable && "cursor-default opacity-50", className)}
         >
           {children}
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
+      <TooltipContent>{unavailableReason ?? label}</TooltipContent>
     </Tooltip>
   );
 }

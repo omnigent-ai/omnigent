@@ -6371,17 +6371,15 @@ async def test_result_message_usage_populates_turn_complete_usage(
         "extra usage keys from ResultMessage.usage should be forwarded verbatim."
     )
 
-    # context_tokens is the real prompt size = input + cache_creation +
-    # cache_read (500 + 0 + 50). The runner reads this to track context-window
-    # fill; without it the runner falls back to total_tokens (input + output,
-    # non-cached only), which under-counts because the bulk of a long
-    # conversation's prompt lives in cache_read_input_tokens. Note it differs
-    # from total_tokens here (550 != 700) precisely because total ignores the
-    # cached prompt while context includes it.
-    assert turn.usage["context_tokens"] == 550, (
-        f"context_tokens {turn.usage.get('context_tokens')} != 550 (500+0+50) — "
-        "context_tokens must sum input + cache_creation + cache_read so the "
-        "runner reports accurate, accumulating context-window fill."
+    # A one-call turn (num_turns=1): its total is that call's usage, so
+    # context_tokens = input + cache_creation + cache_read + reply
+    # (500 + 0 + 50 + 200). It differs from total_tokens (750 != 700) because
+    # total ignores the cached prompt while context includes it. After a
+    # compaction the total also holds the summarizing call, so it measures nothing.
+    expected_context = None if replacement == "policy" else 750
+    assert turn.usage.get("context_tokens") == expected_context, (
+        f"context_tokens {turn.usage.get('context_tokens')} != {expected_context} — "
+        "context_tokens must sum the call's input, cache buckets and reply."
     )
 
     # The resolved model is forwarded in usage so the server cost path can
@@ -6905,6 +6903,231 @@ async def test_context_tokens_uses_last_call_not_cumulative_on_multi_iteration_t
         f"total_tokens {turn.usage.get('total_tokens')} != 1050 (800+250) — total must "
         "be the cumulative input + output for billing."
     )
+
+
+def _scripted_usage_sdk(turn_scripts: list[list[object]]):
+    """Real SDK message types whose client replays one script per turn."""
+    from claude_agent_sdk import types as sdk_types
+
+    class _FakeSDK(_sdk_types()):
+        AssistantMessage = sdk_types.AssistantMessage
+        UserMessage = sdk_types.UserMessage
+        SystemMessage = sdk_types.SystemMessage
+        StreamEvent = sdk_types.StreamEvent
+        ResultMessage = sdk_types.ResultMessage
+        ClaudeAgentOptions = sdk_types.ClaudeAgentOptions
+        TextBlock = sdk_types.TextBlock
+        ThinkingBlock = sdk_types.ThinkingBlock
+        ToolUseBlock = sdk_types.ToolUseBlock
+        ToolResultBlock = sdk_types.ToolResultBlock
+
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):
+                for message in turn_scripts.pop(0):
+                    yield message
+
+    return _FakeSDK
+
+
+def _sdk_result(usage: dict[str, int], num_turns: int):
+    from claude_agent_sdk.types import ResultMessage
+
+    return ResultMessage(
+        subtype="result",
+        session_id="s1",
+        result="done",
+        total_cost_usd=0.0,
+        duration_ms=100,
+        duration_api_ms=80,
+        is_error=False,
+        num_turns=num_turns,
+        usage=usage,
+    )
+
+
+async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
+    """Drive the real executor through each scripted turn; return each turn's usage."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    executor = ClaudeSDKExecutor()
+    usages = []
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_scripted_usage_sdk(turn_scripts),
+    ):
+        while turn_scripts:
+            events = [
+                event
+                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+            ]
+            turn = next(event for event in events if isinstance(event, TurnComplete))
+            assert turn.usage is not None
+            usages.append(turn.usage)
+    await executor.close()
+    return usages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+async def test_context_tokens_measure_last_main_call_with_subagent_traffic(
+    streaming: bool,
+) -> None:
+    """Context is the last main-session call's prompt plus reply; billing sums every call.
+
+    The turn reads a file, delegates to a subagent, and replies. Subagent calls
+    (``parent_tool_use_id`` set) arrive mid-turn and again after the final main
+    call, as a background agent's would; neither may move the parent's meter.
+    """
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        StreamEvent,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    first_call = {
+        "input_tokens": 300,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 10000,
+        "output_tokens": 40,
+    }
+    final_call = {
+        "input_tokens": 500,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 10540,
+        "output_tokens": 60,
+    }
+    subagent_call = {"input_tokens": 90000, "output_tokens": 900}
+    turn_total = {
+        "input_tokens": 800,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 20540,
+        "output_tokens": 100,
+    }
+
+    def call(blocks, usage, parent=None):
+        messages: list[object] = []
+        if streaming:
+            # The prompt arrives first; the reply's size only in message_delta.
+            prompt = {**usage, "output_tokens": 1}
+            messages += [
+                StreamEvent(
+                    uuid="u",
+                    session_id="s1",
+                    event={"type": "message_start", "message": {"usage": prompt}},
+                    parent_tool_use_id=parent,
+                ),
+                StreamEvent(
+                    uuid="u",
+                    session_id="s1",
+                    event={
+                        "type": "message_delta",
+                        "usage": {"output_tokens": usage["output_tokens"]},
+                    },
+                    parent_tool_use_id=parent,
+                ),
+            ]
+            # A streamed AssistantMessage carries the stale message_start usage.
+            usage = prompt
+        messages.append(
+            AssistantMessage(
+                content=blocks, model="claude-sonnet-4", parent_tool_use_id=parent, usage=usage
+            )
+        )
+        return messages
+
+    script = [
+        *call([ToolUseBlock(id="toolu_read", name="Read", input={})], first_call),
+        UserMessage(content=[ToolResultBlock(tool_use_id="toolu_read", content="x")]),
+        *call([TextBlock(text="sub")], subagent_call, parent="toolu_task"),
+        *call([TextBlock(text="done")], final_call),
+        *call([TextBlock(text="late")], subagent_call, parent="toolu_task"),
+        _sdk_result(turn_total, num_turns=2),
+    ]
+
+    [usage] = await _run_usage_turns([script])
+
+    # 500 + 0 + 10540 + 60: the final main call's prompt and reply, not the
+    # turn total (21540 + 100) and not a subagent's call.
+    assert usage["context_tokens"] == 11100
+    assert usage["input_tokens"] == 800
+    assert usage["output_tokens"] == 100
+    assert usage["total_tokens"] == 900
+    assert usage["cache_read_input_tokens"] == 20540
+    assert usage["cache_creation_input_tokens"] == 200
+
+
+@pytest.mark.asyncio
+async def test_context_tokens_not_measured_from_multi_call_turn_total() -> None:
+    """A provider that reports only a multi-call turn total measures no context.
+
+    A one-call turn's total is that call, so it measures the window. A later
+    multi-call turn without per-call usage keeps that reading until compaction
+    makes it stale; after that it reports no ``context_tokens`` until a call
+    made after compaction measures the window again.
+    """
+    from claude_agent_sdk.types import AssistantMessage, StreamEvent, SystemMessage, TextBlock
+
+    def reply():
+        return AssistantMessage(content=[TextBlock(text="ok")], model="claude-sonnet-4")
+
+    single_call_total = {"input_tokens": 500, "cache_read_input_tokens": 50, "output_tokens": 200}
+    multi_call_total = {
+        "input_tokens": 3000,
+        "cache_read_input_tokens": 30000,
+        "output_tokens": 400,
+    }
+    pre_compaction_call = StreamEvent(
+        uuid="u",
+        session_id="s1",
+        event={"type": "message_start", "message": {"usage": {"input_tokens": 150000}}},
+    )
+
+    post_compaction_call = [
+        StreamEvent(
+            uuid="u",
+            session_id="s1",
+            event={"type": "message_start", "message": {"usage": {"input_tokens": 9000}}},
+        ),
+        StreamEvent(
+            uuid="u",
+            session_id="s1",
+            event={"type": "message_delta", "usage": {"output_tokens": 30}},
+        ),
+    ]
+
+    measured, carried, compacted, after_compaction, remeasured = await _run_usage_turns(
+        [
+            [reply(), _sdk_result(single_call_total, num_turns=1)],
+            [reply(), reply(), _sdk_result(multi_call_total, num_turns=3)],
+            [
+                pre_compaction_call,
+                SystemMessage(subtype="compact_boundary", data={}),
+                reply(),
+                _sdk_result(multi_call_total, num_turns=2),
+            ],
+            [reply(), reply(), _sdk_result(multi_call_total, num_turns=3)],
+            [
+                pre_compaction_call,
+                SystemMessage(subtype="compact_boundary", data={}),
+                *post_compaction_call,
+                reply(),
+                _sdk_result(multi_call_total, num_turns=2),
+            ],
+        ]
+    )
+    assert measured["context_tokens"] == 750
+    assert carried["context_tokens"] == 750
+    assert carried["input_tokens"] == 3000
+    assert carried["output_tokens"] == 400
+    assert carried["total_tokens"] == 3400
+    assert "context_tokens" not in compacted
+    assert "context_tokens" not in after_compaction
+    assert after_compaction["total_tokens"] == 3400
+    # A call made after compaction measures the window again.
+    assert remeasured["context_tokens"] == 9030
 
 
 @pytest.mark.asyncio
@@ -8763,3 +8986,440 @@ async def test_disabled_mcp_sdk_init_reports_loaded_server(tmp_path, monkeypatch
         finally:
             await executor.close()
     assert ("mcp_disabled_server_not_applied server=fixture" in caplog.text) == bool(active)
+
+
+# ---------------------------------------------------------------------------
+# Auto mode's safety check: retry a call denied only because it was unavailable
+# ---------------------------------------------------------------------------
+
+_READ_TOOL = {
+    "name": "sys_os_read",
+    "description": "Read a file",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+}
+
+
+_DENIAL_REASONS = {
+    "unavailable": "Classifier unavailable",
+    "stage2_error": "Stage 2 classifier error - blocking based on stage 1 assessment",
+    "blocked": "Reads secrets",
+}
+
+
+def _safety_check_sdk(
+    *queries: list[str],
+    hook_started: asyncio.Event | None = None,
+    interrupt: str = "stops",
+    hook_first: bool = False,
+):
+    """A scripted CLI that gates each ``sys_os_read`` call on the next verdict of its query.
+
+    ``"allow"`` runs the call through the Omnigent MCP tool and then the post-tool
+    hooks. A denial verdict (see ``_DENIAL_REASONS``) denies it as auto mode does,
+    running the ``PermissionDenied`` hooks; the model calls the tool again only when
+    one of them answers ``retry``. Unless *interrupt* ``"stops"`` the query, the model
+    keeps going after a final denial until its session is closed: ``"fails"`` raises,
+    ``"hangs"`` never answers, and ``"breaks"`` fails and the closed stream raises.
+    With *hook_first* a denial's hooks run before the turn loop sees the first call
+    of each step.
+    """
+    import claude_agent_sdk as real_sdk
+
+    class _ResultMessage:
+        def __init__(self, result):
+            self.session_id = "claude-session"
+            self.result = result
+            self.usage = None
+
+    class FakeSDK(_sdk_types(), _SDKTools):
+        AssistantMessage = real_sdk.AssistantMessage
+        UserMessage = real_sdk.UserMessage
+        ResultMessage = _ResultMessage
+        TextBlock = real_sdk.TextBlock
+        ThinkingBlock = real_sdk.ThinkingBlock
+        ToolUseBlock = real_sdk.ToolUseBlock
+        ToolResultBlock = real_sdk.ToolResultBlock
+        HookMatcher = real_sdk.HookMatcher
+        clients: list = []
+
+        class ClaudeSDKClient(_SDKClient):
+            def __init__(self, options, transport=None):
+                super().__init__(options, transport)
+                self.queries = 0
+                self.interrupt_calls = 0
+                self.interrupted = asyncio.Event()
+                self.disconnected = False
+                self.closed_mid_turn = False
+                self.refused_calls = 0
+                FakeSDK.clients.append(self)
+
+            async def query(self, prompt, session_id="default"):
+                self.queries += 1
+                self.interrupted.clear()
+
+            async def interrupt(self):
+                self.interrupt_calls += 1
+                if interrupt == "hangs":
+                    await asyncio.Event().wait()
+                if interrupt != "stops":
+                    raise RuntimeError("interrupt failed")
+                self.interrupted.set()
+
+            async def disconnect(self):
+                self.disconnected = True
+
+            async def _run_hooks(self, event, payload):
+                outputs = []
+                for matcher in self.options.hooks.get(event, []):
+                    for hook in matcher.hooks:
+                        if hook_started is not None and event == "PermissionDenied":
+                            hook_started.set()
+                        outputs.append(await hook(payload, payload["tool_use_id"], {}))
+                return outputs
+
+            async def _denied(self, call_id, arguments, reason):
+                outputs = await self._run_hooks(
+                    "PermissionDenied",
+                    {
+                        "hook_event_name": "PermissionDenied",
+                        "tool_name": "mcp__omnigent__sys_os_read",
+                        "tool_input": arguments,
+                        "tool_use_id": call_id,
+                        "reason": reason,
+                    },
+                )
+                return any(out.get("hookSpecificOutput", {}).get("retry") for out in outputs)
+
+            async def receive_response(self):
+                # The scripted ``sdk.tool`` stores the handler as a class attribute.
+                read = vars(type(self.options.mcp_servers["omnigent"]["tools"][0]))["handler"]
+                text = "Stopping here."
+                for step, verdicts in enumerate(queries[self.queries - 1]):
+                    # A tuple is one model step calling the tool several times; the CLI
+                    # sends each call as its own message and checks them in turn.
+                    verdicts = verdicts if isinstance(verdicts, tuple) else (verdicts,)
+                    retry = False
+                    for index, verdict in enumerate(verdicts):
+                        await asyncio.sleep(0.01)
+                        if self.disconnected:
+                            self.closed_mid_turn = True
+                            if interrupt == "breaks":
+                                raise ConnectionError("CLI process closed")
+                            return
+                        call_id = f"toolu_{self.queries}_{step}_{index}"
+                        path = "other.txt" if verdict == "allow_other" else "notes.txt"
+                        arguments = {"path": path}
+                        message = real_sdk.AssistantMessage(
+                            content=[
+                                real_sdk.ToolUseBlock(
+                                    call_id, "mcp__omnigent__sys_os_read", arguments
+                                )
+                            ],
+                            model="claude-test",
+                            message_id=f"msg_{self.queries}_{step}",
+                        )
+                        denied = not verdict.startswith("allow")
+                        first_hook = hook_first and index == 0
+                        if denied and first_hook:
+                            retry = (
+                                await self._denied(call_id, arguments, _DENIAL_REASONS[verdict])
+                                or retry
+                            )
+                        yield message
+                        if not denied:
+                            pre_tool = await self._run_hooks(
+                                "PreToolUse",
+                                {
+                                    "tool_name": "mcp__omnigent__sys_os_read",
+                                    "tool_input": arguments,
+                                    "tool_use_id": call_id,
+                                },
+                            )
+                            refusal = next(
+                                (
+                                    out["hookSpecificOutput"]["permissionDecisionReason"]
+                                    for out in pre_tool
+                                    if out.get("hookSpecificOutput", {}).get("permissionDecision")
+                                    == "deny"
+                                ),
+                                None,
+                            )
+                            if refusal is not None:
+                                self.refused_calls += 1
+                                yield real_sdk.UserMessage(
+                                    content=[real_sdk.ToolResultBlock(call_id, refusal, True)]
+                                )
+                                continue
+                            output = await read(arguments)
+                            failed = bool(output.get("is_error"))
+                            await self._run_hooks(
+                                "PostToolUseFailure" if failed else "PostToolUse",
+                                {
+                                    "tool_name": "mcp__omnigent__sys_os_read",
+                                    "tool_input": arguments,
+                                    "tool_use_id": call_id,
+                                },
+                            )
+                            yield real_sdk.UserMessage(
+                                content=[
+                                    real_sdk.ToolResultBlock(call_id, output["content"], failed)
+                                ]
+                            )
+                            text = "The file says hello."
+                            continue
+                        reason = _DENIAL_REASONS[verdict]
+                        if not first_hook:
+                            retry = await self._denied(call_id, arguments, reason) or retry
+                        yield real_sdk.UserMessage(
+                            content=[real_sdk.ToolResultBlock(call_id, f"Denied: {reason}", True)]
+                        )
+                        text = "Stopping here."
+                    stopped = text == "Stopping here." and not retry
+                    if self.interrupted.is_set() or (stopped and interrupt == "stops"):
+                        break
+                if self.disconnected:
+                    return
+                if not self.interrupted.is_set():
+                    yield real_sdk.AssistantMessage(
+                        content=[real_sdk.TextBlock(text)], model="claude-test"
+                    )
+                yield _ResultMessage(None)
+
+    return FakeSDK
+
+
+def _safety_check_executor(max_retries=2, backoff_base_s=0.001):
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.spec.types import RetryPolicy
+
+    executor = ClaudeSDKExecutor(
+        permission_mode="auto",
+        retry_policy=RetryPolicy(
+            max_retries=max_retries, backoff_base_s=backoff_base_s, jitter=False
+        ),
+    )
+    executor._tool_executor = AsyncMock(return_value={"content": "hello"})
+    executor._tool_retry_notifier = Mock()
+    return executor
+
+
+async def _safety_check_turns(executor, fake_sdk, turns=1):
+    """Run *turns* turns of one session, returning each turn's events."""
+    history = []
+    results = []
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        try:
+            for _ in range(turns):
+                history.append({"role": "user", "content": "Read notes.txt", "session_id": "s"})
+                results.append(
+                    [event async for event in executor.run_turn(list(history), [_READ_TOOL], "")]
+                )
+        finally:
+            await asyncio.gather(*executor._cancel_close_tasks)
+            await executor.close()
+    return results
+
+
+async def _safety_check_turn(executor, fake_sdk):
+    [events] = await _safety_check_turns(executor, fake_sdk)
+    return events
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("denial", ["unavailable", "stage2_error"])
+async def test_unavailable_safety_check_is_retried_and_the_call_runs_once(denial) -> None:
+    executor = _safety_check_executor()
+    fake_sdk = _safety_check_sdk([denial, "allow"])
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_awaited_once_with("sys_os_read", {"path": "notes.txt"})
+    executor._tool_retry_notifier.assert_called_once()
+    tool_name, attempt, max_attempts, _delay, code, message = (
+        executor._tool_retry_notifier.call_args.args
+    )
+    assert (tool_name, attempt, max_attempts, code) == (
+        "mcp__omnigent__sys_os_read",
+        2,
+        3,
+        "safety_check_unavailable",
+    )
+    assert "safety check" in message
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "The file says hello."
+    assert fake_sdk.clients[0].interrupt_calls == 0
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_safety_check_retries_reset_once_the_check_answers() -> None:
+    # Within a query: the denied tool running again restores the retry budget.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "allow", "unavailable", "allow"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], TurnComplete)
+    assert executor._tool_executor.await_count == 2
+    assert executor._tool_retry_notifier.call_count == 2
+
+    # A retried call that ran counts even when the tool itself reported an error.
+    executor = _safety_check_executor(max_retries=1)
+    executor._tool_executor.side_effect = [{"error": "disk busy"}, {"content": "hello"}]
+    fake_sdk = _safety_check_sdk(["unavailable", "allow", "unavailable", "allow"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], TurnComplete)
+    assert executor._tool_executor.await_count == 2
+
+    # Another call running proves nothing about the denied one.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "allow_other", "unavailable"])
+    events = await _safety_check_turn(executor, fake_sdk)
+    assert isinstance(events[-1], ExecutorError)
+    executor._tool_executor.assert_awaited_once_with("sys_os_read", {"path": "other.txt"})
+
+    # Across queries: the next turn starts with a fresh budget.
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(["unavailable", "blocked"], ["unavailable", "allow"])
+    first, second = await _safety_check_turns(executor, fake_sdk, turns=2)
+    assert isinstance(first[-1], TurnComplete)
+    assert isinstance(second[-1], TurnComplete)
+    executor._tool_executor.assert_awaited_once()
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("interrupt", ["stops", "fails", "hangs", "breaks"])
+async def test_exhausted_safety_check_retries_stop_the_turn_with_an_explanation(
+    interrupt, monkeypatch
+) -> None:
+    from omnigent.inner.claude_sdk_executor import CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE
+
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._INTERRUPT_TIMEOUT_SECONDS", 0.05)
+    executor = _safety_check_executor(max_retries=2)
+    # Unless the interrupt stops it, the model keeps calling tools after the last denial.
+    fake_sdk = _safety_check_sdk(["unavailable"] * 3 + ["allow"] * 10, interrupt=interrupt)
+    # Closing a client from another task force-closes it.
+    executor._force_close_client = AsyncMock(
+        side_effect=lambda client: setattr(client, "disconnected", True)
+    )
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_not_awaited()
+    assert executor._tool_retry_notifier.call_count == 2
+    client = fake_sdk.clients[0]
+    assert client.interrupt_calls == 1
+    # A query the interrupt could not stop is ended by closing its session, and
+    # no tool starts before that.
+    assert client.closed_mid_turn is (interrupt != "stops")
+    assert (client.refused_calls > 0) is (interrupt == "hangs")
+    error = events[-1]
+    assert isinstance(error, ExecutorError)
+    assert error.code == CLAUDE_SAFETY_CHECK_UNAVAILABLE_CODE
+    assert "after 2 retries" in error.message
+    assert "mcp__omnigent__sys_os_read did not run" in error.message
+    # The denial's advice to switch to read-only tools does not apply here.
+    assert "read-only Omnigent tools need the same check" in error.message
+    assert "retry" in error.remediation
+    assert error.preserve_session
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_safety_check_policy_denial_is_final() -> None:
+    executor = _safety_check_executor()
+    fake_sdk = _safety_check_sdk(["blocked", "allow"])
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_executor.assert_not_awaited()
+    executor._tool_retry_notifier.assert_not_called()
+    assert fake_sdk.clients[0].interrupt_calls == 0
+    assert isinstance(events[-1], TurnComplete)
+    assert events[-1].response == "Stopping here."
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_interrupt_during_safety_check_backoff_cancels_the_retry() -> None:
+    executor = _safety_check_executor(max_retries=3, backoff_base_s=600.0)
+    hook_started = asyncio.Event()
+    fake_sdk = _safety_check_sdk(["unavailable", "allow"], hook_started=hook_started)
+
+    turn = asyncio.create_task(_safety_check_turn(executor, fake_sdk))
+    await asyncio.wait_for(hook_started.wait(), timeout=5)
+    await asyncio.sleep(0)
+    assert await executor.interrupt_session("s")
+    events = await asyncio.wait_for(turn, timeout=5)
+
+    executor._tool_executor.assert_not_awaited()
+    executor._tool_retry_notifier.assert_called_once()
+    assert isinstance(events[-1], TurnCancelled)
+
+
+async def test_parallel_safety_check_denials_share_one_retry_round() -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import _ClaudeClientState
+
+    executor = _safety_check_executor(max_retries=1, backoff_base_s=0.05)
+    options = sdk.ClaudeAgentOptions()
+    executor._clients["s"] = _ClaudeClientState(
+        client=SimpleNamespace(options=options, interrupt=AsyncMock()), model=None
+    )
+    executor._install_safety_check_retry_hook(sdk, options, "s")
+    hook = options.hooks["PermissionDenied"][0].hooks[0]
+
+    def denial(call_id):
+        payload = {"tool_name": "mcp__omnigent__sys_os_read", "reason": "Classifier unavailable"}
+        return hook(payload, call_id, {"signal": None})
+
+    outputs = await asyncio.gather(denial("toolu_a"), denial("toolu_b"))
+
+    retry = {"hookSpecificOutput": {"hookEventName": "PermissionDenied", "retry": True}}
+    assert outputs == [retry, retry]
+    executor._tool_retry_notifier.assert_called_once()
+    assert executor._clients["s"].safety_check_retries == 1
+    # A denial after the round's backoff, from a step the stream has not shown yet,
+    # starts a new round rather than joining the finished one for free.
+    assert await denial("toolu_c") == {}
+    assert executor._clients["s"].safety_check_failure is not None
+
+
+@pytest.mark.usefixtures("scripted_sdk_cli")
+@pytest.mark.parametrize("hook_first", [False, True])
+async def test_calls_denied_in_turn_within_one_step_share_one_retry_round(hook_first) -> None:
+    executor = _safety_check_executor(max_retries=1)
+    fake_sdk = _safety_check_sdk(
+        [("unavailable", "unavailable"), ("allow", "allow")], hook_first=hook_first
+    )
+
+    events = await _safety_check_turn(executor, fake_sdk)
+
+    executor._tool_retry_notifier.assert_called_once()
+    assert executor._tool_executor.await_count == 2
+    assert isinstance(events[-1], TurnComplete)
+
+
+async def test_tool_calls_are_refused_once_the_query_is_stopped() -> None:
+    from omnigent.inner.claude_sdk_executor import _ClaudeClientState
+
+    executor = _safety_check_executor()
+    options = object()
+    run_tool = executor._query_tool_executor("s", [options])
+    state = _ClaudeClientState(client=SimpleNamespace(options=options), model=None)
+    executor._clients["s"] = state
+
+    assert await run_tool("sys_os_read", {"path": "a"}) == {"content": "hello"}
+    state.safety_check_failure = "stopped"
+    assert await run_tool("sys_os_read", {"path": "a"}) == {"error": "stopped", "blocked": True}
+    # A closed session's CLI may not run tools either.
+    del executor._clients["s"]
+    assert (await run_tool("sys_os_read", {"path": "a"}))["blocked"]
+    executor._tool_executor.assert_awaited_once()
+
+
+async def test_safety_check_retry_hook_is_only_installed_in_auto_mode() -> None:
+    import claude_agent_sdk as sdk
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    for mode, installed in (("auto", True), ("default", False), ("bypassPermissions", False)):
+        options = sdk.ClaudeAgentOptions()
+        ClaudeSDKExecutor(permission_mode=mode)._install_safety_check_retry_hook(sdk, options, "s")
+        assert bool((options.hooks or {}).get("PermissionDenied")) is installed

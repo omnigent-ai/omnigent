@@ -117,6 +117,8 @@ interface WorkspaceQueryOptions {
   enabled?: boolean;
   /** Leave out what Git ignores, where the host can tell (see `WorkspaceFile.ignored`). */
   hideIgnored?: boolean;
+  /** Search only Git's index, never walking the disk; see `FileSearchOptions.indexedOnly`. */
+  indexedOnly?: boolean;
 }
 
 /** The end of a listing's query key: listings that hide ignored files are cached apart. */
@@ -828,6 +830,7 @@ async function fetchWorkspaceFileSearch(
   location: string,
   signal?: AbortSignal,
   hideIgnored = false,
+  indexedOnly = false,
 ): Promise<WorkspaceFileSearchResult> {
   // The workspace API only searches inside the workspace.
   if (!browseLocationBase(location)) {
@@ -840,6 +843,7 @@ async function fetchWorkspaceFileSearch(
         exclude,
         limit: FILE_SEARCH_LIMIT,
         includeGitIgnored: !hideIgnored,
+        indexedOnly,
       },
       signal,
     );
@@ -916,6 +920,7 @@ export function useWorkspaceFileSearch(
   const trimmedExclude = exclude?.trim() ?? "";
   // Only the API's search leaves ignored files out; without it, the search says so instead.
   const hideIgnored = options.hideIgnored ?? false;
+  const indexedOnly = options.indexedOnly ?? false;
   return useQuery({
     queryKey: [
       "workspace-file-search",
@@ -925,6 +930,7 @@ export function useWorkspaceFileSearch(
       trimmedExclude,
       location,
       ...ignoredKey(hideIgnored),
+      ...(indexedOnly ? [{ indexedOnly: true }] : []),
     ],
     // React Query aborts the signal when a newer query replaces this one.
     queryFn: ({ signal }) =>
@@ -936,6 +942,7 @@ export function useWorkspaceFileSearch(
         location,
         signal,
         hideIgnored,
+        indexedOnly,
       ),
     enabled:
       (options.enabled ?? true) && !!conversationId && trimmed.length > 0 && serveable !== false,

@@ -252,6 +252,10 @@ interface ElectronDesktopApi extends NativeShellApi, CodeHostDesktopApi {
   chooseDirectory?: (defaultPath?: string) => Promise<string | null>;
   /** This machine's path for a dropped File; "" if none or off the pinned server. */
   getPathForFile?: (file: File) => Promise<string>;
+  /** Own paths of Files dropped on a terminal whose session runs on this machine. */
+  terminalLocalPaths?: (request: TerminalLocalPathsRequest) => Promise<unknown>;
+  /** Stop a terminalLocalPaths request this page started. */
+  cancelTerminalLocalPaths?: (requestId: string) => void;
   /** This machine's identity (CLI installed + host id) — fast, no subprocess. */
   getHostIdentity?: () => Promise<HostIdentity | null>;
   /** Start / stop / restart this machine's host daemon for the window's server. */
@@ -656,6 +660,8 @@ export interface DesktopFeatures extends CodeHostDesktopFeatures {
   floatingComposer?: boolean;
   /** This shell's shortcut calls take the "floatingComposer" id (macOS). */
   floatingComposerShortcut?: boolean;
+  /** This shell answers the own paths of items dropped on a terminal on this machine. */
+  terminalLocalPaths?: { version: number };
 }
 
 /** Status of the local `omni` CLI, from the desktop shell. */
@@ -1984,6 +1990,60 @@ export async function droppedFilePath(file: File): Promise<string | null> {
   } catch (err) {
     console.warn("[nativeBridge] electron getPathForFile failed:", err);
     return null;
+  }
+}
+
+export interface TerminalLocalPathsRequest {
+  /** Names the request, so the page can cancel it. */
+  requestId: string;
+  /** The host the gesture's session runs on; the shell checks it is this machine. */
+  sessionHostId: string;
+  /** The dropped Files, in drop order. */
+  files: File[];
+}
+
+/** The shell's answer: every item's own path in drop order, or why none. */
+export type TerminalLocalPathsOutcome =
+  { ok: true; paths: string[] } | { ok: false; refused: string };
+
+/** Whether this shell has both terminal local-path methods; also check the desktop feature. */
+export function hasTerminalLocalPathsBridge(): boolean {
+  const electron = electronApi();
+  return (
+    typeof electron?.terminalLocalPaths === "function" &&
+    typeof electron?.cancelTerminalLocalPaths === "function"
+  );
+}
+
+/** Ask the shell for dropped Files' own paths; a malformed or failed answer reads as a refusal. */
+export async function terminalLocalPaths(
+  request: TerminalLocalPathsRequest,
+): Promise<TerminalLocalPathsOutcome> {
+  const ask = electronApi()?.terminalLocalPaths;
+  if (!ask) return { ok: false, refused: "missing_handler" };
+  let answer: unknown;
+  try {
+    answer = await ask(request);
+  } catch (err) {
+    console.warn("[nativeBridge] electron terminalLocalPaths failed:", err);
+    return { ok: false, refused: "failed" };
+  }
+  if (typeof answer !== "object" || answer === null) return { ok: false, refused: "failed" };
+  const { ok, paths, refused } = answer as { ok?: unknown; paths?: unknown; refused?: unknown };
+  if (ok === true && Array.isArray(paths) && paths.every((item) => typeof item === "string")) {
+    return paths.length === request.files.length
+      ? { ok: true, paths }
+      : { ok: false, refused: "failed" };
+  }
+  return { ok: false, refused: typeof refused === "string" ? refused : "failed" };
+}
+
+/** Stop a terminal local-paths request; a no-op where the shell has no such method. */
+export function cancelTerminalLocalPaths(requestId: string): void {
+  try {
+    electronApi()?.cancelTerminalLocalPaths?.(requestId);
+  } catch (err) {
+    console.warn("[nativeBridge] electron cancelTerminalLocalPaths failed:", err);
   }
 }
 

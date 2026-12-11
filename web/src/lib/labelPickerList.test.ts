@@ -1,3 +1,4 @@
+// @vitest-environment node
 // What the label picker lists: recent labels first, then the repository's, then GitHub's matches
 // for typed text, each label once; and which recent labels need checking with GitHub.
 

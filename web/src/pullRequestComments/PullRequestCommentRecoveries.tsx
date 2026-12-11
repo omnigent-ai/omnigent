@@ -113,7 +113,7 @@ export function PullRequestCommentRecoveries({
       if (entry.unknown && commentCheckReady(entry)) {
         rows.push({
           id: `pull-request-comment-recovery:${key}:check`,
-          label: "Check Comment Again",
+          label: "Check comment again",
           description,
           icon: RefreshCwIcon,
           keywords: ["comment", "check", "again", "pull request"],
@@ -124,7 +124,7 @@ export function PullRequestCommentRecoveries({
       if (text !== null && !entry.pending) {
         rows.push({
           id: `pull-request-comment-recovery:${key}:copy`,
-          label: "Copy Unsaved Comment Text",
+          label: "Copy unsaved comment text",
           description,
           icon: CopyIcon,
           keywords: ["comment", "copy", "unsaved", "text", "pull request"],
@@ -132,7 +132,7 @@ export function PullRequestCommentRecoveries({
         });
         rows.push({
           id: `pull-request-comment-recovery:${key}:discard`,
-          label: "Discard Unsaved Comment Text…",
+          label: "Discard unsaved comment text…",
           description,
           icon: Trash2Icon,
           keywords: ["comment", "discard", "unsaved", "text", "pull request"],
@@ -178,13 +178,13 @@ export function PullRequestCommentRecoveries({
                   disabled={entry.checking !== null}
                   onClick={() => check(key)}
                 >
-                  {entry.checking !== null ? "Checking…" : "Check Again"}
+                  {entry.checking !== null ? "Checking…" : "Check again"}
                 </Button>
               )}
               {text !== null && !entry.pending && (
                 <>
                   <Button type="button" variant="ghost" size="sm" onClick={() => copyKept(text)}>
-                    Copy Text
+                    Copy text
                   </Button>
                   <Button
                     type="button"
@@ -211,13 +211,13 @@ export function PullRequestCommentRecoveries({
             <DialogTitle>Discard this text?</DialogTitle>
             <DialogDescription>
               {discardingEntry?.unknown
-                ? "GitHub may already have this edit. Check Again still checks the comment."
+                ? "GitHub may already have this edit. Check again still checks the comment."
                 : "It isn’t saved anywhere else."}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDiscarding(null)}>
-              Keep It
+              Keep it
             </Button>
             <Button
               variant="destructive"

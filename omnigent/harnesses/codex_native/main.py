@@ -410,6 +410,9 @@ class PreparedCodexTerminal:
         observes the TUI-created ``thread/started`` event; resumed sessions
         retain the preload subscription until forwarder teardown.
     :param reattached: ``True`` when an existing terminal was reused.
+    :param remote_host_id: The host serving the session when it isn't this
+        machine, e.g. a remote sandbox. Its runner's tmux is on that host, so
+        the CLI attaches over the terminal WebSocket. ``None`` for this machine.
     """
 
     session_id: str
@@ -422,6 +425,7 @@ class PreparedCodexTerminal:
     app_server: CodexNativeAppServer | None
     event_client: CodexAppServerClient | None
     reattached: bool
+    remote_host_id: str | None = None
 
 
 def _require_codex_app_server_url(prepared: PreparedCodexTerminal) -> str:
@@ -946,6 +950,9 @@ async def _prepare_codex_terminal_via_daemon(
     :returns: Prepared terminal details for attaching.
     :raises click.ClickException: If setup fails.
     """
+    from omnigent.cli_auth import databricks_request_headers
+    from omnigent.session_host import get_session_host, set_session_host
+
     persist_args = list(codex_args)
     timeout = httpx.Timeout(30.0, read=120.0)
     async with open_daemon_client(base_url, headers, host_id, timeout=timeout) as client:
@@ -976,8 +983,21 @@ async def _prepare_codex_terminal_via_daemon(
                 raise click.ClickException(
                     f"Conversation {session_id!r} is not a codex-native session."
                 )
+            session_host = payload.get("host_id") if isinstance(payload, dict) else None
+            remote_host_id = (
+                session_host
+                if isinstance(session_host, str) and session_host and session_host != host_id
+                else None
+            )
+            if remote_host_id:
+                # Only the replica holding the session host's tunnels serves its terminal.
+                client.headers.update(
+                    databricks_request_headers(str(client.base_url), host_id=remote_host_id)
+                )
             existing_terminal = await _find_running_codex_terminal(client, session_id)
             if existing_terminal is not None:
+                if remote_host_id:
+                    set_session_host(session_id, remote_host_id)
                 external_session_id = payload.get("external_session_id")
                 thread_id = external_session_id if isinstance(external_session_id, str) else None
                 if persist_args or model is not None:
@@ -999,6 +1019,12 @@ async def _prepare_codex_terminal_via_daemon(
                     app_server=None,
                     event_client=None,
                     reattached=True,
+                    remote_host_id=remote_host_id,
+                )
+            if remote_host_id:
+                # The runner launch below picks its own host.
+                client.headers.update(
+                    databricks_request_headers(str(client.base_url), host_id=host_id)
                 )
             patch: _JsonObject = {}
             if persist_args:
@@ -1046,6 +1072,7 @@ async def _prepare_codex_terminal_via_daemon(
         )
         record_startup_event("terminal_available", session_id=session_id)
         _update_startup_progress(startup_progress, "Codex terminal ready.")
+    runner_host = get_session_host(session_id)
     return PreparedCodexTerminal(
         session_id=session_id,
         terminal_id=terminal.terminal_id,
@@ -1057,6 +1084,7 @@ async def _prepare_codex_terminal_via_daemon(
         app_server=None,
         event_client=None,
         reattached=reattached,
+        remote_host_id=runner_host if runner_host and runner_host != host_id else None,
     )
 
 
@@ -1537,16 +1565,17 @@ async def _attach_terminal_resource(
     :param recover: Optional reconnect recovery callback.
     :returns: None after the attach exits.
     """
-    direct_tmux_error = _direct_tmux_unavailable_reason(prepared)
-    if direct_tmux_error is None:
-        if prepared.tmux_socket is None or prepared.tmux_target is None:
-            raise click.ClickException("Codex tmux attach metadata was incomplete.")
-        await _attach_direct_tmux(prepared.tmux_socket, prepared.tmux_target)
-        return
-    if prepared.app_server_url is None:
-        raise click.ClickException(
-            f"Runner-owned Codex terminal requires direct tmux attach, but {direct_tmux_error}"
-        )
+    if prepared.remote_host_id is None:
+        direct_tmux_error = _direct_tmux_unavailable_reason(prepared)
+        if direct_tmux_error is None:
+            if prepared.tmux_socket is None or prepared.tmux_target is None:
+                raise click.ClickException("Codex tmux attach metadata was incomplete.")
+            await _attach_direct_tmux(prepared.tmux_socket, prepared.tmux_target)
+            return
+        if prepared.app_server_url is None:
+            raise click.ClickException(
+                f"Runner-owned Codex terminal requires direct tmux attach, but {direct_tmux_error}"
+            )
     await _attach_with_reconnect(
         attach=attach_local_terminal,
         attach_url=_attach_url(base_url, prepared.session_id, prepared.terminal_id),
@@ -3336,8 +3365,7 @@ def _resolve_session_id_for_resume(
         return session_id
     if not resume_picker:
         return None
-    from omnigent_client import OmnigentClient
-
+    from omnigent.cli_auth import open_sdk_client
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
     async def _drive() -> str | None:
@@ -3346,10 +3374,7 @@ def _resolve_session_id_for_resume(
 
         :returns: Selected Omnigent session id, or ``None``.
         """
-        async with OmnigentClient(
-            base_url=base_url,
-            headers=headers if headers else None,
-        ) as client:
+        async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client,
                 wrapper_value=_WRAPPER_LABEL_VALUE,

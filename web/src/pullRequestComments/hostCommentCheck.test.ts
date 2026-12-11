@@ -1,4 +1,4 @@
-// Check Again for a published comment's change through the host settles only on reads it made
+// Check again for a published comment's change through the host settles only on reads it made
 // itself: a kept read from before, which nothing on screen reads again, says nothing.
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";

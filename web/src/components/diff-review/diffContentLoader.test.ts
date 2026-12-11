@@ -117,6 +117,26 @@ describe("DiffContentLoader", () => {
     expect(requests.map((request) => request.path)).toEqual(["c.ts", "a.ts", "b.ts"]);
   });
 
+  it("loads the files moved ahead next, in their order, before files listed above them", async () => {
+    const { loader, requests, settle } = harness(1);
+    loader.setFiles(files("a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"));
+    await settle();
+    // The reader scrolled to e.ts and f.ts; a.ts is already loading, and gone.ts isn't listed.
+    loader.prioritize("e.ts", "a.ts", "gone.ts", "f.ts");
+    const loadNext = async () => {
+      requests.at(-1)!.resolve({ before: "x\n", after: "y\n" });
+      await settle();
+    };
+    await loadNext();
+    await loadNext();
+    await loadNext();
+    expect(requests.map((request) => request.path)).toEqual(["a.ts", "e.ts", "f.ts", "b.ts"]);
+    // A later scroll moves its files ahead of the ones moved before.
+    loader.prioritize("d.ts");
+    await loadNext();
+    expect(requests.map((request) => request.path).slice(4)).toEqual(["d.ts"]);
+  });
+
   it("reports sources that can't diff a file and fetch failures", async () => {
     const { loader, requests, settle } = harness(2);
     loader.setFiles(files("gone.ts", "broken.ts"));

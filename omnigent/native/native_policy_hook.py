@@ -22,25 +22,29 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import secrets
 import shlex
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
-from typing import NotRequired, TypedDict
+from concurrent.futures import Future
+from functools import partial
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 
 from omnigent.util.http_retry import bounded_retry_after_seconds
 
-# How long to keep retrying transient 429 / 5xx / connect errors on the
-# policy evaluate POST before failing closed. Keeps the pre-execution
-# gate from blocking long on a sick server while still absorbing brief
-# hosted-deployment failures. A gateway-severed held poll resets
-# it — see :func:`post_evaluate_with_retry`.
-_EVALUATE_POLICY_RETRY_BUDGET_S = 30.0
+# How long to keep retrying transient 429 / 499 / 5xx / connect errors on the
+# policy evaluate POST before asking a person or blocking the request.
+# A gateway-severed held poll resets this continuous-outage budget; see
+# :func:`post_evaluate_with_retry`.
+_EVALUATE_POLICY_RETRY_BUDGET_S = 180.0
 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S = 1.0
 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S = 10.0
 _EVALUATE_POLICY_MAX_RETRY_AFTER_S = 10.0
@@ -57,6 +61,16 @@ _EVALUATE_POLICY_HELD_POLL_FLOOR_S = 10.0
 # mid-poll. A timeout is deliberately absent: a ReadTimeout fires only
 # after the server held the poll for the whole read budget.
 _HELD_POLL_SEVER_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
+# A restart or network interruption can tear down an established connection.
+_UNREACHABLE_OR_TORN_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    # ProxyError is a failed proxy handshake; no origin request has been sent.
+    httpx.ProxyError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
 
 # Hook event names that gate tool execution and therefore carry policy
 # meaning. ``PreToolUse`` fires before the tool runs (can block);
@@ -221,14 +235,19 @@ class PolicyHookReauth:
         self._headers = headers
         self.failure_reason = None
 
-    def __call__(self) -> dict[str, str] | None:
+    def __call__(self, *, absolute_deadline: float | None = None) -> dict[str, str] | None:
         # Lazy import: paid only on the rare re-auth path, off the hot path.
         try:
             from omnigent.runner._entry import _make_auth_token_factory
         except Exception as exc:  # noqa: BLE001 — best-effort; fail closed if unavailable
             self.failure_reason = f"auth factory unavailable: {exc}"
             return None
-        factory = _make_auth_token_factory(self._server_url)
+        if absolute_deadline is None:
+            factory = _make_auth_token_factory(self._server_url)
+        else:
+            factory = _make_auth_token_factory(
+                self._server_url, credential_deadline=absolute_deadline
+            )
         if factory is None:
             self.failure_reason = (
                 "no credential resolved "
@@ -562,36 +581,62 @@ _EVAL_UNAVAILABLE_ASK_REASON = (
     "Omnigent server); please approve or deny this tool call manually."
 )
 
+# Controls the PreToolUse fallback when policy evaluation is unavailable.
+POLICY_UNAVAILABLE_ACTION_ENV = "OMNIGENT_POLICY_UNAVAILABLE_ACTION"
+
+
+def policy_unavailable_action() -> Literal["ask", "deny"]:
+    """Return the configured ``PreToolUse`` fallback when policy evaluation is unavailable.
+
+    Defaults to ``"ask"`` when :data:`POLICY_UNAVAILABLE_ACTION_ENV` is unset or
+    empty. Returns ``"deny"`` when set to ``"deny"`` or any unrecognized non-empty
+    value so a misconfigured override never weakens enforcement.
+
+    Note: the host forwards this variable to spawned runners by default
+    (it is on ``_RUNNER_ENV_ALLOWLIST`` in ``omnigent/host/connect.py``).
+    """
+    raw = os.environ.get(POLICY_UNAVAILABLE_ACTION_ENV, "").strip().lower()
+    if raw in ("", "ask"):
+        return "ask"
+    return "deny"
+
 
 def fail_ask_hook_output(hook_event: str, detail: str | None = None) -> dict[str, object] | None:
     """
-    Build the fail-ask hook output for an unobtainable policy verdict.
+    Build the unavailable-verdict hook output for interactive native harnesses.
 
-    Like :func:`fail_closed_hook_output` but for ``PreToolUse``: instead of
-    auto-denying the tool call, returns ``permissionDecision: "ask"`` so the
-    harness explicitly prompts the user for approval. This preserves human
-    oversight when the policy server is transiently unreachable — the user
-    still decides — rather than blocking all tool calls until the server
-    recovers. Unlike returning ``None`` (which fails open in
-    ``bypassPermissions`` / ``acceptEdits`` modes), ``"ask"`` forces the
+    By default, for ``PreToolUse`` this returns ``permissionDecision: "ask"`` so
+    the harness explicitly prompts the user for approval rather than blocking all
+    tool calls during a transient outage. Unlike returning ``None`` (which fails
+    open in ``bypassPermissions`` / ``acceptEdits`` modes), ``"ask"`` forces the
     approval dialog regardless of the current permission mode.
 
-    ``UserPromptSubmit`` still blocks (fail-closed) because it is the sole
-    pre-turn enforcement gate for native sessions; a server hiccup must not
-    let an over-budget or otherwise-blocked request proceed silently.
+    When ``OMNIGENT_POLICY_UNAVAILABLE_ACTION=deny`` (or any unrecognized
+    non-empty value, failing closed) is set in the environment, ``PreToolUse``
+    delegates to :func:`fail_closed_hook_output` and returns
+    ``permissionDecision: "deny"`` instead, suitable for unattended or
+    strict-governance deployments where no human is monitoring the TUI.
+
+    ``UserPromptSubmit`` still blocks (fail-closed) regardless of this setting
+    because it is the sole pre-turn enforcement gate for native sessions; a
+    server hiccup must not let an over-budget or otherwise-blocked request
+    proceed silently.
 
     Use this for harnesses whose native TUI has an interactive approval UI
     (claude-native, codex-native). For headless harnesses where no approval
     UI is available, prefer :func:`fail_closed_hook_output`.
 
     :param hook_event: Hook event name, e.g. ``"PreToolUse"``.
-    :param detail: Optional diagnostic string appended to the ask reason
-        shown in the UI. Forwarded to :func:`fail_closed_hook_output` for
-        non-PreToolUse events.
-    :returns: ``permissionDecision: "ask"`` hook output for ``PreToolUse``;
-        delegates to :func:`fail_closed_hook_output` for all other events.
+    :param detail: Optional diagnostic string appended to the reason shown in
+        the UI. Forwarded to :func:`fail_closed_hook_output` for non-PreToolUse
+        events (or when fail-closed deny is configured).
+    :returns: ``permissionDecision: "ask"`` (or ``"deny"`` when configured) for
+        ``PreToolUse``; delegates to :func:`fail_closed_hook_output` for all
+        other events.
     """
     if hook_event == _PRE_TOOL_USE:
+        if policy_unavailable_action() == "deny":
+            return fail_closed_hook_output(hook_event, detail)
         ask_reason = (
             f"{_EVAL_UNAVAILABLE_ASK_REASON} Detail: {detail}"
             if detail
@@ -635,6 +680,73 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+POLICY_HOOK_DEADLINE_MARGIN_S = 60.0
+
+
+def policy_hook_deadline(hook_timeout_s: float, started_at: float | str | None = None) -> float:
+    """Return a monotonic deadline, preserving time already spent in a relay."""
+    remaining = hook_timeout_s - POLICY_HOOK_DEADLINE_MARGIN_S
+    if started_at is not None:
+        try:
+            elapsed = time.time() - float(started_at)
+        except (TypeError, ValueError):
+            return time.monotonic()
+        if not math.isfinite(elapsed):
+            return time.monotonic()
+        remaining -= max(0.0, elapsed)
+    return time.monotonic() + max(0.0, remaining)
+
+
+def _post_evaluate_request(
+    url: str,
+    headers: dict[str, str],
+    request_body: dict[str, object],
+    timeout: httpx.Timeout,
+    trust_env: bool,
+    absolute_deadline: float | None,
+) -> httpx.Response:
+    """Close the request and its body stream when the harness deadline expires."""
+    if absolute_deadline is None:
+        with httpx.Client(headers=headers, timeout=timeout, trust_env=trust_env) as client:
+            return client.post(url, json=request_body)
+
+    async def post_before_deadline() -> httpx.Response:
+        with anyio.fail_after(max(0.0, absolute_deadline - time.monotonic())):
+            async with httpx.AsyncClient(
+                headers=headers, timeout=timeout, trust_env=trust_env
+            ) as client:
+                return await client.post(url, json=request_body)
+
+    return anyio.run(post_before_deadline)
+
+
+def _reauth_before_deadline(
+    reauth: Callable[[], dict[str, str] | None], absolute_deadline: float | None
+) -> dict[str, str] | None:
+    """Bound credential discovery and refresh without waiting for a blocked worker."""
+    if absolute_deadline is None:
+        return reauth()
+    refresh = (
+        partial(reauth, absolute_deadline=absolute_deadline)
+        if isinstance(reauth, PolicyHookReauth)
+        else reauth
+    )
+
+    if time.monotonic() >= absolute_deadline:
+        raise TimeoutError("hook deadline exhausted")
+    result: Future[dict[str, str] | None] = Future()
+
+    def refresh_in_worker() -> None:
+        try:
+            result.set_result(refresh())
+        except Exception as exc:  # noqa: BLE001 — propagate to the hook's fail-closed handling
+            result.set_exception(exc)
+
+    # A blocked credential provider must not keep the hook interpreter alive.
+    threading.Thread(target=refresh_in_worker, name="policy-hook-reauth", daemon=True).start()
+    return result.result(timeout=max(0.0, absolute_deadline - time.monotonic()))
+
+
 def post_evaluate_with_retry(
     url: str,
     headers: dict[str, str],
@@ -642,12 +754,13 @@ def post_evaluate_with_retry(
     read_timeout: float,
     hook_label: str,
     reauth: Callable[[], dict[str, str] | None] | None = None,
+    absolute_deadline: float | None = None,
 ) -> tuple[httpx.Response, None] | tuple[None, str]:
     """
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
 
-    Retries on explicit 429 and 5xx HTTP responses and connection-level errors
-    (:class:`httpx.ConnectError`, :class:`httpx.ConnectTimeout`) within
+    Retries on explicit 429, 499 and 5xx HTTP responses and connection-level
+    errors (:data:`_UNREACHABLE_OR_TORN_ERRORS`) within
     :data:`_EVALUATE_POLICY_RETRY_BUDGET_S`. Returns the successful response,
     or ``None`` if the budget is exhausted or a non-retryable error occurs.
     A 429 ``Retry-After`` hint takes precedence over exponential backoff but
@@ -656,10 +769,9 @@ def post_evaluate_with_retry(
     A 5xx or torn connection that arrives only after the POST was held at
     least :data:`_EVALUATE_POLICY_HELD_POLL_FLOOR_S` is not a fault but a
     gateway severing a parked ASK long-poll (the Databricks front door caps
-    any request at 300s and answers 504). It re-POSTs the same id after the
-    initial backoff — inside the server's re-park grace, so the approval card
-    survives — and spends none of the transient budget, so a slow human is
-    never failed closed by the proxy.
+    any request at 300s and answers 504). It re-POSTs the same id immediately,
+    inside the server's re-park grace, without spending the transient budget.
+    A harness deadline, when supplied, still bounds the whole hook call.
 
     A stable ``_omnigent_elicitation_id`` is minted once and stamped on
     every attempt. When the server parks an ASK gate and the connection
@@ -671,7 +783,9 @@ def post_evaluate_with_retry(
     second approval card from appearing when the first was already
     published before the error.
 
-    Other 4xx responses are final — a bad request won't succeed on retry. A
+    A 499 is the server's retryable ``upstream_cancelled`` (a backing call
+    cancelled mid-flight) and is handled like a 5xx. Other 4xx responses are
+    final — a bad request won't succeed on retry. A
     :class:`httpx.ReadTimeout` is final too: it fires only after the server
     held the poll for the whole read budget, i.e. the ask itself timed out.
     The caller is responsible for fail-closed handling on ``None``.
@@ -694,6 +808,7 @@ def post_evaluate_with_retry(
         normal failure handling (the caller fails closed). A poll the server
         held past the floor re-arms the one-shot, so a wait longer than the
         token lifetime survives every lapse.
+    :param absolute_deadline: Monotonic harness deadline, never reset by a healthy hold.
     :returns: ``(response, error)`` — on success, ``(response, None)``; on
         failure, ``(None, short_error_string)`` describing the last error so
         callers can surface it in the deny/block reason shown to the user.
@@ -712,58 +827,66 @@ def post_evaluate_with_retry(
     # Loopback callbacks cannot traverse an environment-configured proxy.
     trust_env = not is_loopback_url(url)
     while True:
+        if absolute_deadline is not None:
+            remaining = absolute_deadline - time.monotonic()
+            if remaining <= 0:
+                return None, "hook deadline exhausted"
+            # Reserve time for connect, pool and write as well as the held read.
+            phase_budget = min(_EVALUATE_POLICY_CONNECT_TIMEOUT_S, remaining / 4)
+            timeout = httpx.Timeout(
+                min(read_timeout, remaining - 3 * phase_budget),
+                connect=phase_budget,
+                write=phase_budget,
+                pool=phase_budget,
+            )
         retry_delay_s = backoff_s
         attempt_started = time.monotonic()
         held_poll_severed = False
         try:
-            with httpx.Client(
-                headers=headers,
-                timeout=timeout,
-                trust_env=trust_env,
-            ) as client:
-                resp = client.post(url, json=request_body)
-                if (
-                    reauth is not None
-                    and not reauthed
-                    and _is_login_redirect_or_unauthorized(resp)
-                ):
-                    # The one-shot ``ap_auth_headers`` token lapsed (~1h
-                    # Databricks OAuth lifetime): the Apps front door bounces
-                    # an expired bearer with a 302→/oidc/ (or a 401). Re-mint
-                    # and retry once with the fresh token instead of failing
-                    # closed — exactly as ``_RunnerDatabricksAuth`` does for the
-                    # runner's own callbacks. Without this, every tool call on a
-                    # session older than the token lifetime fails CLOSED while
-                    # chat (refresh-capable) keeps working.
-                    refreshed = reauth()
-                    if refreshed:
-                        headers = refreshed
-                        reauthed = True
-                        print(
-                            f"omnigent {hook_label}: Omnigent auth expired "
-                            "(login redirect/401); re-minted token and retrying",
-                            file=sys.stderr,
-                        )
-                        continue
-                # A login redirect we could not re-mint through (no reauth,
-                # already retried, or the factory returned nothing) must fail
-                # closed with a clear reason. A 302→/oidc bounce is not a 4xx/5xx,
-                # so leaning on raise_for_status() / downstream JSON parsing to
-                # reject it is brittle across httpx versions and only surfaces a
-                # cryptic "empty/malformed response".
-                if resp.is_redirect:
-                    location = resp.headers.get("location", "")
-                    last_error = (
-                        f"Omnigent auth expired: HTTP {resp.status_code} login redirect"
-                        + (f" to {location}" if location else "")
-                    )
+            resp = _post_evaluate_request(
+                url, headers, request_body, timeout, trust_env, absolute_deadline
+            )
+            if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
+                return None, "hook deadline exhausted"
+            if reauth is not None and not reauthed and _is_login_redirect_or_unauthorized(resp):
+                # The one-shot ``ap_auth_headers`` token lapsed (~1h
+                # Databricks OAuth lifetime): the Apps front door bounces
+                # an expired bearer with a 302→/oidc/ (or a 401). Re-mint
+                # and retry once with the fresh token instead of failing
+                # closed — exactly as ``_RunnerDatabricksAuth`` does for the
+                # runner's own callbacks. Without this, every tool call on a
+                # session older than the token lifetime fails CLOSED while
+                # chat (refresh-capable) keeps working.
+                refreshed = _reauth_before_deadline(reauth, absolute_deadline)
+                if refreshed:
+                    headers = refreshed
+                    reauthed = True
                     print(
-                        f"omnigent {hook_label}: {last_error}; failing closed",
+                        f"omnigent {hook_label}: Omnigent auth expired "
+                        "(login redirect/401); re-minted token and retrying",
                         file=sys.stderr,
                     )
-                    return None, last_error
-                resp.raise_for_status()
-                return resp, None
+                    continue
+            # A login redirect we could not re-mint through (no reauth,
+            # already retried, or the factory returned nothing) must fail
+            # closed with a clear reason. A 302→/oidc bounce is not a 4xx/5xx,
+            # so leaning on raise_for_status() / downstream JSON parsing to
+            # reject it is brittle across httpx versions and only surfaces a
+            # cryptic "empty/malformed response".
+            if resp.is_redirect:
+                location = resp.headers.get("location", "")
+                last_error = f"Omnigent auth expired: HTTP {resp.status_code} login redirect" + (
+                    f" to {location}" if location else ""
+                )
+                print(
+                    f"omnigent {hook_label}: {last_error}; failing closed",
+                    file=sys.stderr,
+                )
+                return None, last_error
+            resp.raise_for_status()
+            return resp, None
+        except TimeoutError:
+            return None, "hook deadline exhausted"
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             body_preview = exc.response.text[:200] if exc.response.content else ""
@@ -780,7 +903,7 @@ def post_evaluate_with_retry(
                     f"omnigent {hook_label}: Omnigent returned 429; retrying",
                     file=sys.stderr,
                 )
-            elif status < 500:
+            elif status < 500 and status != 499:
                 print(
                     f"omnigent {hook_label}: Omnigent returned {status}"
                     + (f": {body_preview}" if body_preview else ""),
@@ -808,23 +931,27 @@ def post_evaluate_with_retry(
             )
         except httpx.HTTPError as exc:
             last_error = f"request error: {exc}"
-            # A connection the gateway tore down after holding the poll is a
-            # sever: the same id re-parks the elicitation. Anything else
-            # mid-stream (a ReadTimeout means the ask itself timed out) is final.
+            # A held poll can be re-parked immediately; a fast drop spends the budget.
             held_poll_severed = (
                 isinstance(exc, _HELD_POLL_SEVER_ERRORS)
                 and time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
             )
-            if not held_poll_severed:
+            if held_poll_severed:
+                print(
+                    f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
+                    file=sys.stderr,
+                )
+            elif isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+                print(
+                    f"omnigent {hook_label}: Omnigent connection dropped; retrying: {exc}",
+                    file=sys.stderr,
+                )
+            else:
                 print(
                     f"omnigent {hook_label}: Omnigent request failed: {exc}",
                     file=sys.stderr,
                 )
                 return None, last_error
-            print(
-                f"omnigent {hook_label}: held poll severed by the gateway; re-parking: {exc}",
-                file=sys.stderr,
-            )
         if held_poll_severed:
             # The re-park mechanism working as intended, not a transient fault:
             # the budget and backoff are for fast failures, and the accepted
@@ -832,9 +959,9 @@ def post_evaluate_with_retry(
             deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
             reauthed = False
-            time.sleep(backoff_s)
             continue
-        if time.monotonic() + retry_delay_s >= deadline:
+        retry_by = min(deadline, absolute_deadline) if absolute_deadline is not None else deadline
+        if time.monotonic() + retry_delay_s >= retry_by:
             print(
                 f"omnigent {hook_label}: retry budget exhausted",
                 file=sys.stderr,

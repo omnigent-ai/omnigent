@@ -1,6 +1,7 @@
 // The design tools' layers over a Browser tab's page: Annotate (pick an element, ask for a
 // change) and Draw (mark up the page, send a screenshot). They draw over `rect` in the
 // overlay document they render in, and turn the pointer and keys into core's actions.
+import { ChevronsUpIcon } from "lucide-react";
 import {
   useEffect,
   useLayoutEffect,
@@ -17,10 +18,14 @@ import { cn } from "@/lib/utils";
 import { runCommand, type CommandResult, type DesignCommand } from "./core/designCommands";
 import { drawShape, MARK_COLORS } from "./core/marks";
 import {
+  canPickEnclosingComponent,
   errorText,
   hitAt,
+  hoveredComponents,
   isSendingNotice,
+  isSteppingOut,
   pickElement,
+  pickEnclosingComponent,
   sendAnnotation,
   sendDrawing,
 } from "./core/toolActions";
@@ -50,6 +55,8 @@ import {
   type Shape,
   type ShapeKind,
 } from "./core/designToolsStore";
+
+const PARENT_FAILED = "Couldn't pick the parent component; the page may have changed.";
 
 /** The window an element is in (the overlay's, for the desktop app's layers). */
 const windowOf = (element: Element): Window => element.ownerDocument.defaultView ?? window;
@@ -86,6 +93,25 @@ export interface LayerProps {
 function sendOutcome(notice: string | null, tool: string): CommandResult {
   if (isSendingNotice(notice)) return { ok: true };
   return { ok: false, error: notice ?? `${tool} closed before it sent.` };
+}
+
+/** Why Annotate's parent-component button can't run now, or undefined. */
+function parentBlocked(picked: Hit | null, steppingOut: boolean): string | undefined {
+  if (!canPickEnclosingComponent(picked)) {
+    return "The picked element isn't in a React component the page told us about.";
+  }
+  return steppingOut ? "Already picking the parent component." : undefined;
+}
+
+/** Why Annotate's Send can't run now, or undefined. */
+function sendBlocked(
+  picked: Hit | null,
+  steppingOut: boolean,
+  request: string,
+): string | undefined {
+  if (!picked) return "Point at an element on the page first.";
+  if (steppingOut) return "Wait for the parent component to be picked first.";
+  return request.trim() ? undefined : "Say what should change first.";
 }
 
 /**
@@ -125,6 +151,27 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
     const height = cardRef.current?.offsetHeight;
     if (height) setCardHeight(height);
   }, [picked, request, frameWidth]);
+  const hoverRef = useRef<Hit | null>(null);
+  hoverRef.current = hover;
+  // The hovered element's React names (React dev builds): one lookup at a time, for the
+  // element under the pointer when the last one lands; the ones crossed meanwhile aren't.
+  const hoverKey = useRef<string | undefined>(undefined);
+  const naming = useRef(false);
+  const nameHover = async (current: ToolSession) => {
+    if (naming.current) return;
+    naming.current = true;
+    try {
+      for (let key = hoverKey.current; key !== undefined; key = hoverKey.current) {
+        // oxlint-disable-next-line no-await-in-loop -- one lookup at a time, the latest next
+        const react = await hoveredComponents(current, key);
+        if (current.isEnded) return;
+        if (react) setHover((shown) => (shown?.key === key ? { ...shown, react } : shown));
+        if (hoverKey.current === key) return;
+      }
+    } finally {
+      naming.current = false;
+    }
+  };
 
   // One hit test at a time, each at the latest point the pointer moved to.
   const updateHover = async (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -138,15 +185,27 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
         nextPoint.current = null;
         // oxlint-disable-next-line no-await-in-loop -- one hit test at a time
         const hit = await hitAt(session, x, y);
-        if (!session.isEnded) setHover(hit);
+        if (session.isEnded) return;
+        // The same element again keeps the names already found for it.
+        setHover((shown) =>
+          hit && shown?.react && shown.key !== undefined && shown.key === hit.key
+            ? { ...hit, react: shown.react }
+            : hit,
+        );
+        if (hit?.key !== hoverKey.current) {
+          hoverKey.current = hit?.key;
+          void nameHover(session);
+        }
       }
     } finally {
       hovering.current = false;
     }
   };
   const pick = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (session && rect)
-      void pickElement(session, event.clientX - rect.left, event.clientY - rect.top);
+    if (!session || !rect) return;
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
+    void pickElement(session, x, y, hoverRef.current);
   };
 
   // Hands the request to the outbox, which sends (and retries) it; the tool is done.
@@ -156,12 +215,31 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
     return sendOutcome(notice, "Annotate");
   };
 
+  // Steps the pick out to the React component around it (React dev builds).
+  const [steppingOut, setSteppingOut] = useState(false);
+  const parentCommand: DesignCommand = {
+    blocked: parentBlocked(picked, steppingOut),
+    run: async () => {
+      if (!session) return { ok: false, error: "The tool closed." };
+      // A second step before the first lands is refused here, so it can't clear the flag.
+      if (isSteppingOut(session)) {
+        return { ok: false, error: "Already picking the parent component." };
+      }
+      setSteppingOut(true);
+      const stepped = await pickEnclosingComponent(session);
+      setSteppingOut(false);
+      if (stepped) return { ok: true };
+      if (!session.isEnded) onNotice(PARENT_FAILED);
+      return { ok: false, error: PARENT_FAILED };
+    },
+  };
+
   const sendCommand: DesignCommand = {
-    blocked: !picked
-      ? "Point at an element on the page first."
-      : !request.trim()
-        ? "Say what should change first."
-        : undefined,
+    blocked: sendBlocked(
+      picked,
+      steppingOut || (session !== null && isSteppingOut(session)),
+      request,
+    ),
     run: send,
   };
 
@@ -190,6 +268,22 @@ export function AnnotateLayer({ tabId, rect, onNotice }: LayerProps) {
           sendDisabled={sendCommand.blocked !== undefined}
           onCancel={() => closeTool(tabId)}
           onSubmit={() => runCommand(sendCommand)}
+          actions={
+            canPickEnclosingComponent(picked) && (
+              <Button
+                componentId="browserDesignTools.annotate.parentComponent"
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={steppingOut}
+                title="Pick the React component around this element"
+                onClick={() => runCommand(parentCommand)}
+              >
+                <ChevronsUpIcon data-icon="inline-start" className="size-3.5" />
+                Parent component
+              </Button>
+            )
+          }
           field={
             <Textarea
               autoFocus
@@ -226,8 +320,9 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
   // Frozen while the screenshot is taken: what's sent is what was on screen.
   const frozen = phase !== "editing";
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  // The shape being drawn, read by pointer events between renders.
+  // The shape being drawn, read by pointer events between renders, and how to end it.
   const drawingRef = useRef<Shape | null>(null);
+  const endStrokeRef = useRef<(() => void) | null>(null);
   const [current, setCurrent] = useState<Shape | null>(null);
   const [kind, setKind] = useState<ShapeKind>("pen");
   // Each tool keeps its own color.
@@ -314,6 +409,17 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
     y: event.clientY - (rect?.top ?? 0),
   });
 
+  // Marks are drawn against one placement of the page: when the layer moves or resizes, a
+  // stroke in progress ends where it is, and words being typed are put down.
+  const placement = rect ? `${rect.left},${rect.top},${rect.width},${rect.height}` : null;
+  const placementRef = useRef(placement);
+  useEffect(() => {
+    if (placementRef.current === placement) return;
+    placementRef.current = placement;
+    endStrokeRef.current?.();
+    if (draftRef.current) commitText(false);
+  });
+
   // The screenshot shows the marks frozen at Send, never the live canvas.
   const send = async (): Promise<CommandResult> => {
     const notice = session ? await sendDrawing(session, url) : null;
@@ -347,15 +453,17 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
           // lands. The session drops these listeners, and the stroke, if the tool closes
           // first.
           const canvas = event.currentTarget;
-          const finish = (end: PointerEvent) => {
+          // `end` is the pointer let go; none when the stroke ends where it is.
+          const finish = (end: PointerEvent | null) => {
             stopUp();
             stopCancel();
+            endStrokeRef.current = null;
             const drawn = drawingRef.current;
             drawingRef.current = null;
             setCurrent(null);
             if (!drawn) return;
-            const released = end.type === "pointerup" && Number.isFinite(end.clientX);
-            const shape = released ? extend(drawn, point(end)) : drawn;
+            const released = end?.type === "pointerup" && Number.isFinite(end.clientX);
+            const shape = released && end ? extend(drawn, point(end)) : drawn;
             // Kept if it went anywhere: a loop back to where it started has points between.
             const first = shape.points[0];
             if (first && shape.points.some((p) => p.x !== first.x || p.y !== first.y)) {
@@ -364,6 +472,7 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
           };
           const stopUp = session.listen(windowOf(canvas), "pointerup", finish);
           const stopCancel = session.listen(windowOf(canvas), "pointercancel", finish);
+          endStrokeRef.current = () => finish(null);
         }}
         onPointerMove={(event) => {
           const shape = drawingRef.current;
