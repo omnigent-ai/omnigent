@@ -824,7 +824,15 @@ def test_model_options_frames_round_trip() -> None:
     plain_wire = encode_host_frame(
         HostModelOptionsFrame(request_id="req_models", harness="claude-native")
     )
-    assert "refresh" not in json.loads(plain_wire)
+    assert {"refresh", "accepts_pending"}.isdisjoint(json.loads(plain_wire))
+    newer_server = decode_host_frame(
+        encode_host_frame(
+            HostModelOptionsFrame(
+                request_id="req_models", harness="claude-native", accepts_pending=True
+            )
+        )
+    )
+    assert isinstance(newer_server, HostModelOptionsFrame) and newer_server.accepts_pending
 
     pending = HostModelOptionsResultFrame(
         request_id="req_models",

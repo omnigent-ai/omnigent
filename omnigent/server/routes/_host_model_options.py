@@ -43,8 +43,12 @@ async def request_host_model_options(
     request_id = secrets.token_hex(8)
     future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     host_conn.pending_model_options[request_id] = future
+    # This server maps the host's "still checking" answer, so the host need
+    # not hold the request until its check finishes.
     frame = encode_host_frame(
-        HostModelOptionsFrame(request_id=request_id, harness=harness, refresh=refresh)
+        HostModelOptionsFrame(
+            request_id=request_id, harness=harness, refresh=refresh, accepts_pending=True
+        )
     )
     try:
         host_registry.send_text(host_conn, frame)

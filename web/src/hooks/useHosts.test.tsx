@@ -1401,6 +1401,35 @@ describe("host model check answers", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps asking for the check when the server turns the retry away with 429", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock
+      .mockResolvedValueOnce(failed(60))
+      .mockResolvedValueOnce(mockResponse({ detail: "Too many requests" }, 429))
+      .mockResolvedValue(checking(5));
+    const { result } = renderHook(
+      () => ({
+        options: useHostModelOptions("host_1", "claude-native"),
+        retry: useRetryHostModelCheck("host_1", "claude-native"),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.options.error).toBeInstanceOf(HostModelCatalogUnavailable),
+    );
+    act(() => result.current.retry());
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(fetchMock.mock.calls[1][0]).toBe(`${CATALOG_URL}?refresh=true`);
+    // The refused request never reached the host: its retry still forces the check.
+    await act(async () => vi.advanceTimersByTimeAsync(5_000));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock.mock.calls[2][0]).toBe(`${CATALOG_URL}?refresh=true`);
+    await waitFor(() =>
+      expect((result.current.options.error as HostModelCatalogUnavailable).status).toBe("pending"),
+    );
+  });
+
   it("retries once while an ordinary poll is still in flight", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     vi.useFakeTimers({ shouldAdvanceTime: true });

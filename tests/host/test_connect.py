@@ -885,6 +885,48 @@ async def test_handle_model_options_codex_probe_failure_is_failed(
     _cleanup_host(host)
 
 
+@pytest.mark.parametrize(
+    ("accepts_pending", "expected_status", "expected_reason"),
+    [
+        pytest.param(False, "ok", None, id="older-server-waits-for-the-catalog"),
+        pytest.param(True, "failed", "probe_pending", id="newer-server-hears-pending"),
+    ],
+)
+async def test_handle_model_options_answers_a_slow_check_by_server_version(
+    monkeypatch: pytest.MonkeyPatch,
+    accepts_pending: bool,
+    expected_status: str,
+    expected_reason: str | None,
+) -> None:
+    """A check that outlasts the pending budget still reaches an older server as a catalog.
+
+    An older server turns any ``failed`` frame into a 502, so it must not hear
+    "still checking"; a newer server does, and asks again.
+    """
+    from omnigent.host import connect as host_connect
+
+    monkeypatch.setattr(host_connect, "_MODEL_OPTIONS_ANSWER_WITHIN_S", 0.05)
+    host = _make_host_process()
+
+    async def _slow_catalog() -> host_connect.ModelOptionsResult:
+        await asyncio.sleep(0.3)
+        return host_connect.ModelOptionsResult(models=[{"id": "sonnet"}], routable_models=[])
+
+    monkeypatch.setattr(host, "_probed_claude_model_options", _slow_catalog)
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(
+            request_id="req_models", harness="claude-native", accepts_pending=accepts_pending
+        ),
+    )
+
+    assert (result.status, result.reason) == (expected_status, expected_reason)
+    if expected_status == "ok":
+        assert result.models[0]["id"] == "sonnet"
+    await host._model_checks.shutdown()
+    _cleanup_host(host)
+
+
 async def test_handle_model_options_rejects_unsupported_harness() -> None:
     """Only launch paths with host-resolved model catalogs are accepted."""
     host = _make_host_process()

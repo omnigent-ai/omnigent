@@ -1492,11 +1492,15 @@ class HostModelOptionsFrame:
 
     :param refresh: Re-run the harness's model check now, even while a recent
         failure is backing off. Older hosts ignore it.
+    :param accepts_pending: The server reads a ``failed`` answer's ``reason``,
+        so the host may answer "still checking" before its check finishes.
+        Older servers omit it and get the answer once the check is done.
     """
 
     request_id: str
     harness: str
     refresh: bool = False
+    accepts_pending: bool = False
 
 
 @dataclass
@@ -2741,6 +2745,8 @@ def encode_host_frame(frame: HostFrame) -> str:
         }
         if frame.refresh:
             options_request["refresh"] = True
+        if frame.accepts_pending:
+            options_request["accepts_pending"] = True
         return _encode_payload(options_request)
     if isinstance(frame, HostModelOptionsResultFrame):
         options_result: _JsonObject = {
@@ -4357,6 +4363,7 @@ def _decode_model_options(msg: _JsonObject) -> HostModelOptionsFrame:
         request_id=_required_str(msg, "request_id"),
         harness=_required_str(msg, "harness"),
         refresh=_optional_bool(msg, "refresh"),
+        accepts_pending=_optional_bool(msg, "accepts_pending"),
     )
 
 

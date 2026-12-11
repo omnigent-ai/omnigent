@@ -70,6 +70,19 @@ async def test_requests_during_a_check_share_it_and_hear_pending() -> None:
     await checks.shutdown()
 
 
+async def test_wait_for_result_answers_with_the_finished_check() -> None:
+    clock, check = _Clock(), _Check()
+    checks = _checks(clock)
+
+    waiting = asyncio.create_task(checks.answer("claude-native", check, wait_for_result=True))
+    # Still waiting after twice the 0.05 s answer budget: no "pending" answer.
+    done, _ = await asyncio.wait({waiting}, timeout=0.1)
+    assert not done
+    check.finish("catalog")
+
+    assert await waiting == ModelCheckAnswer("catalog")
+
+
 async def test_a_failed_check_backs_off_doubling_up_to_the_cap() -> None:
     clock, check = _Clock(), _Check()
     checks = _checks(clock)

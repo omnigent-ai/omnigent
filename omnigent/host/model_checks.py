@@ -80,20 +80,28 @@ class ModelChecks(Generic[_Value]):
         self._failures: dict[str, _Failure] = {}
 
     async def answer(
-        self, key: str, check: ModelCheck[_Value], *, refresh: bool = False
+        self,
+        key: str,
+        check: ModelCheck[_Value],
+        *,
+        refresh: bool = False,
+        wait_for_result: bool = False,
     ) -> ModelCheckAnswer[_Value]:
         """Answer within ``answer_within_s``: the result, "pending", or the last failure.
 
         :param key: The harness whose check this is, e.g. ``"claude-native"``.
         :param check: Runs the check; joined when one is already running.
         :param refresh: Start the check even during a failure backoff.
+        :param wait_for_result: Wait for the check to finish instead of
+            answering "pending", for a caller that can't read that answer.
         :returns: The answer for this request.
         """
         backing_off = self._backing_off(key)
         if backing_off is not None and not refresh and key not in self._tasks:
             return backing_off
         task = self._start(key, check)
-        done, _ = await asyncio.wait({task}, timeout=self._answer_within_s)
+        timeout = None if wait_for_result else self._answer_within_s
+        done, _ = await asyncio.wait({task}, timeout=timeout)
         if not done:
             return ModelCheckAnswer(None, PROBE_PENDING, self._pending_retry_s)
         return self._settled(key, task)

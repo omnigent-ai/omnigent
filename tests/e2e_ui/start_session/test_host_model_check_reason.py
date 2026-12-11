@@ -45,6 +45,7 @@ def _hung_claude_stack(tmp_path: Path) -> Iterator[str]:
     launcher.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "2.1.200 (Claude Code)"; exit 0; fi\n'
+        'if [ "$1 $2" = "auth status" ]; then echo \'{"loggedIn": true}\'; exit 0; fi\n'
         "exec sleep 600\n"
     )
     launcher.chmod(0o755)
@@ -92,12 +93,19 @@ def _hung_claude_stack(tmp_path: Path) -> Iterator[str]:
         ) as client,
     ):
         stack.start_host(env=env, cwd=_REPO)
-        poll_until(
-            lambda: [
-                h for h in client.get("/v1/hosts").json()["hosts"] if h["status"] == "online"
-            ],
-            timeout_s=60,
-        )
+        readiness: list[object] = []
+
+        def claude_ready() -> bool:
+            hosts = client.get("/v1/hosts").json()["hosts"]
+            found = [h.get("configured_harnesses") for h in hosts if h["status"] == "online"]
+            readiness[:] = found
+            return any(isinstance(m, dict) and m.get("claude-native") is True for m in found)
+
+        # The picker offers the model menu only once the host reports Claude Code ready.
+        try:
+            poll_until(claude_ready, timeout_s=90)
+        except AssertionError as exc:
+            raise AssertionError(f"host never reported claude-native ready: {readiness}") from exc
         yield stack.base_url
 
 

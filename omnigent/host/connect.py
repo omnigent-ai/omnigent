@@ -5074,6 +5074,17 @@ class HostProcess:
         return probed, PROBE_TIMEOUT if timed_out else PROBE_FAILED
 
     @staticmethod
+    def _model_check_request(frame: HostModelOptionsFrame) -> dict[str, bool]:
+        """How a picker request uses the model checks.
+
+        A server too old to read "still checking" gets what it always got:
+        every request runs (or joins) a check and waits for its outcome.
+        """
+        if frame.accepts_pending:
+            return {"refresh": frame.refresh, "wait_for_result": False}
+        return {"refresh": True, "wait_for_result": True}
+
+    @staticmethod
     def _model_check_failed(
         frame: HostModelOptionsFrame,
         answer: ModelCheckAnswer[ModelOptionsResult],
@@ -5120,7 +5131,7 @@ class HostProcess:
             # No curated fallback and no serving-endpoints listing — a probe
             # that cannot run is a failed lookup, not a successful empty catalog.
             answer = await self._model_checks.answer(
-                "codex-native", self._codex_model_check, refresh=frame.refresh
+                "codex-native", self._codex_model_check, **self._model_check_request(frame)
             )
             probed = answer.value
             if probed is not None:
@@ -5252,7 +5263,7 @@ class HostProcess:
                 reason=UNSUPPORTED_HARNESS,
             )
         answer = await self._model_checks.answer(
-            "claude-native", self._claude_model_check, refresh=frame.refresh
+            "claude-native", self._claude_model_check, **self._model_check_request(frame)
         )
         probed = answer.value
         if probed is not None:

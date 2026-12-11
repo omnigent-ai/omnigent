@@ -407,16 +407,19 @@ export function useHostModelOptions(
     queryFn: async () => {
       const forced = forcedModelChecksFor(queryClient);
       const refresh = forced.has(forcedKey);
+      let delivered = true;
       try {
         const models = await fetchHostModelOptions(hostId as string, harness, { refresh });
         lastModelCatalogErrorsFor(queryClient).delete(forcedKey);
         return models;
       } catch (error) {
         if (error instanceof Error) lastModelCatalogErrorsFor(queryClient).set(forcedKey, error);
+        // A 429 never reached the host, so the retry still has to ask for the check.
+        delivered = !(error instanceof ApiError && error.status === 429);
         throw error;
       } finally {
         // One forced request per retry; the polls after it observe the check it started.
-        if (refresh) forced.delete(forcedKey);
+        if (refresh && delivered) forced.delete(forcedKey);
       }
     },
     enabled: enabled && hostId !== null,
