@@ -459,14 +459,27 @@ def _startup_timeout_diagnostics(proc: subprocess.Popen[str], stacks_path: Path)
     except OSError as exc:
         details.append(f"Child status unavailable: {exc}")
     proc.send_signal(signal.SIGUSR2)
+    dump_deadline = time.monotonic() + 1.0
     for path in sorted((process_path / "task").glob("*/wchan")):
         try:
             details.append(f"Thread {path.parent.name}: {path.read_text().strip()}")
         except OSError as exc:
             details.append(f"Thread {path.parent.name} wait channel unavailable: {exc}")
+    previous_size = 0
+    while time.monotonic() < dump_deadline:
+        size = stacks_path.stat().st_size
+        if size > 0 and size == previous_size:
+            break
+        previous_size = size
+        time.sleep(min(0.05, max(0.0, dump_deadline - time.monotonic())))
+    else:
+        details.append("Child stack dump did not stabilize within 1 second.")
     if proc.poll() is None:
         proc.kill()
-    proc.wait()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        details.append("Diagnostic could not reap the child within 5 seconds after SIGKILL.")
     try:
         with stacks_path.open("rb") as stacks_file:
             stack_bytes = stacks_file.read(64 * 1024)
@@ -515,9 +528,17 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
                 exc.add_note(f"Child diagnostics unavailable: {diagnostic_error}")
             raise
     finally:
+        pending_error = sys.exception()
         if proc.poll() is None:
             proc.kill()
-        proc.wait()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            if pending_error is None:
+                raise
+            pending_error.add_note(
+                "Cleanup could not reap the child within 5 seconds after SIGKILL."
+            )
 
     assert proc.returncode == -signal.SIGTERM
     (row,) = _exit_rows(rows_path)
