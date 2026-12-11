@@ -2691,3 +2691,62 @@ def test_background_host_web_ui_open_preference(
 
     assert result.exit_code == 0, result.output
     assert opened == [(url, expected_desktop) for url in expected_opened]
+
+
+@pytest.mark.parametrize(
+    ("argv", "token", "expected"),
+    [
+        (["host", "--server", "https://omnigent.example.com"], "launch-token", ["zygote", "cli"]),
+        (["host", "--server=https://omnigent.example.com"], "launch-token", ["zygote", "cli"]),
+        (["host", "--server", "https://omnigent.example.com"], None, ["cli"]),
+        (["host", "status"], "launch-token", ["cli"]),
+        (["run", "agent.yaml"], "launch-token", ["cli"]),
+        ([], "launch-token", ["cli"]),
+    ],
+)
+def test_entry_point_starts_a_launched_hosts_zygote_before_the_cli(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], token: str | None, expected: list[str]
+) -> None:
+    """Only a launcher's host start begins the zygote ahead of the CLI import."""
+    import omnigent.cli
+    from omnigent import cli_entry
+    from omnigent.host import runner_zygote
+    from omnigent.host.identity_env import HOST_TOKEN_ENV_VAR
+
+    order: list[str] = []
+    monkeypatch.setattr(runner_zygote, "prestart_runner_zygote", lambda: order.append("zygote"))
+    monkeypatch.setattr(omnigent.cli, "main", lambda: order.append("cli"))
+    monkeypatch.setattr("sys.argv", ["omnigent", *argv])
+    if token is None:
+        monkeypatch.delenv(HOST_TOKEN_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(HOST_TOKEN_ENV_VAR, token)
+
+    cli_entry.main()
+
+    assert order == expected
+
+
+def test_entry_point_runs_the_cli_when_the_zygote_cannot_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed early start is the host command's to retry, never a failed CLI."""
+    import omnigent.cli
+    from omnigent import cli_entry
+    from omnigent.host import runner_zygote
+    from omnigent.host.identity_env import HOST_TOKEN_ENV_VAR
+
+    def _fail() -> None:
+        raise OSError("no socket directory")
+
+    ran: list[str] = []
+    monkeypatch.setattr(runner_zygote, "prestart_runner_zygote", _fail)
+    monkeypatch.setattr(omnigent.cli, "main", lambda: ran.append("cli"))
+    monkeypatch.setattr(
+        "sys.argv", ["omnigent", "host", "--server", "https://omnigent.example.com"]
+    )
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
+
+    cli_entry.main()
+
+    assert ran == ["cli"]
