@@ -59,7 +59,8 @@ def test_native_terminal_harness_unavailable_on_windows(
     import omnigent._platform as _plat
 
     monkeypatch.setattr(_plat, "IS_WINDOWS", True)
-    monkeypatch.setattr(readiness, "IS_WINDOWS", True)
+    # The readiness call site consults the predicate; patching it proves the gate.
+    monkeypatch.setattr(readiness, "native_terminal_supported", lambda: False)
 
     result = readiness.configured_harness_map()
 
@@ -73,7 +74,7 @@ def test_sdk_harnesses_remain_available_on_windows(
     import omnigent._platform as _plat
 
     monkeypatch.setattr(_plat, "IS_WINDOWS", True)
-    monkeypatch.setattr(readiness, "IS_WINDOWS", True)
+    monkeypatch.setattr(readiness, "native_terminal_supported", lambda: False)
     # SDK readiness is credential-based (True only when a locally visible
     # credential source could serve the harness, else "needs-auth"), so give
     # each family an ambient key: this test asserts the *Windows gate* never

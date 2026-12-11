@@ -132,6 +132,19 @@ IS_LINUX = sys.platform.startswith("linux")
 IS_DARWIN = sys.platform == "darwin"
 
 
+def native_terminal_supported() -> bool:
+    """
+    Whether tmux/PTY-backed native terminals can run on this host.
+
+    Native harnesses and managed terminals drive a private tmux server and PTY,
+    which native Windows lacks. A platform that gains a tmux-compatible backend
+    changes only this predicate; every availability check consults it.
+
+    :returns: ``True`` on every platform except native Windows.
+    """
+    return not IS_WINDOWS
+
+
 def is_wsl() -> bool:
     """Return whether this Linux process is running under Windows Subsystem for Linux.
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import click
 
-from omnigent._platform import IS_WINDOWS
+from omnigent._platform import native_terminal_supported
 from omnigent.cli_invocation import cli_invocation
 
 # Click ``flag_value`` for bare ``--resume`` (no arg). Must exist before any
@@ -35,7 +35,7 @@ def reject_native_on_windows(harness: str) -> None:
     :param harness: The native command name, e.g. ``"claude"``.
     :raises click.ClickException: Always, when running on Windows.
     """
-    if IS_WINDOWS:
+    if not native_terminal_supported():
         raise click.ClickException(
             f"`{cli_invocation()} {harness}` (native tmux/PTY terminal) is not supported on "
             f"Windows. Use an SDK-based harness via `{cli_invocation()} run <agent.yaml>` "

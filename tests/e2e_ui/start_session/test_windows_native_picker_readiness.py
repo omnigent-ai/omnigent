@@ -63,8 +63,6 @@ if os.environ.get("SIMULATE_WINDOWS") == "1":
     omni_platform.IS_WINDOWS = True
     platform_mod.system = lambda: "Windows"
 import omnigent.onboarding.harness_readiness as readiness
-if os.environ.get("SIMULATE_WINDOWS") == "1" and hasattr(readiness, "IS_WINDOWS"):
-    readiness.IS_WINDOWS = True
 print(json.dumps(readiness.configured_harness_map()))
 """
 
