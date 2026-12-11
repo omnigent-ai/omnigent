@@ -26,7 +26,7 @@ import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { useProjectLeadToggle } from "./ProjectLeadButton";
 import { PROJECT_LEAD_TRIGGER_ATTRIBUTE, PROJECT_ID_PARAM } from "./projectHomeNavigation";
-import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
+import { resolvedSharedProjectId, sharedProjectLookupOptions } from "./useFactoryProject";
 
 /**
  * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail; a board
@@ -139,15 +139,12 @@ export function FactoryProjectToolsRail({
   const { projectName = "" } = useParams<{ projectName: string }>();
   const [search] = useSearchParams();
   const projects = useProjects({ enabled: false });
-  const shared = useQuery<string | null>({
-    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
-    queryFn: skipToken,
-    enabled: false,
-  });
+  // Reads the board's lookup without fetching; the shared options keep any refetch real.
+  const shared = useQuery({ ...sharedProjectLookupOptions(projectName), enabled: false });
   const projectId =
     search.get(PROJECT_ID_PARAM) ??
     projects.data?.find((project) => project.name === projectName)?.id ??
-    shared.data;
+    resolvedSharedProjectId(shared);
   // Wider screens open the Lead from here, so the board view reads the roster; phones use
   // the header's button instead.
   const leadToggle = useProjectLeadToggle(projectId ?? "", {
