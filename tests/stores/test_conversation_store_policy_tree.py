@@ -106,6 +106,8 @@ def test_policy_tree_page_maps_public_ids(db_uri: str) -> None:
     """Stores that map ids return public ids for members, parents and cursors."""
 
     class PublicIdStore(SqlAlchemyConversationStore):
+        _POLICY_TREE_WALK = True
+
         def _conversation_storage_id(self, conversation_id: str) -> str:
             return conversation_id.removeprefix("public-")
 
@@ -128,6 +130,47 @@ def test_policy_tree_page_maps_public_ids(db_uri: str) -> None:
         )
         for r in plain
     ]
+
+
+def test_policy_tree_page_serves_a_subclass_only_once_it_opts_in(db_uri: str) -> None:
+    """A subclass may translate ids or filter rows in its own reads, which the walk
+    would skip, so it gets ``None`` (the full listing) and no SQL until its own class
+    body opts in. Opting in isn't inherited by its subclasses either."""
+
+    class Inherits(SqlAlchemyConversationStore):
+        pass
+
+    class OptsIn(SqlAlchemyConversationStore):
+        _POLICY_TREE_WALK = True
+
+    class InheritsTheOptIn(OptsIn):
+        pass
+
+    root = _tree(SqlAlchemyConversationStore(db_uri))["root"]
+    statements: list[str] = []
+
+    def capture(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(statement)
+
+    answers = {}
+    for cls in (Inherits, InheritsTheOptIn, OptsIn):
+        store = cls(db_uri)
+        event.listen(store._conv_engine, "before_cursor_execute", capture)
+        try:
+            statements.clear()
+            answers[cls.__name__] = (
+                store.list_spawn_tree_for_policy_page(
+                    root.id, full_row_ids=frozenset(), limit=100
+                ),
+                len(statements),
+            )
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", capture)
+
+    assert answers["Inherits"] == (None, 0)
+    assert answers["InheritsTheOptIn"] == (None, 0)
+    page, _ = answers["OptsIn"]
+    assert page is not None and len(page.data) == 7
 
 
 @_SPLIT

@@ -8,8 +8,9 @@ conversation and its root, and from every other member only its place in the tre
 and its usage. With a store that offers
 :meth:`ConversationStore.list_spawn_tree_for_policy_page`, it now reads exactly
 that. These tests check the engine is the one the full listing built, for the
-policies that read the tree, and that a caller-gated store sees every read in the
-caller's context.
+policies that read the tree, that a caller-gated store sees every read in the caller's
+context, and that a subclass of the SQL store keeps the full listing until it opts
+in to the light read.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import threading
 from typing import Any
 
 import pytest
+from sqlalchemy import event
 
 from omnigent.entities import Conversation
 from omnigent.policies.schema import SESSION_COST_ASK_APPROVED_STATE_KEY
@@ -196,6 +198,8 @@ def test_a_paged_light_read_builds_the_same_engine(
 class _DecliningStore(SqlAlchemyConversationStore):
     """Offers the light read, then declines it after the first page."""
 
+    _POLICY_TREE_WALK = True
+
     def __init__(self, db_uri: str) -> None:
         super().__init__(db_uri)
         self.pages = 0
@@ -236,16 +240,17 @@ _caller: contextvars.ContextVar[str | None] = contextvars.ContextVar("caller", d
 
 
 class _CallerGatedStore(SqlAlchemyConversationStore):
-    """Reads return only the members the current caller may see, as on MAS.
+    """Reads return only the members the current caller may see, as a store can.
 
     The caller comes from the request context; a read without one (a thread that
     didn't carry the context over) fails, so a detached read can't pass silently.
+    It filters its own listing and single reads but doesn't opt in to the light
+    read, like a subclass written before it existed.
     """
 
-    def __init__(self, db_uri: str, visible: dict[str, set[str]], light: bool) -> None:
+    def __init__(self, db_uri: str, visible: dict[str, set[str]]) -> None:
         super().__init__(db_uri)
         self.visible = visible
-        self.light = light
         self.callers: list[str] = []
 
     def _seen(self) -> set[str]:
@@ -262,6 +267,16 @@ class _CallerGatedStore(SqlAlchemyConversationStore):
             data=data, first_id=page.first_id, last_id=page.last_id, has_more=page.has_more
         )
 
+    def get_conversation(self, conversation_id: str, **kwargs: Any) -> Conversation | None:
+        row = super().get_conversation(conversation_id, **kwargs)
+        return row if row is not None and conversation_id in self._seen() else None
+
+
+class _OptedInCallerGatedStore(_CallerGatedStore):
+    """The caller-gated store, opted in to the light read with its gate applied."""
+
+    _POLICY_TREE_WALK = True
+
     def list_spawn_tree_for_policy_page(
         self,
         root_conversation_id: str,
@@ -270,8 +285,6 @@ class _CallerGatedStore(SqlAlchemyConversationStore):
         limit: int,
         after: str | None = None,
     ) -> PagedList[Conversation | SpawnTreeUsage] | None:
-        if not self.light:
-            return None
         page = super().list_spawn_tree_for_policy_page(
             root_conversation_id, full_row_ids=full_row_ids, limit=limit, after=after
         )
@@ -282,9 +295,19 @@ class _CallerGatedStore(SqlAlchemyConversationStore):
             data=data, first_id=page.first_id, last_id=page.last_id, has_more=page.has_more
         )
 
-    def get_conversation(self, conversation_id: str, **kwargs: Any) -> Conversation | None:
-        row = super().get_conversation(conversation_id, **kwargs)
-        return row if row is not None and conversation_id in self._seen() else None
+
+class _ListingCallerGatedStore(_CallerGatedStore):
+    """The caller-gated store with the light read refused outright: its full listing."""
+
+    def list_spawn_tree_for_policy_page(
+        self,
+        root_conversation_id: str,
+        *,
+        full_row_ids: frozenset[str],
+        limit: int,
+        after: str | None = None,
+    ) -> PagedList[Conversation | SpawnTreeUsage] | None:
+        return None
 
 
 async def _build_as(
@@ -298,37 +321,118 @@ async def _build_as(
         _caller.reset(token)
 
 
-async def test_a_caller_gated_store_reads_in_the_callers_context(db_uri: str) -> None:
-    """Each caller's engine counts only what that caller may see, read in its context.
-
-    Alice sees the whole tree; Bob sees the root, the child and the grandchild only.
-    The light read gives each the engine the full listing gives them, and every
-    read the build makes carries the caller.
-    """
+def _visibility(db_uri: str) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """A tree that Alice sees whole and Bob sees only root, child and grandchild of."""
     seed = SqlAlchemyConversationStore(db_uri)
     ids = _grow_tree(seed, children=6)
     everyone = {
         c.id for c in seed.list_conversations(kind=None, include_archived=True, limit=100).data
     }
-    visible = {"alice": everyone, "bob": {ids["root"], ids["child"], ids["grandchild"]}}
+    return ids, {"alice": everyone, "bob": {ids["root"], ids["child"], ids["grandchild"]}}
 
-    engines: dict[tuple[str, bool], dict[str, Any]] = {}
+
+async def test_a_caller_gated_store_reads_in_the_callers_context(db_uri: str) -> None:
+    """Each caller's engine counts only what that caller may see, read in its context.
+
+    The opted-in store's light read gives each caller the engine its full listing
+    gives them, and every read the build makes carries the caller.
+    """
+    ids, visible = _visibility(db_uri)
+
+    engines: dict[tuple[str, str], dict[str, Any]] = {}
     for caller in ("alice", "bob"):
-        for light in (True, False):
-            store = _CallerGatedStore(db_uri, visible, light)
-            engines[(caller, light)] = _engine_state(await _build_as(caller, store, ids["child"]))
+        for read, store in (
+            ("light", _OptedInCallerGatedStore(db_uri, visible)),
+            ("full", _CallerGatedStore(db_uri, visible)),
+        ):
+            engines[(caller, read)] = _engine_state(await _build_as(caller, store, ids["child"]))
             assert store.callers and set(store.callers) == {caller}
 
-    assert engines[("alice", True)] == engines[("alice", False)]
-    assert engines[("bob", True)] == engines[("bob", False)]
-    assert engines[("alice", True)]["usage"] != engines[("bob", True)]["usage"]
+    assert engines[("alice", "light")] == engines[("alice", "full")]
+    assert engines[("bob", "light")] == engines[("bob", "full")]
+    assert engines[("alice", "light")]["usage"] != engines[("bob", "light")]["usage"]
+
+
+async def test_a_subclass_that_has_not_opted_in_keeps_the_full_listing(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SQL walk would skip the subclass's own filtering, so it declines without SQL.
+
+    The build lists the tree through the subclass's gated listing instead, so both
+    cost-budget seeds, the session's and the sub-agent's, are the ones that listing
+    gives each caller: only the spend of members the caller may see, never a total
+    from rows the subclass would have filtered or ids it would have translated.
+    """
+    ids, visible = _visibility(db_uri)
+    walk = SqlAlchemyConversationStore.list_spawn_tree_for_policy_page
+    answers: list[object] = []
+    walk_statements: list[str] = []
+    in_walk = threading.local()
+
+    def spy(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        in_walk.active = True
+        try:
+            answer = walk(self, *args, **kwargs)
+        finally:
+            in_walk.active = False
+        answers.append(answer)
+        return answer
+
+    def capture(conn: Any, cursor: Any, statement: str, *_: Any) -> None:
+        if getattr(in_walk, "active", False):
+            walk_statements.append(statement)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_spawn_tree_for_policy_page", spy)
+    listing = {
+        caller: _engine_state(
+            await _build_as(caller, _ListingCallerGatedStore(db_uri, visible), ids["child"])
+        )
+        for caller in ("alice", "bob")
+    }
+    built: dict[str, dict[str, Any]] = {}
+    for caller in ("alice", "bob"):
+        store = _CallerGatedStore(db_uri, visible)
+        listed: list[dict[str, Any]] = []
+        list_conversations = store.list_conversations
+
+        def spy_list(
+            *args: Any,
+            _list: Any = list_conversations,
+            _listed: list[dict[str, Any]] = listed,
+            **kwargs: Any,
+        ) -> Any:
+            _listed.append(kwargs)
+            return _list(*args, **kwargs)
+
+        monkeypatch.setattr(store, "list_conversations", spy_list)
+        for engine in {store._conv_engine, store._engine}:
+            event.listen(engine, "before_cursor_execute", capture)
+        try:
+            built[caller] = _engine_state(await _build_as(caller, store, ids["child"]))
+        finally:
+            for engine in {store._conv_engine, store._engine}:
+                event.remove(engine, "before_cursor_execute", capture)
+        assert [k for k in listed if k.get("root_conversation_id") == ids["root"]], listed
+
+    assert answers and all(answer is None for answer in answers)
+    assert walk_statements == []
+    assert built == listing
+    seeds = {
+        caller: (state["usage"]["total_cost_usd"], state["subtree_usage"]["total_cost_usd"])
+        for caller, state in built.items()
+    }
+    # _grow_tree spends 0.25 per position: root 1, child 2, grandchild 3, siblings 4-9.
+    # The child's sub-agent seed is its own spend and the grandchild's for both callers;
+    # the session seed is the whole tree for Alice, root to grandchild for Bob.
+    assert seeds["alice"] == (pytest.approx(0.25 * 45), pytest.approx(1.25))
+    assert seeds["bob"] == (pytest.approx(1.5), pytest.approx(1.25))
 
 
 def test_the_caller_gated_double_refuses_a_detached_read(db_uri: str) -> None:
     """The double's own guard: a thread without the caller's context fails its read."""
     seed = SqlAlchemyConversationStore(db_uri)
     ids = _grow_tree(seed, children=1)
-    store = _CallerGatedStore(db_uri, {"alice": set()}, light=True)
+    store = _OptedInCallerGatedStore(db_uri, {"alice": set()})
     failures: list[BaseException] = []
 
     def detached() -> None:

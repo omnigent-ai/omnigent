@@ -11,7 +11,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
-from typing import Any, Literal, Protocol, cast
+from typing import Any, ClassVar, Literal, Protocol, cast
 
 from sqlalchemy import (
     Cast,
@@ -5645,6 +5645,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=page.has_more,
         )
 
+    # The policy-tree walk below reads the tables directly. A subclass whose own
+    # reads translate ids or filter rows would get members its listing doesn't
+    # return, so the walk serves only a class that sets this in its own body.
+    _POLICY_TREE_WALK: ClassVar[bool] = True
+
     def list_spawn_tree_for_policy_page(
         self,
         root_conversation_id: str,
@@ -5659,7 +5664,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         workspace, archived ones and every kind included. The full-row members
         come from one :meth:`get_conversations`; the rest are three columns,
         read with the walk when conversations and metadata share a database.
+
+        A subclass gets ``None``, so the engine keeps the full listing, until it
+        sets ``_POLICY_TREE_WALK = True`` in its own class body.
         """
+        if not type(self).__dict__.get("_POLICY_TREE_WALK", False):
+            return None
         stored_root_id = self._conversation_storage_id(root_conversation_id)
         # Single database: the walk carries each member's usage, in one query.
         joined = self._conv_engine is self._engine
