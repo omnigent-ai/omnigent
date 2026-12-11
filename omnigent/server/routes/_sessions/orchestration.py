@@ -5133,8 +5133,9 @@ async def _publish_runner_recovered_status_impl(
     :param require_disconnect_code: When ``True`` (passive-reconnect
         caller), only clear if the persisted ``last_task_error.code`` is
         ``runner_disconnected``; when ``False`` (default, explicit
-        rebind/handshake), clear any stale ``failed`` state. Labels are
-        cleared in both cases.
+        rebind/handshake), clear any stale ``failed`` state. Error labels are
+        cleared in both cases; a passive reconnect keeps the run-interruption
+        marker so the Inbox can still offer to resume the lost turn.
     :returns: None.
     """
     status_intake = _next_status_intake()
@@ -5179,7 +5180,9 @@ async def _publish_runner_recovered_status_impl(
         disconnect_outcome.note_disconnect_failure_cleared(
             session_id, failure_code="runner_disconnected"
         )
-    await _persist_session_status_error_labels(session_id, None, conversation_store)
+    await _persist_session_status_error_labels(
+        session_id, None, conversation_store, keep_run_interruption=require_disconnect_code
+    )
 
 
 _RUNNER_OFFLINE_RETRY_DELAYS_S = (0.5, 1.0)

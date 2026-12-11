@@ -25,7 +25,7 @@ import {
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
 import { useSearchParams } from "@/lib/routing";
-import { nearestScrollParent } from "@/lib/scrollParent";
+import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
@@ -244,9 +244,11 @@ export function FactoryTicketActivity({
     if (!item) return;
     lastScrolled.current = shownTarget;
     if (requested) handledScrollRequest.current = scrollRequest.count;
+    // scrollIntoView would also move every scrollable ancestor, so only the nearest one moves.
     const scroller = nearestScrollParent(item) ?? window;
     const previousTop = scrollTop(scroller);
-    item.scrollIntoView({ block: "center" });
+    if (scroller instanceof HTMLElement) scrollToCenterWithin(item, scroller);
+    else item.scrollIntoView({ block: "center" });
     if (scrollTop(scroller) !== previousTop) {
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
