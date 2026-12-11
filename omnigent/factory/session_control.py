@@ -9,7 +9,7 @@ from fastapi import Request
 
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, FactoryRuntime
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -38,7 +38,7 @@ async def interrupt_session(
         sessions = factory.conversation_store
         if not source_id or source_id != caller.source_session_id or sessions is None:
             raise refusal
-        source = sessions.get_conversation(source_id, label_keys=())
+        source = sessions.get_conversation(source_id, label_keys=COORDINATION_LABEL_KEYS)
         if (
             source is None
             or not token
@@ -55,7 +55,12 @@ async def interrupt_session(
         router = factory.live_router_session(project)
         if router is None or router.id != source_id:
             raise refusal
-        factory.require_coordination(source_id, "Interrupting sessions")
+        factory.require_coordination(
+            source_id,
+            "Interrupting sessions",
+            label_keys=COORDINATION_LABEL_KEYS,
+            conversation=source,
+        )
         target_id = normalize_uuid(session_id)
         current_id = target_id
         seen: set[str] = set()

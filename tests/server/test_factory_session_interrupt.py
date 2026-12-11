@@ -3,16 +3,20 @@
 import asyncio
 import contextlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
+from fastapi import Request
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.entities import NewConversationItem
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.role_launch import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+from omnigent.factory.tools import FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.runner import create_runner_app, pending_approvals
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -25,11 +29,13 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.session_host import SessionRoutingTransport, set_session_host
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.runner.test_routing import _FakeWebSocket
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import (
@@ -94,7 +100,15 @@ async def _board(
     return client, project, lead
 
 
-async def _answer_interrupt(client, proxy, spec, source: str, target: str, accept: bool):
+async def _answer_interrupt(
+    client,
+    proxy,
+    spec,
+    source: str,
+    target: str,
+    accept: bool,
+    before_answer: Callable[[], None] | None = None,
+):
     # This journey guards owner-visible prompts and both decisions through real routes.
     stream = session_stream.subscribe(source, ready_event={"type": "ready"})
     assert (await anext(stream))["type"] == "ready"
@@ -105,6 +119,8 @@ async def _answer_interrupt(client, proxy, spec, source: str, target: str, accep
         event = await asyncio.wait_for(anext(stream), timeout=15)
         assert event["type"] == "response.elicitation_request"
         await poll_until_async(lambda: pending_approvals.has_pending(source))
+        if before_answer is not None:
+            before_answer()
         response = await client.post(
             f"/v1/sessions/{source}/elicitations/{event['elicitation_id']}/resolve",
             headers=HEADERS,
@@ -129,6 +145,7 @@ async def _answer_interrupt(client, proxy, spec, source: str, target: str, accep
         "remote-inherited",
         "ask-accept",
         "ask-decline",
+        "ask-moved",
     ],
 )
 async def test_lead_interrupt_matches_a_persons_stop(
@@ -152,7 +169,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
         _with_tools(target_client, db_uri)
     store = app.state.factory.conversation_store
     host_id = "1234567890abcdef1234567890abcdef"
-    if remote:
+    if remote or state == "ask-moved":
         HostStore(db_uri).upsert_on_connect(host_id, "target-host", HEADERS["X-Forwarded-Email"])
     runner_id = "interrupt-test"
     manager = HarnessProcessManager(tmp_parent=tmp_path / "harnesses")
@@ -219,7 +236,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         capabilities=[],
                     ),
                 )
-            for as_tool in (True,) if state == "ask-decline" else (False, True):
+            for as_tool in (True,) if state in ("ask-decline", "ask-moved") else (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:
                     store.set_host_id(target, host_id, workspace="/work/target")
@@ -252,6 +269,42 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         schemas = await proxy.schemas_for(spec)
                         assert name in schemas.tool_names
                         if remote:
+                            # The added preflight must not introduce unbounded label reads.
+                            request = Request(
+                                {
+                                    "type": "http",
+                                    "app": app,
+                                    "headers": [
+                                        (k.lower().encode(), v.encode())
+                                        for k, v in {
+                                            **lead,
+                                            "X-Omnigent-Session-Id": source,
+                                        }.items()
+                                    ],
+                                }
+                            )
+                            creator, _ = _session_of(_agent_in(db_uri, project))
+                            store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: creator})
+                            conversation = store.get_conversation(source, label_keys=())
+                            with recorded_statements(db_uri) as statements:
+                                error = await FactoryTools(app.state.factory).preflight_interrupt(
+                                    conversation,
+                                    {"session_id": target},
+                                    {"run_as": HEADERS["X-Forwarded-Email"]},
+                                    request,
+                                )
+                            assert "running on another server" in error
+                            # Key filters bound label work even when a session has many labels.
+                            label_reads = [
+                                " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+                                for sql in statements
+                                if sql.lstrip().upper().startswith("SELECT")
+                                and "conversation_labels" in sql
+                            ]
+                            assert label_reads
+                            assert all(
+                                "conversation_labels.key in (" in sql for sql in label_reads
+                            ), label_reads
                             response = await sender.post(
                                 "/v1/factory/mcp",
                                 headers={"X-Omnigent-Session-Id": source},
@@ -275,14 +328,25 @@ async def test_lead_interrupt_matches_a_persons_stop(
                             assert pending_inputs.has_pending(target)
                             continue
                         if state.startswith("ask-"):
+
+                            def move_target(target=target):
+                                # Moving during approval must preserve the turn and queues.
+                                store.set_host_id(target, host_id, workspace="/work/target")
+                                app.state.tunnel_registry.deregister(runner_id)
+
+                            before_answer = move_target if state == "ask-moved" else None
+                            accept = state != "ask-decline"
                             result = await _answer_interrupt(
-                                client, proxy, spec, source, target, state == "ask-accept"
+                                client, proxy, spec, source, target, accept, before_answer
                             )
-                            if state == "ask-decline":
-                                assert result.get("error") in (
-                                    "Tool call denied by user",
-                                    "Elicitation not found or already resolved",
-                                )
+                            if state in ("ask-decline", "ask-moved"):
+                                if state == "ask-moved":
+                                    assert "running on another server" in result.get("error", "")
+                                else:
+                                    assert result.get("error") in (
+                                        "Tool call denied by user",
+                                        "Elicitation not found or already resolved",
+                                    )
                                 assert not turn.done()
                                 assert store.get_item(target, saved.id) == saved
                                 assert pending_inputs.has_pending(target)
@@ -327,7 +391,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
         pending_inputs.reset_for_tests()
         target_app.state.tunnel_registry.deregister(runner_id)
         target_app.state.runner_router._clients.pop(runner_id, None)
-    if state == "ask-decline":
+    if state in ("ask-decline", "ask-moved"):
         assert outcomes == []
     elif remote:
         assert outcomes == [({"queued": False}, None, False, True)]
@@ -343,9 +407,12 @@ async def test_lead_interrupt_matches_a_persons_stop(
         "personal",
         "non-lead",
         "token-mismatch",
+        "legacy-token",
         "side-chat",
+        "creator-side-chat",
         "stale-lead",
         "offline",
+        "unbound",
         "split-plane",
     ],
 )
@@ -374,6 +441,23 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
         lead = _agent_in(db_uri, project)
     elif refusal == "token-mismatch":
         lead[RUNNER_TUNNEL_TOKEN_HEADER] = _agent_in(db_uri, project)[RUNNER_TUNNEL_TOKEN_HEADER]
+    elif refusal == "legacy-token":
+        # The legacy gateway accepts a server token, but it must grant no interrupt authority.
+        token = _agent_in(db_uri, project)[RUNNER_TUNNEL_TOKEN_HEADER]
+        lead[RUNNER_TUNNEL_TOKEN_HEADER] = token
+        app.state.runner_tunnel_tokens = {token}
+        client.headers[ORCHESTRATION_SOURCE_HEADER] = source
+        listed = await _rpc(client, lead, "tools/list", endpoint=f"/v1/mcp/{FACTORY_MCP_SERVICE}")
+        assert listed.status_code == 200, listed.text
+        assert any(t["name"] == "session_interrupt" for t in listed.json()["result"]["tools"])
+    elif refusal == "unbound":
+        target = _seed_session(db_uri, HEADERS["X-Forwarded-Email"])
+        store.set_conversation_project(target, project)
+    elif refusal == "creator-side-chat":
+        creator, _ = _session_of(_agent_in(db_uri, project))
+        store.set_labels(source, {CREATED_BY_SESSION_LABEL_KEY: creator})
+        store.set_labels(creator, {SIDE_CHAT_SOURCE_LABEL_KEY: target})
+        store.set_labels(target, {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"})
     elif refusal == "side-chat":
         store.set_labels(source, {SIDE_CHAT_SOURCE_LABEL_KEY: target})
         store.set_labels(target, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
@@ -385,7 +469,7 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
         )
     queued = pending_inputs.record(target, [{"type": "input_text", "text": "keep queued"}])
     saved = None
-    if refusal == "offline":
+    if refusal in ("offline", "unbound", "legacy-token"):
         saved = await app.state.session_inputs.enqueue(
             target,
             SessionEventInput.model_validate(_message("saved")),
@@ -402,14 +486,23 @@ async def test_interrupt_refuses_unverified_or_out_of_scope_control(
                 "name": "session_interrupt",
                 "arguments": {"session_id": target},
             },
+            endpoint=f"/v1/mcp/{FACTORY_MCP_SERVICE}"
+            if refusal == "legacy-token"
+            else "/v1/factory/mcp",
         )
         if response.status_code == 200:
             assert response.json()["result"]["isError"], response.text
             error = response.json()["result"]["content"][0]["text"]
-            if refusal in ("offline", "split-plane"):
+            if refusal in ("offline", "unbound", "split-plane"):
                 assert "press Stop" in error
-                assert ("offline" if refusal == "offline" else "isn't available") in error
-            elif refusal == "side-chat":
+                expected = {
+                    "offline": "offline",
+                    "unbound": "isn't bound",
+                    "split-plane": "isn't available",
+                }
+                assert expected[refusal] in error
+                assert "resume" not in error
+            elif refusal in ("side-chat", "creator-side-chat"):
                 assert "side chat" in error and "role's own session" in error
             else:
                 assert "Only the project's router can interrupt its sessions" in error
