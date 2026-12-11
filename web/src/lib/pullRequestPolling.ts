@@ -5,6 +5,8 @@ import { githubReadBudgets, type GitHubReadBudgets } from "@/lib/githubReadBudge
 import type { HeldPoll } from "@/lib/heldPolls";
 
 /** How often the Pull Requests list re-reads open PRs while it's visible. */
+/** The open PR's poll in a session that tracks its PRs, with `github_read_budget` on. */
+export const SELECTED_PULL_REQUEST_BUDGET_POLL_MS = 30_000;
 export const PULL_REQUEST_LIST_POLL_MS = 30_000;
 
 /** The first wait before a read that failed polls again; it doubles with each failure in a row. */

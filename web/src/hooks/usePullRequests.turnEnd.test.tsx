@@ -4,6 +4,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionRunnerOnline: vi.fn(),
@@ -11,6 +12,12 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 }));
 vi.mock("@/store/chatStore", () => ({
   useChatStore: vi.fn(),
+}));
+// The `github_read_budget` flag, off here unless a test turns it on, as with an older server.
+const budget = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  githubReadBudgetEnabled: () => budget.on,
 }));
 
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -72,6 +79,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  budget.on = false;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
@@ -255,5 +263,29 @@ describe("PR info reads that may take the runner's previous answer", () => {
     // Load, the 30 s poll, reopen 32 s later.
     expect(rows).toHaveLength(3);
     expect(rows.some(allowsCached)).toBe(false);
+  });
+});
+
+describe("the open PR's poll with the read budget", () => {
+  it.each([
+    [false, 6],
+    [true, 2],
+  ])("with the flag %s, a tracking host's open PR reads %i times a minute", async (on, reads) => {
+    vi.useFakeTimers();
+    budget.on = on;
+    stubChatStore("conv_live", "idle");
+    fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <Probe id="conv_live" poll />
+      </QueryClientProvider>,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    fetchMock.mockClear();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+    // Off: every 10 s, as before. On: every 30 s.
+    expect(fetchMock).toHaveBeenCalledTimes(reads);
   });
 });

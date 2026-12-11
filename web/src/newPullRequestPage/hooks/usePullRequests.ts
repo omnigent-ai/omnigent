@@ -36,6 +36,7 @@
 // An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
+import { githubReadBudgetEnabled } from "@/lib/capabilities";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -43,7 +44,11 @@ import { usePullRequestViewServeable } from "@/hooks/usePullRequestViewServeable
 import { pullRequestReadSessionOf, usePullRequestReadSession } from "./pullRequestReadSession";
 import type { AuthorProfile } from "@/lib/authorProfile";
 import type { CommentReaction, ReactionContent } from "@/lib/pullRequestCommentReactions";
-import { PULL_REQUEST_LIST_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
+import {
+  PULL_REQUEST_LIST_POLL_MS,
+  SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
+  pacedPollInterval,
+} from "@/lib/pullRequestPolling";
 import {
   keepsShownPullRequest,
   PullRequestRefreshFailedError,
@@ -1029,7 +1034,10 @@ export function pullRequestInfoQueryOptions(
             // a hold stretches; a row's 30 s poll slows while nobody uses the window.
             return pacedPollInterval(query, interval, null, {
               kind: backstop && hourlyBackstop ? "deadline" : "poll",
-              idlePaced: options.poll === "list" && options.idlePaced === true && !backstop,
+              idlePaced:
+                (options.poll === "list" && options.idlePaced === true && !backstop) ||
+                // With the read budget on, the open PR's own poll slows in an idle window too.
+                (options.poll === true && githubReadBudgetEnabled()),
             });
           }
         : false,
@@ -1093,8 +1101,11 @@ function detailsPollInterval(
       pr.checks.total === 0,
     );
   }
-  // A session that tracks its PRs reads every 10 s to find new links.
-  if (info?.tracking_available) return 10_000;
+  // A session that tracks its PRs reads every 10 s to find new links; turn ends bring them
+  // too, so with the read budget on it reads every 30 s.
+  if (info?.tracking_available) {
+    return githubReadBudgetEnabled() ? SELECTED_PULL_REQUEST_BUDGET_POLL_MS : 10_000;
+  }
   return computePullRequestPollInterval(info);
 }
 

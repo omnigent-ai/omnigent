@@ -1,4 +1,6 @@
 import { createComment, type Comment } from "./useComments";
+import { githubReadBudgetEnabled } from "@/lib/capabilities";
+import { SELECTED_PULL_REQUEST_BUDGET_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -748,9 +750,21 @@ function pullRequestInfoQueryOptions(
     refetchInterval: options?.poll
       ? (query) => {
           const info = query.state.data;
-          if (options.poll === "linked") return computeLinkedPullRequestPollInterval(info);
-          if (options.poll === "list") return computePullRequestPollInterval(info, true);
-          return info?.tracking_available ? 10_000 : computePullRequestPollInterval(info);
+          const budget = githubReadBudgetEnabled();
+          const interval =
+            options.poll === "linked"
+              ? computeLinkedPullRequestPollInterval(info)
+              : options.poll === "list"
+                ? computePullRequestPollInterval(info, true)
+                : info?.tracking_available
+                  ? budget
+                    ? SELECTED_PULL_REQUEST_BUDGET_POLL_MS
+                    : 10_000
+                  : computePullRequestPollInterval(info);
+          // With the read budget on, polls pause in an unfocused window and slow in an idle one.
+          return budget
+            ? pacedPollInterval(query, interval, null, { idlePaced: options.poll !== "linked" })
+            : interval;
         }
       : false,
     refetchIntervalInBackground: false,
