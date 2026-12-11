@@ -949,17 +949,19 @@ class ChromeBrowserSession:
         async with self._reconcile_lock:
             if self._session_id is None:
                 return
-            viewport = self._viewport
+            # One snapshot: a resize arriving meanwhile is the next reconcile's to apply.
+            desired = self._desired_screencast()
+            viewport = desired.page_size
             if viewport is not None and viewport != self._applied_viewport:
                 await self._apply_viewport(viewport, self._session_id)
                 self._applied_viewport = viewport
-            desired = self._desired_screencast()
             if desired == self._applied_screencast:
                 return
+            # Chrome may stop the screencast even when its reply is lost.
+            self._applied_screencast = None
             # A running screencast keeps the frame size it started with.
             with contextlib.suppress(CdpCommandError):
                 await self._page("Page.stopScreencast")
-            self._applied_screencast = None
             # A page being replaced refuses the start; a retry or the next navigation starts it.
             await self._start_screencast(desired, self._session_id)
             self._applied_screencast = desired
@@ -983,12 +985,7 @@ class ChromeBrowserSession:
                 _logger.warning("Chrome browser stream retry %d failed: %s", attempt, exc)
         _logger.warning("Chrome browser didn't take the stream's settings; giving up")
         # The viewer's next resize or reload tries again.
-        await self._send_json(
-            {
-                "type": "notice",
-                "message": "The browser stopped updating this view. Reload to try again.",
-            }
-        )
+        await self._send_notice("The browser stopped updating this view. Reload to try again.")
 
     async def _forget_page_size(self) -> None:
         """A navigation starts a new renderer, which has lost the emulated page size."""

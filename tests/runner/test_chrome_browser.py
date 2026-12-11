@@ -78,6 +78,8 @@ class _FakeChrome:
         self.refused_targets: set[str] = set()
         # Commands that never get a reply, like a navigation to a slow page.
         self.unanswered: set[str] = set()
+        # Commands Chrome carries out but whose reply never arrives.
+        self.lost_replies: set[str] = set()
         # Tabs Target.closeTarget closed; attaching to one fails as it does in Chrome.
         self.closed: set[str] = set()
         # Events Chrome sends just before replying to a command, by method.
@@ -85,11 +87,13 @@ class _FakeChrome:
         # Commands whose replies wait for release_held().
         self.held: set[str] = set()
         self._held_replies: list[tuple[dict[str, Any], dict[str, Any]]] = []
-        # Commands Chrome answered with success, once their reply is sent.
+        # Commands Chrome carried out, whether or not their reply has arrived.
         self.accepted_commands: list[dict[str, Any]] = []
         # What Chrome holds per session: the emulated page size and the running screencast.
         self.page_sizes: dict[str, tuple[int, int] | None] = {}
         self.screencasts: dict[str, dict[str, Any] | None] = {}
+        # The page size each session's running screencast started at; it keeps that size.
+        self.screencast_page_sizes: dict[str, tuple[int, int] | None] = {}
         self.session_targets: dict[str, str] = {}
         self.detached: set[str] = set()
         self._attached = 0
@@ -115,6 +119,9 @@ class _FakeChrome:
         self.commands.append(command)
         if command["method"] in self.unanswered:
             return
+        if command["method"] in self.lost_replies:
+            self._accept(command, self._result(command["method"]))
+            return
         reply: dict[str, Any] = {"id": command["id"]}
         if command["method"] in self.refused:
             reply["error"] = {"message": "Not attached to an active page"}
@@ -132,16 +139,14 @@ class _FakeChrome:
             if command["method"] == "Target.closeTarget":
                 self.closed.add(command["params"]["targetId"])
             reply["result"] = self._result(command["method"])
+        # Chrome acts on a command when it gets it; only its reply may be late.
+        if "result" in reply:
+            self._accept(command, reply["result"])
         for event in self.events_before_reply.pop(command["method"], []):
             self._outbox.put_nowait(json.dumps(event))
         if command["method"] in self.held:
             self._held_replies.append((command, reply))
             return
-        self._reply(command, reply)
-
-    def _reply(self, command: dict[str, Any], reply: dict[str, Any]) -> None:
-        if "result" in reply:
-            self._accept(command, reply["result"])
         self._outbox.put_nowait(json.dumps(reply))
 
     def _accept(self, command: dict[str, Any], result: dict[str, Any]) -> None:
@@ -157,6 +162,7 @@ class _FakeChrome:
             self.page_sizes[session_id] = (params["width"], params["height"])
         elif method == "Page.startScreencast":
             self.screencasts[session_id] = params
+            self.screencast_page_sizes[session_id] = self.page_sizes.get(session_id)
         elif method == "Page.stopScreencast":
             self.screencasts[session_id] = None
 
@@ -182,8 +188,8 @@ class _FakeChrome:
 
     def release_held(self) -> None:
         self.held = set()
-        for command, reply in self._held_replies:
-            self._reply(command, reply)
+        for _command, reply in self._held_replies:
+            self._outbox.put_nowait(json.dumps(reply))
         self._held_replies = []
 
     async def recv(self) -> str:
@@ -761,18 +767,50 @@ async def test_a_page_size_refused_after_a_navigation_is_applied_again(
     await _finish(viewer, task)
 
 
-async def test_returning_to_the_old_settings_after_a_refused_start_restarts_the_stream() -> None:
+async def test_a_resize_during_a_held_page_size_restarts_at_the_new_size() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    viewer.say(type="resize", width=1280, height=800)
+    await _settle()
+
+    # A navigation re-applies the page size; Chrome's reply is held up.
+    chrome.held = {"Emulation.setDeviceMetricsOverride"}
+    chrome.navigate()
+    await _settle()
+    # Meanwhile the viewer resizes; only the page size differs, as it sends no density.
+    viewer.say(type="resize", width=900, height=600)
+    await _settle()
+    chrome.release_held()
+    await _settle()
+
+    assert chrome.page_sizes["session-1"] == (900, 600)
+    # The screencast keeps the page size it started at, so it started after the resize.
+    assert chrome.screencast_page_sizes["session-1"] == (900, 600)
+    await _finish(viewer, task)
+
+
+@pytest.mark.parametrize("failure", ["refused start", "stop reply lost"])
+async def test_returning_to_the_old_settings_after_a_failed_restart_restarts_the_stream(
+    failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.05)
     chrome = _FakeChrome()
     viewer, task = await _start(chrome)
     viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
     await _settle()
 
-    # The stop succeeds but Chrome refuses the start, so nothing is streaming.
-    chrome.refused = {"Page.startScreencast"}
+    if failure == "refused start":
+        # The stop succeeds but Chrome refuses the start.
+        chrome.refused = {"Page.startScreencast"}
+    else:
+        # Chrome stops the screencast, but its reply never arrives.
+        chrome.lost_replies = {"Page.stopScreencast"}
     viewer.say(type="resize", width=900, height=600, device_scale_factor=2)
-    await _settle()
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=2)
+    # Either way nothing is streaming.
     assert chrome.screencasts["session-1"] is None
     chrome.refused = set()
+    chrome.lost_replies = set()
     # Back to the settings the stopped screencast had.
     viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
     await _settle()
@@ -869,6 +907,8 @@ async def test_a_quality_restart_chrome_refuses_is_retried(
             timeout_s=2,
         )
     assert "retrying" in caplog.text
+    screencast = chrome.screencasts["session-1"]
+    assert screencast is not None and screencast["quality"] == 70
     # The stream runs again.
     frames_before = len(viewer.frames)
     chrome.emit("Page.screencastFrame", _screencast_frame(_jpeg(1280, 800)))
@@ -936,16 +976,12 @@ async def test_chrome_ends_up_with_the_latest_requested_settings(
         await _settle()
 
     # Chrome accepts everything again. Retries recover what Chrome's own events changed;
-    # the viewer sends its size again, as it does on a refusal notice.
+    # a refused viewer resize has none, so the viewer resizes once more.
     chrome.refused = set()
     chrome.release_held()
     await _settle()
     viewer.say(**requests[id(viewer)])
     await _settle()
-    # A 2x frame from the shown tab sets the quality.
-    chrome.emit(
-        "Page.screencastFrame", _screencast_frame(_jpeg(2560, 1600)), session_id=shown_session()
-    )
 
     message = requests[id(viewer)]
     viewport = (message["width"], message["height"])
@@ -955,12 +991,18 @@ async def test_chrome_ends_up_with_the_latest_requested_settings(
     def converged() -> bool:
         session = shown_session()
         screencast = chrome.screencasts.get(session)
-        return (
+        done = (
             chrome.page_sizes.get(session) == viewport
+            and chrome.screencast_page_sizes.get(session) == viewport
             and screencast is not None
             and (screencast.get("maxWidth"), screencast.get("maxHeight")) == (cap or (None, None))
             and screencast["quality"] == 50
         )
+        if not done:
+            # 2x frames from the shown tab set the quality once its screencast is measured.
+            probe = _screencast_frame(_jpeg(2560, 1600))
+            chrome.emit("Page.screencastFrame", probe, session_id=session)
+        return done
 
     await poll_until_async(converged, timeout_s=2)
     # The stream is running: a new frame reaches the viewer, which acknowledges what it gets.
