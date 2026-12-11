@@ -31,6 +31,7 @@ import time
 import traceback
 import urllib.parse
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
@@ -956,8 +957,15 @@ class _TokenSource:
 DebugLogRow = dict[str, object]
 DebugLogSend = Callable[[list[DebugLogRow]], None]
 
-# Queued by DebugLogHandler.close() to wake its worker; never sent.
+# Queued by DebugLogHandler.close() and end_debug_log_linger() to wake a
+# worker; never sent.
 _CLOSE_WAKEUP: DebugLogRow = {}
+
+# Set once by end_debug_log_linger(); from then on workers send rows without
+# waiting for more. _live_sinks lets it wake every worker already waiting.
+_linger_ended = False
+_live_sinks: weakref.WeakSet[DebugLogHandler] = weakref.WeakSet()
+_live_sinks_lock = threading.Lock()
 
 
 def _remaining(deadline: float | None) -> float | None:
@@ -1018,6 +1026,8 @@ class DebugLogHandler(logging.Handler):
         self._closed = False
         self._terminal = False
         self._start_worker()
+        with _live_sinks_lock:
+            _live_sinks.add(self)
         atexit.register(self.shutdown)
 
     def _start_worker(self) -> None:
@@ -1087,8 +1097,9 @@ class DebugLogHandler(logging.Handler):
         try:
             while not self._stop.is_set():
                 try:
-                    # Rows held for a token retry don't wait for more rows.
-                    linger = 0.0 if self._has_held_rows() else _BATCH_LINGER_S
+                    # A process shutting down, or rows held for a token retry,
+                    # don't wait for more rows.
+                    linger = 0.0 if _linger_ended or self._has_held_rows() else _BATCH_LINGER_S
                     batch = self._collect_batch(self._FLUSH_WAIT, linger)
                     if batch or self._has_held_rows():
                         self._send(batch)
@@ -1137,8 +1148,8 @@ class DebugLogHandler(logging.Handler):
 
         With *linger*, rows arriving within that many seconds of when the first
         row was logged join the batch too (see :func:`_linger_deadline`). A
-        close() wakeup or a set drain deadline ends the linger; rows already
-        queued still join.
+        wakeup from close() or end_debug_log_linger(), or a set drain deadline,
+        ends the linger; rows already queued still join.
         """
         batch: list[DebugLogRow] = []
         try:
@@ -1685,6 +1696,27 @@ def close_debug_log_sink(timeout: float = 5.0) -> None:
     sink = _active_sink
     if sink is not None:
         sink.shutdown(timeout=timeout)
+
+
+def end_debug_log_linger() -> None:
+    """Send debug-log rows as soon as they are queued, from now on.
+
+    For a process that is about to exit, e.g. a server starting its shutdown:
+    every sink stops waiting for more rows before an upload, and a batch already
+    waiting is sent at once. Some exits skip the ``atexit`` drain (uvicorn
+    re-raises ``SIGTERM`` once its graceful shutdown ends), so rows still waiting
+    for a batch would be lost. Idempotent and thread-safe; a no-op without a sink.
+    """
+    global _linger_ended
+    with _live_sinks_lock:
+        if _linger_ended:
+            return
+        _linger_ended = True
+        sinks = list(_live_sinks)
+    for sink in sinks:
+        # A full queue already has rows to send, so a lost wakeup costs nothing.
+        with contextlib.suppress(Exception):
+            sink._queue.put_nowait(_CLOSE_WAKEUP)
 
 
 def sse_event_logger() -> logging.Logger:
