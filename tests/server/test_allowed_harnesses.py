@@ -1768,3 +1768,26 @@ async def test_image_only_auto_preflight_is_read_only_when_startup_claim_fails(
         assert after is not None and after.harness_override == "auto"
     finally:
         await runner_client.aclose()
+
+
+async def test_allowed_override_cannot_admit_disallowed_native_wrapper_agent(
+    tmp_path: Path,
+) -> None:
+    """Creating a disallowed native-wrapper agent with an allowed override is rejected with 400."""
+    app = _build_app(tmp_path, allowed_harnesses=["codex-native"])
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        resp = await client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agents["cursor-native-ui"],
+                "harness_override": "codex-native",
+                "title": "conflicting-wrapper-override",
+            },
+        )
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"]["code"] == "invalid_input"
+        assert "cursor-native" in resp.text
+        sessions = (await client.get("/v1/sessions")).json()["data"]
+        assert sessions == []

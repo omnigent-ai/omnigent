@@ -2197,6 +2197,20 @@ def register_events_routes(
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
         if body.type == _RETRY_SESSION_TYPE:
+            from omnigent.server.server_config import (
+                require_harness_in_allowlist,
+                require_wrapper_label_allowed,
+                resolve_allowed_harnesses,
+            )
+
+            allowed_retry = resolve_allowed_harnesses(request)
+            if allowed_retry is not None:
+                require_wrapper_label_allowed(allowed_retry, conv.labels)
+                if conv.harness_override != "auto":
+                    retry_harness = await asyncio.to_thread(
+                        _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                    )
+                    require_harness_in_allowlist(allowed_retry, retry_harness)
             startup = session_inputs(request.app)
             result = await _retry_session_single_flight(
                 request=cast("Request", request),

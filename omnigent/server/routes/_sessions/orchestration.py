@@ -15030,6 +15030,9 @@ async def _create_session_from_existing_agent(
         if repl_labels:
             initial_labels.update(repl_labels)
 
+    if allowed_create is not None:
+        require_wrapper_label_allowed(allowed_create, initial_labels)
+
     if harness_override == "auto" or _native_smart_routing:
         from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
 
