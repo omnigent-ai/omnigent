@@ -2617,6 +2617,9 @@ async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
 ) -> None:
     """A restart keeps the recorded send time, so the input behind a withheld echo still waits."""
     env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
     hold_s = 0.5
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", hold_s)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
@@ -2649,6 +2652,46 @@ async def test_restart_keeps_a_withheld_echo_holding_later_inputs(
         assert forwarded[1][1] - forwarded[0][1] >= hold_s
     finally:
         await restarted.shutdown()
+
+
+async def test_native_submission_without_saved_delivery_writes_no_send_time(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With saved-message delivery off, a native submission writes no send-time label."""
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    env = startup_env
+    store = env.conv_store
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    forwarded: list[tuple[str, float]] = []
+    echoes: list[asyncio.Task[None]] = []
+    startup.dispatch = _echoing_dispatch(env, forwarded, echoes, withheld=_TEXT)
+    set_labels = store.set_labels
+    label_writes: list[dict[str, str]] = []
+
+    def record_labels(session: str, updates: dict[str, str], *args: Any, **kwargs: Any) -> Any:
+        label_writes.append(updates)
+        return set_labels(session, updates, *args, **kwargs)
+
+    monkeypatch.setattr(store, "set_labels", record_labels)
+    entry = _bind(env, session_id)
+    try:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await startup._deliver_scoped(env.app, session_id, entry)
+        writes = [statement for statement in statements if is_write_statement(statement)]
+        assert len(forwarded) == 1
+        assert label_writes == []
+        conv = store.get_conversation(session_id)
+        assert conv is not None and SENT_AT_LABEL not in conv.labels
+        # The in-memory hold still applies with the flag off.
+        assert startup._hold_end(conv, entry) is not None
+        # Claim's touch and status update, then the startup-label swap; no send-time write.
+        assert len(writes) == 3, writes
+    finally:
+        await startup.shutdown()
+        await asyncio.gather(*echoes, return_exceptions=True)
 
 
 @pytest.mark.parametrize("features", ["", "saved_message_delivery"])
