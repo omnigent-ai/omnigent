@@ -57,7 +57,7 @@ import { resetStreamSlotManager } from "@/store/streamSlots";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 import type * as NativeBridgeModule from "@/lib/nativeBridge";
-import { acceptLaunchOffer } from "@/shell/floatingComposer/floatingLaunch";
+import { acceptLaunchOffer, routeOpenedPath } from "@/shell/floatingComposer/floatingLaunch";
 import { setSplitOnScreen } from "@/shell/chatPaneToolbarHost";
 import { ChatPage } from "./ChatPage";
 
@@ -1090,6 +1090,48 @@ describe("ChatPage warm switch", () => {
       });
     },
   );
+
+  it("commits a floating-panel launch's route with its prompt shown, and never the loading placeholder", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    // conv_c is the launched session, never opened here; its snapshot never lands.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    const send = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ send });
+    renderPage(qc, { deferNavigation: true });
+    await screen.findByText("alpha transcript");
+    launchShell.current = {
+      takeLaunchOffer: vi.fn().mockResolvedValue({ text: "Fix the build", skill: null, files: [] }),
+      confirmLaunchOffer: vi.fn().mockResolvedValue(true),
+      declineLaunchOffer: vi.fn().mockResolvedValue(true),
+    };
+
+    // The shell sends the offer before the route; the route waits until the message is shown.
+    const mutations: MutationRecord[] = [];
+    const observer = new MutationObserver((records) => mutations.push(...records));
+    observer.observe(document.body, { childList: true, subtree: true });
+    const offered = acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" });
+    routeOpenedPath("/c/conv_c", () => {
+      window.history.pushState({}, "", "/c/conv_c");
+      fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+    });
+    await act(() => offered);
+    const placeholderMounted = [...mutations, ...observer.takeRecords()].some((record) =>
+      [...record.addedNodes].some((node) => node.textContent?.includes("Loading conversation…")),
+    );
+    observer.disconnect();
+
+    expect(placeholderMounted).toBe(false);
+    expect(launchShell.current.confirmLaunchOffer).toHaveBeenCalledWith(1);
+    expect(commitLog.at(-1)).toMatchObject({ urlConvId: "conv_c", activeConversationId: "conv_c" });
+    expect(screen.getByText("Fix the build")).toBeInTheDocument();
+    expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it("keeps C mounted through two warm clicks before the router commits", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });

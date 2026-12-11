@@ -33,6 +33,7 @@ import {
   acceptLaunchOffer,
   launchFromPanel,
   LAUNCH_MESSAGE_MAX_BYTES,
+  routeOpenedPath,
   OPEN_FAILED_ERROR,
   SEND_FAILED_ERROR,
   SEND_UNKNOWN_ERROR,
@@ -508,4 +509,114 @@ describe("acceptLaunchOffer", () => {
       expect(bridge.takeLaunchOffer).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("routeOpenedPath with a launch offer", () => {
+  const offer = { offerId: 7, sessionId: "conv_1" };
+  const message = { text: "Fix the build", skill: null, files: [] };
+  const navigate = vi.fn<(path: string) => void>();
+
+  // The shell sends the offer before the route, so the page is not on the session yet.
+  beforeEach(() => {
+    window.history.replaceState({}, "", "/");
+    navigate.mockReset();
+  });
+
+  it("holds the route until the offered message is shown, then routes once", async () => {
+    let replyToTake: (reply: typeof message) => void = () => {};
+    bridge.takeLaunchOffer.mockReturnValue(
+      new Promise((resolve) => {
+        replyToTake = resolve;
+      }),
+    );
+    bridge.confirmLaunchOffer.mockResolvedValue(true);
+
+    const accepted = acceptLaunchOffer(offer);
+    routeOpenedPath("/c/conv_1", navigate);
+    expect(navigate).not.toHaveBeenCalled();
+    replyToTake(message);
+    await accepted;
+
+    expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
+    expect(showHandedOffPrompt).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith("/c/conv_1");
+    // The message is on the store before the route commits, so no commit lacks it.
+    expect(vi.mocked(showHandedOffPrompt).mock.invocationCallOrder[0]!).toBeLessThan(
+      navigate.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("routes a path that no offer holds at once", () => {
+    routeOpenedPath("/c/conv_2", navigate);
+
+    expect(navigate).toHaveBeenCalledWith("/c/conv_2");
+  });
+
+  it("routes once more at once after its offer has settled", async () => {
+    bridge.takeLaunchOffer.mockResolvedValue(null);
+
+    await acceptLaunchOffer(offer);
+    routeOpenedPath("/c/conv_1", navigate);
+
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["the take reply is empty", () => bridge.takeLaunchOffer.mockResolvedValue(null)],
+    [
+      "the shell refuses the confirm",
+      () => {
+        bridge.takeLaunchOffer.mockResolvedValue(message);
+        bridge.confirmLaunchOffer.mockResolvedValue(false);
+      },
+    ],
+    [
+      "taking the message fails",
+      () => bridge.takeLaunchOffer.mockRejectedValue(new Error("reply lost")),
+    ],
+    [
+      "an attachment can't be rebuilt",
+      () => {
+        const broken = {
+          text: "Fix the build",
+          skill: null,
+          files: [{ name: "a.txt", type: "text/plain", bytes: new Uint8Array([1]) }],
+        };
+        Object.defineProperty(broken.files[0], "bytes", {
+          get() {
+            throw new Error("corrupt");
+          },
+        });
+        bridge.takeLaunchOffer.mockResolvedValue(broken);
+      },
+    ],
+  ])("still opens the session once when %s", async (_, setUp) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    setUp();
+
+    const accepted = acceptLaunchOffer(offer);
+    routeOpenedPath("/c/conv_1", navigate);
+    await accepted;
+    warn.mockRestore();
+
+    expect(showHandedOffPrompt).not.toHaveBeenCalled();
+    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith("/c/conv_1");
+  });
+
+  it("keeps the old order: a route taken before the offer opens at once and the offer shows on it", async () => {
+    navigate.mockImplementation((path) => window.history.pushState({}, "", path));
+    bridge.takeLaunchOffer.mockResolvedValue(message);
+    bridge.confirmLaunchOffer.mockResolvedValue(true);
+
+    routeOpenedPath("/c/conv_1", navigate);
+    expect(navigate).toHaveBeenCalledTimes(1);
+    await acceptLaunchOffer(offer);
+
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(bridge.declineLaunchOffer).not.toHaveBeenCalled();
+    expect(showHandedOffPrompt).toHaveBeenCalledTimes(1);
+  });
 });

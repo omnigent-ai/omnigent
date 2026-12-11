@@ -5855,17 +5855,18 @@ function registerIpc() {
         return { ok: false, error: "window-loading" };
       }
       // A launched session or a linked page comes forward, over the app the user was in.
+      const message = sessionPath === null ? null : floatingComposerLaunchMessage(launchMessage);
       let offer = null;
       if (target) {
-        sendOpenPath(target, openPath);
-        focusAndRestore(target);
-        const message = sessionPath === null ? null : floatingComposerLaunchMessage(launchMessage);
+        // The offer goes first, so the page holds the route until it has shown the message.
         if (message !== null && floatingLaunchOffers.isTaker(target.webContents)) {
           offer = floatingLaunchOffers.offer(target.webContents, {
             sessionId: sessionPath.slice("/c/".length),
             message,
           });
         }
+        sendOpenPath(target, openPath);
+        focusAndRestore(target);
       } else {
         createWindow(undefined, { serverUrl, path: openPath });
       }
@@ -5873,9 +5874,14 @@ function registerIpc() {
       if (!target || process.platform !== "darwin") app.focus({ steal: true });
       // After a launch the next open starts at the default placement again.
       floatingComposerController.hide(panel, { resetFrame: sessionPath !== null });
-      if (offer === null) return { ok: true };
       // Only the offer's outcome is awaited, and no window is focused after it, so a reopened panel keeps focus.
-      return offer.then((confirmed) => (confirmed ? { ok: true, delivery: "page" } : { ok: true }));
+      const outcome = (confirmed) => {
+        if (!confirmed && message !== null) {
+          console.log("[omnigent] launch message not confirmed; the panel delivers it");
+        }
+        return confirmed ? { ok: true, delivery: "page" } : { ok: true };
+      };
+      return offer === null ? outcome(false) : offer.then(outcome);
     },
   );
 
