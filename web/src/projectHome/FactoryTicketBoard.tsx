@@ -1175,7 +1175,7 @@ export function FactoryTicketBoard({
   searchParamsRef.current = searchParams;
   const ownerLimited = filterKey !== null && ownerLimitedKey === filterKey;
   const applyFilters = useCallback(
-    (next: TicketFilters) => {
+    (next: TicketFilters, remember = true) => {
       selectionGeneration.current += 1;
       appliedRef.current = next;
       setOwnerLimitedKey(null);
@@ -1188,23 +1188,16 @@ export function FactoryTicketBoard({
         filters: next,
       });
       replaceSearchParams(search);
-      writeSavedTicketFilters(filterKey, next);
-      setSaved({ key: filterKey, filters: next });
+      if (remember) {
+        writeSavedTicketFilters(filterKey, next);
+        setSaved({ key: filterKey, filters: next });
+      }
     },
     [replaceSearchParams, filterKey, location.key],
   );
   const requestedNeeds = requested.needs;
   const requestedOwnersKey = requested.owners.join();
   const savedFilters = savedChoice;
-  // Set by each new history entry and cleared once a Back or Forward entry is handled.
-  const entryChanged = useRef(true);
-  const seenEntry = useRef<string | null>(null);
-  useEffect(() => {
-    // A replayed effect under StrictMode is the same entry, so it doesn't count as a new one.
-    if (seenEntry.current === location.key) return;
-    seenEntry.current = location.key;
-    entryChanged.current = true;
-  }, [location.key]);
   useEffect(() => {
     if (
       pendingSelection !== null &&
@@ -1218,10 +1211,10 @@ export function FactoryTicketBoard({
       // The board opened before identity resolved; the viewer it resolves to is its own.
       setOpened({ projectId: openedProjectId, viewerId });
     } else if (ownerLost) {
-      // Owners this board can't filter by leave the URL and the saved choice, once.
+      // Owners this board can't filter by leave the URL, and the saved choice unless a Back or
+      // Forward entry named them; saving only a change keeps this effect from re-running.
       const kept: TicketFilters = { needs: requestedNeeds, owners: [] };
-      // Saving only a change keeps this effect from re-running until the URL catches up.
-      if (JSON.stringify(savedFilters) !== JSON.stringify(kept)) {
+      if (navigationType !== "POP" && JSON.stringify(savedFilters) !== JSON.stringify(kept)) {
         writeSavedTicketFilters(filterKey, kept);
         setSaved({ key: filterKey, filters: kept });
       }
@@ -1234,15 +1227,6 @@ export function FactoryTicketBoard({
         replaceSearchParams(wanted);
       } else if (openedProjectId !== projectId || openedViewerId !== viewerId) {
         setOpened({ projectId, viewerId });
-      }
-    } else if (navigationType === "POP" && actionsAvailable && entryChanged.current) {
-      // Each Back or Forward entry is saved once, so a URL change still pending can't undo a new choice.
-      // The router's "default" entry is the bare first load, which keeps the remembered choice.
-      const bareFirstLoad = location.key === "default" && !hasUrlFilters;
-      entryChanged.current = false;
-      if (!bareFirstLoad && JSON.stringify(appliedRef.current) !== JSON.stringify(savedFilters)) {
-        writeSavedTicketFilters(filterKey, appliedRef.current);
-        setSaved({ key: filterKey, filters: appliedRef.current });
       }
     } else if (restoresSaved && hasTicketFilters(appliedRef.current)) {
       // A return that names no filters takes the saved choice into the URL, so Back keeps it.
@@ -1283,7 +1267,8 @@ export function FactoryTicketBoard({
           )
             return;
           const kept = applied.owners.slice(0, 1);
-          applyFilters({ needs: appliedRef.current.needs, owners: kept });
+          // A Back or Forward entry's own owner limit isn't a choice, so it isn't remembered.
+          applyFilters({ needs: appliedRef.current.needs, owners: kept }, navigationType !== "POP");
           setOwnerFallback({ key: filterKey, from: applied.owners.join(), owners: kept });
           setOwnerLimitedKey(filterKey);
         },

@@ -5634,6 +5634,37 @@ describe("Factory ticket filters across navigation", () => {
     expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
   });
 
+  it("restores the last explicit choice after Files, the Lead chat and Back from a bare board", async () => {
+    serveProjects();
+    renderHome(true);
+    await screen.findByRole("region", { name: "Board controls" });
+    // Opening and closing Files replaces the bare first entry, so Back returns to a bare entry.
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    await screen.findByRole("tabpanel", { name: "Files" });
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull());
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
+    await screen.findByRole("complementary", { name: "Lead chat" });
+    await toggleFilter(/^Owner/, "Yours");
+    await waitFor(() =>
+      expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible(),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
+    );
+    await paymentsBoard().findByRole("link", { name: /Payments mine quiet/ });
+    expect(controls().getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Leave project" }));
+    expect(await screen.findByText("Elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Back to project" }));
+    await paymentsBoard().findByRole("link", { name: /Payments mine waiting/ });
+    expect(controls().getByRole("button", { name: "Filter tickets, 1 applied" })).toBeVisible();
+  });
+
   it("starts another project clean and keeps the first project's filters for its return", async () => {
     serveProjects();
     renderHome(true);
