@@ -309,11 +309,12 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
 async def test_project_members_read_only_sanitized_connection_details(
-    make: Any, db_uri: str, level: int
+    make: Any, db_uri: str, level: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     _mount_automations(app)
     linked = (await _link(client, project)).json()
+    second = (await _link(client, project, "C0SECOND")).json()
     store = app.state.scheduled_task_store
     private_prompt = (
         "This automation watches Jira and starts one Omnigent session per matching issue.\n"
@@ -334,33 +335,52 @@ async def test_project_members_read_only_sanitized_connection_details(
     assert entity is not None
     SqlProjectShareProvider(db_uri).grant(entity, BOB, level, actor=ALICE)
 
+    from omnigent.factory.beta import slack_manager
+
+    lead_state_reads = 0
+    original_lead_started = slack_manager.manager_lead_started
+
+    def counted_lead_started(*args: Any, **kwargs: Any) -> bool:
+        nonlocal lead_state_reads
+        lead_state_reads += 1
+        return original_lead_started(*args, **kwargs)
+
+    monkeypatch.setattr(slack_manager, "manager_lead_started", counted_lead_started)
     listed = (await client.get(_links(project), headers=BOB_HEADERS)).json()
-    assert listed == {
-        "object": "list",
-        "data": [
-            {
-                "object": "project.slack_link",
-                "id": linked["id"],
-                "channel_id": CHANNEL,
-                "team_id": None,
-                "channel_name": None,
-                "linked_at": linked["linked_at"],
-                "desired_state": "active",
-                "manager_state": "active",
-            }
-        ],
-        "next_cursor": None,
+    assert listed["object"] == "list" and listed["next_cursor"] is None
+    assert {item["channel_id"]: item for item in listed["data"]} == {
+        CHANNEL: {
+            "object": "project.slack_link",
+            "id": linked["id"],
+            "channel_id": CHANNEL,
+            "team_id": None,
+            "channel_name": None,
+            "linked_at": linked["linked_at"],
+            "desired_state": "active",
+            "manager_state": "active",
+        },
+        "C0SECOND": {
+            "object": "project.slack_link",
+            "id": second["id"],
+            "channel_id": "C0SECOND",
+            "team_id": None,
+            "channel_name": None,
+            "linked_at": second["linked_at"],
+            "desired_state": "active",
+            "manager_state": "active",
+        },
     }
+    assert lead_state_reads == 1
     summary = (
         await client.get(f"/v1/projects/{project}/factory/connections", headers=BOB_HEADERS)
     ).json()
     assert summary == {
         "object": "project.connections",
-        "configured_count": 2,
+        "configured_count": 3,
         "configured_count_more": False,
         "source_scan_complete": True,
         "sources": [{"provider": "jira", "automation_count": 1, "states": ["active"]}],
-        "slack_count": 1,
+        "slack_count": 2,
         "slack_count_more": False,
     }
     assert "Private" not in str(summary) and "manager_task_id" not in str(listed)

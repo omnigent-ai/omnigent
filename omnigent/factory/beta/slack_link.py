@@ -509,19 +509,24 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         page = await asyncio.to_thread(
             list_links, beta(request), caller.project.id, after=after, limit=limit
         )
-        from omnigent.factory.beta.slack_manager import manager_state
+        from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
         reason = None
         lead_started: bool | None = None
-        if page.items and caller.is_owner:
-            try:
-                placement = await check_manager_host(request, caller, None)
-                lead_started = placement is not None
-                if placement is None:
-                    reason = "Start the Lead, then use Repair to set up its Slack manager"
-            except OmnigentError as error:
-                lead_started = True
-                reason = error.message
+        if page.items:
+            if caller.is_owner:
+                try:
+                    placement = await check_manager_host(request, caller, None)
+                    lead_started = placement is not None
+                    if placement is None:
+                        reason = "Start the Lead, then use Repair to set up its Slack manager"
+                except OmnigentError as error:
+                    lead_started = True
+                    reason = error.message
+            else:
+                lead_started = await asyncio.to_thread(
+                    manager_lead_started, request.app.state.factory, caller.project
+                )
         for found in page.items:
             found["manager_state"] = await asyncio.to_thread(
                 manager_state,
