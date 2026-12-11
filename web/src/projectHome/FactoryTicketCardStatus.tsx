@@ -171,10 +171,18 @@ export function stalledFor(
 ): string | null {
   const stall = status?.stall;
   // The server withholds the clock while any linked session may still be working.
-  if (!status || !stall) return null;
+  if (!status || !stall || isStale(status, now)) return null;
   const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
   if (serverNow / 1000 - stall.idle_since < stall.after_s) return null;
   return relativeTime(stall.idle_since * 1000, serverNow);
+}
+
+/**
+ * Whether a router name can be @-mentioned: the ticket notification resolver blanks inline
+ * code, so a name with a backtick (or a line break) never resolves to its role.
+ */
+export function routerMentionable(name: string): boolean {
+  return !/[`\r\n]/.test(name);
 }
 
 /** The card's stall note and Wake the Lead; shown only while the card reads as stalled. */
@@ -210,6 +218,7 @@ function StalledNote({
   const routerName =
     identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null;
   const who = routerName === null ? "" : routerName === "Lead" ? "the Lead" : routerName;
+  const mentionable = routerName !== null && routerMentionable(routerName);
   const wake = useMutation({
     mutationFn: (name: string) =>
       commentOnTicket(
@@ -237,22 +246,24 @@ function StalledNote({
         <Button
           size="sm"
           variant="outline"
-          disabled={routerName === null || wake.isPending}
+          disabled={!mentionable || wake.isPending}
           title={
             routerName === null
               ? "Loading the project's router"
-              : `Ask ${who} to find out why and get this moving`
+              : mentionable
+                ? `Ask ${who} to find out why and get this moving`
+                : "This router's name has a backtick, so a comment can't mention it"
           }
           onClick={(event) => {
             // The card is a link; the button must not also open the ticket.
             event.preventDefault();
             event.stopPropagation();
-            if (sent.current || routerName === null) return;
+            if (sent.current || routerName === null || !mentionable) return;
             sent.current = true;
             wake.mutate(routerName);
           }}
         >
-          {routerName === null ? "Wake" : `Wake ${who}`}
+          {mentionable ? `Wake ${who}` : "Wake"}
         </Button>
       )}
       {identities.isError && (
@@ -269,6 +280,11 @@ function StalledNote({
           >
             Retry
           </Button>
+        </span>
+      )}
+      {routerName !== null && !mentionable && (
+        <span className="w-full text-muted-foreground">
+          Wake is unavailable: a comment can't @-mention a router whose name has a backtick.
         </span>
       )}
       {wake.isError && (
