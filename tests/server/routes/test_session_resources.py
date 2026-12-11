@@ -12684,13 +12684,12 @@ def _changes_listing_payload(count: int) -> dict[str, object]:
 async def test_changes_listing_is_forwarded_unparsed_as_the_same_response(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The changes listing reaches the client in the runner's bytes, as parsing would send it.
+    """The changes listing reaches the client unparsed, as the server's own JSON response.
 
-    Parsing a 10,000-entry listing and rendering it again held the event loop for
-    over 100 ms.
+    Guards against parsing and re-rendering changes listings on the event loop.
 
     :param client: Test HTTP client.
-    :param monkeypatch: Refuses the parse, then turns forwarding off for the comparison.
+    :param monkeypatch: Refuses to parse the runner's reply.
     :returns: None.
     """
     payload = _changes_listing_payload(2000)
@@ -12702,16 +12701,13 @@ async def test_changes_listing_is_forwarded_unparsed_as_the_same_response(
     with monkeypatch.context() as parsing_refused:
         parsing_refused.setattr(httpx.Response, "json", refuse_to_parse)
         forwarded = await client.get(f"{_FS_BASE}/changes")
-    monkeypatch.setattr(
-        "omnigent.server.routes.sessions.routes_resources._forwardable_runner_json",
-        lambda resp: None,
-    )
-    parsed = await client.get(f"{_FS_BASE}/changes")
+    expected = JSONResponse(payload)
 
-    assert forwarded.status_code == parsed.status_code == 200
-    assert list(forwarded.headers.multi_items()) == list(parsed.headers.multi_items())
-    assert forwarded.content == parsed.content
-    assert parsed.json() == payload
+    assert forwarded.status_code == 200
+    assert forwarded.content == expected.body
+    assert forwarded.headers["content-type"] == expected.headers["content-type"]
+    assert forwarded.headers["content-length"] == expected.headers["content-length"]
+    assert "content-encoding" not in forwarded.headers
 
 
 @pytest.mark.asyncio
