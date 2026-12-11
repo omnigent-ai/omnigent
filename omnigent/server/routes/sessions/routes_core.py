@@ -5,14 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import inspect
 import json
 import re
 import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from functools import partial
 from itertools import batched
 from typing import Any
 
@@ -460,21 +458,6 @@ async def _validate_factory_role_edit(
             body.terminal_launch_args = role_permission_args(harness, None)
 
 
-def _accepts_option(method: Callable[..., Any], name: str) -> bool:
-    """Whether a store's bound *method* takes the keyword *name*.
-
-    Reads the bound method from the store object, so proxies that forward attribute
-    access answer for the store they wrap.
-    """
-    try:
-        parameters = inspect.signature(method).parameters
-    except (TypeError, ValueError):
-        return False
-    return name in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-    )
-
-
 async def _require_role_sessions_stay(
     factory: Any,
     project_store: ProjectStore | None,
@@ -515,71 +498,35 @@ async def _refuse_role_project_move(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     project_store: ProjectStore | None,
-) -> tuple[list[Conversation] | None, str | None]:
-    """Refuse a move or nest that would take a role session out of its project, before writes.
+) -> list[Conversation] | None:
+    """Refuse a project move that would take a role session out of its project, before writes.
 
-    A role's session belongs to its Factory project. Filing a family moves every member,
-    and joining a nest copies the source's project. Runs no query unless the deployment
-    may enable Factory, and checks the caller owns each member before saying why.
+    A role's session belongs to its Factory project, and filing a family moves every
+    member. Runs no query unless the deployment may enable Factory, and checks the caller
+    owns each member before saying why.
 
-    :returns: The family it read for a project move, so the move doesn't read it again,
-        and for a role session joining a nest, the source project it checked.
+    :returns: The family it read for a project move, so the move doesn't read it again.
     :raises OmnigentError: ``CONFLICT`` when a role session would leave its project.
     """
     factory = getattr(request.app.state, "factory", None)
     if factory is None or not factory.may_be_enabled():
-        return None, None
-    if "nest_source_id" in body.model_fields_set:
-        source_id = body.nest_source_id
-        # The nest path itself refuses a move without an owner or permissions.
-        if (
-            source_id is None
-            or source_id == session_id
-            or user_id is None
-            or permission_store is None
-        ):
-            return None, None
-        from omnigent.server.session_orchestration import require_owned_session
-
-        await asyncio.to_thread(
-            require_owned_session, source_id, user_id, conversation_store, permission_store
-        )
-        source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
-        moving = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-        if source is None or moving is None:
-            return None, None
-        await _require_role_sessions_stay(factory, project_store, [moving], source.project_id)
-        role_joining = PROJECT_IDENTITY_LABEL_KEY in (moving.labels or {})
-        return None, source.project_id if role_joining else None
+        return None
     if body.project_id is None:
-        return None, None
+        return None
     members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
+    # The move path's own representative check, first as there, so a member gets that error.
+    active = [member for member in members if not member.archived]
+    if members and (active or members)[0].id != session_id:
+        raise OmnigentError(
+            "Only the family representative can move or pin the family",
+            code=ErrorCode.CONFLICT,
+        )
     for member in members:
         await _require_access(
             user_id, member.id, LEVEL_OWNER, permission_store, conversation_store
         )
     await _require_role_sessions_stay(factory, project_store, members, body.project_id or None)
-    current = {member.project_id for member in members if member.id == session_id}
-    if (
-        body.runner_id is not None
-        and project_store is not None
-        and current != {body.project_id or None}
-    ):
-        # The runner block writes before the move; in a Factory project a family change
-        # in between would leave a refused request half done, so the two go separately.
-        touched = current | {body.project_id or None}
-        project_ids = sorted(project for project in touched if project)
-        projects = (
-            await asyncio.to_thread(project_store.get_for_access, project_ids)
-            if project_ids
-            else {}
-        )
-        if any(factory.enabled_for(project.user_id) for project in projects.values()):
-            raise OmnigentError(
-                "Change the project and the runner in separate requests",
-                code=ErrorCode.INVALID_INPUT,
-            )
-    return members, None
+    return members
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -4704,19 +4651,6 @@ def register_core_routes(
             conversation_store,
             permission_store,
         )
-        role_checked_family, checked_nest_project = (
-            await _refuse_role_project_move(
-                request,
-                session_id,
-                body,
-                user_id=user_id,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                project_store=project_store,
-            )
-            if set_project or set_nest
-            else (None, None)
-        )
         if body.archived is True:
             await asyncio.to_thread(
                 require_archive_outside_source_lineage, request, session_id, conversation_store
@@ -5046,6 +4980,20 @@ def register_core_routes(
             )
             snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
             return snapshot
+        # Last check before the first write, so the validations above reject first.
+        role_checked_family = (
+            await _refuse_role_project_move(
+                request,
+                session_id,
+                body,
+                user_id=user_id,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                project_store=project_store,
+            )
+            if set_project
+            else None
+        )
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -5447,41 +5395,34 @@ def register_core_routes(
                 Feature.SIBLING_SESSIONS
             ):
                 raise OmnigentError("Nested agents are disabled", code=ErrorCode.FORBIDDEN)
+            nest_rows: dict[str, Conversation] = {}
             for participant_id in dict.fromkeys([session_id, body.nest_source_id]):
                 if participant_id is None:
                     continue
-                await asyncio.to_thread(
+                nest_rows[participant_id] = await asyncio.to_thread(
                     require_owned_session,
                     participant_id,
                     user_id,
                     conversation_store,
                     permission_store,
                 )
-            # A joining role session needs the source still in the project it checked.
-            nest_options: dict[str, Any] = {}
-            if checked_nest_project is not None and body.nest_source_id is not None:
-                if _accepts_option(
-                    conversation_store.set_session_nest, "expected_source_project_id"
-                ):
-                    nest_options["expected_source_project_id"] = checked_nest_project
-                else:
-                    current_source = await asyncio.to_thread(
-                        conversation_store.get_conversation, body.nest_source_id
-                    )
-                    if current_source is None or current_source.project_id != (
-                        checked_nest_project
-                    ):
-                        raise OmnigentError(
-                            "Session family changed; retry the move", code=ErrorCode.CONFLICT
-                        )
-            await asyncio.to_thread(
-                partial(
-                    conversation_store.set_session_nest,
-                    session_id,
-                    body.nest_source_id,
-                    user_id=user_id,
-                    **nest_options,
+            factory = getattr(request.app.state, "factory", None)
+            nest_source = nest_rows.get(body.nest_source_id) if body.nest_source_id else None
+            if (
+                nest_source is not None
+                and body.nest_source_id != session_id
+                and factory is not None
+                and factory.may_be_enabled()
+            ):
+                # Joining a nest copies the source's project onto the joining session.
+                await _require_role_sessions_stay(
+                    factory, project_store, [nest_rows[session_id]], nest_source.project_id
                 )
+            await asyncio.to_thread(
+                conversation_store.set_session_nest,
+                session_id,
+                body.nest_source_id,
+                user_id=user_id,
             )
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
@@ -5775,35 +5716,8 @@ def register_core_routes(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
             )
         if set_project:
-            target_project = body.project_id or None
-            move_options: dict[str, Any] = {}
-            checked_self = next((m for m in role_checked_family or [] if m.id == session_id), None)
-            # A move that changes the project needs the checked family unchanged; a
-            # same-project PATCH moves nothing, so it's left as main runs it.
-            if role_checked_family is not None and (
-                checked_self is None or checked_self.project_id != target_project
-            ):
-                checked_ids = [member.id for member in role_checked_family]
-                if _accepts_option(
-                    conversation_store.set_conversation_project, "expected_member_ids"
-                ):
-                    move_options["expected_member_ids"] = checked_ids
-                else:
-                    # A store without the option gets a re-read just before the write.
-                    current_family = await asyncio.to_thread(
-                        conversation_store.get_session_family, session_id
-                    )
-                    await _require_role_sessions_stay(
-                        request.app.state.factory,
-                        project_store,
-                        [m for m in current_family if m.id not in set(checked_ids)],
-                        target_project,
-                    )
             filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project,
-                session_id,
-                body.project_id or None,
-                **move_options,
+                conversation_store.set_conversation_project, session_id, body.project_id or None
             )
             if not filed:
                 raise _session_not_found()

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -2500,13 +2500,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         return families
 
     def add_new_sibling(
-        self,
-        source_id: str,
-        session_id: str,
-        *,
-        user_id: str | None,
-        move_existing: bool = False,
-        expected_source_project_id: str | None = None,
+        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
     ) -> None:
         source = self.get_conversation(source_id)
         if source is None:
@@ -2597,13 +2591,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if source_meta is None or target_meta is None:
                 raise ConversationNotFoundError(source_id if source_meta is None else session_id)
-            if (
-                expected_source_project_id is not None
-                and source_meta.project_id != expected_source_project_id
-            ):
-                raise OmnigentError(
-                    "Session family changed; retry the move", code=ErrorCode.CONFLICT
-                )
             with self._profile_label_session(session) as labels_session:
                 source_row = labels_session.get(
                     SqlConversation, (current_workspace_id(), source_id), with_for_update=True
@@ -2707,23 +2694,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
 
     def set_session_nest(
-        self,
-        session_id: str,
-        source_id: str | None,
-        *,
-        user_id: str | None,
-        expected_source_project_id: str | None = None,
+        self, session_id: str, source_id: str | None, *, user_id: str | None
     ) -> None:
         if source_id == session_id:
             return
         if source_id is not None:
-            self.add_new_sibling(
-                source_id,
-                session_id,
-                user_id=user_id,
-                move_existing=True,
-                expected_source_project_id=expected_source_project_id,
-            )
+            self.add_new_sibling(source_id, session_id, user_id=user_id, move_existing=True)
             return
         source = self.get_conversation(session_id)
         if source is None:
@@ -2817,8 +2793,6 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         project_id: str | None,
-        *,
-        expected_member_ids: Collection[str] | None = None,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2829,11 +2803,8 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
-        :param expected_member_ids: When given, the family members the caller checked.
-            The move is refused if the family differs once its lock is held.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no metadata row.
-        :raises OmnigentError: ``CONFLICT`` if the family changed since that check.
         """
 
         source = self.get_conversation(conversation_id)
@@ -2894,10 +2865,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         clear_legacy_labels(labels_session, ids)
                 else:
                     ids = [conversation_id]
-            if expected_member_ids is not None and set(ids) != set(expected_member_ids):
-                raise OmnigentError(
-                    "Session family changed; retry the move", code=ErrorCode.CONFLICT
-                )
             result = session.execute(
                 update(SqlConversationMetadata)
                 .where(
