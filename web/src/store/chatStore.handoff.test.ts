@@ -942,6 +942,160 @@ describe("chatStore — planned stream handoff", () => {
     await stop();
   });
 
+  // A role restart moves a conversation's work to a fork. The source's stream stays open:
+  // `session.superseded` is one positioned, live-only event telling the viewer to follow, and
+  // no reconnect restates it. A handoff must deliver it exactly once, as any event, and the
+  // stream must neither reopen nor catch up for it.
+  const FORK = "conv_role_fork";
+  const roleRestart = (id: string, seq: number) =>
+    positioned(
+      "session.superseded",
+      { conversation_id: id, target_conversation_id: FORK, reason: "role_restart" },
+      seq,
+    );
+  const laterEvent = (seq: number) =>
+    positioned("response.created", { id: "resp_after", status: "in_progress", output: [] }, seq);
+  const pendingInput = (tempId: string) => ({
+    tempId,
+    pendingId: `pending_${tempId}`,
+    content: [{ type: "input_text" as const, text: tempId }],
+    posted: true,
+  });
+  const pendingIds = () => useChatStore.getState().pendingUserMessages.map((p) => p.tempId);
+
+  /** A viewed stream at its age cap with an input just sent; the replacement has opened. */
+  async function roleRestartAtAgeCap(id: string) {
+    const slots = makeFakeSlotManager();
+    setStreamSlotManagerForTest(slots);
+    const opens = routeStreams();
+    const { stop } = await startViewed(id, opens);
+    await advanceWithHeartbeats(opens[0]!.sink!, SSE_MAX_STREAM_AGE_MS - 1_000);
+    // Sent just before the age cap: the status reconcile, each minute, reopens a stream
+    // whose posted input it finds unanswered, and these checks end before its next run.
+    useChatStore.setState({ pendingUserMessages: [pendingInput("typed")] });
+    // The age cap: the replacement opens.
+    await settle(1_000);
+    expect(opens).toHaveLength(2);
+    // The overlap's slot.
+    expect(slots.heldByTab()).toBe(1);
+    return { opens, slots, stop, before: reads(id) };
+  }
+
+  /**
+   * The restart applied: check it, then take the redirect as the page does and queue a later
+   * input, so applying it again would show.
+   */
+  function followedOnce(): void {
+    expect(useChatStore.getState().redirectToConversationId).toBe(FORK);
+    expect(pendingIds()).toEqual([]);
+    useChatStore.setState({
+      redirectToConversationId: null,
+      pendingUserMessages: [pendingInput("later")],
+    });
+  }
+
+  function notAppliedAgain(): void {
+    expect(useChatStore.getState().redirectToConversationId).toBeNull();
+    expect(pendingIds()).toEqual(["later"]);
+  }
+
+  /** Advance `ms`, keeping each connection that is still open alive. */
+  async function advanceOpen(opens: StreamOpen[], ms: number): Promise<void> {
+    for (let elapsed = 0; elapsed < ms; elapsed += 15_000) {
+      for (const open of opens) {
+        if (open.sink && !open.signal?.aborted) open.sink.push(sse("session.heartbeat", {}));
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await vi.advanceTimersByTimeAsync(Math.min(15_000, ms - elapsed));
+    }
+  }
+
+  it("follows a role restart once when the old stream delivers it past the replacement's joining position", async () => {
+    const id = "conv_handoff_role_restart_past";
+    const { opens, slots, stop, before } = await roleRestartAtAgeCap(id);
+    // Published once the replacement had joined at 0, so both connections carry it at 1;
+    // the old stream delivers it first.
+    opens[0]!.sink!.push(roleRestart(id, 1));
+    await settle();
+    followedOnce();
+    expect(opens.map((open) => open.signal?.aborted)).toEqual([false, false]);
+    const snapshot = sse("session.changed_files.invalidated", {
+      session_id: id,
+      environment_id: "default",
+    });
+    for (const frame of [ready(0), snapshot, roleRestart(id, 1), laterEvent(2)]) {
+      opens[1]!.sink!.push(frame);
+    }
+    await settle(200);
+    // Switched past the joining position: the replacement's copy was dropped, and its next
+    // event applied.
+    expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+    notAppliedAgain();
+    expect(useChatStore.getState().activeResponse?.responseId).toBe("resp_after");
+    await advanceOpen(opens, 20_000);
+    expect(opens).toHaveLength(2);
+    expect(reads(id).items - before.items).toBe(0);
+    expect(slots.heldByTab()).toBe(0);
+    await stop();
+  });
+
+  it("follows a role restart once when it reaches the replacement right after the switch", async () => {
+    const id = "conv_handoff_role_restart_after";
+    const { opens, slots, stop, before } = await roleRestartAtAgeCap(id);
+    // The old stream stands at the replacement's joining position, so it switches at once.
+    opens[1]!.sink!.push(ready(0));
+    opens[1]!.sink!.push(
+      sse("session.changed_files.invalidated", { session_id: id, environment_id: "default" }),
+    );
+    await settle();
+    expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+    opens[1]!.sink!.push(roleRestart(id, 1));
+    await settle();
+    followedOnce();
+    // The stream stays open: no reopen and no catch-up.
+    await advanceOpen(opens, 20_000);
+    expect(opens).toHaveLength(2);
+    expect(opens.map((open) => open.signal?.aborted)).toEqual([true, false]);
+    expect(reads(id).items - before.items).toBe(0);
+    opens[1]!.sink!.push(laterEvent(2));
+    await settle();
+    notAppliedAgain();
+    expect(useChatStore.getState().activeResponse?.responseId).toBe("resp_after");
+    expect(slots.heldByTab()).toBe(0);
+    await stop();
+  });
+
+  const teardowns: [string, boolean][] = [
+    ["with the replacement's copy of it still unread", true],
+    ["before the replacement sends anything", false],
+  ];
+
+  it.each(teardowns)(
+    "follows a role restart once and leaves nothing behind when the stream closes mid-handoff %s",
+    async (_name, unread) => {
+      const id = `conv_handoff_role_restart_close_${unread ? "unread" : "silent"}`;
+      const { opens, slots, stop, before } = await roleRestartAtAgeCap(id);
+      opens[0]!.sink!.push(roleRestart(id, 1));
+      await settle();
+      followedOnce();
+      expect(opens.map((open) => open.signal?.aborted)).toEqual([false, false]);
+      // The conversation's binding closes while the replacement is unproven, its bytes perhaps
+      // already on the way.
+      if (unread) {
+        for (const frame of [ready(0), roleRestart(id, 1)]) opens[1]!.sink!.push(frame);
+      }
+      await stop();
+      await settle();
+      expect(opens.map((open) => open.signal?.aborted)).toEqual([true, true]);
+      expect(slots.heldByTab()).toBe(0);
+      // Past every handoff deadline, nothing reopens, catches up or applies the restart again.
+      await settle(HANDOFF_READY_TIMEOUT_MS + HANDOFF_CATCHUP_TIMEOUT_MS + 25_000);
+      expect(opens).toHaveLength(2);
+      expect(reads(id).items - before.items).toBe(0);
+      notAppliedAgain();
+    },
+  );
+
   // A stop waits for its Interrupt to land, tied to the binding's controller, which a
   // handoff keeps; a stream that drops can't confirm it.
   const UNCONFIRMED_STOP =
