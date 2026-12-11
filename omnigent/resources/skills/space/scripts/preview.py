@@ -30,6 +30,7 @@ import json
 import re
 import secrets
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -219,7 +220,45 @@ def host_page(host_policy: str) -> str:
 
 
 LOCAL_URL_PREFIXES = ("about:", "data:", "blob:")
+PROBE_REPORT_TIMEOUT_MS = 3000
 SCREENSHOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def apply_host_settings(page: Any, settings: dict[str, Any], pin: dict[str, bool]) -> None:
+    """Applies one ``host`` step. An explicit ``height`` stays until ``"auto"`` is requested again.
+
+    ``release`` delivers held answers and resumes normal replies; ``"keep-holding"`` delivers them
+    but keeps the hold on for later requests.
+    """
+    settings = dict(settings)
+    if "failures" in settings:
+        settings["failures"] = checked_failures(settings["failures"])
+    release = settings.pop("release", False)
+    if "height" in settings:
+        if settings["height"] == "auto":
+            pin["height"] = False
+            settings.pop("height")
+        elif isinstance(settings["height"], (int, float)) and not isinstance(
+            settings["height"], bool
+        ):
+            pin["height"] = True
+        else:
+            raise PreviewError(
+                f'height is a number of pixels or "auto", got {settings["height"]!r}'
+            )
+    if settings:
+        page.evaluate("s => window.OmnigentPreviewHost.configure(s)", settings)
+    if release:
+        keep = release == "keep-holding"
+        page.evaluate("keep => window.OmnigentPreviewHost.release({ keepHolding: keep })", keep)
+
+
+def probe_report_arrived(reports: list[dict[str, Any]], window_start: int) -> bool:
+    """Whether the probe's own connect-src refusal is among the reports since ``window_start``."""
+    return any(
+        report.get("category") == "policy_blocked" and report.get("detail") == "connect-src"
+        for report in reports[window_start:]
+    )
 
 
 def checked_failures(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -450,7 +489,11 @@ def run_combination(
 
         frame_page = next(item for item in page.frames if item is not page.main_frame)
 
+        pin = {"height": False}
+
         def sync_height() -> None:
+            if pin["height"]:
+                return  # an explicit host height stays until the step asks for "auto"
             measured = frame_page.evaluate(MEASURE_FRAME_SCRIPT)
             page.evaluate(
                 "height => window.OmnigentPreviewHost.configure({height})",
@@ -458,14 +501,7 @@ def run_combination(
             )
 
         def host_eval(settings: dict[str, Any]) -> None:
-            settings = dict(settings)
-            if "failures" in settings:
-                settings["failures"] = checked_failures(settings["failures"])
-            release = settings.pop("release", False)
-            if settings:
-                page.evaluate("s => window.OmnigentPreviewHost.configure(s)", settings)
-            if release:
-                page.evaluate("() => window.OmnigentPreviewHost.release()")
+            apply_host_settings(page, settings, pin)
 
         shots: list[str] = []
         evaluated: list[dict[str, Any]] = []
@@ -579,10 +615,15 @@ def run_combination(
                     )
                 )
 
-            # The probe's own report arrives asynchronously; read the window after it has landed.
-            if probe_ran:
-                page.wait_for_timeout(500)
+            # The probe's own report arrives asynchronously: wait for it, up to a bound.
             reports_final = page.evaluate("() => window.OmnigentPreviewHost.reports()")
+            if probe_ran:
+                deadline = time.monotonic() + PROBE_REPORT_TIMEOUT_MS / 1000
+                while not probe_report_arrived(reports_final, window_start):
+                    if time.monotonic() >= deadline:
+                        break
+                    page.wait_for_timeout(50)
+                    reports_final = page.evaluate("() => window.OmnigentPreviewHost.reports()")
             window_end = len(reports_final) if probe_ran else window_start
             result["reports"] = reports_final
             result["navigations"] = page.evaluate("() => window.OmnigentPreviewHost.navigations()")

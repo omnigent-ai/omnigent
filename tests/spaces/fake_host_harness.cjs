@@ -1,6 +1,10 @@
 // Drives the space preview's stand-in host under Node, with no browser. It plays the frame side
 // over a MessagePort: it says hello, takes the connect message, and sends SDK-shaped requests.
-// Usage: node fake_host_harness.cjs SCENARIO.json. Prints JSON: { connected, init, responses, state }.
+// Usage: node fake_host_harness.cjs SCENARIO.json. The scenario lists steps in order: a request,
+// or a control (hold, release, releaseKeepHolding, cancel a request by its index, or wait).
+// Answers arrive asynchronously, so a held request may stay unanswered; after the steps the harness
+// waits settleMs and reports each request as answered or not. Prints JSON: { connected, init,
+// responses, state }.
 'use strict';
 
 const fs = require('node:fs');
@@ -47,6 +51,8 @@ function deliverFromFrame(data) {
   for (const listener of listeners) listener({ data, source: frameWindow });
 }
 
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
 async function main() {
   host.configure({ failures: scenario.failures || [] });
   host.mount({
@@ -61,12 +67,13 @@ async function main() {
   deliverFromFrame({ type: types.helloType, frameId, nonce });
   const connect = sent.find((item) => item.message.type === types.connectType);
   if (!connect || !connect.port) {
-    console.log(JSON.stringify({ connected: host.connected(), init: null, responses: [] }));
+    console.log(JSON.stringify({ connected: host.connected(), init: null, responses: [], state: {} }));
     return;
   }
   const port = connect.port;
-  const pending = new Map();
   let init = null;
+  const requests = [];
+  const byId = new Map();
   const initReceived = new Promise((resolve) => {
     port.on('message', (message) => {
       if (message.kind === 'init') {
@@ -75,34 +82,56 @@ async function main() {
         return;
       }
       if (message.kind === 'response') {
-        const resolveRequest = pending.get(message.id);
-        if (resolveRequest) {
-          pending.delete(message.id);
-          resolveRequest(message);
-        }
+        const request = byId.get(message.id);
+        if (request) request.response = message;
       }
     });
   });
   await initReceived;
 
-  const responses = [];
-  let counter = 0;
-  for (const request of scenario.requests || []) {
-    counter += 1;
-    const id = `req-${counter}`;
-    const response = await new Promise((resolve) => {
-      pending.set(id, resolve);
+  const steps = scenario.steps || (scenario.requests || []).map((request) => ({ request }));
+  for (const step of steps) {
+    if (step.control === 'hold') {
+      host.configure({ hold: true });
+    } else if (step.control === 'release') {
+      host.release();
+    } else if (step.control === 'releaseKeepHolding') {
+      host.release({ keepHolding: true });
+    } else if (step.control === 'cancel') {
+      port.postMessage({ v: 1, kind: 'cancel', id: requests[step.request].id });
+    } else if (step.control === 'wait') {
+      await sleep(step.ms);
+    } else if (step.request) {
+      const id = `req-${requests.length + 1}`;
+      const entry = { id, method: step.request.method, response: null };
+      requests.push(entry);
+      byId.set(id, entry);
       port.postMessage({
         v: 1,
         kind: 'request',
         id,
-        method: request.method,
-        params: request.params || {},
+        method: step.request.method,
+        params: step.request.params || {},
         deadlineMs: 5000,
       });
-    });
-    responses.push({ method: request.method, ok: response.ok, result: response.result, error: response.error });
+    } else {
+      throw new Error(`unknown harness step: ${JSON.stringify(step)}`);
+    }
+    // Port messages are delivered asynchronously: let the host take this step before the next.
+    await sleep(5);
   }
+  await sleep(scenario.settleMs === undefined ? 300 : scenario.settleMs);
+  const responses = requests.map((entry) => {
+    if (!entry.response) return { method: entry.method, answered: false };
+    const response = entry.response;
+    return {
+      method: entry.method,
+      answered: true,
+      ok: response.ok,
+      result: response.result,
+      error: response.error,
+    };
+  });
   port.close();
   console.log(JSON.stringify({ connected: host.connected(), init, responses, state: host.state() }));
 }

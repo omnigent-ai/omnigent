@@ -492,29 +492,16 @@ def test_an_empty_render_matrix_is_refused_before_any_browser_work(
     assert not out.exists()
 
 
-@pytest.mark.parametrize("count", ["0", "-1"])
-def test_a_failure_count_below_one_is_refused_in_the_cli(count: str) -> None:
-    preview = _preview()
-    with pytest.raises(preview.PreviewError, match="at least 1"):
-        preview.parse_failures([f"data.v1.list:UNAVAILABLE:{count}"])
-    assert preview.parse_failures(["data.v1.list:UNAVAILABLE:2"])[0]["count"] == 2
-
-
-def test_a_failure_count_below_one_is_refused_in_a_host_step() -> None:
-    preview = _preview()
-    with pytest.raises(preview.PreviewError, match="at least 1"):
-        preview.checked_failures([{"method": "data.v1.list", "code": "UNAVAILABLE", "count": 0}])
-
-
 def test_the_stand_in_refuses_a_zero_failure_count(tmp_path: Path) -> None:
-    # The stand-in must not turn 0 into one failure; the harness fails instead of answering.
-    with pytest.raises(subprocess.CalledProcessError):
+    # The stand-in must not turn 0 into one failure: it fails with its own diagnostic.
+    with pytest.raises(subprocess.CalledProcessError) as error:
         _run_stand_in(
             tmp_path,
             SEED,
             [_list()],
             [{"method": "data.v1.list", "code": "UNAVAILABLE", "count": 0}],
         )
+    assert "a failure rule count must be at least 1" in error.value.stderr
 
 
 def test_a_screenshot_name_must_be_a_plain_word(tmp_path: Path) -> None:
@@ -533,6 +520,160 @@ def test_a_screenshot_name_must_be_a_plain_word(tmp_path: Path) -> None:
     assert refused.ok is False and page.calls == []
     assert preview.run_step({"screenshot": "after-add"}, 1, page, None, ctx) == []
     assert page.calls == [str(tmp_path / "light-1440-after-add.png")]
+
+
+class _RecordingPage:
+    """Stands in for the page: records each evaluate and screenshot call."""
+
+    def __init__(self) -> None:
+        self.evaluations: list[object] = []
+        self.screenshots: list[str] = []
+
+    def evaluate(self, _script: str, argument: object) -> None:
+        self.evaluations.append(argument)
+
+    def screenshot(self, path: str, full_page: bool) -> None:
+        self.screenshots.append(path)
+
+
+@pytest.mark.parametrize("surface", ["cli", "host-step"])
+@pytest.mark.parametrize("count", [0, -1])
+def test_a_failure_count_below_one_is_refused_on_every_surface(surface: str, count: int) -> None:
+    preview = _preview()
+    if surface == "cli":
+        with pytest.raises(preview.PreviewError, match="at least 1"):
+            preview.parse_failures([f"data.v1.list:UNAVAILABLE:{count}"])
+        return
+    page = _RecordingPage()
+
+    def host_eval(settings: dict) -> None:
+        preview.apply_host_settings(page, settings, {"height": False})
+
+    step = {
+        "host": {"failures": [{"method": "data.v1.list", "code": "UNAVAILABLE", "count": count}]}
+    }
+    with pytest.raises(preview.PreviewError, match="at least 1"):
+        preview.run_step(step, 0, page, None, {"host_eval": host_eval})
+    assert page.evaluations == []
+
+
+def test_an_explicit_height_stays_until_auto_is_requested() -> None:
+    preview = _preview()
+    page = _RecordingPage()
+    pin = {"height": False}
+    preview.apply_host_settings(page, {"height": 200}, pin)
+    assert pin["height"] is True and page.evaluations == [{"height": 200}]
+    preview.apply_host_settings(page, {"height": "auto"}, pin)
+    assert pin["height"] is False
+    with pytest.raises(preview.PreviewError, match="pixels"):
+        preview.apply_host_settings(page, {"height": "tall"}, pin)
+
+
+def test_the_probe_report_is_recognized_only_inside_its_window() -> None:
+    preview = _preview()
+    refusal = {"category": "policy_blocked", "detail": "connect-src"}
+    assert preview.probe_report_arrived([refusal], window_start=0) is True
+    assert preview.probe_report_arrived([refusal], window_start=1) is False
+    assert preview.probe_report_arrived([{"category": "script_error"}], window_start=0) is False
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("a\\`b", "a`b"),
+        ("cost \\$5", "cost $5"),
+        ("back\\\\slash", "back\\slash"),
+        ("plain text", "plain text"),
+    ],
+    ids=["backtick", "dollar", "backslash", "plain"],
+)
+def test_template_literals_accept_the_supported_escapes(raw: str, expected: str) -> None:
+    assets = _load_module("space_preview_assets_under_test", SCRIPTS_DIR / "preview_assets.py")
+    source = "export const NAME = `" + raw + "`;\n"
+    assert assets._template_literal(source, "NAME", "source.ts") == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("value ${token}", "interpolation"),
+        ("tab\\there", "unsupported escape"),
+    ],
+    ids=["interpolation", "unsupported-escape"],
+)
+def test_template_literals_reject_what_they_cannot_reproduce(raw: str, message: str) -> None:
+    assets = _load_module("space_preview_assets_under_test", SCRIPTS_DIR / "preview_assets.py")
+    with pytest.raises(ValueError, match=message):
+        assets._template_literal("export const NAME = `" + raw + "`;\n", "NAME", "source.ts")
+
+
+def _hold_scenario(tmp_path: Path, steps: list[dict]) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is needed to run the stand-in host harness")
+    scenario = {
+        "scriptsDir": str(SCRIPTS_DIR),
+        "contract": _contract(),
+        "seed": SEED,
+        "context": _context(SEED),
+        "failures": [],
+        "steps": steps,
+        "settleMs": 200,
+    }
+    path = tmp_path / "scenario.json"
+    path.write_text(json.dumps(scenario))
+    completed = subprocess.run(
+        [node, str(HARNESS), str(path)], capture_output=True, text=True, timeout=60, check=True
+    )
+    return json.loads(completed.stdout)
+
+
+def _listing() -> dict:
+    return {"request": {"method": "data.v1.list", "params": {"collection": "ideas", "limit": 10}}}
+
+
+def test_release_resumes_normal_replies_and_a_later_request_is_answered_at_once(
+    tmp_path: Path,
+) -> None:
+    steps = [{"control": "hold"}, _listing(), {"control": "release"}, _listing()]
+    held, after = _hold_scenario(tmp_path, steps)["responses"]
+    assert held["answered"] is True and held["ok"] is True
+    assert after["answered"] is True and after["ok"] is True
+
+
+def test_keep_holding_releases_only_the_held_answers(tmp_path: Path) -> None:
+    steps = [{"control": "hold"}, _listing(), {"control": "releaseKeepHolding"}, _listing()]
+    first, second = _hold_scenario(tmp_path, steps)["responses"]
+    assert first["answered"] is True
+    assert second["answered"] is False
+
+
+def test_a_cancelled_held_request_is_never_answered(tmp_path: Path) -> None:
+    steps = [
+        {"control": "hold"},
+        _listing(),
+        {"control": "cancel", "request": 0},
+        {"control": "release"},
+        _listing(),
+    ]
+    cancelled, after = _hold_scenario(tmp_path, steps)["responses"]
+    assert cancelled["answered"] is False
+    assert after["answered"] is True
+
+
+def test_terminal_action_progress_reports_the_finished_action(tmp_path: Path) -> None:
+    action = {
+        "request": {
+            "method": "agent.v1.request",
+            "params": {"action": "summarize", "params": {}, "operationId": "terminal-1"},
+        }
+    }
+    progress = {"request": {"method": "agent.v1.progress", "params": {"actionIds": ["action-1"]}}}
+    _, shown = _hold_scenario(tmp_path, [action, {"control": "wait", "ms": 80}, progress])[
+        "responses"
+    ]
+    assert shown["answered"] is True
+    assert [item["status"] for item in shown["result"]["items"]] == ["done"]
 
 
 def test_text_expectations_return_the_first_matching_state() -> None:

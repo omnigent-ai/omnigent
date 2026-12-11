@@ -517,7 +517,9 @@
         state.frameElement.style.height = settings.height + 'px';
       }
     },
-    release: function () {
+    // Delivers the held answers. Holding stops here unless `keepHolding` asks to keep it on.
+    release: function (options) {
+      if (!(options && options.keepHolding === true)) state.hold = false;
       var held = state.held;
       state.held = [];
       held.forEach(function (message) {

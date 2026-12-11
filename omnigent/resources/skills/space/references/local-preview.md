@@ -130,16 +130,20 @@ A JSON list, run in order in each rendering. Each step is one key:
 - `{"theme": "dark"}`: switches the rendering's colour scheme in the frame.
 - `{"host": {...}}`: changes the stand-in host for later calls. Keys:
   - `latencyMs`: delay each answer (pending states);
-  - `hold: true`, then later `release: true`: hold answers, then deliver them (in-flight states);
+  - `hold: true`, then later `release: true`: holds answers (in-flight states), and `release`
+    delivers the held ones and resumes normal replies, so later requests are answered at once. To
+    deliver the held answers but keep holding later ones, use `release: "keep-holding"`;
   - `failures`: `[{"method", "code", "count", "message"?, "appliedButLost"?}]`. `count` is at least 1;
     zero or a negative count is an error, not one failure. Codes are the SDK's
     (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `CONFLICT`, `CONSTRAINT_VIOLATION`, ...). `appliedButLost`
     applies the write and then fails the answer with `mayHaveApplied`, which checks retries and
     idempotency keys;
   - `outcomes`: as in the seed's `actions`, for later requests;
-  - `height`: the frame's height in pixels (the driver sets it to the content otherwise).
+  - `height`: the frame's height in pixels. It stays until a step asks for `"auto"`, which goes back
+    to sizing the frame to its content (the default).
 
-The sandbox probe makes one `fetch` to a URL that carries a per-run token. Only console messages and
+The sandbox probe makes one `fetch` to a URL that carries a per-run token; the driver waits for the
+probe's own report, up to three seconds. Only console messages and
 frame reports that name that URL, or the one connect-src report the probe produces, are exempt. An
 application failure during the probe counts like any other.
 
