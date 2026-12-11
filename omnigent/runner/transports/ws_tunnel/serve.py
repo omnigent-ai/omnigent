@@ -270,6 +270,9 @@ async def dispatch_via_asgi(
         WebSocket back to the server (typically ``ws.send_text``).
     """
     body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    from omnigent.runner.session_instructions_refresh import refresh_only
+
+    app = refresh_only(app)
 
     scope: Scope = {
         "type": "http",

@@ -23,7 +23,6 @@ from sqlalchemy import (
     case,
     delete,
     desc,
-    exists,
     func,
     insert,
     literal,
@@ -145,7 +144,6 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
-    TEXT_REFRESH_COUNT_BOUND,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -156,6 +154,7 @@ from omnigent.stores.conversation_store import (
     DeliveryClaim,
     LoopSessionSupersededError,
     ProfileHostBinding,
+    ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
     SessionTodosUpdate,
@@ -2250,62 +2249,66 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_project_conversation_ids_page") as session:
             return list(session.scalars(stmt.order_by(meta.id).limit(limit)))
 
-    def project_text_refresh_candidates(
+    def project_text_refresh_page(
         self,
         project_id: str,
         *,
         identity_id: str | None,
-        limit: int,
-    ) -> tuple[list[str], int, bool]:
-        """Select a project's sessions a text edit may refresh, capped at *limit*.
+        after: str | None,
+        examined_budget: int,
+    ) -> ProjectTextRefreshPage:
+        """Examine up to *examined_budget* project rows and keep the matching session ids.
 
-        The project index serves the filter and the id order; archived, agent and label
-        checks read one row each. The match count is read only when the limit is reached,
-        and over at most ``TEXT_REFRESH_COUNT_BOUND`` matches.
+        The metadata rows come from the project index in id order, with the runner
+        binding read alongside them. Conversation and label rows, which may live in the
+        conversations database, are then read for just those ids.
         """
-        if limit <= 0:
-            raise ValueError("limit must be positive")
+        if examined_budget <= 0:
+            raise ValueError("examined_budget must be positive")
         meta = SqlConversationMetadata
         conversation = SqlConversation
         label = SqlConversationLabel
         workspace = current_workspace_id()
-        matching = (
-            select(meta.id)
-            .join(
-                conversation,
-                and_(conversation.workspace_id == meta.workspace_id, conversation.id == meta.id),
-            )
-            .where(
-                meta.workspace_id == workspace,
-                meta.project_id == project_id,
-                meta.runner_id.is_not(None),
-                conversation.agent_id.is_not(None),
-                conversation.archived.is_(False),
-            )
+        bound = select(meta.id, meta.runner_id).where(
+            meta.workspace_id == workspace, meta.project_id == project_id
         )
-        if identity_id is not None:
-            matching = matching.where(
-                exists().where(
-                    label.workspace_id == workspace,
-                    label.conversation_id == meta.id,
-                    label.key == PROJECT_IDENTITY_LABEL_KEY,
-                    label.value == identity_id,
-                )
-            )
-        with self._session("project_text_refresh_candidates") as session:
-            ids = list(session.scalars(matching.order_by(meta.id).limit(limit)))
-            skipped = 0
-            at_bound = False
-            if len(ids) == limit:
-                counted = session.scalar(
-                    select(func.count()).select_from(
-                        matching.limit(TEXT_REFRESH_COUNT_BOUND).subquery()
+        if after is not None:
+            bound = bound.where(meta.id > after)
+        with self._session("project_text_refresh_metadata_page") as session:
+            rows = list(session.execute(bound.order_by(meta.id).limit(examined_budget)))
+        if not rows:
+            return ProjectTextRefreshPage(candidates=[], examined=0, next_after=None)
+        ids = [session_id for session_id, _runner_id in rows]
+        bound_ids = {session_id for session_id, runner_id in rows if runner_id is not None}
+        with self._conv_session("project_text_refresh_conversation_page") as session:
+            live = set(
+                session.scalars(
+                    select(conversation.id).where(
+                        conversation.workspace_id == workspace,
+                        conversation.id.in_(bound_ids),
+                        conversation.agent_id.is_not(None),
+                        conversation.archived.is_(False),
                     )
                 )
-                counted = counted or 0
-                skipped = max(0, counted - limit)
-                at_bound = counted >= TEXT_REFRESH_COUNT_BOUND
-        return ids, skipped, at_bound
+            )
+            if identity_id is not None:
+                live &= set(
+                    session.scalars(
+                        select(label.conversation_id).where(
+                            label.workspace_id == workspace,
+                            label.conversation_id.in_(live),
+                            label.key == PROJECT_IDENTITY_LABEL_KEY,
+                            label.value == identity_id,
+                        )
+                    )
+                )
+        candidates = [session_id for session_id in ids if session_id in live]
+        full_page = len(rows) == examined_budget
+        return ProjectTextRefreshPage(
+            candidates=candidates,
+            examined=len(rows),
+            next_after=ids[-1] if full_page else None,
+        )
 
     def list_side_chat_ids(
         self,

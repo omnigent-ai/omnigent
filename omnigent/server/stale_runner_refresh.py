@@ -35,10 +35,12 @@ class _RelaunchState:
     """The sessions this server process has relaunched or is waiting to relaunch.
 
     :param pending: Busy sessions that get one reset at their next turn end.
-    :param relaunched: Sessions reset here; each stays in this set until its re-initialization.
+    :param reserved: Sessions whose reset is in flight; released whether it succeeds or not.
+    :param relaunched: Sessions whose reset succeeded; each stays until its re-initialization.
     """
 
     pending: set[str] = field(default_factory=set)
+    reserved: set[str] = field(default_factory=set)
     relaunched: set[str] = field(default_factory=set)
     tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     unsubscribe: Callable[[], None] = lambda: None
@@ -66,18 +68,24 @@ def _idle(session_id: str, conversation: Conversation) -> bool:
     return not _session_background_task_count_cache.get(session_id)
 
 
-async def relaunch_once(app: Any, conversation: Conversation) -> bool:
+async def relaunch_once(
+    app: Any, conversation: Conversation, *, generation: int | None = None
+) -> bool:
     """Reset a session's runner state so its next turn relaunches it on the current text.
 
     The session is reset at once when it is idle. When it is busy, it is queued for its
-    next turn end (see :func:`relaunch_at_turn_end`). A session already reset and still
-    waiting for its re-initialization is skipped.
+    next turn end (see :func:`relaunch_at_turn_end`). A session already reset successfully
+    and still waiting for its re-initialization is skipped. A failed reset leaves no trace,
+    so the next edit tries again.
 
-    :returns: ``True`` when the reset was sent now.
+    :param generation: The tunnel generation the caller checked; a replaced tunnel refuses it.
+    :returns: ``True`` when a reset request was sent, successful or not.
     """
     session_id = conversation.id
     state = _state(app)
-    if session_id in state.pending or conversation.runner_id is None:
+    if session_id in state.pending or session_id in state.reserved:
+        return False
+    if conversation.runner_id is None:
         return False
     runner_router = getattr(app.state, "runner_router", None)
     initializer = getattr(app.state, "runner_session_initializer", None)
@@ -96,18 +104,24 @@ async def relaunch_once(app: Any, conversation: Conversation) -> bool:
     if not _idle(session_id, conversation):
         state.pending.add(session_id)
         return False
-    state.relaunched.add(session_id)
+    state.reserved.add(session_id)
     initializer.invalidate_session(session_id, runner_id=conversation.runner_id)
     try:
+        extensions = {"runner_tunnel_generation": generation} if generation is not None else {}
         response = await routed.client.post(
             f"/v1/sessions/{quote(session_id, safe='')}/reset-state",
             timeout=_RESET_TIMEOUT_S,
+            extensions=extensions,
         )
         response.raise_for_status()
     except Exception:
         _logger.warning("Could not relaunch session %s on its runner", session_id, exc_info=True)
-        return False
-    return True
+        return True
+    else:
+        state.relaunched.add(session_id)
+        return True
+    finally:
+        state.reserved.discard(session_id)
 
 
 def relaunch_at_turn_end(app: Any, conversation: Conversation) -> None:

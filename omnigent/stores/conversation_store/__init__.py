@@ -625,8 +625,18 @@ class ProfileHostBinding:
     profile_host_id: str | None
 
 
-#: Most matches a project text refresh counts past its cap; the log reports this as a lower bound.
-TEXT_REFRESH_COUNT_BOUND = 1000
+@dataclass(frozen=True)
+class ProjectTextRefreshPage:
+    """One bounded page of a project's text-refresh candidates.
+
+    :param candidates: Matching session ids in id order, from the examined rows.
+    :param examined: Project metadata rows read to produce the page, at most its budget.
+    :param next_after: Cursor for the next page, or ``None`` when the project is exhausted.
+    """
+
+    candidates: list[str]
+    examined: int
+    next_after: str | None
 
 
 class ConversationStore(ABC):
@@ -1060,18 +1070,19 @@ class ConversationStore(ABC):
         """
         ...
 
-    def project_text_refresh_candidates(
+    def project_text_refresh_page(
         self,
         project_id: str,
         *,
         identity_id: str | None,
-        limit: int,
-    ) -> tuple[list[str], int, bool]:
-        """Return up to *limit* unarchived, runner-bound, agent-bound sessions of a project.
+        after: str | None,
+        examined_budget: int,
+    ) -> ProjectTextRefreshPage:
+        """Examine up to *examined_budget* of a project's rows, in id order, after *after*.
 
-        Ids come in ascending order. Also returns how many matches lie past *limit*, counted
-        up to :data:`TEXT_REFRESH_COUNT_BOUND`, and whether that count reached the bound.
-        With *identity_id*, only sessions carrying that persona label match.
+        Runner, agent, archive and persona checks apply to those rows only, so the rows read
+        are bounded by the budget whatever the matches. Each read runs on the database that
+        holds its table.
         """
         raise NotImplementedError
 
