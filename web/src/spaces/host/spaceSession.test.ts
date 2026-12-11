@@ -470,21 +470,25 @@ describe("space session", () => {
     expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(1);
   });
 
-  it("leaves the viewer on the session they were sent to when linking the current one fails", async () => {
-    await knowS1Then(
-      (_req, res, ctx) => res(ctx.json({ session_id: "s_2", version: "v" })),
-      (_req, res, ctx) => res(ctx.status(500), ctx.json({})),
-    );
+  // 404, 403 and 410 also cover a current session archived or deleted before it is linked.
+  it.each([500, 404, 403, 410])(
+    "leaves the viewer on the session they were sent to when linking the current one fails with %i",
+    async (status) => {
+      await knowS1Then(
+        (_req, res, ctx) => res(ctx.json({ session_id: "s_2", version: "v" })),
+        (_req, res, ctx) => res(ctx.status(status), ctx.json({})),
+      );
 
-    await openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser);
+      await openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser);
 
-    // The server is asked once, and a failure does not send the viewer to New session.
-    expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(1);
-    expect(navigateInBrowser).toHaveBeenCalledTimes(1);
-    expect(window.location.pathname).toBe("/c/s_1");
-    expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
-    expect(knownSpaceSession("app-1")).toBeNull();
-  });
+      // The server is asked once, and a failure does not send the viewer to New session.
+      expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(1);
+      expect(navigateInBrowser).toHaveBeenCalledTimes(1);
+      expect(window.location.pathname).toBe("/c/s_1");
+      expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
+      expect(knownSpaceSession("app-1")).toBeNull();
+    },
+  );
 
   it.each([
     ["shows another space full screen there", "other", false],
@@ -511,6 +515,11 @@ describe("space session", () => {
         moved ? ["/c/s_1", "/c/s_2"] : ["/c/s_1"],
       );
       expect(fakeServer.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(moved ? 1 : 0);
+      // A viewer left alone keeps the other space they chose full screen.
+      expect(`${window.location.pathname}${window.location.search}`).toBe(
+        moved ? "/c/s_2" : "/c/s_1?space=other",
+      );
+      expect(knownSpaceSession("app-1")).toBe(moved ? "s_2" : null);
     },
   );
 

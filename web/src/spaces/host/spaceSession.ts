@@ -210,7 +210,10 @@ export async function openSpaceFullScreen(
 /**
  * Opens the space beside `sessionId`, the space session the server named, or New session when
  * it named none or that session is gone. `movesAtStart` is taken before the server was asked.
- * Once the link is answered, a false `stillWanted()` leaves the viewer where they are.
+ *
+ * `stillWanted` is set when moving a viewer already shown another session: once the link is
+ * answered, a false result leaves them where they are, and a failed link of any kind throws
+ * rather than opening New session, so they stay there too.
  */
 async function openSpaceBeside(
   app: SpaceInfo,
@@ -218,13 +221,13 @@ async function openSpaceBeside(
   navigate: SpaceNavigate,
   { keepSidebar = false, fullScreen = true }: SpaceOpenOptions,
   movesAtStart: number | null,
-  stillWanted: () => boolean = () => true,
+  stillWanted?: () => boolean,
 ): Promise<void> {
   const moves = movesOf(app.id);
   if (sessionId !== null) {
     try {
       await showSpaceInSession(app.id, sessionId);
-      if (!stillWanted()) return;
+      if (stillWanted !== undefined && !stillWanted()) return;
       requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
         maximize: fullScreen,
         keepSidebar,
@@ -237,10 +240,9 @@ async function openSpaceBeside(
       }
       return;
     } catch (error) {
-      if (!sessionGone(error)) {
+      if (stillWanted !== undefined || !sessionGone(error)) {
         throw error;
       }
-      if (!stillWanted()) return;
     }
   }
   lastOpenedBeside.delete(app.id);
