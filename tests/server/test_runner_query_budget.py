@@ -804,6 +804,12 @@ async def test_runner_recovery_crosses_an_orphan_metadata_page(
                 lambda: not env.store.list_pending_inputs(convs[-1].id), timeout_s=10
             )
         assert sum(text in json.dumps(row) for row in await env.requests()) == 1
+        short_reads = [
+            record.getMessage() for record in caplog.records if "hydrated" in record.getMessage()
+        ]
+        assert short_reads == [
+            f"Saved-input recovery hydrated 0 of 32 sessions on runner {env.runner_id}"
+        ], short_reads
         print("RECOVERY_ORPHAN_PAGE orphaned=32 delivered=True pass_ended=True", flush=True)
 
 

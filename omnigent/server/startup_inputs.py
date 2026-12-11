@@ -1078,6 +1078,13 @@ class ManagedStartupInputs:
                         ids,
                         label_keys=(STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL),
                     )
+                    if len(conversations) < len(ids):
+                        _logger.warning(
+                            "Saved-input recovery hydrated %d of %d sessions on runner %s",
+                            len(conversations),
+                            len(ids),
+                            runner_id,
+                        )
                     pending = set(
                         await asyncio.to_thread(
                             self.conversations.sessions_with_pending_inputs,
