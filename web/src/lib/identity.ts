@@ -848,34 +848,39 @@ async function waitOutRateLimitWindow(
   retryAfterMs: number | null,
   signals: readonly (AbortSignal | null | undefined)[],
 ): Promise<boolean> {
+  // When this refusal's own hint runs out, so a last try after a wait has served it doesn't
+  // count it again.
+  const hintEndsAt = Date.now() + (retryAfterMs ?? 0);
   const backoff = Math.min(RATE_LIMIT_BASE_MS * 2 ** retry, RATE_LIMIT_MAX_MS);
   const waitMs = Math.max(rateLimitWaitMs(), backoff / 2 + Math.random() * backoff);
   if (!(await waitWithinBudget(waitMs, since, signals))) {
-    return waitForFinalTry(since, retryAfterMs, signals);
+    return waitForFinalTry(since, hintEndsAt, signals);
   }
   const deferMs = rateLimitWaitMs();
   if (deferMs > 0 && !(await waitWithinBudget(deferMs, since, signals))) {
-    return waitForFinalTry(since, retryAfterMs, signals);
+    return waitForFinalTry(since, hintEndsAt, signals);
   }
   return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
 }
 
 /**
  * Wait for the last try at the budget's edge. It doesn't wait out the page's window,
- * which other panels' 429s keep lengthening, only this write's own `Retry-After`.
+ * which other panels' 429s keep lengthening, only what's left of this write's own
+ * `Retry-After`, which ends at `hintEndsAt`.
  *
- * @returns `false` when even that try would come past the budget.
+ * @returns `false` when even that try would come past the budget, including after a
+ *   timer that fired late.
  */
 async function waitForFinalTry(
   since: number,
-  retryAfterMs: number | null,
+  hintEndsAt: number,
   signals: readonly (AbortSignal | null | undefined)[],
 ): Promise<boolean> {
-  const at = rateLimitedFinalTryAt(since, retryAfterMs ?? 0);
+  const at = rateLimitedFinalTryAt(since, Math.max(0, hintEndsAt - Date.now()));
   if (at === null) return false;
   await waitUnlessAborted(at - Date.now(), signals);
   for (const signal of signals) signal?.throwIfAborted();
-  return true;
+  return Date.now() - since <= RATE_LIMITED_WAIT_MAX_MS;
 }
 
 /** Wait `waitMs`, unless that would end past the budget that started at `since`. */

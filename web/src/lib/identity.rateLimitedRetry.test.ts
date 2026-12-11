@@ -86,8 +86,9 @@ describe("authenticatedFetch rate-limited writes", () => {
     expect(sentAt).toHaveLength(7);
   });
 
-  it("makes its last try at the edge though other 429s stretch the page's window past it", async () => {
-    answers(refused);
+  it("makes its last try at the edge when another 429 stretches the page's window past it", async () => {
+    // A 40 s hint: the first retry is due at 45 s, the window plus its jitter.
+    answers(() => refused("40"));
     const { authenticatedFetch } = await import("./identity");
     const { noteRateLimited } = await import("./throttleWindow");
     const pending = authenticatedFetch("/v1/sessions/s1", {
@@ -95,14 +96,32 @@ describe("authenticatedFetch rate-limited writes", () => {
       retryRateLimited: true,
       body: "{}",
     });
-    // After the retry at 34.875 s, another panel's 429 asks the page to wait a minute.
-    await vi.advanceTimersByTimeAsync(35_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Another panel's 429 stretches the window to 61 s, so waiting it out once more after
+    // 45 s would end past the minute. The write's own 40 s hint has passed by then.
     noteRateLimited(60_000);
     await vi.runAllTimersAsync();
 
     expect((await pending).status).toBe(429);
-    // The write's own hint is 1 s, so its last try still comes at the edge.
-    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875, 59_000]);
+    expect(sentAt).toEqual([0, 59_000]);
+  });
+
+  it("doesn't make its last try after a timer that fired late, past the minute", async () => {
+    answers(refused);
+    const { authenticatedFetch } = await import("./identity");
+    const pending = authenticatedFetch("/v1/sessions/s1", {
+      method: "PATCH",
+      retryRateLimited: true,
+      body: "{}",
+    });
+    // The retry at 34.875 s is refused too, and the last try is set for the edge, 59 s.
+    await vi.advanceTimersByTimeAsync(35_000);
+    // The laptop slept through it.
+    vi.setSystemTime(61_000);
+    await vi.runAllTimersAsync();
+
+    expect((await pending).status).toBe(429);
+    expect(sentAt).toEqual([0, 1_125, 3_375, 7_875, 16_875, 34_875]);
   });
 
   it("keeps doubling its own wait when other requests' successes reset the page's window", async () => {
