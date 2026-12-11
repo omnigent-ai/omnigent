@@ -640,26 +640,41 @@ def _project_reads(store: SqlAlchemyProjectStore) -> Iterator[list[tuple[str, An
         sa.event.remove(store._engine, "before_cursor_execute", record)
 
 
-def test_list_walks_index_ordered_keyset_pages_up_to_the_cap(
-    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Each ``list`` read is a LIMITed index seek; the walk stops at the cap."""
-    monkeypatch.setattr(project_store_module, "_LIST_PAGE_SIZE", 2)
-    monkeypatch.setattr(project_store_module, "MAX_LISTED_PROJECTS", 5)
-    for index in range(6):
-        store.create(_uid(f"walk-{index}"), f"Walk {index}", "alice@example.com")
-    store.create(_uid("walk-bob"), "Bob", "bob@example.com")
-    everything, _ = store.list_page(user_id="alice@example.com", limit=10)
+def _bound_ids(reads: list[tuple[str, Any]]) -> set[str]:
+    """Hex form of every 16-byte id bound into the recorded statements."""
+    values = [
+        value
+        for _, parameters in reads
+        for value in (parameters.values() if isinstance(parameters, dict) else parameters)
+    ]
+    return {bytes(value).hex() for value in values if isinstance(value, bytes | memoryview)}
 
+
+def test_list_page_walks_the_owner_index_with_a_keyset_cursor(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    """Each page is one LIMITed seek after the previous page's ``(created_at, id)``."""
+    created = [
+        store.create(_uid(f"page-{index}"), f"Page {index}", "alice@example.com")
+        for index in range(5)
+    ]
+    store.create(_uid("page-bob"), "Bob", "bob@example.com")
+    expected = [p.id for p in sorted(created, key=lambda p: (p.created_at, p.id))]
+
+    seen: list[str] = []
+    after: str | None = None
     with _project_reads(store) as reads:
-        listed = store.list(user_id="alice@example.com")
-    assert listed == everything[:5]
-    assert len(reads) == 3 and all("LIMIT" in statement for statement, _ in reads)
-    with _project_reads(store) as single:
-        assert [p.name for p in store.list(user_id="bob@example.com")] == ["Bob"]
-    assert len(single) == 1
+        while True:
+            page, has_more = store.list_page(user_id="alice@example.com", limit=2, after_id=after)
+            seen.extend(p.id for p in page)
+            if not has_more:
+                break
+            after = page[-1].id
+    assert seen == expected
+    pages = [(statement, parameters) for statement, parameters in reads if "LIMIT" in statement]
+    assert len(pages) == 3
     if store._engine.dialect.name == "sqlite":
-        statement, parameters = reads[1]
+        statement, parameters = pages[1]
         with store._engine.connect() as connection:
             plan = str(
                 connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
@@ -677,9 +692,12 @@ def test_get_many_reads_only_the_given_owned_ids_in_batches(
     requested = [owned[2].id, owned[0].id, theirs.id, _uid("many-missing"), owned[0].id]
 
     with _project_reads(store) as reads:
-        found = store.get_many([*requested, owned[1].id], user_id="alice@example.com")
-    assert found == store.list(user_id="alice@example.com")
-    assert len(reads) == 3 and all(" IN " in statement for statement, _ in reads)
+        found = store.get_many(requested, user_id="alice@example.com")
+    assert [p.id for p in found] == [
+        p.id for p in sorted([owned[0], owned[2]], key=lambda p: (p.created_at, p.id))
+    ]
+    assert len(reads) == 2 and all(" IN " in statement for statement, _ in reads)
+    assert owned[1].id not in _bound_ids(reads)
     assert store.get_many([], user_id="alice@example.com") == []
 
 
@@ -725,9 +743,11 @@ def test_named_owner_cannot_mutate_none_owner_project(store: SqlAlchemyProjectSt
 def test_create_rejects_duplicate_name_per_owner(store: SqlAlchemyProjectStore) -> None:
     """Two projects with the same name for one owner are rejected."""
     store.create(_uid("p1"), "Dup", "alice@example.com")
-    with pytest.raises(OmnigentError) as exc:
+    with _project_reads(store) as reads, pytest.raises(OmnigentError) as exc:
         store.create(_uid("p2"), "Dup", "alice@example.com")
     assert exc.value.code == ErrorCode.ALREADY_EXISTS
+    # The name probe stops at the first match.
+    assert [statement for statement, _ in reads if "LIMIT" in statement], reads
 
 
 def test_same_name_allowed_across_owners(store: SqlAlchemyProjectStore) -> None:
@@ -1019,20 +1039,13 @@ def test_order_validates_ownership_by_reading_only_the_submitted_ids(
     """Saving an order reads the submitted ids in batches, not every owned project."""
     monkeypatch.setattr(project_store_module, "_ID_BATCH_SIZE", 2)
     ids = [store.create(_uid(f"ordered-{index}"), f"O{index}", None).id for index in range(3)]
-    store.create(_uid("ordered-unranked"), "Unranked", None)
+    unranked = store.create(_uid("ordered-unranked"), "Unranked", None)
 
     with _project_reads(store) as reads:
         store.save_order(ids[::-1], user_id=None)
     assert store.get_order(user_id=None) == ids[::-1]
     assert len(reads) == 2 and all(" IN " in statement for statement, _ in reads)
-
-
-def test_name_probe_stops_at_the_first_match(store: SqlAlchemyProjectStore) -> None:
-    """The duplicate-name probe is LIMITed to one row."""
-    with _project_reads(store) as reads:
-        store.create(_uid("probe"), "Probe", "alice@example.com")
-    probes = [statement for statement, _ in reads if statement.lstrip().startswith("SELECT")]
-    assert len(probes) == 1 and "LIMIT" in probes[0], probes
+    assert _bound_ids(reads) == set(ids) and unranked.id not in _bound_ids(reads)
 
 
 def test_order_workspace_isolation(store: SqlAlchemyProjectStore) -> None:

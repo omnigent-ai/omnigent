@@ -66,10 +66,6 @@ _TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
 _TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
 _TICKET_COUNTER_PRIMARY_KEY = ["workspace_id", "project_id"]
 _TICKET_NUMBER_READINESS_RETRY_SECONDS = 60.0
-# ``list`` reads the owner's projects in keyset pages of this size, up to the
-# cap. The cap matches the 10,000-ID limit of a saved manual project order.
-_LIST_PAGE_SIZE = 500
-MAX_LISTED_PROJECTS = 10_000
 # Ownership checks read candidate ids by primary key in batches of this size.
 _ID_BATCH_SIZE = 500
 
@@ -630,9 +626,9 @@ class SqlAlchemyProjectStore(ProjectStore):
         check-then-write, it cannot close the concurrency window — two
         simultaneous creates or renames to the same name can both land.
 
-        ``ix_projects_user_id`` seeks the owner and ``name`` is a residual
-        filter, so a miss examines every one of the owner's projects. That is
-        accepted on this create/rename-only path; ``LIMIT 1`` stops a hit early.
+        Known limitation: ``name`` is not in ``ix_projects_user_id``, so a miss
+        still examines every one of the owner's projects; ``LIMIT 1`` only stops
+        a hit early. Only create and rename run this probe.
 
         :param session: The active SQLAlchemy session.
         :param user_id: The owner scope.
@@ -713,10 +709,10 @@ class SqlAlchemyProjectStore(ProjectStore):
         session: Session,
         *,
         user_id: str | None,
-        limit: int,
+        limit: int | None,
         after: tuple[int, str] | None,
     ) -> builtins.list[SqlProject]:
-        """Read up to ``limit`` of the owner's rows after ``(created_at, id)``.
+        """Read the owner's rows after ``(created_at, id)``, up to ``limit`` if given.
 
         Seeks ``ix_projects_user_id`` on ``(workspace_id, user_id)`` and walks
         it in ``created_at, id`` order, so a page examines ``O(limit)`` rows.
@@ -732,21 +728,15 @@ class SqlAlchemyProjectStore(ProjectStore):
                     self._engine.dialect.name, (SqlProject.created_at, SqlProject.id), after
                 )
             )
-        stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id)).limit(limit)
+        stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id))
+        if limit is not None:
+            stmt = stmt.limit(limit)
         return list(session.execute(stmt).scalars())
 
     def list(self, *, user_id: str | None) -> builtins.list[Project]:
-        """List up to ``MAX_LISTED_PROJECTS`` owned projects by ``created_at, id``."""
-        rows: builtins.list[SqlProject] = []
-        after: tuple[int, str] | None = None
+        """List every owned project by ``created_at, id``; ``list_page`` is the bounded read."""
         with self._session("list_projects") as session:
-            while len(rows) < MAX_LISTED_PROJECTS:
-                limit = min(_LIST_PAGE_SIZE, MAX_LISTED_PROJECTS - len(rows))
-                page = self._select_page(session, user_id=user_id, limit=limit, after=after)
-                rows.extend(page)
-                if len(page) < limit:
-                    break
-                after = (page[-1].created_at, page[-1].id)
+            rows = self._select_page(session, user_id=user_id, limit=None, after=None)
             return [project_entity(row) for row in rows]
 
     def get_many(

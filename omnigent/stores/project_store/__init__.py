@@ -111,8 +111,6 @@ class ProjectStore(ABC):
         """
         List the owner's projects ordered by ``created_at ASC, id ASC``.
 
-        A store may cap the listing; the SQL store returns at most 10,000.
-
         :param user_id: The owner whose projects to return.
         :returns: List of :class:`Project` instances.
         """
