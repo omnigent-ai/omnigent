@@ -4873,15 +4873,6 @@ def create_app(
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
         # The flag alone doesn't mount the space routes; the web reads this to show spaces.
         frontend_features[Feature.SPACES.value] = app.state.spaces_available()
-        # Runners read this to offer the orchestrator skill; event triggers need the
-        # database scheduler as well as the flag.
-        session_triggers_on = (
-            automations_enabled
-            and automations_v2_enabled
-            and scheduled_task_store is not None
-            and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
-        )
-        frontend_features[Feature.SESSION_TRIGGERS.value] = session_triggers_on
         # installable_harnesses: the exact harness ids the install route accepts
         # (bare ids + native spellings resolving to an npm-installable family),
         # so the SPA offers setup only where it will succeed and never has to
@@ -4903,6 +4894,15 @@ def create_app(
         dictation_available, _ = await asyncio.to_thread(engine_availability)
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
+        # Runners read this to offer the orchestrator skill; event triggers need the
+        # database scheduler as well as the flag.
+        session_triggers_on = (
+            automations_enabled
+            and automations_v2_enabled
+            and scheduled_task_store is not None
+            and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
+        )
+        frontend_features[Feature.SESSION_TRIGGERS.value] = session_triggers_on
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
             app.state, permission_store
         )

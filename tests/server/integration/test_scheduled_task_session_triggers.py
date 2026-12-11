@@ -69,6 +69,8 @@ async def client(
 async def test_create_a_session_triggered_automation(client: httpx.AsyncClient) -> None:
     info = (await client.get("/v1/info", headers=_headers())).json()
     assert info["scheduled_task_session_triggers"] is True
+    # Runners read the same answer from the features map.
+    assert info["features"]["session_triggers"] is True
     created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
     assert created.status_code == 200, created.text
     task = created.json()
@@ -139,6 +141,7 @@ async def test_event_triggers_need_the_scheduler_and_the_feature(
     # Only the database scheduler claims event runs, and the feature gates it live.
     info = (await client.get("/v1/info", headers=_headers())).json()
     assert info["scheduled_task_session_triggers"] is False
+    assert info["features"]["session_triggers"] is False
     response = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
     assert response.status_code == 400, response.text
     assert "not enabled on this server" in response.text

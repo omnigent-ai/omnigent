@@ -24,6 +24,7 @@ from omnigent.runner.journal_tools import (
     invalidate_server_features,
     record_server_features,
     server_features_all_on,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.tool_dispatch import (
@@ -120,6 +121,21 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
     assert names & JOURNAL_TOOL_NAMES == (JOURNAL_TOOL_NAMES if enabled else set())
     assert "sys_scheduled_task_create" in names
     assert "sys_session_list" in names
+
+
+@pytest.mark.parametrize(
+    ("info", "enabled"),
+    [
+        ({}, False),
+        ({"features": {"session_triggers": False}}, False),
+        ({"features": {"session_triggers": True}}, True),
+    ],
+)
+async def test_the_orchestrator_skill_follows_the_servers_session_triggers(
+    info: dict, enabled: bool
+) -> None:
+    async with _client(lambda request: httpx.Response(200, json=info)) as client:
+        assert await server_session_triggers_enabled(client) is enabled
 
 
 async def test_answers_keep_until_reconnect_or_a_stamp_and_failed_reads_are_spaced() -> None:
