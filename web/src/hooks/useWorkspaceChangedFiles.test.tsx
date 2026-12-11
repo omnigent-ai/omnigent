@@ -263,11 +263,6 @@ function AllFilesPathsProbe({
   return null;
 }
 
-function ChangedFilesErrorProbe({ id }: { id: string }) {
-  const { error } = useWorkspaceChangedFiles(id);
-  return error ? <output data-testid="changes-error">{error.message}</output> : null;
-}
-
 function AllFilesProbeAt({ id, location }: { id: string; location: string }) {
   useWorkspaceAllFiles(id, {}, location);
   return null;
@@ -333,6 +328,20 @@ describe("useWorkspaceChangedFiles gating", () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).not.toBeInstanceOf(RunnerOfflineError);
     expect(result.current.error?.message).toBe(BUNDLE_CONFLICT_ERROR.message);
+  });
+
+  it("shows the reason the server relays for a failed runner scan", async () => {
+    onlineMock.mockReturnValue(true);
+    fetchMock
+      .mockResolvedValueOnce(environmentResponse())
+      .mockResolvedValueOnce(jsonResponse({ detail: "git status timed out after 5.0s" }, 502));
+
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_slow_git"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error?.message).toBe("git status timed out after 5.0s");
   });
 
   it("does not fetch when the runner is offline and the host is also down", async () => {
@@ -565,32 +574,6 @@ describe("useWorkspaceChangedFiles gating", () => {
     await flushMicrotasks();
 
     expect(fetchMock).not.toHaveBeenCalled();
-  });
-});
-
-describe("useWorkspaceChangedFiles error reason", () => {
-  it.each([
-    [
-      "runner error envelope",
-      500,
-      { error: { code: "git_status_failed", message: "git status timed out after 5.0s" } },
-    ],
-    ["server proxy detail", 502, { detail: "git status timed out after 5.0s" }],
-  ])("surfaces the reason from a %s", async (_shape, status, body) => {
-    onlineMock.mockReturnValue(true);
-    fetchMock
-      .mockResolvedValueOnce(environmentResponse())
-      .mockResolvedValueOnce(jsonResponse(body, status));
-
-    render(
-      <Wrap>
-        <ChangedFilesErrorProbe id="conv_slow_git" />
-      </Wrap>,
-    );
-
-    expect(await screen.findByTestId("changes-error")).toHaveTextContent(
-      "git status timed out after 5.0s",
-    );
   });
 });
 

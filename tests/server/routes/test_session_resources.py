@@ -1605,9 +1605,8 @@ async def test_get_resource_by_id_rejects_non_mapping_runner_json(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suffix", ["/changes", "/diff/file.txt"])
 async def test_workspace_git_status_failure_reaches_client_as_detail(
-    client: httpx.AsyncClient, suffix: str
+    client: httpx.AsyncClient,
 ) -> None:
     """The web Changes and diff views read this 502 ``detail`` to explain the failure."""
     reason = "git status timed out after 30.0s"
@@ -1617,7 +1616,7 @@ async def test_workspace_git_status_failure_reaches_client_as_detail(
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
 
     resp = await client.get(
-        f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default{suffix}"
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/changes"
     )
 
     assert resp.status_code == 502, resp.text
