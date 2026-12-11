@@ -16,6 +16,7 @@ import {
   useArchiveConversation,
   useConversations,
   useMoveToProject,
+  useRenameConversation,
   useSetConversationMuted,
   type Conversation,
   type ConversationsPage,
@@ -834,6 +835,55 @@ describe("SessionUpdatesProvider archive tombstone", () => {
 });
 
 describe("SessionUpdatesProvider move-to-project in flight", () => {
+  it("keeps a pending rename's title over a stale frame, then takes a later one once it lands", async () => {
+    let resolvePatch: (value: unknown) => void = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+        }),
+      ),
+    );
+    const client = new QueryClient();
+    const renaming = { ...conv("conv_a"), title: "Old name" };
+    client.setQueryData<ConversationsInfiniteData>(["conversations", "", false], {
+      pages: [{ data: [renaming], first_id: "conv_a", last_id: "conv_a", has_more: false }],
+      pageParams: [undefined],
+    });
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const rename = renderHook(() => useRenameConversation(), { wrapper });
+    const row = () =>
+      client
+        .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+        .pages[0].data.find((c) => c.id === "conv_a");
+
+    rename.result.current.mutate({ id: "conv_a", title: "New name" });
+    await waitFor(() => expect(row()?.title).toBe("New name"));
+    // Built from a read before the rename landed.
+    act(() => handler({ type: "changed", items: [{ ...renaming, updated_at: 5 }] }));
+    expect(row()?.title).toBe("New name");
+
+    resolvePatch({
+      ok: true,
+      status: 200,
+      json: async () => ({ ...renaming, title: "New name", updated_at: 10 }),
+    });
+    await waitFor(() => expect(rename.result.current.isSuccess).toBe(true));
+    // Once it has settled, a later title from elsewhere shows.
+    act(() =>
+      handler({
+        type: "changed",
+        items: [{ ...renaming, title: "Edited elsewhere", updated_at: 20 }],
+      }),
+    );
+    expect(row()?.title).toBe("Edited elsewhere");
+  });
+
   it("does not let a stale changed frame move a moving row back to its old project", async () => {
     let resolvePatch: (value: unknown) => void = () => {};
     vi.stubGlobal(

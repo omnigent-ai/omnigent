@@ -1625,6 +1625,7 @@ describe("useRenameConversation cache patching", () => {
       resetRateLimitWindowForTests();
     });
     let renameLands = false;
+    let serverTitle = "Old name";
     let listFetches = 0;
     let refusedRenames = 0;
     fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
@@ -1648,7 +1649,7 @@ describe("useRenameConversation cache patching", () => {
       }
       // The server's list holds the old title until the rename lands.
       listFetches += 1;
-      const row = conversation({ id: "conv_x", title: renameLands ? "New name" : "Old name" });
+      const row = conversation({ id: "conv_x", title: serverTitle });
       return Promise.resolve(
         mockResponse({
           object: "list",
@@ -1683,9 +1684,96 @@ describe("useRenameConversation cache patching", () => {
     expect(title()).toBe("New name");
 
     renameLands = true;
+    serverTitle = "New name";
     await waitFor(() => expect(rename.result.current.isSuccess).toBe(true), { timeout: 5_000 });
     await act(() => list.result.current.refetch());
     expect(title()).toBe("New name");
+    // Once it has settled, a later title from elsewhere shows.
+    serverTitle = "Edited elsewhere";
+    await act(() => list.result.current.refetch());
+    expect(title()).toBe("Edited elsewhere");
+  });
+
+  it("doesn't paint a failed rename's title over its rollback while an older one still retries", async () => {
+    // Start from a closed page window, and no jitter: the refused rename retries in ~0.5 s.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const refused = () =>
+      mockResponse(
+        { error: { code: "rate_limited", message: "slow down" } },
+        { ok: false, status: 429 },
+      );
+    const patches: string[] = [];
+    let releaseRetry: ((response: Response) => void) | undefined;
+    // Its own session, and the held retry answered at the end, so a failure here can't
+    // leave a pending rename behind for the tests after it.
+    onTestFinished(() => releaseRetry?.(refused()));
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        const { title } = JSON.parse(String(init.body)) as { title: string };
+        patches.push(title);
+        // The first rename's retry stays in flight until the test answers it.
+        if (patches.length === 2) {
+          return new Promise<Response>((resolve) => {
+            releaseRetry = resolve;
+          });
+        }
+        return Promise.resolve(
+          title === "First"
+            ? refused()
+            : mockResponse(
+                { error: { code: "invalid", message: "no" } },
+                { ok: false, status: 400 },
+              ),
+        );
+      }
+      // Neither rename lands, so the server keeps the old title.
+      const row = conversation({ id: "conv_race", title: "Old name" });
+      return Promise.resolve(
+        mockResponse({
+          object: "list",
+          data: [row],
+          first_id: row.id,
+          last_id: row.id,
+          has_more: false,
+        }),
+      );
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const list = renderHook(() => useConversations("", false, {}), { wrapper });
+    const title = () =>
+      queryClient.getQueryData<ConversationsInfiniteData>(["conversations", "", false])?.pages[0]
+        ?.data[0]?.title;
+    await waitFor(() => expect(title()).toBe("Old name"));
+    const rename = renderHook(() => useRenameConversation(), { wrapper });
+
+    rename.result.current.mutate({ id: "conv_race", title: "First" });
+    await waitFor(() => expect(patches).toEqual(["First", "First"]));
+    // A newer rename while the first's retry is in flight; it fails and rolls back.
+    rename.result.current.mutate({ id: "conv_race", title: "Second" });
+    await waitFor(() => expect(patches).toEqual(["First", "First", "Second"]));
+    await waitFor(() => expect(title()).toBe("Old name"));
+    await act(() => list.result.current.refetch());
+    expect(title()).toBe("Old name");
+
+    // The first rename's retry is refused again, and it gives up as replaced.
+    releaseRetry?.(refused());
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 100);
+        }),
+    );
+    await act(() => list.result.current.refetch());
+    expect(title()).toBe("Old name");
   });
 
   it("rolls back to the saved title when a rename that replaced a refused one fails", async () => {
