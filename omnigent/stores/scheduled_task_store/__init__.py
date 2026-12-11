@@ -53,9 +53,9 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
 AdoptOutcome = Literal["adopted", "taken", "stale"]
 
 # How :meth:`ScheduledTaskStore.record_event_run` resolved: a new pending run, an
-# occurrence already recorded, the task's per-minute cap reached, or a task no longer
-# active with that trigger.
-EventRunOutcome = Literal["recorded", "duplicate", "rate_limited", "inactive"]
+# occurrence already recorded, the task's per-minute cap reached, a task changed since
+# it was read, or a task no longer active with an event trigger.
+EventRunOutcome = Literal["recorded", "duplicate", "rate_limited", "stale", "inactive"]
 # Encoded trigger configs stay well below their column's 16,383 stored bytes once sealed.
 MAX_TRIGGER_CONFIG_CHARS = 12_000
 
@@ -522,8 +522,10 @@ class ScheduledTaskStore(ABC):
         so a redelivered event is a ``"duplicate"``. Once the task has
         ``max_runs_per_minute`` runs from the last minute, a further event is
         dropped as ``"rate_limited"``, and one ``skipped`` run per minute records
-        that. A task no longer active, or whose trigger or continued session
-        changed since *task* was read, records nothing.
+        that. A task no longer active with an event trigger records nothing
+        (``"inactive"``); one whose trigger or continued session changed since
+        *task* was read records nothing either (``"stale"``), so the caller can
+        match the event against the task as stored.
 
         :param task: The matched task, as listed.
         :param now: Unix epoch seconds the event is recorded at.

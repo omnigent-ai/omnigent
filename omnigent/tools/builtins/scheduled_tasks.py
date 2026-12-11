@@ -147,7 +147,7 @@ class SysScheduledTaskCreateTool(Tool):
                                 "session_ids, created_by_session_id, labels, title_contains, "
                                 "muted_session_ids, include_own_sessions. Events: "
                                 "session.created, session.renamed, session.archived, "
-                                "session.unarchived, session.deleted, turn.completed, "
+                                "session.unarchived, turn.completed, "
                                 "turn.failed, input.requested, input.resolved, comment.created, "
                                 "ticket.created, ticket.updated, ticket.ask, ticket.comment."
                             ),

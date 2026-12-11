@@ -2613,13 +2613,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if (
                 row is None
                 or row.state != encode_scheduled_task_state("active")
-                # The task was matched against a cached copy; a changed trigger or
-                # continued session decides again on the next event.
-                or _load_trigger_config(row.trigger_config) != task.trigger_config
+                or row.trigger_config is None
                 or task.trigger_config is None
-                or row.session_id != task.session_id
             ):
                 return "inactive"
+            if (
+                _load_trigger_config(row.trigger_config) != task.trigger_config
+                or row.session_id != task.session_id
+            ):
+                # Matched against a cached copy: the caller matches the stored task again.
+                return "stale"
             task_runs = (
                 SqlScheduledTaskRun.workspace_id == workspace_id,
                 SqlScheduledTaskRun.scheduled_task_id == task.id,

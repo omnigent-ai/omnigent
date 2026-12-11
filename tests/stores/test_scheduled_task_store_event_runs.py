@@ -164,13 +164,13 @@ def test_the_cap_counts_event_runs_and_reads_a_bounded_window(
     assert _record(store, other, "s1", cap=2) == "rate_limited"
 
 
-def test_a_trigger_changed_since_it_was_listed_records_nothing(
+def test_a_trigger_changed_since_it_was_listed_is_stale(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     listed = _event_task(store)
     store.update(listed.id, trigger_config={"provider": "omnigent", "events": ["comment.created"]})
-    # The worker matched the event against its cached copy of the old trigger.
-    assert _record(store, listed, "s1") == "inactive"
+    # The worker matched the event against its cached copy: it matches the stored task again.
+    assert _record(store, listed, "s1") == "stale"
     assert _record(store, store.get(listed.id), "s1") == "recorded"
 
 

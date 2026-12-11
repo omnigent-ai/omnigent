@@ -253,7 +253,7 @@ An automation can run when something happens in Omnigent instead of on a schedul
  "project_ids": ["..."], "muted_session_ids": ["..."]}
 ```
 
-- Session events: `session.created`, `session.renamed`, `session.archived`, `session.unarchived`, `session.deleted`, `turn.completed`, `turn.failed`, `input.requested` (an approval or question), `input.resolved`, and `comment.created`.
+- Session events: `session.created`, `session.renamed`, `session.archived`, `session.unarchived`, `turn.completed`, `turn.failed`, `input.requested` (an approval or question), `input.resolved`, and `comment.created`.
 - Project ticket events (Factory): `ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
 - Optional filters: `agent_id`/`agent_ids`, `project_id`/`project_ids`, `session_ids`, `created_by_session_id`, `labels`, `title_contains`, and `muted_session_ids`. A muted session no longer starts runs for routine events; `input.requested`, `turn.failed` and `ticket.ask` are never muted. `include_own_sessions` (default `false`) keeps the task's own sessions from triggering it.
 - Only events on sessions the owner holds a grant on, and tickets in projects the owner can read, start runs.

@@ -2717,7 +2717,10 @@ def create_scheduled_tasks_router(
                     code=ErrorCode.INVALID_INPUT,
                 )
         elif existing.trigger_config is not None:
-            if body.rrule is not None:
+            if body.rrule == existing.rrule:
+                # An editor resends the rule it was shown; unchanged, it's no edit.
+                fields.pop("rrule", None)
+            elif body.rrule is not None:
                 raise OmnigentError(
                     "An event-triggered automation has no schedule; set trigger_config to null "
                     "with an rrule to give it one",

@@ -544,7 +544,7 @@ event-triggered tasks then run on their rule.
 
 The `omnigent` provider ([session_triggers.py](session_triggers.py)) fires on
 the server's own session events: `session.created`, `session.renamed`,
-`session.archived`, `session.unarchived`, `session.deleted`, `turn.completed`,
+`session.archived`, `session.unarchived`, `turn.completed`,
 `turn.failed`, `input.requested` (an approval or a question), `input.resolved`
 and `comment.created`; and, when Factory runs, on project ticket activity:
 `ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
@@ -573,8 +573,9 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
 
 - The server queues each event where it happens; one background worker matches
   it and records runs, so matching and recording happen off the request path
-  (only resolving a native session's harness and, for a deletion, who may hear
-  of it are read there). A run
+  (only resolving a native session's harness is read there). Turning the
+  feature off stops the worker before its next page of tasks and before each
+  task's write. A run
   survives a replica restart once it is recorded; an event still queued when
   the replica stops is lost. A turn the runner drives ends at its
   `response.completed`. A native turn ends when its forwarder reports it
