@@ -201,7 +201,7 @@ def test_import_graph_is_single_threaded() -> None:
 
 
 def test_deferred_graph_keeps_the_zygote_single_threaded() -> None:
-    """The deferred graph (optional Databricks SDK) also starts no threads.
+    """The deferred graph (MCP SDK, optional Databricks SDK) also starts no threads.
 
     The zygote loads it after it starts serving, then keeps forking, so the
     same fork-safety invariant applies. Checked in a fresh interpreter like
@@ -214,10 +214,12 @@ def test_deferred_graph_keeps_the_zygote_single_threaded() -> None:
             "import threading",
             "from omnigent.runner._zygote import _import_deferred_graph, _import_runner_graph",
             "_import_runner_graph()",
+            "print('mcp' in sys.modules)",
             "_import_deferred_graph()",
             "print(threading.active_count())",
             "has_sdk = importlib.util.find_spec('databricks.sdk') is not None",
             "print(not has_sdk or 'databricks.sdk.config' in sys.modules)",
+            "print('mcp' in sys.modules)",
         ]
     )
     result = subprocess.run(
@@ -228,8 +230,8 @@ def test_deferred_graph_keeps_the_zygote_single_threaded() -> None:
     )
     assert result.returncode == 0, result.stderr
     lines = result.stdout.strip().splitlines()
-    assert lines[0] == "1", result.stdout
-    assert lines[-1] == "True", result.stdout
+    # The MCP SDK stays out of the graph a first fork waits for, and is preloaded after.
+    assert lines == ["False", "1", "True", "True"], result.stdout
 
 
 def test_zygote_loads_the_deferred_graph_once_nothing_is_pending(monkeypatch) -> None:
