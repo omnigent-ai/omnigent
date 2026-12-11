@@ -2752,23 +2752,6 @@ async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_
 @pytest.mark.parametrize(
     ("creator_mode", "placement", "requested_mode", "worker_config", "expected"),
     [
-        # A workflow run in Full Access hands a step to a nested agent on its host.
-        pytest.param(
-            "full-access",
-            "same_host",
-            None,
-            None,
-            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
-            id="same-host",
-        ),
-        pytest.param(
-            "full-access",
-            "own-host",
-            None,
-            None,
-            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
-            id="explicit-own-host",
-        ),
         # Full Access was chosen for the run's host, not a new sandbox or another host.
         pytest.param("full-access", "managed", None, None, None, id="approval-skipping-off-host"),
         pytest.param("full-access", "other-host", None, None, None, id="explicit-other-host"),
@@ -2856,6 +2839,50 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     assert result.get("conversation_id"), result
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
     assert worker.terminal_launch_args == expected
+
+
+@pytest.mark.parametrize("placement", ["same_host", "own-host"])
+async def test_nested_agent_refuses_its_creators_mode_that_skips_approval(
+    creator_client, auth_app, db_uri, monkeypatch, placement
+):
+    """A child session on the creator's host can't take the creator's approval-skipping mode."""
+    from omnigent.server.routes.sessions import routes_core
+
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "full-access")
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    arguments = {"agent_id": creator["agent_id"], "placement": placement}
+    if placement == "own-host":
+        auth_app.state.feature_flags = resolve_feature_flags(
+            {FEATURES_ENV_VAR: "scripted_sessions"}
+        )
+        arguments.update(placement="host", host_id=creator["host_id"], workspace="/tmp")
+    raw = await execute_tool(
+        tool_name="sys_session_create",
+        arguments=json.dumps(arguments),
+        server_client=creator_client,
+        conversation_id=creator["session_id"],
+    )
+    assert "skips approval" in raw, raw
+    assert "conversation_id" not in raw
+
+
+async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
+    creator_client, db_uri
+):
+    """A person's top-level session keeps the approval-skipping mode the person chose."""
+    worker_agent_id = await _upload_native_worker(creator_client)
+    full_access = PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"]
+    response = await creator_client.post(
+        "/v1/sessions",
+        json={"agent_id": worker_agent_id, "terminal_launch_args": full_access},
+    )
+    assert response.status_code == 201, response.text
+    created = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert created.terminal_launch_args == full_access
 
 
 async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(

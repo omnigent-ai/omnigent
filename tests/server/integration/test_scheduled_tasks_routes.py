@@ -799,6 +799,46 @@ async def test_agent_mutations_validate_origin_at_http_boundary(
         assert stored.json()["state"] == ("paused" if expected_status == 200 else "active")
 
 
+@pytest.mark.parametrize("operation", ["create", "update"])
+async def test_agent_made_automation_refuses_a_mode_that_skips_approval(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    operation: str,
+) -> None:
+    """An automation an agent makes outside a role can't select a mode that skips approval."""
+    token = "scheduled-agent-skip-token"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source = conversations.create_conversation()
+    SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", source.id, 4)
+    conversations.set_runner_id(source.id, token_bound_runner_id(token))
+    headers = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: source.id,
+        RUNNER_TUNNEL_TOKEN_HEADER: token,
+    }
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        if operation == "create":
+            response = await client.post(
+                "/v1/scheduled-tasks",
+                json=_create_body(permission_mode="bypassPermissions"),
+                headers=headers,
+            )
+        else:
+            created = await auth_client.post(
+                "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+            )
+            assert created.status_code == 200, created.text
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{created.json()['id']}",
+                json={"permission_mode": "bypassPermissions"},
+                headers=headers,
+            )
+    assert response.status_code == 400, response.text
+    assert "An agent can't set an automation to a mode that skips approval" in response.text
+
+
 async def test_automations_gate_is_checked_per_request(
     runtime_init: None,
     db_uri: str,
