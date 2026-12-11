@@ -216,9 +216,11 @@ function ReaderConnections({
         const configured = connections.sources.find((source) => source.provider === provider);
         const state = configured?.states.map((value) => value.replaceAll("_", " ")).join(", ");
         const stateSuffix = state ? ` · ${state}` : "";
-        const summary = configured
-          ? `${configured.automation_count} configured${stateSuffix}`
-          : "Not configured";
+        let summary = connections.source_scan_complete ? "Not configured" : "Unknown";
+        if (configured) {
+          const more = connections.source_scan_complete ? "" : "+";
+          summary = `${configured.automation_count}${more} configured${stateSuffix}`;
+        }
         return (
           <div key={provider} className="flex items-start justify-between gap-3 border-t py-2">
             <div>
