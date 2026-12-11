@@ -282,8 +282,8 @@ serialized job.
 
 **Required:** Use hard deletion unless code reads deleted rows (a restore path,
 an audit or history view, a retention window, a consumer that must see the
-delete). Without such a reader, suggesting hard deletion is non-blocking. Soft
-deletion needs indexes for the active-row queries and a bounded purge.
+delete). Soft deletion needs indexes for the active-row queries and a bounded
+purge.
 
 **Required:** A new table that can grow has a cleanup plan: rows are deleted
 with their owner, expire by a stored day or time column, or are deleted when
@@ -358,9 +358,11 @@ invariant); add a separate pagination index. Search or inverted indexes (GIN,
 trigram) take no suffix or direction, and a query on one still needs a bounded
 plan.
 
-**Required:** Do not add an index whose columns are a leading prefix of another
-index or the primary key. Before removing a prefix index, check uniqueness,
-partial-index predicates, ordering, and collation.
+**Required:** Do not add a redundant index: a non-unique index whose columns are
+a leading prefix of another index or the primary key with the same partial-index
+predicate and collation. A `UNIQUE` prefix index enforces an invariant the
+longer index does not, so it is not redundant. Apply the same checks
+(uniqueness, predicate, ordering, collation) before removing a prefix index.
 
 **Required:** Do not add descending index parts (`col.desc()` in `Index`). Use an
 ascending index read backward. For an `ORDER BY` that mixes directions, store a
@@ -372,8 +374,9 @@ ascending read does not give the rows a mixed-direction page would.
 **Required:** Do not reorder, remove, or insert columns of an existing index
 (drop and recreate it under the same name with different columns). Add the new
 index, move the queries, and retire the old one per
-[Deployment practices](#deployment-practices). Appending columns is
-allowed.
+[Deployment practices](#deployment-practices). Appending columns is allowed:
+drop and recreate the index under the same name with the old columns as a
+prefix, in one migration.
 
 **Recommended:** Lead with the owning entity where the query permits; put
 fine-grained timestamps after the columns that narrow the query; lead a purge
@@ -529,10 +532,13 @@ MySQL a `FORCE INDEX` naming an invisible index fails. An invisible `UNIQUE`
 index still enforces uniqueness and costs writes.
 
 **Required:** A data change in a migration (`op.execute` of `UPDATE`, `INSERT`,
-or `DELETE`, `op.bulk_insert`, `sa.update(...)`) is bounded and safe to rerun. A
-write fixed by a full primary or unique key, or an idempotent write over a fixed
-set of rows, meets this as written. A change over a table that grows walks it in
-primary-key batches, and its `WHERE` excludes rows it already changed. MySQL commits each DDL statement implicitly, so a failed migration
+or `DELETE`, `op.bulk_insert`, `sa.update(...)`) is bounded and safe to rerun.
+Bounded: a full primary or unique key fixes the rows, the rows are a fixed set,
+or the change walks a growing table in primary-key batches. Safe to rerun:
+every write is idempotent (sets a value rather than incrementing it, inserts
+with an upsert or a not-exists guard) or its `WHERE` excludes rows already
+changed. A keyed `SET counter = counter + 1` is bounded but not safe to rerun.
+MySQL commits each DDL statement implicitly, so a failed migration
 cannot roll back its data change. A large backfill runs from application code
 before the migration that depends on it.
 
