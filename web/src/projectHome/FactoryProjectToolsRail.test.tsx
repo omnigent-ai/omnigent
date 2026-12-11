@@ -138,3 +138,58 @@ it("preserves attention dots and reason labels for every tool, including Lead ch
   expect(screen.getByRole("button", { name: "Lead chat" })).toBeInTheDocument();
   expect(screen.getByRole("tab", { name: "Team" })).toBeInTheDocument();
 });
+
+// Guards the Lead button's avatar: icon until the Lead is known, then the Lead's initials with no new requests.
+it("shows the Lead's avatar, falling back to the chat icon, without new requests", async () => {
+  const user = userEvent.setup();
+  const requests: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    requests.push(String(input));
+    return Response.json({}, { status: 404 });
+  }) as typeof fetch;
+  try {
+    const client = new QueryClient();
+    client.setQueryData(["projects"], [{ id: PROJECT_ID, name: "Example" }]);
+    const identitiesKey = factoryKeys.identities(PROJECT_ID);
+    client.setQueryData(identitiesKey, {
+      data: [{ is_lead: true, active_session_id: SESSION_ID }],
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={["/projects/Example"]}>
+            <Routes>
+              <Route
+                path="/projects/:projectName"
+                element={<RailJourney attention={{ lead: "Needs response" }} />}
+              />
+            </Routes>
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    const lead = screen.getByRole("button", { name: "Lead chat: Needs response" });
+    expect(within(lead).queryByTestId("rail-lead-avatar")).toBeNull();
+    act(() => {
+      client.setQueryData(identitiesKey, {
+        data: [{ id: "lead-role", name: "Lead", is_lead: true, active_session_id: SESSION_ID }],
+      });
+      client.setQueryData(["session", SESSION_ID], {
+        id: SESSION_ID,
+        harness: "claude-native",
+        agentName: "claude-native-ui",
+      });
+    });
+    const avatar = await within(lead).findByTestId("rail-lead-avatar");
+    expect(avatar).toHaveTextContent("L");
+    expect(within(lead).getByTestId("attention-dot")).toBeInTheDocument();
+    expect(lead).toHaveAccessibleName("Lead chat: Needs response");
+    await user.click(lead);
+    expect(lead).toHaveAttribute("aria-pressed", "true");
+    expect(within(lead).getByTestId("rail-lead-avatar")).toBeInTheDocument();
+    expect(requests).toEqual([]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
