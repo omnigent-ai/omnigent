@@ -6186,17 +6186,26 @@ def _count_running_sessions(base_url: str) -> int:
     sessions that aren't doing any work. Only ``"running"`` sessions hold
     in-flight work an upgrade should avoid interrupting.
 
-    A transient HTTP failure is treated as "none running" rather than
-    blocking the upgrade — the server's own graceful shutdown still drains
-    any runner that happens to be mid-turn.
+    An incomplete list retains observed running sessions. A failed query
+    with no observed running work does not block the upgrade — the server's
+    own graceful shutdown still drains any runner that happens to be mid-turn.
 
     :param base_url: Local server base URL, e.g. ``"http://127.0.0.1:6767"``.
     :returns: Number of sessions with ``status == "running"``, or ``0`` on
-        a query failure.
+        a query failure with no observed running sessions.
     """
     with contextlib.suppress(click.ClickException):
         pages = _fetch_session_pages(base_url=base_url, connected_only=True)
-        return sum(1 for session in pages.sessions if session.get("status") == "running")
+        running = sum(1 for session in pages.sessions if session.get("status") == "running")
+        if pages.error is not None and running == 0:
+            # Keep the best-effort no-wait policy when an incomplete query
+            # hasn't observed any running work.
+            logging.getLogger(__name__).warning(
+                "Session list was incomplete; proceeding without a drain wait "
+                "because no running sessions were observed: %s",
+                pages.error,
+            )
+        return running
     return 0
 
 
@@ -6250,16 +6259,21 @@ def _wait_for_local_sessions_to_drain() -> None:
 def _count_running_daemon_sessions(record: _HostDaemonRecord) -> int:
     """Count a daemon's sessions that are running a turn.
 
-    A failed session listing counts as none, so an unreachable server never
-    blocks the caller, matching :func:`_count_running_sessions`.
+    An incomplete list retains observed running sessions. A failed initial
+    query never blocks the caller, matching :func:`_count_running_sessions`.
 
     :param record: Daemon record whose host-bound sessions are counted.
     :returns: Number of sessions with ``status == "running"``.
     """
     result = _sessions_for_daemon(record, connected_only=True)
-    if result.error is not None:
-        return 0
-    return sum(1 for session in result.sessions if session.get("status") == "running")
+    running = sum(1 for session in result.sessions if session.get("status") == "running")
+    if result.error is not None and running == 0:
+        logging.getLogger(__name__).warning(
+            "Session list was incomplete; proceeding without a drain wait "
+            "because no running sessions were observed: %s",
+            result.error,
+        )
+    return running
 
 
 def _drain_and_stop_local_server(*, force: bool) -> None:
@@ -11066,6 +11080,7 @@ def _fetch_session_pages(
     """
     after: str | None = None
     sessions: list[_HostSessionRow] = []
+    seen_cursors: set[str] = set()
     while True:
         page_result = _host_http_json(
             base_url=base_url,
@@ -11083,14 +11098,22 @@ def _fetch_session_pages(
             # A server that already served a page is provably alive, so a
             # mid-pagination failure is never ``unreachable``: only the very
             # first request (``after is None``) may carry the flag through.
+            # Keep earlier rows; ``error`` marks the accumulated result incomplete.
             return _SessionPagesResult(
-                sessions=[],
+                sessions=sessions,
                 error=page.error,
                 unreachable=page.unreachable and after is None,
             )
         sessions.extend(page.sessions)
-        if not page.has_more or page.last_id is None:
+        if not page.has_more:
             return _SessionPagesResult(sessions=sessions, error=None)
+        if page.last_id is None or page.last_id in seen_cursors:
+            # A degraded or malformed page must not be accepted as a complete
+            # list, nor spin on the same cursor while the store is unavailable.
+            return _SessionPagesResult(
+                sessions=sessions, error="session list pagination did not advance"
+            )
+        seen_cursors.add(page.last_id)
         after = page.last_id
 
 
@@ -11225,7 +11248,7 @@ def _sessions_for_daemon(
     if pages.error is not None:
         return _DaemonSessionsResult(
             base_url=base_url,
-            sessions=[],
+            sessions=_daemon_owned_sessions(pages.sessions, host_id=host_id, sub_agents=[]),
             error=pages.error,
             unreachable=pages.unreachable,
         )
