@@ -928,24 +928,47 @@ def test_strip_mcp_tool_prefix_preserves_bare_double_underscore() -> None:
 async def test_server_connection_class_imports_the_mcp_sdk_off_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A runner that started without the MCP SDK loads it on a worker thread."""
+    """Overlapping first connections both wait for the import without holding the loop."""
     import sys
     import threading
+    import time
 
     from omnigent.runner import mcp_manager
     from omnigent.tools.mcp import McpServerConnection
 
     connection_module = sys.modules[mcp_manager._MCP_CONNECTION_MODULE]
     import_threads: list[bool] = []
+    import_lock = threading.Lock()
 
-    def _import_module(name: str) -> object:
+    def _slow_import(name: str) -> object:
         import_threads.append(threading.current_thread() is threading.main_thread())
-        sys.modules[name] = connection_module
+        # Like the module lock: a second importer waits for the first to finish.
+        with import_lock:
+            time.sleep(0.2)
         return connection_module
 
-    monkeypatch.delitem(sys.modules, mcp_manager._MCP_CONNECTION_MODULE)
-    monkeypatch.setattr(mcp_manager.importlib, "import_module", _import_module)
+    monkeypatch.setattr(mcp_manager, "_mcp_connection_module_ready", False)
+    monkeypatch.setattr(mcp_manager.importlib, "import_module", _slow_import)
 
+    longest_gap = 0.0
+
+    async def _heartbeat() -> None:
+        nonlocal longest_gap
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            longest_gap, last = max(longest_gap, now - last), now
+
+    heartbeat = asyncio.create_task(_heartbeat())
+    classes = await asyncio.gather(
+        mcp_manager._server_connection_class(), mcp_manager._server_connection_class()
+    )
+    heartbeat.cancel()
+
+    assert classes == [McpServerConnection, McpServerConnection]
+    assert import_threads == [False, False]
+    assert longest_gap < 0.15
+    # Once an import has returned, later lookups import nothing.
     assert await mcp_manager._server_connection_class() is McpServerConnection
-    assert await mcp_manager._server_connection_class() is McpServerConnection
-    assert import_threads == [False]
+    assert len(import_threads) == 2
