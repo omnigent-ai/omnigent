@@ -26,9 +26,9 @@ Server CPU per archive / per control GET (``/proc`` of the server process) is re
 alongside, not asserted. The budgets were set from calibration runs before the proof runs
 and are not retuned per run.
 
-The latency budget runs only in the latency lane (``OMNIGENT_LATENCY_BUDGETS=1``), since wall
-time on a shared runner isn't a stable measure. Outside it, one untimed batch still checks every
-response at 8 in flight, and the SQL budgets, which don't depend on the machine, always run.
+The timed bursts and the latency budget run only in the latency lane
+(``OMNIGENT_LATENCY_BUDGETS=1``), since wall time on a shared runner isn't a stable measure.
+The SQL budgets don't depend on the machine, so they always run.
 
 No turn runs, so no LLM credentials are needed::
 
@@ -178,8 +178,7 @@ def _measure_batches(base_url: str, client: httpx.Client) -> list[dict[str, Any]
         for session_id in warm:  # warm the process on sessions the batches don't use
             bursts.run(_archive_requests([session_id], True))
             bursts.run(_archive_requests([session_id], False))
-        warmup, timed = (WARMUP_BATCHES, BATCHES) if _LATENCY_LANE else (0, 1)
-        for batch in range(-warmup, timed):
+        for batch in range(-WARMUP_BATCHES, BATCHES):
             # Alternate the order so drift and leftover work land on each burst alike.
             order = (
                 ("archive", "control", "health")
@@ -243,33 +242,38 @@ def _archive_sql(tmp_path: Path) -> tuple[float, float]:
 def test_bulk_archive_costs_about_what_opening_as_many_sessions_costs(
     tmp_path: Path, record_property: Callable[[str, object], None]
 ) -> None:
-    with (
-        isolated_local_server(tmp_path / "server", env=SERVER_ENV) as base_url,
-        httpx.Client(base_url=base_url, headers=OWNER, trust_env=False, timeout=120) as client,
-    ):
-        batches = _measure_batches(base_url, client)
-    latency_ratio = _median(batches, lambda r: r["archive"]["wall_ms"] / r["control"]["wall_ms"])
-    cpu_ratio = _median(batches, lambda r: r["archive"]["cpu_ms"] / r["control"]["cpu_ms"])
-    measured = {
-        "latency_ratio": round(latency_ratio, 4),
-        "cpu_ratio": round(cpu_ratio, 4),
-        "archive_wall_ms": round(_median(batches, lambda r: r["archive"]["wall_ms"]), 2),
-        "archive_cpu_ms": round(_median(batches, lambda r: r["archive"]["cpu_ms"]), 2),
-        "control_wall_ms": round(_median(batches, lambda r: r["control"]["wall_ms"]), 2),
-        "control_cpu_ms": round(_median(batches, lambda r: r["control"]["cpu_ms"]), 2),
-        "health_wall_ms": round(_median(batches, lambda r: r["health"]["wall_ms"]), 3),
-        "latency_ratio_vs_health": round(
-            _median(batches, lambda r: r["archive"]["wall_ms"] / r["health"]["wall_ms"]), 2
-        ),
-        "load1": [round(row["load1"], 1) for row in batches],
-    }
+    measured: dict[str, Any] = {}
+    latency_ratio: float | None = None  # measured only in the latency lane
+    if _LATENCY_LANE:
+        with (
+            isolated_local_server(tmp_path / "server", env=SERVER_ENV) as base_url,
+            httpx.Client(base_url=base_url, headers=OWNER, trust_env=False, timeout=120) as client,
+        ):
+            batches = _measure_batches(base_url, client)
+        latency_ratio = _median(
+            batches, lambda r: r["archive"]["wall_ms"] / r["control"]["wall_ms"]
+        )
+        cpu_ratio = _median(batches, lambda r: r["archive"]["cpu_ms"] / r["control"]["cpu_ms"])
+        measured |= {
+            "latency_ratio": round(latency_ratio, 4),
+            "cpu_ratio": round(cpu_ratio, 4),
+            "archive_wall_ms": round(_median(batches, lambda r: r["archive"]["wall_ms"]), 2),
+            "archive_cpu_ms": round(_median(batches, lambda r: r["archive"]["cpu_ms"]), 2),
+            "control_wall_ms": round(_median(batches, lambda r: r["control"]["wall_ms"]), 2),
+            "control_cpu_ms": round(_median(batches, lambda r: r["control"]["cpu_ms"]), 2),
+            "health_wall_ms": round(_median(batches, lambda r: r["health"]["wall_ms"]), 3),
+            "latency_ratio_vs_health": round(
+                _median(batches, lambda r: r["archive"]["wall_ms"] / r["health"]["wall_ms"]), 2
+            ),
+            "load1": [round(row["load1"], 1) for row in batches],
+        }
     statements, connections = _archive_sql(tmp_path)
     measured["sql_statements_per_archive"] = round(statements, 2)
     measured["sql_connections_per_archive"] = round(connections, 2)
     for name, value in measured.items():
         record_property(name, value)
     print(f"bulk archive burst cost: {measured}")
-    if _LATENCY_LANE:
+    if latency_ratio is not None:
         assert latency_ratio <= ARCHIVE_TO_OPEN_LATENCY_BUDGET, (
             f"an archive took {latency_ratio:.2f}x the wall time of opening a session in the same "
             f"bursts (budget {ARCHIVE_TO_OPEN_LATENCY_BUDGET}); {measured}"

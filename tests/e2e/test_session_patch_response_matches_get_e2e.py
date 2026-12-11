@@ -7,9 +7,12 @@ agents send (rename, pin, label, archive, model, project move, nest move) and ea
 caller (the owner, editors and viewers granted on the session, an editor granted through a
 Factory project, an administrator, whose access check reads no row, and a stranger), the
 PATCH response must equal a GET issued right after it, ``permission_level`` included.
-Requests the caller may not make keep their 403 or 404. A second test pins that a PATCH
-checks the caller's grants live: a grant another replica changes refuses the very next
-PATCH, even while this server's cached reads still show the old level.
+The response must also show the change, since equal answers alone would pass a PATCH that
+changed nothing. Requests the caller may not make keep their 403 or 404. A second test pins
+that a PATCH checks the caller's grants live: a grant another replica changes refuses the
+very next PATCH, even while this server's cached reads still show the old level. A third
+pins that a sub-agent, which has no grants of its own, is still reached through its
+parent's grant.
 
 Everything runs through a real server process in multi-user header-auth mode with the
 access cache off, so every request reads its grants. No turn runs, so no LLM credentials
@@ -99,13 +102,26 @@ def _patch(
     )
 
 
+def _assert_applied(response: dict[str, Any], body: dict[str, Any]) -> None:
+    for key, value in body.items():
+        if key == "labels":
+            shown = {name: response["labels"].get(name) for name in value}
+            assert shown == value, (body, response["labels"])
+        elif key == "nest_source_id":
+            assert response["family"] is not None, (body, response["family"])
+        elif key == "project_id":
+            assert response["project_id"] == (value or None), (body, response["project_id"])
+        else:
+            assert response[key] == value, (body, response[key])
+
+
 def _assert_answers_like_a_fresh_get(
     client: httpx.Client,
     session_id: str,
     user: str,
     body: dict[str, Any],
     *,
-    level: int,
+    level: int | None,
     usage: bool = False,
 ) -> dict[str, Any]:
     patched = _patch(client, session_id, user, body, usage=usage)
@@ -115,6 +131,8 @@ def _assert_answers_like_a_fresh_get(
     assert fresh.status_code == 200, fresh.text
     response = patched.json()
     assert response == fresh.json(), f"{user} PATCH {body} answered differently from a fresh GET"
+    # Equal answers alone would also pass a PATCH that changed nothing.
+    _assert_applied(response, body)
     assert response["permission_level"] == level, (user, body, response["permission_level"])
     return response
 
@@ -157,14 +175,12 @@ def test_patch_answers_like_a_fresh_get_for_every_kind_and_caller(tmp_path: Path
         _assert_answers_like_a_fresh_get(
             client, session, OWNER, {"nest_source_id": sibling}, level=LEVEL_OWNER
         )
-        archived = _assert_answers_like_a_fresh_get(
+        _assert_answers_like_a_fresh_get(
             client, session, OWNER, {"archived": True}, level=LEVEL_OWNER
         )
-        assert archived["archived"] is True
-        restored = _assert_answers_like_a_fresh_get(
+        _assert_answers_like_a_fresh_get(
             client, session, OWNER, {"archived": False}, level=LEVEL_OWNER, usage=True
         )
-        assert restored["archived"] is False
 
         # Collaborators granted on the session itself.
         shared = _new_session(client, "shared session")
@@ -262,3 +278,30 @@ def test_patch_checks_grants_live_while_reads_still_show_a_cached_level(tmp_path
         _assert_refused(client, session, EDITOR, {"title": "renamed after a downgrade"}, 403)
         other_replica.revoke(EDITOR, session)
         _assert_refused(client, session, EDITOR, {"labels": {"omnigent.pinned": "1"}}, 404)
+
+
+def test_patch_reaches_a_sub_agent_through_its_parents_grant(tmp_path: Path) -> None:
+    with _server(tmp_path) as client:
+        root = create_native_session(
+            client,
+            str(client.base_url),
+            harness="claude",
+            metadata={"title": "root"},
+            headers=_as(OWNER),
+        )
+        root_id = str(root["session_id"])
+        child = client.post(
+            "/v1/sessions",
+            json={"agent_id": root["agent_id"], "parent_session_id": root_id},
+            headers=_as(OWNER),
+        )
+        assert child.status_code == 201, child.text
+        child_id = str(child.json()["id"])
+        _grant(client, root_id, EDITOR, LEVEL_EDIT)
+
+        # A sub-agent has no grants of its own: the editor reaches it through its parent. Its
+        # snapshot carries no permission level of its own, on main as here.
+        _assert_answers_like_a_fresh_get(
+            client, child_id, EDITOR, {"title": "child renamed by the editor"}, level=None
+        )
+        _assert_refused(client, child_id, STRANGER, {"title": "child renamed by a stranger"}, 404)
