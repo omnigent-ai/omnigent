@@ -959,8 +959,15 @@ resume or pin that lands after the sweep's snapshot keeps the session.
 
 Each sweep walks the sessions in fixed-size primary-key batches — every query
 examines only the rows it returns — and reads only the three provenance label
-keys per session; pins are checked by bounded label-key probes inside the
-conditional archive write. Deployments should choose a window of at least
+keys per session. Pins are checked inside the conditional archive write: one
+bounded read of the session's label rows, compared in application code (a key
+range in SQL follows the database's collation and can miss keys), keeping any
+session whose labels exceed the read cap. Pin writes serialize with that write
+through the conversation row lock, and a pin that commits inside it — from a
+writer that does not lock, like an older server in a mixed fleet — is caught
+by a locked second read that rolls the archive back. The continuation-target
+read checks the flag before each of its pages and aborts without a usable
+target set, so a closed flag stops a sweep within one bounded batch. Deployments should choose a window of at least
 hours: the sweep walks every conversation row each pass, so a very short
 window repeats that walk frequently on every replica. Known limitation: a task
 retargeted to a session during a sweep can be archived in that sweep's narrow

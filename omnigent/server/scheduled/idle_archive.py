@@ -222,10 +222,13 @@ class AutomationIdleArchiver:
                 continue
             with workspace_scope(workspace_id):
                 targets = await asyncio.to_thread(
-                    self._continuation_targets, workspace_id, target_cache
+                    self._continuation_targets, workspace_id, target_cache, self._enabled
                 )
                 if targets is None:
-                    continue  # The store can't prove a session is unprotected.
+                    # The store can't prove a session unprotected, or the gate
+                    # closed mid-pagination: a partial continuation-target set
+                    # must never authorize archiving, so the workspace waits.
+                    continue
                 fetched = await asyncio.to_thread(self._hydrate_creator_chains, candidates)
                 allowed = self._select_archivable(
                     candidates, idle_before=idle_before, targets=targets, fetched=fetched
@@ -237,14 +240,19 @@ class AutomationIdleArchiver:
         return archived
 
     def _continuation_targets(
-        self, workspace_id: int, cache: dict[int, frozenset[str] | None]
+        self,
+        workspace_id: int,
+        cache: dict[int, frozenset[str] | None],
+        gate: Callable[[], bool],
     ) -> frozenset[str] | None:
-        """Sessions any task in the workspace continues; ``None`` if the store can't scan.
+        """Sessions any task in the workspace continues; ``None`` if archiving must not run.
 
         The scan pages the task table by primary key, so a workspace with many
-        tasks costs several bounded reads once per sweep, not one per session.
-        The cache lives for one sweep only: a task saved between sweeps must
-        protect its target on the next one.
+        tasks costs several bounded reads once per sweep, not one per session,
+        with the live gate checked before every page: closing it mid-pagination
+        aborts without a usable target set, so no later page archives on a
+        partial one. The cache lives for one sweep only: a task saved between
+        sweeps must protect its target on the next one.
         """
         if workspace_id in cache:
             return cache[workspace_id]
@@ -252,6 +260,8 @@ class AutomationIdleArchiver:
         cursor: str | None = None
         try:
             while True:
+                if not gate():
+                    return None
                 page, cursor = self._scheduled_tasks.scan_continuation_targets(
                     after=cursor, limit=self._task_page_size
                 )

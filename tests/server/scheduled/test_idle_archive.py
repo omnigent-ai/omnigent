@@ -317,11 +317,20 @@ async def test_keeps_a_child_whose_creator_resumed_after_the_scan(
     child = _child_of(conversations, automation)
     grandchild = _child_of(conversations, child)
     page = conversations.scan_sessions_page(limit=100)
-    conversations.set_session_live_status(automation.id, "running")
+    archiver = _archiver(conversations, tasks)
 
-    archived = await _archiver(conversations, tasks).sweep_page(
-        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
-    )
+    # The creator resumes after the sweep hydrated its state: the stale
+    # decision still clears, and the locked revalidation in each write must
+    # refuse the creator, the child and the grandchild.
+    original = archiver._select_archivable
+
+    def resume_then_select(candidates, *, idle_before, targets, fetched):
+        conversations.set_session_live_status(automation.id, "running")
+        return original(candidates, idle_before=idle_before, targets=targets, fetched=fetched)
+
+    archiver._select_archivable = resume_then_select  # type: ignore[method-assign]
+
+    archived = await archiver.sweep_page(page, idle_before=_SWEEP_AT - _WINDOW, target_cache={})
 
     assert archived == 0
     assert not _is_archived(conversations, automation)
@@ -477,6 +486,7 @@ async def test_a_due_poll_holds_the_next_sweep_while_one_runs(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
     """A still-running sweep is not joined or doubled by the next due poll."""
+    _automation_session(conversations, "task-1")  # The sweep has real work to hold.
     gate = {"open": True}
     release = asyncio.Event()
     archiver = AutomationIdleArchiver(
@@ -512,6 +522,36 @@ async def test_a_due_poll_holds_the_next_sweep_while_one_runs(
     assert first.cancelled() is False
 
 
+async def test_a_gate_that_closes_during_target_pagination_keeps_the_workspace(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """Closing the gate mid-pagination aborts the continuation scan fail-closed.
+
+    A partial continuation-target set must never authorize archiving, so the
+    workspace's sessions wait for a sweep that can read the whole set.
+    """
+    eligible = _automation_session(conversations, "task-1")
+    _continued_task(tasks, eligible, seed="t_a")  # Page one target; page two empty.
+    _continued_task(tasks, eligible, seed="t_b")
+    # One target per page: the gate closes before the second task page.
+    checks = iter([True, True, False, False, False])
+
+    archiver = AutomationIdleArchiver(
+        conversations=conversations,
+        scheduled_tasks=tasks,
+        idle_seconds=_WINDOW,
+        sweep_interval_s=30,
+        enabled=lambda: next(checks, False),
+        clock=lambda: _SWEEP_AT,
+        task_page_size=1,
+    )
+
+    archived = await archiver.sweep_once()
+
+    assert archived == 0
+    assert not _is_archived(conversations, eligible)
+
+
 async def test_a_gate_that_closes_mid_sweep_stops_after_the_current_page(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
@@ -522,7 +562,9 @@ async def test_a_gate_that_closes_mid_sweep_stops_after_the_current_page(
     ]
     # The walk is in primary-key order, so the first page holds the lower id.
     first, second = sorted(created, key=lambda c: c.id)
-    checks = iter([True, False, False, False])
+    # Gate calls, in order: the first session page, its continuation-target
+    # page (no tasks), then the second session page — which never runs.
+    checks = iter([True, True, False, False])
 
     archiver = AutomationIdleArchiver(
         conversations=conversations,

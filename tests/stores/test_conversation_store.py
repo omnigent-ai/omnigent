@@ -3346,6 +3346,132 @@ def test_scan_sessions_pages_seek_the_primary_key_without_a_sort(
         assert not any("SCAN conversation_labels" in step for step in plan), plan
 
 
+def test_archive_if_idle_refuses_protected_sessions(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """The conditional archive keeps pinned, busy and label-capped sessions.
+
+    The pin read compares keys in application code — a key range in SQL would
+    follow the database's collation — and a session with more labels than the
+    read cap is kept because a pin could sit past it.
+    """
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import (
+        PINNED_LABEL_KEY,
+        family_pinned_label_key,
+        pinned_label_key,
+    )
+
+    plain = conversation_store.create_conversation(title="plain")
+    pinned = conversation_store.create_conversation(title="pinned")
+    conversation_store.set_labels(pinned.id, {pinned_label_key("u@example.test"): "1"})
+    family_pinned = conversation_store.create_conversation(title="family pinned")
+    # Family pins are server-owned on the public path; write the row directly.
+    with conversation_store._conv_session("test_setup") as label_session:
+        label_session.merge(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=family_pinned.id,
+                key=family_pinned_label_key("u@example.test"),
+                value="1",
+                updated_at=1,
+            )
+        )
+    busy = conversation_store.create_conversation(title="busy")
+    conversation_store.set_session_live_status(busy.id, "running")
+    capped = conversation_store.create_conversation(title="capped")
+    from omnigent.stores.conversation_store.sqlalchemy_store import _PIN_LABEL_READ_CAP
+
+    conversation_store.set_labels(
+        capped.id, {f"omnigent.label.{index}": str(index) for index in range(_PIN_LABEL_READ_CAP)}
+    )
+    # The bare canonical key protects too, even though the web client writes
+    # per-user keys.
+    bare = conversation_store.create_conversation(title="bare pin")
+    conversation_store.set_labels(bare.id, {PINNED_LABEL_KEY: "1"})
+
+    far_future = 4_000_000_000
+    assert (
+        conversation_store.archive_conversation_if_idle(plain.id, idle_before=far_future)
+        is not None
+    )
+    for protected in (pinned, family_pinned, busy, capped, bare):
+        assert (
+            conversation_store.archive_conversation_if_idle(protected.id, idle_before=far_future)
+            is None
+        )
+        assert conversation_store.get_conversation(protected.id).archived is False
+    # The pin survives every refused write.
+    assert (
+        pinned_label_key("u@example.test") in conversation_store.get_conversation(pinned.id).labels
+    )
+
+
+def test_archive_if_idle_rolls_back_when_a_pin_lands_mid_write(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pin that commits between the archive's two pin reads rolls the write back.
+
+    The locked second read is what an older, non-row-locking pin writer in a
+    mixed fleet hits: its commit lands inside the archive transaction, the
+    re-read sees it, and the whole write — archive flag and timestamp label —
+    rolls back.
+    """
+    session = conversation_store.create_conversation(title="raced")
+    far_future = 4_000_000_000
+    reads: dict[str, list[bool]] = {}
+
+    original = conversation_store._pin_label_state
+
+    def racing_read(store_session, conversation_id, *, for_update: bool = False) -> str:
+        seen = reads.setdefault(conversation_id, [])
+        seen.append(for_update)
+        if for_update and len(seen) > 1:
+            return "pinned"  # The pin committed after the first read.
+        return original(store_session, conversation_id, for_update=for_update)
+
+    monkeypatch.setattr(conversation_store, "_pin_label_state", racing_read)
+
+    assert (
+        conversation_store.archive_conversation_if_idle(session.id, idle_before=far_future) is None
+    )
+
+    # The rollback undid the archive flag; no timestamp label lingers.
+    fetched = conversation_store.get_conversation(session.id)
+    assert fetched.archived is False
+    assert "omnigent.archived_at" not in fetched.labels
+
+
+def test_archive_if_idle_refuses_a_child_whose_creator_is_protected(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """The conditional write protects the creator chain, not just the session."""
+    creator = conversation_store.create_conversation(title="creator")
+    child = conversation_store.create_conversation(title="child")
+    far_future = 4_000_000_000
+
+    # A pinned creator keeps the child.
+    conversation_store.set_labels(creator.id, {"omnigent.pinned.u@example.test": "1"})
+    assert (
+        conversation_store.archive_conversation_if_idle(
+            child.id, idle_before=far_future, chain_ids=(creator.id,)
+        )
+        is None
+    )
+    assert conversation_store.get_conversation(child.id).archived is False
+
+    # An already archived creator no longer protects it.
+    conversation_store.update_conversation(creator.id, archived=True)
+    assert (
+        conversation_store.archive_conversation_if_idle(
+            child.id, idle_before=far_future, chain_ids=(creator.id,)
+        )
+        is not None
+    )
+    assert conversation_store.get_conversation(child.id).archived is True
+
+
 # ── list_items type filter ────────────────────────────
 
 

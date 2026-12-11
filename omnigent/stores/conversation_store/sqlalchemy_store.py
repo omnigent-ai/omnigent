@@ -669,6 +669,14 @@ _RETENTION_LABEL_KEYS = (
     CREATED_BY_SESSION_LABEL_KEY,
 )
 
+# Label rows one pin read walks; a session with more labels than this is kept
+# rather than decided from a partial read.
+_PIN_LABEL_READ_CAP = 64
+
+
+class _IdleArchiveRefused(Exception):
+    """Raised inside an idle-archive write to roll it back: a pin won the race."""
+
 
 def _label_stamp_is_read(key: str) -> bool:
     """Whether readers treat this label's ``updated_at`` as an event time.
@@ -2306,8 +2314,11 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
-                self._lock_conversation(session, conversation_id)
+            # Always lock the conversation row: label writes serialize with
+            # the conditional idle archive, which holds this lock across its
+            # pin reads, so a racing pin commits fully before or after the
+            # archive rather than invisibly inside it.
+            self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
@@ -4712,6 +4723,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         _prepare_label_updates({key: ""})
 
         def write(session: Session) -> None:
+            # Same serialization as set_labels: an unpin racing the
+            # conditional idle archive commits before or after it as a whole.
+            self._lock_conversation(session, conversation_id)
             session.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -6119,42 +6133,40 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
-    def _pinned_label_probe(self, session: Session, conversation_id: str) -> bool:
-        """Whether any user pinned the session, via bounded label-key probes.
+    def _pin_label_state(
+        self, session: Session, conversation_id: str, *, for_update: bool = False
+    ) -> str:
+        """Read a session's pin state: ``"pinned"``, ``"open"``, or ``"undecidable"``.
 
-        Each probe is an index range over the label table's
-        ``(workspace_id, conversation_id, key)`` primary key that contains only
-        matching keys, so the first row it examines settles the question. Every
+        One bounded walk of the session's label rows — the pin comparison
+        happens in application code, because a key range in SQL follows the
+        database's collation and can miss keys on non-byte collations. Every
         user's pin counts: the sweep cannot know whose view protects a session.
+        A session with more labels than the cap is ``"undecidable"`` — a pin
+        could sit past the read — and callers must keep it.
+
+        :param for_update: Read the rows locked, so the caller's transaction
+            also holds every existing pin row it inspected.
         """
-        workspace = current_workspace_id()
-        for prefix in (f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX):
-            # The key after the prefix's last character bounds the prefix family:
-            # '.' + 1 == '/', so every key in the range starts with the prefix.
-            upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
-            found = session.execute(
-                select(SqlConversationLabel.key)
-                .where(
-                    SqlConversationLabel.workspace_id == workspace,
-                    SqlConversationLabel.conversation_id == conversation_id,
-                    SqlConversationLabel.key >= prefix,
-                    SqlConversationLabel.key < upper,
-                )
-                # The range holds only matching keys, so the first examined row
-                # settles the probe; without a SQL limit the fetch would return
-                # one row per pinning user while the write holds its locks.
-                .limit(1)
-            ).first()
-            if found is not None:
-                return True
-        exact = session.execute(
-            select(SqlConversationLabel.key).where(
-                SqlConversationLabel.workspace_id == workspace,
+        statement = (
+            select(SqlConversationLabel.key)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
                 SqlConversationLabel.conversation_id == conversation_id,
-                SqlConversationLabel.key == PINNED_LABEL_KEY,
             )
-        ).first()
-        return exact is not None
+            .limit(_PIN_LABEL_READ_CAP + 1)
+        )
+        if for_update:
+            statement = statement.with_for_update()
+        keys = session.execute(statement).scalars().all()
+        if len(keys) > _PIN_LABEL_READ_CAP:
+            return "undecidable"
+        pinned = any(
+            key == PINNED_LABEL_KEY
+            or key.startswith((f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX))
+            for key in keys
+        )
+        return "pinned" if pinned else "open"
 
     def archive_conversation_if_idle(
         self,
@@ -6214,21 +6226,35 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                     for session_id in decide_ids
                 }
+                # The session and its unarchived creators; an archived
+                # creator is out of the list, not protected.
+                probe_ids: list[str] = []
                 for session_id in decide_ids:
                     row = rows[session_id]
                     if row is None:
                         return None
                     if session_id != conversation_id and row.archived:
-                        continue  # An archived creator is out of the list.
-                    if row.updated_at > idle_before or self._pinned_label_probe(
-                        session, session_id
+                        continue
+                    if (
+                        row.updated_at > idle_before
+                        or self._pin_label_state(session, session_id) != "open"
                     ):
                         return None
+                    probe_ids.append(session_id)
                 row = rows[conversation_id]
                 if row is None or row.archived:
                     return None
                 row.archived, row.updated_at = True, now
                 _upsert_labels(session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+                # A pin written while this transaction ran — a writer that does
+                # not lock the conversation row, like an older server in a mixed
+                # fleet — can commit between the first read and this one. The
+                # locked re-read sees it and rolls the archive back; a pin that
+                # commits after still lands, and the next sweep keeps the
+                # session while it stays pinned.
+                for session_id in probe_ids:
+                    if self._pin_label_state(session, session_id, for_update=True) != "open":
+                        raise _IdleArchiveRefused(conversation_id)
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
                     _write_session_recovery(
@@ -6241,7 +6267,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     {ARCHIVED_AT_LABEL_KEY: str(now)},
                 )
 
-        return run_write_transaction(self._session_immediate, "archive_if_idle", write)
+        try:
+            return run_write_transaction(self._session_immediate, "archive_if_idle", write)
+        except _IdleArchiveRefused:
+            return None
 
     def restore_session_settings_if_matches(
         self,
