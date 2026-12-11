@@ -760,7 +760,7 @@ async function sendRetryingRateLimits(
   // The minute's budget ends the retries; the doubling backoff fits at most 7 in it, then
   // one last try at its edge.
   for (let retry = 0; response.status === 429; retry += 1) {
-    const retryAfterMs = parseRetryAfterMs(response.headers.get("Retry-After"));
+    const retryAfterMs = parseRetryAfterMs(response.headers?.get("Retry-After") ?? null);
     // eslint-disable-next-line no-await-in-loop -- each retry waits out the window first
     if (!(await waitToRetry(write, since, retry, retryAfterMs, signal))) break;
     // eslint-disable-next-line no-await-in-loop -- the retry itself
